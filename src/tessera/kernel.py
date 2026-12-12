@@ -129,23 +129,14 @@ def _require_point_window(rate: int, vec: int) -> None:
         )
 
 
+def _dense_planes(**planes):
+    """Triton reads consecutive elements from each raw pointer."""
+    require_physical(**planes)
+    return tuple(t.contiguous() for t in planes.values())
+
+
 def _dense_activation(x: torch.Tensor, cols: int) -> torch.Tensor:
-    """``x`` as every GEMV in this module actually addresses it.
-
-    A kernel reads ``x_ptr + k``: a *storage* offset, stride 1, off whatever
-    pointer the launch was handed.  A view with another stride keeps that
-    stride through ``reshape(-1)`` -- reshaping a tensor to the shape it
-    already has returns the tensor itself -- so ``backing[::2]`` arrives with
-    the expected ``[cols]`` shape and the kernel reads ``backing[k]`` where
-    the caller wrote ``backing[2k]``.  The dot product is then over different
-    numbers, and nothing about the launch says so.
-
-    The boundary therefore normalises, which is what the serving window lanes
-    (``kernel_window``, ``kernel_window_gemv``) already do to their
-    activations, and refuses a length that is not the reduction's: every
-    inner load of ``x`` here is *unmasked* in ``k``, so a short activation is
-    an out-of-bounds read and not a short dot product.
-    """
+    """Every GEMV reads all columns of one unit-stride vector."""
     flat = x.reshape(-1)
     if flat.numel() != cols:
         raise GrammarError(
@@ -422,9 +413,9 @@ def tessera_dequant(
         triton.cdiv(rows, meta["BLOCK_N"]),
         triton.cdiv(cols, meta["BLOCK_K"]),
     )
-    require_physical(body=body, lut=lut, e4m3=e4m3)
+    body, lut, e4m3 = _dense_planes(body=body, lut=lut, e4m3=e4m3)
     _dequant_kernel[grid](
-        body, lut, e4m3.reshape(-1), e2m1_value_table(body.device).float(), out,
+        body, lut, e4m3, e2m1_value_table(body.device).float(), out,
         float(global_scale), rows, cols, body.numel(), rate * rows,
         memory=memory, rate=rate, half=half, BLOCK_N=64, BLOCK_K=64,
     )
@@ -450,9 +441,9 @@ def tessera_gemv(
     from .encode import e2m1_value_table
 
     out = torch.zeros(rows, dtype=torch.float32, device=x.device)
-    require_physical(body=body, lut=lut, e4m3=e4m3)
+    body, lut, e4m3 = _dense_planes(body=body, lut=lut, e4m3=e4m3)
     _gemv_kernel[(triton.cdiv(rows, block_n), split_k)](
-        _dense_activation(x, cols), body, lut, e4m3.reshape(-1),
+        _dense_activation(x, cols), body, lut, e4m3,
         e2m1_value_table(x.device).float(), out,
         float(global_scale), rows, cols, body.numel(), rate * rows,
         memory=memory, rate=rate, half=half,
@@ -477,9 +468,9 @@ def nvfp4_gemv(
     from .encode import e2m1_value_table
 
     out = torch.zeros(rows, dtype=torch.float32, device=x.device)
-    require_physical(packed=packed, e4m3=e4m3)
+    packed, e4m3 = _dense_planes(packed=packed, e4m3=e4m3)
     _nvfp4_gemv_kernel[(triton.cdiv(rows, block_n), split_k)](
-        _dense_activation(x, cols), packed.reshape(-1), e4m3.reshape(-1),
+        _dense_activation(x, cols), packed, e4m3,
         e2m1_value_table(x.device).float(), out,
         float(global_scale), rows, cols,
         half=half, BLOCK_N=block_n, BLOCK_K=block_k, SPLIT_K=split_k,
@@ -563,9 +554,10 @@ def tessera_gemv_sliced(
     _require_history_fits_the_pad(memory)
     _require_column_groups(cols, half)
     out = torch.zeros(rows, dtype=torch.float32, device=x.device)
-    require_physical(select_plane=select_plane, point_plane=point_plane, lut=lut, e4m3_t=e4m3_t)
+    select_plane, point_plane, lut, e4m3_t = _dense_planes(
+        select_plane=select_plane, point_plane=point_plane, lut=lut, e4m3_t=e4m3_t)
     _sliced_gemv_kernel[(triton.cdiv(rows, block_n), split_k)](
-        _dense_activation(x, cols), select_plane, point_plane, lut, e4m3_t.reshape(-1),
+        _dense_activation(x, cols), select_plane, point_plane, lut, e4m3_t,
         e2m1_value_table(x.device).float(), out,
         float(global_scale), rows, cols, select_plane.numel(), point_plane.numel(),
         memory=memory, rate=rate, half=half, pad=SELECT_PAD,
@@ -634,9 +626,9 @@ def nvfp4_gemv_sliced(
 
     _require_column_groups(cols, half)
     out = torch.zeros(rows, dtype=torch.float32, device=x.device)
-    require_physical(packed_t=packed_t, e4m3_t=e4m3_t)
+    packed_t, e4m3_t = _dense_planes(packed_t=packed_t, e4m3_t=e4m3_t)
     _nvfp4_sliced_gemv_kernel[(triton.cdiv(rows, block_n), split_k)](
-        _dense_activation(x, cols), packed_t.reshape(-1), e4m3_t.reshape(-1),
+        _dense_activation(x, cols), packed_t, e4m3_t,
         e2m1_value_table(x.device).float(), out,
         float(global_scale), rows, cols,
         half=half, BLOCK_N=block_n, SPLIT_K=split_k,
@@ -760,9 +752,10 @@ def tessera_gemv_wide(
     _require_history_fits_the_pad(memory)
     _require_column_groups(cols, half)
     out = torch.zeros(rows, dtype=torch.float32, device=x.device)
-    require_physical(select_plane=select_plane, point_plane=point_plane, e4m3_t=e4m3_t)
+    select_plane, point_plane, e4m3_t = _dense_planes(
+        select_plane=select_plane, point_plane=point_plane, e4m3_t=e4m3_t)
     _wide_gemv_kernel[(triton.cdiv(rows, lanes * vec), split_k)](
-        _dense_activation(x, cols), select_plane, point_plane, value_lut.resolve_neg(), e4m3_t.reshape(-1), out,
+        _dense_activation(x, cols), select_plane, point_plane, value_lut.resolve_neg().contiguous(), e4m3_t, out,
         float(global_scale), rows, cols, select_plane.numel(), point_plane.numel(),
         memory=memory, rate=rate, half=half, pad=SELECT_PAD,
         LANES=lanes, VEC=vec, SPLIT_K=split_k,
@@ -1090,11 +1083,12 @@ def tessera_gemv_tuple_span2(
         raise GrammarError("the scale table is sixteen fp32 entries (lut_scale_table)")
     _require_column_groups(cols, half)
     out = torch.zeros(rows, dtype=torch.float32, device=x.device)
-    require_physical(select_plane=select_plane, label_plane=label_plane,
-                     point_plane=point_plane, scale_nibbles=scale_nibbles, label_lut=label_lut)
+    select_plane, label_plane, point_plane, scale_nibbles, label_lut = _dense_planes(
+        select_plane=select_plane, label_plane=label_plane, point_plane=point_plane,
+        scale_nibbles=scale_nibbles, label_lut=label_lut)
     _tuple_gemv_span2_kernel[(triton.cdiv(steps, lanes * vec), split_k)](
         _dense_activation(x, cols), select_plane, label_plane, point_plane, scale_nibbles,
-        scale_table.resolve_neg(), label_lut, subset_values.resolve_neg(), out,
+        scale_table.resolve_neg().contiguous(), label_lut, subset_values.resolve_neg().contiguous(), out,
         float(global_scale), rows, steps, cols,
         memory=memory, rate=rate, arity=arity, half=half, pad=SELECT_PAD,
         LANES=lanes, VEC=vec, SPLIT_K=split_k,
@@ -1290,16 +1284,12 @@ def tessera_gemv_window(
     lut = scale_table is not None
     if lut and (scale_table.numel() != 16 or scale_table.dtype != torch.float32):
         raise GrammarError("the scale table is sixteen fp32 entries (lut_scale_table)")
-    # The kernel reads ``scale_table_ptr`` only under ``lut_scale``, but a
-    # launch still needs a valid pointer for the argument, so the S6b branch
-    # aliases the scale plane there.  Named rather than passed twice inline:
-    # a repeated argument reads like a bug and this one is deliberate and
-    # provably dead (`_window_gemv_kernel`'s `if lut_scale:` is its only use).
-    scale_table_arg = scale_table.resolve_neg() if lut else scale_plane
     out = torch.zeros(rows, dtype=torch.float32, device=x.device)
-    require_physical(plane=plane, offsets=offsets, rates=rates, table=table, scale_plane=scale_plane)
+    plane, offsets, rates, table, scale_plane = _dense_planes(
+        plane=plane, offsets=offsets, rates=rates, table=table, scale_plane=scale_plane)
+    scale_table_arg = scale_table.resolve_neg().contiguous() if lut else scale_plane
     _window_gemv_kernel[(triton.cdiv(steps, lanes * vec), split_k)](
-        _dense_activation(x, cols), plane, offsets, rates, table, values.resolve_neg(),
+        _dense_activation(x, cols), plane, offsets, rates, table, values.resolve_neg().contiguous(),
         scale_plane, scale_table_arg, out,
         float(global_scale), rows, steps, cols,
         window=window_bits, arity=arity, half=half, lut_scale=lut,
@@ -1383,11 +1373,11 @@ def tessera_gemv_tuple(
     _require_history_fits_the_pad(memory)
     _require_column_groups(cols, half)
     out = torch.zeros(rows, dtype=torch.float32, device=x.device)
-    require_physical(select_plane=select_plane, point_plane=point_plane,
-                     index_lut=index_lut, e4m3_t=e4m3_t)
+    select_plane, point_plane, index_lut, e4m3_t = _dense_planes(
+        select_plane=select_plane, point_plane=point_plane, index_lut=index_lut, e4m3_t=e4m3_t)
     _tuple_gemv_kernel[(triton.cdiv(steps, lanes * vec), split_k)](
-        _dense_activation(x, cols), select_plane, point_plane, index_lut, value_table.resolve_neg(),
-        e4m3_t.reshape(-1), out,
+        _dense_activation(x, cols), select_plane, point_plane, index_lut, value_table.resolve_neg().contiguous(),
+        e4m3_t, out,
         float(global_scale), rows, steps, cols,
         memory=memory, rate=rate, arity=arity, half=half, pad=SELECT_PAD,
         LANES=lanes, VEC=vec, SPLIT_K=split_k,
@@ -1565,9 +1555,10 @@ def tessera_gemm(
         wide = span >= (1 << 31) - 8
     out = torch.empty((M, rows), dtype=torch.float32, device=x.device)
     grid = (triton.cdiv(M, block_m) * triton.cdiv(rows, block_n),)
-    require_physical(select_plane=select_plane, point_plane=point_plane, e4m3_t=e4m3_t)
+    select_plane, point_plane, e4m3_t = _dense_planes(
+        select_plane=select_plane, point_plane=point_plane, e4m3_t=e4m3_t)
     _gemm_kernel[grid](
-        x, select_plane, point_plane, value_lut.resolve_neg(), e4m3_t.reshape(-1), out,
+        x, select_plane, point_plane, value_lut.resolve_neg().contiguous(), e4m3_t, out,
         float(global_scale), M, rows, cols, select_plane.numel(), point_plane.numel(),
         memory=memory, rate=rate, half=half, pad=SELECT_PAD,
         BLOCK_M=block_m, BLOCK_N=block_n, BLOCK_K=block_k,

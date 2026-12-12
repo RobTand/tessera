@@ -11,7 +11,7 @@ import torch
 
 from .errors import GrammarError
 from .tensor_storage import require_physical
-from .kernel_a4 import _TRITON, _TL, require_native_fp4_mma, a4_quantize_activation
+from .kernel_a4 import _TRITON, _TL, require_native_fp4_mma, a4_quantize_activation, grouped_dispatch
 
 
 @dataclass(frozen=True)
@@ -251,15 +251,9 @@ class PreparedA4Wire:
         if not grouped and len(self.units) != 1:
             raise GrammarError("a dense packed A4 launch needs exactly one unit")
         if grouped:
-            require_physical(expert_offsets=expert_offsets, route_ids=route_ids)
-            if expert_offsets.numel() != len(self.units) + 1 or route_ids.numel() != num_routes:
-                raise GrammarError("dispatch shapes do not match the expert and route axes")
-            if expert_offsets.dtype != torch.int32 or route_ids.dtype != torch.int32 or expert_offsets.device != x.device or route_ids.device != x.device:
-                raise GrammarError("prepared dispatch must be int32 on the activation device")
-            if not expert_offsets.is_contiguous() or not route_ids.is_contiguous():
-                raise GrammarError("prepared expert_offsets and route_ids must be contiguous")
-            m = num_routes
-            tokens, offsets = route_ids, expert_offsets
+            offsets, tokens = grouped_dispatch(x, len(self.units), expert_offsets, route_ids,
+                                               num_routes, prepared=True)
+            m = tokens.numel()
         else:
             m = x.shape[0]
             tokens = offsets = u.rates

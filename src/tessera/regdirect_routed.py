@@ -18,6 +18,7 @@ import os
 import torch
 
 from .errors import GrammarError
+from .serving.backend import device_cache, load_for_device
 from .fragment_geometry import (
     KS_MAX, KSTEP, TILE_ROWS as TILE, ZERO_PAGE_BYTES,
     require_dimensions, require_rate_profile, slot_words,
@@ -334,8 +335,8 @@ def with_zero_row(x: torch.Tensor) -> torch.Tensor:
     return out
 
 
-@functools.lru_cache(maxsize=None)
-def _ext():
+@device_cache
+def _ext(*, device=None):
     """Build and load the kernel on this process's platform."""
     from torch.utils.cpp_extension import load
 
@@ -343,13 +344,13 @@ def _ext():
         backend as detect_backend,
         ensure_toolchain_on_path,
         pin_build_arch,
-        platform_token,
-        probed_platform_token,
+        device_probes, PlatformMismatchError, platform_of_this_process,
         offload_flags,
         retained_flags_match,
     )
     from .serving.ext import guarded_build_name, jit_build_directory, native_source_path
     from .load_built import load_built
+    platform_token, probed_platform_token = device_probes(device)
     if (retained := load_built("tessera_regdirect_routed", torch=torch, platform_token=platform_token,
                                probed_platform_token=probed_platform_token,
                                retained_flags_match=retained_flags_match)) is not None:
@@ -365,8 +366,12 @@ def _ext():
     pin_build_arch(token, torch)
     flags = ["-O3", "-lineinfo", *offload_flags(token)]
     with jit_build_directory(build) as build:
-        return load(name="tessera_regdirect_routed", sources=[src], build_directory=build,
+        lib = load(name="tessera_regdirect_routed", sources=[src], build_directory=build,
                     extra_cuda_cflags=flags, verbose=bool(os.environ.get("TESSERA_ROUTED_FUSED_VERBOSE")))
+    probed = platform_of_this_process(torch, device)
+    if token != probed:
+        raise PlatformMismatchError(f"register-direct routed library targets {token}, device reports {probed}")
+    return lib
 
 
 @dataclasses.dataclass
@@ -494,7 +499,7 @@ def forward(mode: int, payload, geom: Geometry, x_zero_row: torch.Tensor, a_scal
         terms = "single-term" if x_lo is None else "two-term"
         raise ValueError(f"{terms} launch requires superblock {width}, got {geom.superblock}")
     residual = () if x_lo is None else (x_lo, a_scale_lo)
-    _ext().forward(mode, geom.route_tiles, dump is not None, wire, w0, hist, h0, rate, kperm, table, wscale,
+    load_for_device(x_zero_row.device, _ext).forward(mode, geom.route_tiles, dump is not None, wire, w0, hist, h0, rate, kperm, table, wscale,
                    x_zero_row, a_scale, offsets, sorted_routes, rw, item_off, e0, e1, out, part, arrive, dbuf, zeros,
                    ks, top_k, geom.k_parts, a_row_mode, mul_weight, limit, hint, geom.grid, *residual)
 

@@ -72,7 +72,6 @@ without a recompile.
 from __future__ import annotations
 
 import dataclasses
-import functools
 import os
 from pathlib import Path
 
@@ -82,6 +81,7 @@ from . import window_geometry
 from .alphabet import require_hardware_byte_grid
 from .errors import GrammarError
 from .kernel_buffers import require_kernel_buffers
+from .serving.backend import device_cache, load_for_device
 from .kernel_roster import SUPPORTED_RATES, WINDOW_BITS_SUPPORTED, WINDOW_GEMV_SOURCE, require_gemv_window_bits
 
 __all__ = [
@@ -208,7 +208,7 @@ def device_shared_mem_per_block(device: "int | None" = None) -> "int | None":
     """
     if not torch.cuda.is_available():
         return None
-    props = torch.cuda.get_device_properties(0 if device is None else device)
+    props = torch.cuda.get_device_properties(device)
     per_block = getattr(props, "shared_memory_per_block", None)
     if per_block is None:
         return None
@@ -340,8 +340,8 @@ def _window_gemv_cflags(backend: str, token: str, pf: int, verbose: bool) -> lis
     ]
 
 
-@functools.lru_cache(maxsize=None)
-def _ext():
+@device_cache
+def _ext(*, device=None):
     from torch.utils.cpp_extension import load
 
     from tessera.serving import ext as serving_ext
@@ -350,12 +350,12 @@ def _ext():
         PlatformMismatchError,
         backend as detect_backend,
         pin_build_arch,
-        platform_token,
-        probed_platform_token,
+        device_probes,
         retained_flags_match,
     )
 
     from .load_built import load_built
+    platform_token, probed_platform_token = device_probes(device)
     if (retained := load_built("tessera_window_gemv", torch=torch, platform_token=platform_token,
                                probed_platform_token=probed_platform_token,
                                retained_flags_match=retained_flags_match)) is not None:
@@ -727,7 +727,7 @@ class Plan:
 def default_plan(rows: int, cols: int, M: int = 1, *, sm_count: "int | None" = None,
                  table_dtype: torch.dtype = torch.bfloat16, warps: int = 16,
                  shared_mem_per_block: "int | None" = None,
-                 window_bits: "int | None" = None) -> Plan:
+                 window_bits: "int | None" = None, device=None) -> Plan:
     """The launch shape for this unit and M, inside the device's LDS budget.
 
     ``shared_mem_per_block`` is the shared memory a block may be granted.
@@ -748,9 +748,9 @@ def default_plan(rows: int, cols: int, M: int = 1, *, sm_count: "int | None" = N
     ``rdna35-port-spike/receipts/20_rocminfo.txt``).
     """
     if sm_count is None:
-        sm_count = torch.cuda.get_device_properties(0).multi_processor_count if torch.cuda.is_available() else 48
+        sm_count = torch.cuda.get_device_properties(device).multi_processor_count if torch.cuda.is_available() else 48
     if shared_mem_per_block is None:
-        shared_mem_per_block = device_shared_mem_per_block()
+        shared_mem_per_block = device_shared_mem_per_block(device)
     rpl = 16 if M <= 2 else 8
     mt = _m_tile(M)
     # 256-column items measured 3-5% faster than 1024-column ones on the
@@ -1069,9 +1069,9 @@ def prepare_from_parsed(parsed, *, plan: "Plan | None" = None, M: int = 1,
     if scale.numel() != rep.rows:
         raise GrammarError(f"{scale.numel()} row scales for {rep.rows} rows")
     if plan is None:
-        plan = default_plan(rep.rows, rep.cols, M, table_dtype=table_dtype,
+        plan = default_plan(rep.rows, rep.cols, M, table_dtype=table_dtype, device=table.device,
                             window_bits=int(unit.window_bits))
-    _ext()   # built (or found) at load, never on the first call -- see the module docstring
+    load_for_device(table.device, _ext)   # built (or found) at load, never on the first call -- see the module docstring
     return WindowGemvUnit(
         rep=rep, table=table, scale=scale, window_bits=int(unit.window_bits), plan=plan,
         codes_of_state=codes_of_state, native=native, family="e4m3",
@@ -1105,9 +1105,9 @@ def prepare_value_unit(body_bits: torch.Tensor, rates: "tuple[int, ...]", window
         scale = torch.ones(rep.rows, dtype=torch.float32, device=device)
     scale = scale.to(device=device, dtype=torch.float32).reshape(-1).contiguous()
     if plan is None:
-        plan = default_plan(rep.rows, rep.cols, M, table_dtype=table_dtype,
+        plan = default_plan(rep.rows, rep.cols, M, table_dtype=table_dtype, device=table.device,
                             window_bits=int(window_bits))
-    _ext()   # at load, as prepare_from_parsed
+    load_for_device(table.device, _ext)   # at load, as prepare_from_parsed
     return WindowGemvUnit(
         rep=rep, table=table, scale=scale, window_bits=int(window_bits), plan=plan, family="value",
     )
@@ -1178,7 +1178,7 @@ def _gemv_concrete(x: torch.Tensor, words: torch.Tensor, items_1: torch.Tensor, 
     x = x.contiguous()
     if out is None:
         out = torch.zeros(padded, rows, dtype=torch.float32, device=x.device)
-    ext = _ext()
+    ext = load_for_device(x.device, _ext)
     for first in range(0, padded, mt):
         ext.window_gemv(
             words, items, int(tile_words), perm if not uniform else perm[:0],   # identity: no gather
@@ -1267,7 +1267,7 @@ def decode_codes(unit: WindowGemvUnit) -> torch.Tensor:
         raise GrammarError("the value family has no grid codes to decode")
     _require_legacy_unit(unit, "window_decode")
     out = torch.empty(unit.rows, unit.cols, dtype=torch.uint8, device=unit.rep.words.device)
-    _ext().window_decode(
+    load_for_device(out.device, _ext).window_decode(
         unit.rep.words, int(unit.rep.tile_words), int(unit.rep.n_tiles), unit.rep.runs,
         unit.rep.perm, unit.codes_of_state, int(unit.window_bits), out,
     )
@@ -1296,7 +1296,7 @@ def decode_values(unit: WindowGemvUnit) -> torch.Tensor:
     _require_legacy_unit(unit, "window_decode")
     table = unit.table if unit.table.dtype == torch.bfloat16 else unit.table.to(torch.bfloat16)
     out = torch.empty(unit.rows, unit.cols, dtype=torch.bfloat16, device=unit.rep.words.device)
-    _ext().window_decode(
+    load_for_device(out.device, _ext).window_decode(
         unit.rep.words, int(unit.rep.tile_words), int(unit.rep.n_tiles), unit.rep.runs,
         unit.rep.perm, table.contiguous(), int(unit.window_bits), out,
     )

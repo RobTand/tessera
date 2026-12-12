@@ -59,6 +59,7 @@ import torch
 
 from .errors import GrammarError
 from .table_plan import routed_table_plan
+from .serving.backend import device_cache, load_for_device
 from .serving.dispatch_spec import (
     FUSED_DENSE_ROW_QUANTUM as DENSE_ROW_QUANTUM,
     FUSED_WINDOW_K_BLOCK as BK,
@@ -465,7 +466,7 @@ def smem_reason(mode: int, slot_words: int, device: torch.device, library: str) 
     where the adapter is constructed, not a lane refusal.
     """
     try:
-        lib = _ext(library)
+        lib = load_for_device(device, _ext, library)
     except Exception:  # noqa: BLE001 -- the build's failure is reported by from_bundles
         return None
     index = device.index if device.index is not None else torch.cuda.current_device()
@@ -572,7 +573,7 @@ def _built_library(build: str, module: str) -> "str | None":
     return found[0] if found else None
 
 
-def build_library(module: str, source_module: str, compile_fn):
+def build_library(module: str, source_module: str, compile_fn, *, device=None):
     """Build and load one library of :data:`SOURCE` on this process's platform.
 
     ``module`` names the build directory and the library; ``source_module``
@@ -590,12 +591,12 @@ def build_library(module: str, source_module: str, compile_fn):
         backend as detect_backend,
         ensure_toolchain_on_path,
         pin_build_arch,
-        platform_token,
-        probed_platform_token,
+        device_probes,
         retained_flags_match,
     )
 
     from .load_built import load_built
+    platform_token, probed_platform_token = device_probes(device)
     if (retained := load_built(module, torch=torch, platform_token=platform_token,
                                probed_platform_token=probed_platform_token,
                                retained_flags_match=retained_flags_match)) is not None:
@@ -633,8 +634,8 @@ def build_library(module: str, source_module: str, compile_fn):
     return lib
 
 
-@functools.lru_cache(maxsize=None)
-def _ext(library: str):
+@device_cache
+def _ext(library: str, *, device=None):
     """The library (a :data:`LIBRARIES` key; a family names its 16-bit
     library), built on first use (the window GEMV's loader shape)."""
     from torch.utils.cpp_extension import load
@@ -673,7 +674,7 @@ def _ext(library: str):
             sources=[src], build_directory=build,
             extra_cuda_cflags=_cflags(token, False), verbose=verbose)
 
-    lib = build_library(module, source_module, compile_fn)
+    lib = load_for_device(device, build_library, module, source_module, compile_fn)
     require_shared_table_layout(lib, module)
     if library == "value" and lib.VALUE_A_PREFETCH != int(value_prefetch):
         raise GrammarError("the value library prefetch distance differs from its frozen selection")
@@ -1334,7 +1335,7 @@ class FusedRoutedWindowMoE:
                 _profile_schedule(b, q, role)
             views.append((desc, g, u, d))
         # Build at load. There is no compact substitute or late-forward build.
-        module = _ext(library)
+        module = load_for_device(down.device, _ext, library)
         tables = shared_tables([compose_table(b, library) for b in (gate, up, down)], int(down.experts))
         classes = []
         for desc, g, u, d in views:
@@ -1412,7 +1413,6 @@ class FusedRoutedWindowMoE:
                 if isinstance(value, torch.Tensor):
                     yield f"routed_classes.class_{i}.{field.name}", value
         yield "routed_classes.counters", self.counters
-        yield "routed_classes.empty_scale", (self.uniform.empty if self.uniform is not None else self.dispatch_resources.empty)
 
     def resident_bytes(self):
         from .serving.residency import resident_storage_bytes
@@ -1426,7 +1426,7 @@ class FusedRoutedWindowMoE:
         widths = declared_route_widths(self.dispatch_resources.kernel, tokens,
                                        self.class_issue_order, self.operands, modes)
         return _routing_tables(expert_ids, routing_weights, self.experts, self.device, widths,
-                               functools.partial(_ext, self.library))
+                               functools.partial(load_for_device, self.device, _ext, self.library))
 
     def _launch(self, mode, x, a_scale, routing, *, a_row_mode, mul_weight, limit, out):
         if self.uniform is not None:
@@ -1505,7 +1505,7 @@ class FusedRoutedWindowMoE:
             routed = torch.empty((routing.routes, self.down.rows), dtype=torch.bfloat16, device=self.device)
             self._launch(2, xq, a2, routing, a_row_mode=2, mul_weight=not apply_router_weight_on_input,
                          limit=float("inf"), out=routed)
-            _ext(self.library).token_sum(routed, out, routing.top_k)
+            load_for_device(self.device, _ext, self.library).token_sum(routed, out, routing.top_k)
         return out
 
 
@@ -1539,7 +1539,7 @@ def quantize_e4m3_two_term_packed(x: torch.Tensor, *, library=None, pad_zero_row
     library = library or library_for_device("e4m3", x.device)
     if library not in ("e4m3", "e4m3mma"):
         raise ValueError(f"two-term quantization requires an E4M3 library, got {library!r}")
-    return _ext(library).quantize_t2_packed(x, pad_zero_row)
+    return load_for_device(x.device, _ext, library).quantize_t2_packed(x, pad_zero_row)
 
 
 def fused_dense_window_supported(bundle, *, two_term: bool = False, prequantized: bool = False) -> "str | None":
@@ -1690,10 +1690,8 @@ class FusedDenseWindowRole:
                  out: "torch.Tensor | None" = None) -> torch.Tensor:
         m = int(x.shape[0])
         y = torch.empty((m, self.rows), dtype=torch.bfloat16, device=x.device) if out is None else out
-        if m == 0:
-            return y
-        counter = torch.zeros(1, dtype=torch.int32, device=x.device)
-        dense_forward(self, x, a_scale, y, counter, zeroed=True)
+        counter = torch.empty(1, dtype=torch.int32, device=x.device)
+        dense_forward(self, x, a_scale, y, counter)
         return y
 
     def named_tables(self):
@@ -1719,8 +1717,8 @@ def prepare_dense_role(bundle, *, two_term: bool = False, prequantized: bool = F
     if reason is not None:
         raise GrammarError(f"the fused dense identity refuses this role: {reason}")
     library = library_for_device(bundle.family, bundle.device)
-    _ext(library)
     device = bundle.device
+    load_for_device(device, _ext, library)
     cols = int(bundle.cols)
     pair, why = run_pair(bundle.runs, cols, rate_max=DENSE_RATE_MAX[bundle.family])
     assert pair is not None, why              # the predicate above admitted it
@@ -1778,39 +1776,26 @@ def dense_k_split(m: int, rows: int, cols: int, sms: int, *, fixup: bool, tile_w
     return model(m, rows, cols, sms, tile_words=tile_words, blocks=blocks, two_term=two_term, bm1=bm1)
 
 
+def _partial_bytes(s, m, rows, two_term):
+    return 2 * s * m * rows * (8 if two_term else 4) if s > 1 else 0
+
+
 def dense_k_split_bandwidth(m: int, rows: int, cols: int, sms: int, *, tile_words: "int | None" = None,
                             blocks: "int | None" = None, two_term: bool = False, bm1: int = BM,
                             block_rows: int = BN, split_max: "int | None" = None,
                             tile_rows: int = TILE_ROWS) -> int:
-    """How many ways to split K for one launch at ``m`` rows: the bandwidth
-    model, the model of a launch whose split the reduce kernel sums.
+    """Minimize the bytes per launch. Prefer the smaller split on a tie.
 
-    An item is one superblock of ``x`` by 128 rows of a role.  The unsplit
-    launch runs ``bm1``-route superblocks (:func:`superblock_rows`: 128 where
-    the E4M3 library's wide superblock cuts their count) and a split launch
-    64-route ones (32 rows of ``x`` per 64 routes with two terms), so ``S``
-    splits make ``S * blocks * ceil(m / rows per superblock)`` items, with
-    ``blocks = ceil(rows / 128)`` for one role (the last block partial on an
-    N-tail; a launch of several roles passes their summed rows and blocks).
-    The persistent grid runs them on ``sms`` SMs in whole waves, so a partial
-    last wave costs a whole wave (tessera#2660).  An item decodes its block's
-    share of the wire once, whatever rows its superblock holds, and pays
-    :data:`DENSE_ITEM_FIXED_BYTES`; each split also costs an fp32 partial
-    written and read back at full bandwidth:
+    Each item decodes one block for one superblock of activations. A partial
+    wave costs a full wave. Only split launches write and read FP32 partials.
 
-        t(S) = ceil(items(S) / sms) * sms * (wire / (S * blocks) + c) + 2 * S * m * rows * 4
+        t(S) = ceil(items(S) / sms) * sms * (wire / (S * blocks) + c)
+               + [S > 1] * 2 * S * m * rows * 4 * terms
 
-    with ``wire = rows * tile_words * 4 / tile_rows`` -- the wire bytes, from the
-    words per ``tile_rows``-row tile (``rows * cols / 2`` at rate 4, the default when
-    ``tile_words`` is not given) -- and ``c =`` :data:`DENSE_ITEM_FIXED_BYTES`.
-    ``block_rows``, ``split_max`` and ``tile_rows`` are the launch's geometry: this
-    library's 128-row blocks, :func:`dense_split_max` and 512-row tiles by default;
-    the E2M1 launch passes its own (:func:`tessera.routed_fused_e2m1.dense_k_split`).
-    Once ``m`` is large enough for the partial-traffic term to dominate (or
-    wide unsplit superblocks win), it returns ``1``; small-row non-wide roles
-    can still split past ``m = 128`` (tessera#2672).  The minimiser over ``1 ..
-    dense_split_max(K)`` (the legality bound, tessera#805) is returned, the
-    smaller ``S`` on a tie.
+    The tile stride gives the wire byte count. It defaults to rows * cols / 2.
+    The fixed cost c is DENSE_ITEM_FIXED_BYTES. The unsplit launch uses
+    bm1 routes per superblock. Split launches use BM. Each row takes one
+    route per term. E2M1 supplies its own block and tile sizes.
     """
     if m <= 0:
         return 1
@@ -1821,7 +1806,7 @@ def dense_k_split_bandwidth(m: int, rows: int, cols: int, sms: int, *, tile_word
         bm = bm1 if s == 1 else BM
         items = s * blocks * -(-m // (bm // 2 if two_term else bm))
         t = (-(-items // sms) * sms * (wire / (s * blocks) + DENSE_ITEM_FIXED_BYTES)
-             + 2.0 * s * m * rows * (8 if two_term else 4))
+             + _partial_bytes(s, m, rows, two_term))
         if best_t is None or t < best_t:
             best_s, best_t = s, t
     return best_s
@@ -1867,11 +1852,17 @@ def dense_k_split_makespan(m: int, rows: int, cols: int, sms: int, *, tile_words
         bm = bm1 if s == 1 else BM
         waves = -(-(s * blocks * -(-m // (bm // 2 if two_term else bm))) // sms)
         t = waves * sms * (item * -(-nk // s) / nk + DENSE_ITEM_FIXED_BYTES)
-        if s > 1:
-            t += 2.0 * s * m * rows * (8 if two_term else 4)
+        t += _partial_bytes(s, m, rows, two_term)
         if best_t is None or t < best_t:
             best_s, best_t = s, t
     return best_s
+
+
+def _require_dense_buffers(roles, x, a_scale, out, counter, executed=None):
+    from .kernel_window_gemv import require_kernel_buffers
+
+    planes = {f"role.{i}.{name}": v for i, role in enumerate(roles) for name, v in vars(role).items()}
+    require_kernel_buffers(dict(planes, x=x, a_scale=a_scale), out=out, counter=counter, executed=executed)
 
 
 def dense_forward(role: FusedDenseWindowRole, x: torch.Tensor, a_scale: "torch.Tensor | None",
@@ -1885,10 +1876,12 @@ def dense_forward(role: FusedDenseWindowRole, x: torch.Tensor, a_scale: "torch.T
     all its roles' slots with one fill).  No host synchronisation, so a
     captured forward replays.
     """
-    lib = _ext(role.library)
+    slot = counter if counter.numel() == 1 else counter[:1]
+    _require_dense_buffers((role,), x, a_scale, out, slot)
     m = int(x.shape[0])
     if m == 0:
         return
+    lib = load_for_device(x.device, _ext, role.library)
     index = x.device.index if x.device.index is not None else torch.cuda.current_device()
     sms = _sm_count(index)
     s = dense_k_split(m, role.rows, role.cols, sms, fixup=False, tile_words=role.tile_words, library=role.library)
@@ -1902,7 +1895,6 @@ def dense_forward(role: FusedDenseWindowRole, x: torch.Tensor, a_scale: "torch.T
     # reads no workspace, the value family no ``a_scale``).
     empty = x.new_empty(0, dtype=torch.float32) if (s == 1 or a_scale is None) else None
     partial = torch.empty((s, m, role.rows), dtype=torch.float32, device=x.device) if s > 1 else empty
-    slot = counter if counter.numel() == 1 else counter[:1]
     if not zeroed:
         slot.zero_()
     # The wide superblock only where K is not split: the library takes a split
@@ -1956,7 +1948,8 @@ def _dense_roles(roles, x, a_scale, out, *, fixup, two_term, counter_slot=None, 
             raise ValueError("dense_forward_roles takes roles of one E4M3 library")
         if (role.cols, role.tile_words, role.slot_words) != (first.cols, first.tile_words, first.slot_words):
             raise ValueError("the roles of one launch share cols, tile_words and slot_words (one rung)")
-    lib = _ext(first.library)
+    _require_dense_buffers(roles, x, a_scale, out, counter_slot, executed)
+    lib = load_for_device(x.device, _ext, first.library)
     if two_term:
         if x.ndim != 3 or x.shape[0] != 2 or x.shape[2] != first.cols:
             raise ValueError(f"expected E4M3 codes [2, M, {first.cols}]")

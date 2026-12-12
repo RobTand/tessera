@@ -796,6 +796,36 @@ def a4_span2_gemm(
     return out
 
 
+def grouped_dispatch(x, experts, expert_offsets, token_ids, num_routes, *, prepared=False):
+    """Check the CSR partition and token bounds before narrowing either vector."""
+    routes = token_ids.numel()
+    if num_routes is None and not prepared:
+        num_routes = routes
+    if type(num_routes) is not int or num_routes != routes or routes > torch.iinfo(torch.int32).max:
+        raise GrammarError(f"the route axis must match {routes} token_ids and fit int32")
+    require_physical(expert_offsets=expert_offsets, token_ids=token_ids)
+    for name, v, size in (("expert_offsets", expert_offsets, experts + 1), ("token_ids", token_ids, routes)):
+        if v.shape != (size,) or v.dtype not in (torch.int32, torch.int64):
+            raise GrammarError(f"{name} must be an int32 or int64 vector of length {size}")
+        if prepared and (v.dtype != torch.int32 or v.device != x.device or not v.is_contiguous()):
+            raise GrammarError(f"prepared {name} must be contiguous int32 on {x.device}")
+
+    def check(valid, reason):
+        if valid.device.type == "cuda":
+            torch._assert_async(valid, reason)
+        elif not valid:
+            raise GrammarError(reason)
+
+    offsets = expert_offsets.to(x.device)
+    ids = token_ids.to(x.device)
+    ordered = offsets.narrow(0, 1, experts) >= offsets.narrow(0, 0, experts)
+    check((offsets.select(0, 0) == 0) & (offsets.select(0, experts) == routes) & ordered.all(),
+          f"expert_offsets must increase or stay equal from 0 to {routes}")
+    limit = min(x.shape[0], torch.iinfo(torch.int32).max + 1)
+    check(((ids >= 0) & (ids <= limit - 1)).all(), f"token_ids must be in [0, {limit})")
+    return offsets.int().contiguous(), ids.int().contiguous()
+
+
 def a4_span2_grouped_gemm(
     a_packed: torch.Tensor,
     a_scale: torch.Tensor,
@@ -829,6 +859,15 @@ def a4_span2_grouped_gemm(
     ``num_routes`` is the row-axis extent the caller's dispatch actually uses
     (repeated token ids admitted); it defaults to ``token_ids.numel()``.
     """
+    dispatch = grouped_dispatch(a_packed, stack.experts, expert_offsets, token_ids, num_routes)
+    return _grouped_gemm(a_packed, a_scale, stack, epilogues, dispatch, out_dtype,
+                         block_m, block_n, block_k, num_warps, num_stages)
+
+
+def _grouped_gemm(a_packed, a_scale, stack, epilogues, dispatch, out_dtype,
+                  block_m=64, block_n=64, block_k=128, num_warps=4, num_stages=3):
+    expert_offsets, token_ids = dispatch
+    num_routes = token_ids.numel()
     require_native_fp4_mma("a4_span2_grouped_gemm", a_packed.device)
     stack._check("a4_span2_grouped_gemm")
     _require_unit_tensor(stack, "a4_span2_grouped_gemm", a_packed.device)
@@ -845,25 +884,12 @@ def a4_span2_grouped_gemm(
         raise GrammarError(
             f"a4_span2_grouped_gemm: the tile is {stack.rows}x{stack.cols} and the "
             f"launch takes {block_n} row / {block_k} column blocks; fail closed")
-    if expert_offsets.numel() != stack.experts + 1:
-        raise GrammarError(
-            f"a4_span2_grouped_gemm: expert_offsets holds {expert_offsets.numel()} "
-            f"entries for {stack.experts} experts + 1")
-    if num_routes is None:
-        num_routes = int(token_ids.numel())
-    if int(num_routes) != int(token_ids.numel()):
-        raise GrammarError(
-            f"a4_span2_grouped_gemm: the route axis is {num_routes} rows but the "
-            f"dispatch names {token_ids.numel()}")
     if epilogues.numel() != stack.experts or epilogues.device != a_packed.device:
         raise GrammarError(
             f"a4_span2_grouped_gemm: one epilogue per expert on the activation "
             f"device ({stack.experts} experts, got {epilogues.numel()})")
     epilogues = epilogues.to(torch.float32).reshape(-1).contiguous().resolve_neg()
     device = a_packed.device
-    require_physical(expert_offsets=expert_offsets, token_ids=token_ids)
-    expert_offsets = expert_offsets.to(torch.int32).to(device).contiguous()
-    token_ids = token_ids.to(torch.int32).to(device).contiguous()
     a_packed = _unit_dtype(a_packed, "a4_span2_grouped_gemm activation codes").contiguous()
     a_scale = _unit_dtype(a_scale, "a4_span2_grouped_gemm activation scales")
     a_scale = a_scale.view(torch.uint8).contiguous()

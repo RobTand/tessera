@@ -69,6 +69,8 @@ from .routed_fused import (
     _run_stack_reason,
     _sm_count,
     build_library,
+    device_cache,
+    load_for_device,
     dense_k_split_bandwidth,
     pair_tile_words,
     perm_reason,
@@ -207,15 +209,21 @@ def _check_library(lib, prefetch: int) -> None:
                 "Rebuild the library from this source (a TESSERA_LOAD_BUILT library predates it)")
 
 
-def _ext():
-    """The library, built on first use from the source the contract publishes
-    for the fused window libraries."""
-    global _LIB, _LIB_PREFETCH
+def _ext(*, device=None):
+    """Freeze the prefetch setting while keeping a separate build per device."""
+    global _LIB_PREFETCH
     prefetch = activation_prefetch()
-    if _LIB is not None:
-        if prefetch != _LIB_PREFETCH:
-            raise GrammarError(f"{PREFETCH_ENV} changed after the E2M1 library was loaded")
+    if _LIB_PREFETCH is not None and prefetch != _LIB_PREFETCH:
+        raise GrammarError(f"{PREFETCH_ENV} changed after the E2M1 library was loaded")
+    if _LIB is not None:  # The qualification harness supplies an exact retained GB10 library.
         return _LIB
+    lib = _load(prefetch, device=device)
+    _LIB_PREFETCH = prefetch
+    return lib
+
+
+@device_cache
+def _load(prefetch, *, device=None):
     from torch.utils.cpp_extension import load
 
     def compile_fn(src, build, token, verbose):
@@ -232,10 +240,8 @@ def _ext():
             extra_cuda_cflags=flags, verbose=verbose)
 
     module = MODULE_NAME + ("_apf4" if prefetch else "")
-    lib = build_library(module, MODULE_NAME_VALUE, compile_fn)
+    lib = load_for_device(device, build_library, module, MODULE_NAME_VALUE, compile_fn)
     _check_library(lib, prefetch)
-    _LIB = lib
-    _LIB_PREFETCH = prefetch
     return lib
 
 
@@ -248,7 +254,7 @@ def smem_reason(mode: int, slot_words: int, device: torch.device) -> "str | None
     or ``None``."""
     index = device.index if device.index is not None else torch.cuda.current_device()
     need = smem_bytes(mode, slot_words)
-    have = int(_ext().max_dynamic_smem_bytes(index))
+    have = int(load_for_device(device, _ext).max_dynamic_smem_bytes(index))
     if need <= have:
         return None
     return (f"the E2M1 launch of mode {mode} needs {need} B of shared memory at {slot_words}-word "
@@ -497,6 +503,17 @@ class _E2M1ClassKernel:
                       globals_=parameters["globals"], counters=parameters["executed"])
 
 
+def _require_writes(planes, out, counters, **inputs):
+    from .kernel_window_gemv import require_kernel_buffers
+
+    if out is None and counters is None:
+        return
+    # The quantizer resolves negative views. Check their original byte ranges.
+    fields = dict(planes)
+    fields.update((name, t._neg_view() if t.is_neg() else t) for name, t in inputs.items())
+    require_kernel_buffers(fields, out=out, counters=counters)
+
+
 def _launch_class(mode, c: _E2M1Class, rows: int, xq, sfa, offsets, prefix, counter, routing, *, two_term_act,
                   a_row_mode, mul_weight, limit, out, globals_, counters, pdl=False) -> None:
     """One native launch over class ``c``'s experts on the caller's stream; ``rows`` is the projection's N.
@@ -504,7 +521,7 @@ def _launch_class(mode, c: _E2M1Class, rows: int, xq, sfa, offsets, prefix, coun
     ``pdl``: launch as a programmatic dependent of the previous class launch, so
     it starts on the SMs that launch leaves idle (tessera#2734). Class launches
     read only inputs written before the first one and write disjoint route rows."""
-    lib = _ext()
+    lib = load_for_device(out.device, _ext)
     if mode == 2:
         p0 = p1 = c.down
         tile_words, slot_words, rows_p = c.tile_words_down, c.slot_words_down, c.rows_p_down
@@ -602,7 +619,7 @@ class FusedRoutedE2M1MoE:
             if reason is not None:
                 where = "" if len(views) == 1 else f" class [{start}, {end})"
                 raise GrammarError(f"the fused E2M1 lane refuses this stack{where}: {reason}")
-        _ext()
+        load_for_device(down.device, _ext)
         # Hold equal code tables once (tessera#2560): the kernel reads a
         # [1, 16384] table once per CTA and one table for gate and up. Resolve
         # a lazily negated weight global here, once: a launch inside the class
@@ -673,8 +690,6 @@ class FusedRoutedE2M1MoE:
         for i, c in enumerate(self.classes):
             for name, tensor in c.named_tensors():
                 yield f"classes.{i}.{name}", tensor
-        if self.dispatch is not None:
-            yield "dispatch.empty", self.dispatch.empty
 
     def named_tables(self):
         """The tensors this lane holds BEYOND the bundles' own planes."""
@@ -686,13 +701,22 @@ class FusedRoutedE2M1MoE:
                 yield f"routed_fused.ratio_{part}", getattr(self, f"ratio_{part}")
             yield "routed_fused.gs13", self.gs13
             yield "routed_fused.gs2", self.gs2
-        if self.dispatch is not None:
-            yield "routed_fused.empty_scale", self.dispatch.empty
 
     def resident_bytes(self) -> int:
         from .serving.residency import resident_storage_bytes
 
         return resident_storage_bytes(self.named_tensors())
+
+    def _check_counters(self, x, expert_ids, routing_weights, counters):
+        if counters is None:
+            return
+        if not self.two_term_act:
+            raise GrammarError("executed-term counters require two_term_act")
+        planes = ((f"class.{i}.{part}.{name}", tensor) for i, c in enumerate(self.classes)
+                  for part in ("gate", "up", "down") for name, tensor in vars(getattr(c, part)).items())
+        xs = x if isinstance(x, tuple) else (x,)
+        _require_writes(planes, None, counters, expert_ids=expert_ids, routing_weights=routing_weights,
+                        **{f"x.{i}": t for i, t in enumerate(xs)})
 
     def _routing(self, expert_ids: torch.Tensor, routing_weights: torch.Tensor) -> _Routing:
         if self.two_term_act:
@@ -702,7 +726,7 @@ class FusedRoutedE2M1MoE:
                 raise GrammarError("expert_ids must be contiguous")
             expert_ids, routing_weights = expert_ids.resolve_neg(), routing_weights.resolve_neg()
         return _routing_tables(expert_ids, routing_weights, self.experts, self.device,
-                               (BM_T2 if self.two_term_act else BM,), _ext)
+                               (BM_T2 if self.two_term_act else BM,), lambda: load_for_device(self.device, _ext))
 
     def _quantized(self, x: torch.Tensor, gs: torch.Tensor):
         from .kernel_a4 import a4_quantize_activation
@@ -737,8 +761,6 @@ class FusedRoutedE2M1MoE:
 
         No route projects nothing: a quantizer given zero rows may leave a
         sticky CUDA error on its empty grid (tessera#2639)."""
-        if counters is not None and not self.two_term_act:
-            raise GrammarError("executed-term counters require two_term_act")
         if not routing.routes:
             return
         if self.two_term_act:
@@ -759,6 +781,7 @@ class FusedRoutedE2M1MoE:
         from .native_window_moe import checked_swiglu_limit
 
         limit = checked_swiglu_limit(limit)
+        self._check_counters(x, expert_ids, routing_weights, counters)
         routing = self._routing(expert_ids, routing_weights)
         return self._swiglu(self._check_x(x, routing.tokens, self.gate.cols), routing,
                             float("inf") if limit is None else limit, counters)
@@ -781,6 +804,7 @@ class FusedRoutedE2M1MoE:
             raise GrammarError(f"activation {self.activation!r} has no exact implementation here")
         if expert_ids.dim() != 2:
             raise GrammarError("expert_ids must be [T, top_k]")
+        self._check_counters(x, expert_ids, routing_weights, counters)
         tokens = int(expert_ids.shape[0])
         x = self._check_x(x, tokens, self.gate.cols)
         if apply_router_weight_on_input:
@@ -797,12 +821,13 @@ class FusedRoutedE2M1MoE:
         routed = torch.empty((routing.routes, hidden), dtype=torch.bfloat16, device=self.device)
         self._project(2, act, routing, routed, 1, not apply_router_weight_on_input, float("inf"), counters)
         out = torch.empty((tokens, hidden), dtype=torch.bfloat16, device=self.device)
-        _ext().token_sum(routed, out, int(routing.top_k))
+        load_for_device(self.device, _ext).token_sum(routed, out, int(routing.top_k))
         return out
 
     def gate_up(self, x: torch.Tensor, expert_ids: torch.Tensor, routing_weights: torch.Tensor,
                 *, counters=None) -> torch.Tensor:
         """Both projections, route-preserved: bf16 ``[T, top_k, 2I]`` (gate | up)."""
+        self._check_counters(x, expert_ids, routing_weights, counters)
         routing = self._routing(expert_ids, routing_weights)
         x = self._check_x(x, routing.tokens, self.gate.cols)
         inter = self.down.cols
@@ -818,6 +843,7 @@ class FusedRoutedE2M1MoE:
         T2 accepts BF16 rows or the (codes, scales, row multipliers) from quantize_t2.
         For a TP column shard, slice the full-K codes and group scales and retain both row multipliers.
         """
+        self._check_counters(x, expert_ids, routing_weights, counters)
         routing = self._routing(expert_ids, routing_weights)
         hidden, inter = self.down.rows, self.down.cols
         if isinstance(x, tuple):
@@ -831,7 +857,7 @@ class FusedRoutedE2M1MoE:
         out = torch.empty((routing.tokens, hidden), dtype=torch.bfloat16, device=self.device)
         routed = torch.empty((routing.routes, hidden), dtype=torch.bfloat16, device=self.device)
         self._project(2, x, routing, routed, 2, True, float("inf"), counters)
-        _ext().token_sum(routed, out, int(routing.top_k))
+        load_for_device(self.device, _ext).token_sum(routed, out, int(routing.top_k))
         return out
 
 
@@ -937,7 +963,7 @@ def prepare_dense_roles(units, gs=None, *, two_term_act=False) -> list[DenseE2M1
             raise GrammarError(f"the fused E2M1 dense launch refuses this unit: {reason}")
         device = unit.codes.device
         if not roles:
-            _ext()
+            load_for_device(device, _ext)
             gs = None if two_term_act else _static_global(gs, device, "gs")
         elif device != roles[0].words.device:
             raise GrammarError("dense roles must share one device")
@@ -1006,6 +1032,7 @@ def dense_forward_quantized(role: DenseE2M1Role, packed: torch.Tensor, scales: t
             or tuple(scales.shape) != (m, role.cols // 16)):
         raise GrammarError(
             f"scales must be UE4M3 [{m}, {role.cols // 16}], got {scales.dtype} {tuple(scales.shape)}")
+    _require_writes(role.named_tensors(), out, None, packed=packed, scales=scales)
     device = packed.device
     if device != role.gs.device or scales.device != device:
         raise GrammarError("packed activations, scales and the dense role must share one device")
@@ -1018,7 +1045,7 @@ def dense_forward_quantized(role: DenseE2M1Role, packed: torch.Tensor, scales: t
     counter = torch.zeros(1, dtype=torch.int32, device=device)
     partial = torch.empty(split * m * role.rows if split > 1 else 0, dtype=torch.float32, device=device)
     index = device.index if device.index is not None else torch.cuda.current_device()
-    _ext().dense_forward_fp4(packed.contiguous(), scales.view(torch.uint8).contiguous(),
+    load_for_device(device, _ext).dense_forward_fp4(packed.contiguous(), scales.view(torch.uint8).contiguous(),
                              role.words, role.codes, role.init, role.has_init, role.plane, role.lut,
                              role.ratio, role.runs, role.desc, role.rows, int(role.tile_words),
                              int(role.slot_words), counter, split, partial, out, _sm_count(index))
@@ -1035,6 +1062,7 @@ def dense_forward(role: DenseE2M1Role, x: torch.Tensor, *, k_split: int = 1,
     if x.device != role.gs.device:
         raise GrammarError("x and the dense role must share one device")
     split = _checked_dense_split(role, k_split)
+    _require_writes(role.named_tensors(), out, None, x=x)
     if int(x.shape[0]) == 0:
         return _dense_output(role, 0, x.device, split, out)
     codes, scales = a4_quantize_activation(x.contiguous(), role.gs)
@@ -1043,7 +1071,7 @@ def dense_forward(role: DenseE2M1Role, x: torch.Tensor, *, k_split: int = 1,
 
 def quantize_t2(x: torch.Tensor):
     """Return contiguous term-major codes, UE4M3 bytes, and FP32 row multipliers."""
-    return _ext().quantize_t2(x)
+    return load_for_device(x.device, _ext).quantize_t2(x)
 
 
 def _t2_operands(packed, scales, globals_, cols, device):
@@ -1066,6 +1094,7 @@ def dense_forward_quantized_t2(role, packed, scales, globals_, *, k_split=1, out
     if not isinstance(role, DenseE2M1RoleT2):
         raise GrammarError("dense_forward_t2 requires a T2 role with its weight_global")
     device = role.words.device
+    _require_writes(role.named_tensors(), out, counters, packed=packed, scales=scales, globals_=globals_)
     packed, scales, globals_ = _t2_operands(packed, scales, globals_, role.cols, device)
     if type(k_split) is not int:
         raise GrammarError("k_split must be an integer")
@@ -1074,7 +1103,7 @@ def dense_forward_quantized_t2(role, packed, scales, globals_, *, k_split=1, out
     out = _dense_output(role, m, device, split, out)
     slot = torch.zeros(1, dtype=torch.int32, device=device)
     partial = torch.empty(split * m * role.rows * 2 if split > 1 else 0, device=device, dtype=torch.float32)
-    _ext().dense_forward_fp4_t2(packed, scales,
+    load_for_device(device, _ext).dense_forward_fp4_t2(packed, scales,
                                 role.words, role.codes, role.init, role.has_init, role.plane, role.lut,
                                 role.weight_global, role.runs, role.desc, role.rows, role.tile_words,
                                 role.slot_words, slot, split, partial, out, _sm_count(device.index),
@@ -1087,4 +1116,5 @@ def dense_forward_t2(role, x, *, k_split=1, out=None, counters=None):
     if (x.ndim != 2 or x.shape[1] != role.cols or x.dtype != torch.bfloat16 or not x.is_contiguous()
             or x.device != role.words.device):
         raise GrammarError(f"x must be contiguous bf16 [M, {role.cols}] on {role.words.device}")
+    _require_writes(role.named_tensors(), out, counters, x=x)
     return dense_forward_quantized_t2(role, *quantize_t2(x), k_split=k_split, out=out, counters=counters)

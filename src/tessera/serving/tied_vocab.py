@@ -84,6 +84,15 @@ def _unfloored_fp8_fake(x):
     return x.new_empty(x.shape, dtype=torch.float8_e4m3fn), x.new_empty(x.shape[:1], dtype=torch.float32)
 
 
+def _gather_ext(device, library):
+    """Resolve the same gather library at preparation and execution."""
+    from .. import routed_fused as rf
+    if library == "e2m1":
+        from ..routed_fused_e2m1 import _ext
+        return rf.load_for_device(device, _ext)
+    return rf.load_for_device(device, rf._ext, library)
+
+
 def _gather_columns(ids, words, table, init, has_init, wscale, runs, bdesc, rows, tile_words, library):
     from ..routed_fused import LIBRARIES, TABLE_ENTRIES, library_mma8
 
@@ -104,12 +113,13 @@ def _fused_gather(ids: torch.Tensor, words: torch.Tensor, table: torch.Tensor, i
     Each value is the table entry times the row scale, rounded once to BF16; an ID outside
     ``[0, rows)`` gives a zero row and reads no plane.  One launch, no host synchronisation.
     """
-    from ..routed_fused import _ext, library_mma8
+    from ..routed_fused import library_mma8
 
     cols = _gather_columns(ids, words, table, init, has_init, wscale, runs, bdesc, rows, tile_words, library)
 
     def native(flat, out):
-        _ext(library).dense_gather(flat, out, words, table, init, has_init, wscale, runs, bdesc, rows, tile_words)
+        _gather_ext(words.device, library).dense_gather(
+            flat, out, words, table, init, has_init, wscale, runs, bdesc, rows, tile_words)
 
     def reference(_tiles, index):
         view = torch.float8_e4m3fn if library_mma8(library) else torch.float16 if library == "e4m3" else torch.bfloat16
@@ -145,14 +155,13 @@ def _fused_gather_e2m1(ids: torch.Tensor, words: torch.Tensor, codes: torch.Tens
     ID outside ``[0, rows)`` gives a zero row and reads no plane.
     """
     from ..alphabet import E2M1_VALUES
-    from ..routed_fused_e2m1 import _ext
 
     cols = _gather_columns_e2m1(ids, words, codes, init, has_init, plane, lut, weight_global, runs, desc,
                                 rows, tile_words)
 
     def native(flat, out):
-        _ext().dense_gather_fp4(flat, out, words, codes, init, has_init, plane, lut, weight_global, runs, desc,
-                                rows, tile_words)
+        _gather_ext(words.device, "e2m1").dense_gather_fp4(
+            flat, out, words, codes, init, has_init, plane, lut, weight_global, runs, desc, rows, tile_words)
 
     def reference(_tiles, index):
         odd = (index % 2 == 1)[:, None]
@@ -311,7 +320,7 @@ def prepare_tied_vocab(blob, scheme, cut, device, scale):
         # Whole tiles on CUDA too: the gather reads whole tiles.
         unit = prepare_window_lut_compact(wire, rows=cut, device=device)
         if not on_rdna:
-            from ..routed_fused_e2m1 import _ext, prepare_dense_role
+            from ..routed_fused_e2m1 import prepare_dense_role
             from .native_ops import require_native_fp4_quant
 
             if priced != "e2m1":
@@ -319,7 +328,7 @@ def prepare_tied_vocab(blob, scheme, cut, device, scale):
             require_native_fp4_quant(f"{VOCAB_OWNER}: the tied vocabulary's A side")
             weight = torch.tensor([unit.global_scale], dtype=torch.float32, device=device)
             owner = E2M1Vocabulary(prepare_dense_role(unit, scale), weight)
-            _require_gather_entry(_ext(), "dense_gather_fp4", "e2m1")
+            _require_gather_entry(_gather_ext(device, "e2m1"), "dense_gather_fp4", "e2m1")
             return owner
         from .rdna_a4_dispatch import prepare_rdna_a4_dense
         return prepare_rdna_a4_dense([(name, unit)], device=device, input_global=scale, context=VOCAB_OWNER)
@@ -334,7 +343,7 @@ def prepare_tied_vocab(blob, scheme, cut, device, scale):
         # One-term E4M3 takes the tied method's own codes and scales (_unfloored_fp8), not vLLM's quantizer.
         role = rf.prepare_dense_role(prepare_window_gemm(unit, quantizer=None), two_term=two_term,
                                      prequantized=not two_term)
-        _require_gather_entry(rf._ext(role.library), "dense_gather", role.library)
+        _require_gather_entry(_gather_ext(device, role.library), "dense_gather", role.library)
         return FusedVocabulary(role, two_term=two_term)
     from .rdna_window_dispatch import prepare_rdna_window_dense
     unit = prepare_window_compact(wire, rows=cut, device=device)
