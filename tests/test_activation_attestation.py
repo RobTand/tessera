@@ -752,3 +752,26 @@ def test_empty_claimed_contracts_are_still_refused():
             block, platforms=["sm_121"],
             cell_contracts={"sm_121": {"e2m1_group16_ue4m3_static"}},
             require_image=require_runtime_image)
+
+
+@pytest.mark.parametrize("label,field,value", [
+    ("A", "row_scale_f32_bits", bits) for bits in ("7fc00000", "7f800000", "bf800000", "00000000")
+] + [("Z", "row_scale_f32_bits", "40000000"), ("Z", "group_scales_hex", "01"), ("Z", "codes_hex", "10")])
+def test_nvfp4_refuses_impossible_terms_even_when_placements_agree(contract, label, field, value):
+    payload = copy.deepcopy(contract)
+    validate_serving_contract(payload)
+    entries = payload["activation_quantizers"]["platforms"]["sm_121"]
+    vectors = next(e["contracts"][NVFP4_T2]["vectors"] for e in entries if NVFP4_T2 in e["contracts"])
+    for vector in vectors:
+        index = {"Z": 0, "A": 2}[label]
+        row = {label: 0, "ordered": index, "padded": index + 1}.get(vector["id"])
+        if row is None:
+            continue
+        for term in vector["terms"]:
+            if field == "row_scale_f32_bits":
+                term[field][row] = value
+            else:
+                at = row * (len(term[field]) // vector["shape"][0])
+                term[field] = term[field][:at] + value + term[field][at + len(value):]
+    with pytest.raises(ValueError, match=field):
+        validate_serving_contract(payload)
