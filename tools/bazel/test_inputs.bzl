@@ -6,13 +6,17 @@ follow. The remote executor makes such a read fail rather than pass, which is
 how an entry is found. Keep each entry to the files named, and the reason true.
 Entries are keyed by the test file's target; its `.bytes` lane shares them.
 `packages` names pip packages from tools/bazel/requirements.txt that only the
-torch-lane target installs.
+torch-lane target installs. `rust` names the rust/crates engines the test
+loads: it gets //tools/bazel:rust_bins, and tools/bazel/runtime.py sets the
+variables that select those engines.
 """
 
 _CONSTRUCTION_T8 = "//:docs/measurements/construction/2026-10-07/glm53-flash-4layer-selected-t8.json"
 _CONSTRUCTION_REASON = "experiments/t8r_speed/bench_dense_module.py reads this construction record through os.path.join over a root computed at run time."
 
 _PRISMAQUANT = "it reads PrismaQuant, pinned in tools/ci/gate_prismaquant_requirements.txt; its own dependencies are heavy, so only the tests that read it carry it."
+
+_RUST = "It loads the engine of this crate, which the gate builds from rust/crates."
 
 _EVIDENCE_INPUT = "//src/tessera:_dev/source_dependencies"
 _EVIDENCE_REASON = "The test runs tools/bazel/evidence.py, which imports tessera._dev.source_dependencies."
@@ -134,7 +138,12 @@ TEST_INPUTS = {
     ),
     "//tests:test_bazel_build": struct(data = [_EVIDENCE_INPUT], reason = _EVIDENCE_REASON),
     "//tests:test_graph_impact": struct(data = [_EVIDENCE_INPUT], reason = _EVIDENCE_REASON),
-    "//tests:test_graph_rs": struct(data = [_EVIDENCE_INPUT], reason = _EVIDENCE_REASON),
+    "//tests:test_graph_rs": struct(data = [_EVIDENCE_INPUT], rust = ["tessera-graph-rs"], reason = _EVIDENCE_REASON + " " + _RUST),
+    "//tests:test_alphabet_rs_loader": struct(data = [], rust = ["tessera-alphabet-rs"], reason = _RUST),
+    "//tests:test_alphabet_rs_parity": struct(data = [], rust = ["tessera-alphabet-rs"], reason = _RUST),
+    "//tests:test_source_dependencies": struct(data = [], rust = ["tessera-srcdeps-rs"], reason = _RUST),
+    "//tests:test_wire_rs_engines": struct(data = [], rust = ["tessera-wire-rs"], reason = _RUST),
+    "//tests:test_wire_rs_parity": struct(data = [], rust = ["tessera-wire-rs"], reason = _RUST),
     "//tests:test_kernel_shape_guards": struct(data = [_EVIDENCE_INPUT], reason = _EVIDENCE_REASON),
     "//tests:test_standalone_boundary": struct(
         data = ["//src/tessera:files"],

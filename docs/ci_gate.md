@@ -18,7 +18,7 @@ The workflow replaces `Mergifyio/gha-mergify-ci` and removes `scopes-upload`, wh
 
 - **Bazel.** It starts `tools/ci/bazel_gate.py` on a Remote Bazel runner through `tools/ci/remote_gate.py`.
   - bazel-diff v70.0.2 selects the impacted targets.
-  - A change to Bazel's own inputs (`MODULE.bazel`, its lock, `.bazelrc`, the root `BUILD.bazel`, `tools/bazel/**`), to `tests/conftest.py`, to `gate.yml` or to the gate scripts tests everything.
+  - A change to Bazel's own inputs (`MODULE.bazel`, its lock, `.bazelrc`, the root `BUILD.bazel`, `tools/bazel/**`, the `Cargo.toml` or `Cargo.lock` of a crate), to `tests/conftest.py`, to `gate.yml` or to the gate scripts tests everything.
     For `tools/bazel/test_inputs.bzl` and `tools/bazel/bytes_lane.bzl`, bazel-diff selects the rules whose inputs or tags changed; an edit that changes no rule hash tests everything. A change to the full shard planner selects every test.
   - A Python file no target holds fails the gate: the BUILD files are stale. Any other file no target reads selects nothing.
   - Detection that can't establish what to test fails the gate; it never passes empty.

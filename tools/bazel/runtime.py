@@ -1,5 +1,6 @@
 """Give a remote test the gate environment: no CUDA device, one math thread, no credentials."""
 import importlib.util
+import json
 import os
 from pathlib import Path
 import sys
@@ -20,6 +21,9 @@ GATE_ENVIRONMENT = {
     # (tessera.serving_parts.git_hash), and this is how a caller without git
     # supplies one. A fixed value keeps results cacheable across commits.
     'TESSERA_GIT': 'bazel-remote-test',
+    # This lane builds every rust/crates engine (rust_engines below), so a Rust
+    # parity test that has no engine here fails; it does not skip.
+    'TESSERA_RUST_ENGINES': 'required',
 }
 # What Bazel's test runner adds. A hosted shard has none of it.
 BAZEL_PREFIXES = ('TEST_', 'RUNFILES_', 'BASH_FUNC_', 'GTEST_', 'COVERAGE_', 'TESTBRIDGE_', 'LD_', 'TS_BAZEL_')
@@ -80,6 +84,34 @@ def gate_environment(environ, root, scratch):
     return environment
 
 
+# //tools/bazel:rust_bins (tools/bazel/rust.bzl): each engine's runfiles path and SHA-256.
+RUST_BINS = '_main/tools/bazel/rust_bins.json'
+# The variable that names each engine; its pin is that name with _SHA256.
+# native_wire loads only its PINNED build and has no variable for another, so
+# tests/_wire_rs_fixtures.py loads the build named here.
+RUST_VARIABLES = {'tessera-alphabet-rs': 'TESSERA_ALPHABET_RS', 'tessera-graph-rs': 'TESSERA_GRAPH_RS',
+                  'tessera-srcdeps-rs': 'TESSERA_SRCDEPS_RS', 'tessera-wire-rs': 'TESSERA_WIRE_RS_BUILT'}
+
+
+def rust_engines(environ):
+    """The variables of the engines TS_BAZEL_RUST names (tools/bazel/test_inputs.bzl), from this test's runfiles.
+
+    Local runfiles are symlinks into Bazel's output base, and every loader
+    refuses a link, so each path resolves to its real file. A named engine
+    that the manifest does not hold raises.
+    """
+    names = environ.get('TS_BAZEL_RUST', '').split()
+    if not names:
+        return {}
+    runfiles = Path(environ['TEST_SRCDIR'])
+    built = json.loads((runfiles / RUST_BINS).read_text())
+    variables = {}
+    for name in names:
+        variables[RUST_VARIABLES[name]] = os.path.realpath(runfiles / built[name]['path'])
+        variables[RUST_VARIABLES[name] + '_SHA256'] = built[name]['sha256']
+    return variables
+
+
 def short_scratch(private):
     """A new directory as near the root as possible, on TEST_TMPDIR's filesystem."""
     device, base = private.stat().st_dev, private
@@ -115,6 +147,7 @@ def prepare_remote_test(root):
     (site / 'bazel-runfiles.pth').write_text('\n'.join(paths) + '\n')
     sys.executable = str(environment / 'bin/python')
     variables = gate_environment(os.environ, root, scratch)
+    variables.update(rust_engines(os.environ))
     # Tests run python3 and python from PATH.
     variables['PATH'] = os.pathsep.join([str(environment / 'bin'), os.environ.get('PATH', '')])
     return scratch, variables

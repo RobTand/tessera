@@ -925,7 +925,10 @@ the same way; and every array C-contiguous and aligned, copied when it is not. I
 engine proves each output disjoint from every input, from the raw addresses, before it makes any slice. The `extern "C"` function runs inside `catch_unwind`. Before it
 writes, it checks that the pointer is not null and is aligned, and that the extent is at most `isize::MAX` bytes and
 does not wrap the address space. All of this arithmetic is checked, not saturating. The parity tests run in every pytest session. They count what the engine served: 0 when no
-library is set, and every in-domain call when one is.
+library is set, and every in-domain call when one is. In the Bazel gate, `tests/_wire_rs_fixtures.py` loads the library
+that the gate builds from this crate with `native_wire.load`, as the engine of the test process, so a missing library
+raises and the count is not 0 ([Rust crates](bazel.md#rust-crates)). No serve loads that test build, and `PINNED` in
+the package does not change.
 
 ## Standalone Rust alphabet engine (tessera-alphabet-rs, #2238)
 
@@ -1007,8 +1010,9 @@ raises. It never falls back silently.
 **Evidence.** `tests/test_alphabet_rs_parity.py` runs each case with the engine and with the reference, and compares
 type and bit pattern. It also asserts that the engine accepted every call. The cases are: every rung of every
 registered grid that has a forest body, the call shape of `linear_encoding`, 40 random seeds, k-tuple grids of
-arity 2 (both partitions) and 3, Lloyd fits, both sources, every registered digest and refused inputs. Without the
-library the file skips with that reason, so BuildBuddy proves only the fallback and the loader refusals. The engine population runs on Flux.
+arity 2 (both partitions) and 3, Lloyd fits, both sources, every registered digest and refused inputs. The Bazel gate
+builds the library from the crate and names it to this file, so the engine population runs in the gate, and a missing
+library fails the file there ([Rust crates](bazel.md#rust-crates)). In other runs, the file skips without the library, with that reason.
 Crate mutants (plain sum, left bisect, last-minimum ties, last-maximum axis, big-endian digest) fail the file.
 `pow(x, 2.0)` against `x * x`, and stable `<` against `total_cmp` sorting, show no difference on these inputs. The
 Python reference makes these choices, so the engine keeps them. Measured before and after:
@@ -6402,10 +6406,11 @@ configuration, the run or the reply raises an error that names
 tests compare the port with the reference on every tracked Python file, for
 the results and for the order of calls and bindings.
 `tests/test_source_dependencies.py` compares them on adversarial fixtures.
-Bazel does not build the crate, so these tests skip there. A Flux job builds
-the binary, sets both variables to it and runs them; the runner scripts are
-fleet tooling and stay out of the repository. The measurement record
-`docs/measurements/2026-12-02-tessera-srcdeps-rs-benchmark.md` names the
+The Bazel gate builds the crate and sets both variables for this file, so
+these tests run in the gate, and a missing binary fails the file there
+([Rust crates](bazel.md#rust-crates)). Before that, a Flux job built the
+binary and ran them. The measurement record
+`docs/measurements/2026-12-02-tessera-srcdeps-rs-benchmark.md` names those
 scripts and the receipts of each run.
 `tools/bazel/evidence.py` calls the Python functions directly and does not use
 the port.
@@ -6431,9 +6436,9 @@ outside the schema, nested fields included, raise `GraphRsError`; nothing
 falls back to Python. Python still lists
 the files and writes or checks the BUILD files, and `core.check` still decides.
 `tests/test_graph_rs.py` compares the two engines byte for byte on this tree
-and on syntax edge cases. The CI gate does not select Rust, so no gate fails
-when one of the ported Python files changes: port each such change to the
-crate, and run that test with Rust selected. See the [parity and
+and on syntax edge cases. The Bazel gate builds the crate and selects it for
+this test ([Rust crates](bazel.md#rust-crates)), so a change to one of the
+ported Python files fails the gate until the crate has the same change. See the [parity and
 benchmark report](measurements/2026-12-03-tessera-graph-rs-benchmark.md).
 A delegated runner-fix task records
 its targeted regression evidence while the coordinator owns the final full
@@ -13668,7 +13673,8 @@ fallback one. A census (`tools/tessera_route_census.py`) that reads
 `publish`. `.github/workflows/gate.yml` adds `pr-gate` on PR pushes and
 `gate` on authenticated Mergify batch drafts. Both run the tests bazel-diff
 selects on BuildBuddy, through Bazel (#1589): one target per test file and
-hosted lane, bytes-only and torch CPU, on amd64 per pull request and on amd64
+hosted lane, bytes-only and torch CPU, and one `rust_test` per crate of
+`rust/crates` ([Rust crates](bazel.md#rust-crates)), on amd64 per pull request and on amd64
 and arm64 in the post-merge record. A hosted boundary job keeps the no-torch proofs
 and the budget and quarantine policies. Neither covers CUDA-gated tests.
 

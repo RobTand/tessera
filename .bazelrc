@@ -1,4 +1,7 @@
 common --enable_bzlmod
+# A stale MODULE.bazel.lock fails every command, from the gate's first query.
+# To regenerate it, pass --lockfile_mode=update (docs/bazel.md, Rust crates).
+common --lockfile_mode=error
 # Every invocation streams to BuildBuddy from a Remote Bazel runner, including
 # bazel-diff's queries: apply BuildBuddy's suggested flags to all of them.
 common --remote_cache_compression
@@ -51,7 +54,6 @@ build:remote-arm64 --remote_local_fallback=false
 build:remote-arm64 --nobuild_runfile_links
 
 # Commit and branch metadata are supplied by the CI entrypoint.
-common:ci --lockfile_mode=error
 build:ci --build_metadata=ROLE=CI
 build:ci --build_metadata=REPO_URL=https://github.com/RobTand/tessera
 # Parity reads each test's node receipt.

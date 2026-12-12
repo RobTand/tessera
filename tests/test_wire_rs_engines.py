@@ -301,6 +301,7 @@ def test_shapes_and_ints_the_reference_reads_differently_decline(enabled, served
 _FORK = """
 import os, sys, warnings
 import torch
+import _wire_rs_fixtures
 from tessera import native_wire
 from tessera.wire import pack_body, unpack_body
 

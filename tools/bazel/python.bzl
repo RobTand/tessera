@@ -46,6 +46,11 @@ def ts_py_test(name, path, library, lane, args = [], tags = [], deps = [], data 
     """
     extra = TEST_INPUTS.get("//%s:%s" % (native.package_name(), name.removesuffix(".bytes")))
     extra_tags, exec_properties, env = nonhermetic(name)
+    rust = getattr(extra, "rust", [])
+    if rust:
+        # tools/bazel/runtime.py names these engines of //tools/bazel:rust_bins to the test.
+        data = data + ["//tools/bazel:rust_bins"]
+        env = dict(env, TS_BAZEL_RUST = " ".join(rust))
     if lane == "bytes" and path in BYTES_UNCOLLECTABLE:
         # Out of the gate like a gpu target: it would start a sandbox to collect nothing.
         extra_tags = extra_tags + ["manual", "bytes-uncollectable"]
