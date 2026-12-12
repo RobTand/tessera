@@ -4033,7 +4033,7 @@ def _main(resources):
     if args.partition:
         options = {key: value for key, value in vars(args).items()
                    if key not in {"src", "out", "partition", "partition_runtime_image",
-                                  "device", "stock_twin", "plan_json", "hessian", "input_scales",
+                                  "device", "stock_twin", "plan_json", "hessian", "hout_diags", "input_scales",
                                   "cached_expert_units", "cached_units", "priced_inputs", "priced_inputs_sha256",
                                   "encode_dense_only", "dense_cache",
                                   "research_selected_moe_json", "cached_producer_package",
@@ -4065,6 +4065,8 @@ def _main(resources):
         for key in ("hessian", "producer_authority"):
             path = getattr(args, key)
             options[key + "_sha256"] = sha256_file(path) if path else None
+        if args.hout_diags is not None:
+            options["hout_diag_sha256"] = activation.config_block()["hout_diag_sha256"]
         options["input_scales_sha256"] = input_scales_sha256
         if cache_path is not None:
             options[cache_scope + "_sha256"] = cached_manifest_sha256

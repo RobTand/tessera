@@ -1477,6 +1477,14 @@ def test_export_serving_cli_hout_diags_and_cached_units(tmp_path, calibrated_wir
     assert manifest_out["activation_aware"]["hout_diag_sha256"]
     assert manifest_out["cached_units"]["hessian_identity"]["established"] == "committed"
 
+    part = run_root / "part"
+    monkeypatch.setattr(sys, "argv", _argv_for(part, "--hout-diags", str(hout_path),
+        "--partition", "0/1", "--partition-runtime-image", "test/image@sha256:" + "a" * 64))
+    exporter.main()
+    options = json.loads((part / "tessera_serving_manifest.json").read_text())["export_partition"]["identity"]["options"]
+    assert "hout_diags" not in options
+    assert options["hout_diag_sha256"] == manifest_out["activation_aware"]["hout_diag_sha256"]
+
     # tessera#2937: committed mode must refuse a historical producer lacking row_slice support
     # after witnessing an unsliced unit first, matching digested mode -- including with the
     # original R3 callback (no extra flag) and a **kwargs forwarding callback.
