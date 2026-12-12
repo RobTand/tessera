@@ -818,7 +818,8 @@ def grouped_dispatch(x, experts, expert_offsets, token_ids, num_routes, *, prepa
 
     offsets = expert_offsets.to(x.device)
     ids = token_ids.to(x.device)
-    check((offsets[0] == 0) & (offsets[-1] == routes) & (offsets[1:] >= offsets[:-1]).all(),
+    ordered = offsets.narrow(0, 1, experts) >= offsets.narrow(0, 0, experts)
+    check((offsets.select(0, 0) == 0) & (offsets.select(0, experts) == routes) & ordered.all(),
           f"expert_offsets must increase or stay equal from 0 to {routes}")
     limit = min(x.shape[0], torch.iinfo(torch.int32).max + 1)
     check(((ids >= 0) & (ids <= limit - 1)).all(), f"token_ids must be in [0, {limit})")
