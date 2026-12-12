@@ -759,3 +759,32 @@ def test_routed_jit_uses_the_torch_compiler_standard(monkeypatch, tmp_path):
     flags = rr._ext.__wrapped__()
     assert [flag for flag in flags if flag.startswith("-std=")] == []
     assert "arch=compute_121,code=sm_121" in flags
+
+
+@pytest.mark.parametrize("kind", ["window", "regdirect"])
+def test_extension_follows_device_and_checks_the_build_target(monkeypatch, tmp_path, kind):
+    torch = pytest.importorskip("torch")
+    from torch.utils import cpp_extension
+    from tessera import kernel_window_gemv, regdirect_routed
+
+    loader = (kernel_window_gemv if kind == "window" else regdirect_routed)._ext
+    current = 1
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: current)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device: (8, (6, 9)[device]))
+    monkeypatch.setattr(backend_module, "ensure_toolchain_on_path", lambda *_: None)
+    monkeypatch.setattr(cpp_extension, "load", lambda **kw: kw["extra_cuda_cflags"])
+    monkeypatch.setenv("TORCH_EXTENSIONS_DIR", str(tmp_path))
+    monkeypatch.delenv("TESSERA_LOAD_BUILT", raising=False)
+    loader.cache_clear()
+    try:
+        first = loader()
+        assert "arch=compute_89,code=sm_89" in first
+        current = 0
+        assert "arch=compute_86,code=sm_86" in loader()
+        assert loader(device=torch.device("cuda:1")) is first
+        monkeypatch.setenv(backend_module.PLATFORM_TOKEN_ENV, "sm_89")
+        with pytest.raises(backend_module.PlatformMismatchError):
+            loader()
+    finally:
+        loader.cache_clear()

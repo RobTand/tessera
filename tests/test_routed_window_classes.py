@@ -337,3 +337,13 @@ def test_axis_refuses_unrepresentable_word_off(mixed):
         else:
             with pytest.raises(GrammarError, match=r"word_off.*2147483648.*int32"):
                 place()
+
+
+def test_uniform_resident_inventory_excludes_the_unused_scale(monkeypatch):
+    allow_cpu(monkeypatch)
+    adapter = rf.FusedRoutedWindowMoE.from_bundles(*(projection((4, 4)) for _ in range(3)),
+                                                   expert_classes=descriptors(((0, 2, 1024),)))
+    assert adapter.uniform.empty.numel() == 0
+    held = dict(adapter.named_tables())
+    assert held["routed_classes.table_gate"] is adapter.table_gate
+    assert all(t.numel() for t in held.values())

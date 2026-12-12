@@ -1510,3 +1510,31 @@ def test_class_dispatch_is_bitwise_the_one_launch_and_replays_under_a_graph(two_
                 eager = moe(*static)
                 torch.cuda.synchronize()
                 assert torch.equal(captured.view(torch.int16), eager.view(torch.int16)), f"replay T={tokens}"
+
+
+def test_e2m1_builds_for_the_activation_device(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+    from torch.utils import cpp_extension
+
+    monkeypatch.setenv("TORCH_EXTENSIONS_DIR", str(tmp_path))
+    monkeypatch.delenv("TESSERA_LOAD_BUILT", raising=False)
+    monkeypatch.delenv("TESSERA_PLATFORM_TOKEN", raising=False)
+    monkeypatch.delenv(fe.PREFETCH_ENV, raising=False)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device: (12, device))
+    monkeypatch.setattr(fe, "_LIB", None)
+    monkeypatch.setattr(fe, "_LIB_PREFETCH", None)
+    builds = []
+
+    def compile(**kwargs):
+        flags = kwargs["extra_cuda_cflags"]
+        builds.append(flags)
+        return SimpleNamespace(**dict(fe.library_abi(0), SHARED_TABLE_LAYOUT=rf.SHARED_TABLE_LAYOUT),
+                               quantize_t2=lambda x: flags)
+
+    monkeypatch.setattr(cpp_extension, "load", compile)
+    for index in (1, 0, 1):
+        flags = fe.quantize_t2(SimpleNamespace(device=torch.device("cuda", index)))
+        assert f"arch=compute_12{index}a,code=sm_12{index}a" in flags
+    assert len(builds) == 2
