@@ -59,6 +59,7 @@ import torch
 
 from .errors import GrammarError
 from .table_plan import routed_table_plan
+from .serving.backend import device_cache, load_for_device
 from .serving.dispatch_spec import (
     FUSED_DENSE_ROW_QUANTUM as DENSE_ROW_QUANTUM,
     FUSED_WINDOW_K_BLOCK as BK,
@@ -465,7 +466,7 @@ def smem_reason(mode: int, slot_words: int, device: torch.device, library: str) 
     where the adapter is constructed, not a lane refusal.
     """
     try:
-        lib = _ext(library)
+        lib = load_for_device(device, _ext, library)
     except Exception:  # noqa: BLE001 -- the build's failure is reported by from_bundles
         return None
     index = device.index if device.index is not None else torch.cuda.current_device()
@@ -572,7 +573,7 @@ def _built_library(build: str, module: str) -> "str | None":
     return found[0] if found else None
 
 
-def build_library(module: str, source_module: str, compile_fn):
+def build_library(module: str, source_module: str, compile_fn, *, device=None):
     """Build and load one library of :data:`SOURCE` on this process's platform.
 
     ``module`` names the build directory and the library; ``source_module``
@@ -590,12 +591,12 @@ def build_library(module: str, source_module: str, compile_fn):
         backend as detect_backend,
         ensure_toolchain_on_path,
         pin_build_arch,
-        platform_token,
-        probed_platform_token,
+        device_probes,
         retained_flags_match,
     )
 
     from .load_built import load_built
+    platform_token, probed_platform_token = device_probes(device)
     if (retained := load_built(module, torch=torch, platform_token=platform_token,
                                probed_platform_token=probed_platform_token,
                                retained_flags_match=retained_flags_match)) is not None:
@@ -633,8 +634,8 @@ def build_library(module: str, source_module: str, compile_fn):
     return lib
 
 
-@functools.lru_cache(maxsize=None)
-def _ext(library: str):
+@device_cache
+def _ext(library: str, *, device=None):
     """The library (a :data:`LIBRARIES` key; a family names its 16-bit
     library), built on first use (the window GEMV's loader shape)."""
     from torch.utils.cpp_extension import load
@@ -673,7 +674,7 @@ def _ext(library: str):
             sources=[src], build_directory=build,
             extra_cuda_cflags=_cflags(token, False), verbose=verbose)
 
-    lib = build_library(module, source_module, compile_fn)
+    lib = load_for_device(device, build_library, module, source_module, compile_fn)
     require_shared_table_layout(lib, module)
     if library == "value" and lib.VALUE_A_PREFETCH != int(value_prefetch):
         raise GrammarError("the value library prefetch distance differs from its frozen selection")
@@ -1334,7 +1335,7 @@ class FusedRoutedWindowMoE:
                 _profile_schedule(b, q, role)
             views.append((desc, g, u, d))
         # Build at load. There is no compact substitute or late-forward build.
-        module = _ext(library)
+        module = load_for_device(down.device, _ext, library)
         tables = shared_tables([compose_table(b, library) for b in (gate, up, down)], int(down.experts))
         classes = []
         for desc, g, u, d in views:
@@ -1425,7 +1426,7 @@ class FusedRoutedWindowMoE:
         widths = declared_route_widths(self.dispatch_resources.kernel, tokens,
                                        self.class_issue_order, self.operands, modes)
         return _routing_tables(expert_ids, routing_weights, self.experts, self.device, widths,
-                               functools.partial(_ext, self.library))
+                               functools.partial(load_for_device, self.device, _ext, self.library))
 
     def _launch(self, mode, x, a_scale, routing, *, a_row_mode, mul_weight, limit, out):
         if self.uniform is not None:
@@ -1504,7 +1505,7 @@ class FusedRoutedWindowMoE:
             routed = torch.empty((routing.routes, self.down.rows), dtype=torch.bfloat16, device=self.device)
             self._launch(2, xq, a2, routing, a_row_mode=2, mul_weight=not apply_router_weight_on_input,
                          limit=float("inf"), out=routed)
-            _ext(self.library).token_sum(routed, out, routing.top_k)
+            load_for_device(self.device, _ext, self.library).token_sum(routed, out, routing.top_k)
         return out
 
 
@@ -1538,7 +1539,7 @@ def quantize_e4m3_two_term_packed(x: torch.Tensor, *, library=None, pad_zero_row
     library = library or library_for_device("e4m3", x.device)
     if library not in ("e4m3", "e4m3mma"):
         raise ValueError(f"two-term quantization requires an E4M3 library, got {library!r}")
-    return _ext(library).quantize_t2_packed(x, pad_zero_row)
+    return load_for_device(x.device, _ext, library).quantize_t2_packed(x, pad_zero_row)
 
 
 def fused_dense_window_supported(bundle, *, two_term: bool = False, prequantized: bool = False) -> "str | None":
@@ -1716,8 +1717,8 @@ def prepare_dense_role(bundle, *, two_term: bool = False, prequantized: bool = F
     if reason is not None:
         raise GrammarError(f"the fused dense identity refuses this role: {reason}")
     library = library_for_device(bundle.family, bundle.device)
-    _ext(library)
     device = bundle.device
+    load_for_device(device, _ext, library)
     cols = int(bundle.cols)
     pair, why = run_pair(bundle.runs, cols, rate_max=DENSE_RATE_MAX[bundle.family])
     assert pair is not None, why              # the predicate above admitted it
@@ -1880,7 +1881,7 @@ def dense_forward(role: FusedDenseWindowRole, x: torch.Tensor, a_scale: "torch.T
     m = int(x.shape[0])
     if m == 0:
         return
-    lib = _ext(role.library)
+    lib = load_for_device(x.device, _ext, role.library)
     index = x.device.index if x.device.index is not None else torch.cuda.current_device()
     sms = _sm_count(index)
     s = dense_k_split(m, role.rows, role.cols, sms, fixup=False, tile_words=role.tile_words, library=role.library)
@@ -1948,7 +1949,7 @@ def _dense_roles(roles, x, a_scale, out, *, fixup, two_term, counter_slot=None, 
         if (role.cols, role.tile_words, role.slot_words) != (first.cols, first.tile_words, first.slot_words):
             raise ValueError("the roles of one launch share cols, tile_words and slot_words (one rung)")
     _require_dense_buffers(roles, x, a_scale, out, counter_slot, executed)
-    lib = _ext(first.library)
+    lib = load_for_device(x.device, _ext, first.library)
     if two_term:
         if x.ndim != 3 or x.shape[0] != 2 or x.shape[2] != first.cols:
             raise ValueError(f"expected E4M3 codes [2, M, {first.cols}]")

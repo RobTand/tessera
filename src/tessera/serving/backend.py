@@ -52,6 +52,7 @@ for gfx1151 on a gfx1201 box is a compile gate, never a serving path.
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import os
 import re
@@ -168,7 +169,50 @@ def gcn_arch_token(gcn_arch_name: str) -> str:
     return token
 
 
-def probed_platform_token(device=0, torch=None) -> str:
+def _device_index(device, torch):
+    if device is not None:
+        if isinstance(device, str):
+            device = torch.device(device)
+        if isinstance(device, int):
+            return device
+        if device.index is not None:
+            return device.index
+    cuda = torch.cuda
+    current = getattr(cuda, "current_device", None)
+    available = getattr(cuda, "is_available", None)
+    return current() if current and (not available or available()) else 0
+
+
+def device_cache(build):
+    """Resolve the current device before the cache lookup, including after a device switch."""
+    @functools.cache
+    def cached(index, override, args):
+        return build(*args, device=index)
+
+    @functools.wraps(build)
+    def load(*args, device=None):
+        return cached(_device_index(device, _torch()), os.getenv(PLATFORM_TOKEN_ENV), args)
+
+    load.cache_clear = cached.cache_clear
+    load.cache_info = cached.cache_info
+    return load
+
+
+def load_for_device(device, load, *args):
+    """Use the default loader for the current device and existing single-device build callbacks."""
+    index = device if isinstance(device, int) else getattr(device, "index", None)
+    if index is None or index == _device_index(None, _torch()):
+        return load(*args)
+    return load(*args, device=index)
+
+
+def device_probes(device):
+    """Bind both retained-library checks and JIT checks to the same device."""
+    return (functools.partial(platform_token, device=device),
+            functools.partial(probed_platform_token, device=device))
+
+
+def probed_platform_token(device=None, torch=None) -> str:
     """The token of the device this process actually has, ignoring the override.
 
     This is the value telemetry reports and the value a loader compares a
@@ -177,6 +221,7 @@ def probed_platform_token(device=0, torch=None) -> str:
     correct answer.
     """
     torch = _torch(torch)
+    device = _device_index(device, torch)
     if backend(torch) == "hip":
         properties = torch.cuda.get_device_properties(device)
         name = getattr(properties, "gcnArchName", None)
@@ -189,7 +234,7 @@ def probed_platform_token(device=0, torch=None) -> str:
     return capability_token(torch.cuda.get_device_capability(device))
 
 
-def platform_token(device=0, torch=None) -> str:
+def platform_token(device=None, torch=None) -> str:
     """The token the BUILD targets: the override when set, else the device's.
 
     ``TESSERA_PLATFORM_TOKEN`` exists for exactly one job -- compiling for a
@@ -533,14 +578,7 @@ def platform_of_this_process(torch=None, device=None) -> "str | None":
     to break: it reads through as ``unstated`` and changes nothing.
     """
     try:
-        mod = _torch(torch)
-        if device is None:
-            cuda = getattr(mod, "cuda", None)
-            current = getattr(cuda, "current_device", None)
-            is_avail = getattr(cuda, "is_available", None)
-            if callable(current) and (not callable(is_avail) or is_avail()):
-                device = current()
-        return probed_platform_token(0 if device is None else device, torch=mod)
+        return probed_platform_token(device, torch=torch)
     except Exception:  # noqa: BLE001 -- a box that cannot name a platform has none
         return None
 
