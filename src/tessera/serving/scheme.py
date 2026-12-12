@@ -1021,6 +1021,7 @@ def validate_tessera_scheme(scheme: Mapping, target: str, *, lm_head: bool = Fal
             raise ValueError(f"{target}: tied_vocab requires complete 16-column groups on every platform")
     if structure == STRUCTURE_DENSE and "source_target" in scheme:
         declared["source_target"] = scheme["source_target"]
+        declared["bare_head_alias"] = scheme.get("bare_head_alias") is True
     declared["structure"] = structure
     return declared
 
@@ -1275,7 +1276,9 @@ def _parse_container(blob: bytes, declared: Mapping, target: str, device="cpu",
         if "logical_expert" in declared:
             _require_expert_identity(unit_id, declared["logical_expert"], member.name,
                                      target, stack=declared.get("stack"))
-        if expected is not None and unit_id != expected[member.name]:
+        bare_head = (declared.get("bare_head_alias") and member.name == "lm_head"
+                     and unit_id == "lm_head.weight")
+        if expected is not None and unit_id != expected[member.name] and not bare_head:
             raise ValueError(f"{target}: {member.name} manifest unit_id {unit_id!r} must be "
                              f"{expected[member.name]!r}")
         parsed.append((member.name, unit))

@@ -519,3 +519,21 @@ def test_reference_moe_rejects_swapped_equal_rate_experts():
     w2[0], w2[1] = w2[1], w2[0]
     with pytest.raises(ValueError, match="unit_id"):
         moe_route.prepare_tessera_moe_experts(blobs, declared, "m", device="cpu")
+
+
+def test_head_only_accepts_the_bare_weight_when_its_mapping_is_known():
+    target = "language_model.lm_head"
+    scheme = dict(source_target=target, family=TESSERA_FP8, grid="E4M3", body="WINDOW",
+                  plane="CHANNEL", q256=1024, rows=64, columns=64, roles=[["lm_head", 64]])
+
+    def read(name):
+        blob, _ = _encode_fp8(64, 64, name, 33, 1024)
+        return S.parse_compact_blob_for_scheme(blob, dict(scheme, wire_bytes=len(blob)), target, device="cpu")
+
+    assert read(target + ".weight")
+    with pytest.raises(ValueError, match="unit_id"):
+        read("lm_head.weight")
+    scheme["bare_head_alias"] = True
+    assert read("lm_head.weight")
+    with pytest.raises(ValueError, match="unit_id"):
+        read("other.lm_head.weight")

@@ -1283,3 +1283,14 @@ def test_mapped_dense_builder_keeps_the_checkpoint_owner(monkeypatch):
     monkeypatch.setattr(config_module, "build_tessera_method", lambda scheme, *_: scheme)
     mapped = "language_model.model.layers.0.mlp.down_proj"
     assert config.get_quant_method(_layer(), mapped)["source_target"] == source
+
+
+def test_head_alias_comes_from_the_body_weight_mapper(monkeypatch):
+    monkeypatch.setenv(TESSERA_MODE_ENV, "resident")
+    monkeypatch.setattr(lane, "build_tessera_method", lambda scheme, *_: types.SimpleNamespace(scheme=scheme))
+    target = "language_model.lm_head"
+    scheme = _fp8_scheme(rows=HEAD_ROWS, roles=[[HEAD, HEAD_ROWS]])
+    config = _resolved(_config(scheme, targets=(target,)))
+    config.apply_vllm_mapper(_Mapper({"lm_head.": "language_model.lm_head."}))
+    config.apply_vllm_mapper(_Mapper({}))
+    assert config.get_quant_method(_vocab_head(), target).scheme["bare_head_alias"]

@@ -250,7 +250,7 @@ class TesseraConfig(QuantizationConfig):
         self._mapped_origins: list[dict[str, str]] = [
             {target: target for target in self.target_scheme}]
         self._target_origins: dict[str, str] = self._mapped_origins[0]
-        self._mapper_applied = False
+        self._body_mapper = None
         self._draft_rename_resolved = False
         # Resolve the residency HERE, at config parse, so an unset or misspelt
         # mode is one clear message before any weight is touched.
@@ -343,12 +343,12 @@ class TesseraConfig(QuantizationConfig):
         if not any(view == existing for existing in self._mapped_views):
             self._mapped_views.append(view)
             self._mapped_origins.append(origin)
-        if not self._mapper_applied:
+        if self._body_mapper is None:
             # The target model is configured first in the stock engine. Keep
             # its public tables stable while the draft adds a second view.
             self.target_scheme, self.ignore = view
             self._target_origins = origin
-            self._mapper_applied = True
+            self._body_mapper = hf_to_vllm_mapper
 
     # -- vLLM's QuantizationConfig contract -------------------------------
     @classmethod
@@ -543,7 +543,7 @@ class TesseraConfig(QuantizationConfig):
         under the same guards, and only one spelling may be declared.
         """
         blocked = ".mtp_block." in prefix
-        if self._mapper_applied and not self._draft_rename_resolved:
+        if self._body_mapper is not None and not self._draft_rename_resolved:
             self._adopt_draft_load_rename()
         qwen4 = self._qwen4_mtp_lookup(prefix)
         if qwen4 is not None:
@@ -642,6 +642,7 @@ class TesseraConfig(QuantizationConfig):
         scheme = target_scheme.get(lookup_prefix)
         if scheme is not None:
             scheme = dict(scheme, source_target=self._source_target_for(target_scheme, lookup_prefix))
+            scheme.pop("bare_head_alias", None)
         if scheme is not None and scheme.get("structure") == STRUCTURE_EMBEDDING:
             from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead, VocabParallelEmbedding
             from .embedding import build_embedding_method
@@ -725,6 +726,11 @@ class TesseraConfig(QuantizationConfig):
 
                 self._require_a_cutter(prefix)
                 self._declare_once()
+                # The exporter names the head by its runtime owner. Its unit
+                # retains the source weight name, including a mapped bare head.
+                scheme["bare_head_alias"] = (
+                    self._body_mapper is not None
+                    and self._body_mapper.apply_list(["lm_head.weight"]) == [prefix + ".weight"])
                 return _track_dispatch(build_tessera_head_method(scheme, prefix, self._mode, layer))
         # Auto-topology discrete-GPU pinned-host gather for untied passthrough
         # input embeddings (fails closed to stock VRAM on UMA/MPS/unknown;
