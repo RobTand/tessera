@@ -176,7 +176,7 @@ from tessera.e2m1_scales import static_global_ratio
 from tessera.slicing import tp_agnostic_at_minor  # noqa: E402
 from tessera.export import (  # noqa: E402
     DEFAULT_CODE, DEFAULT_LDLQ_BLOCK, DEFAULT_LDLQ_SIGMA,
-    ActivationSource, encode_linear_planes, encode_linears_planes, served_recipe)
+    ActivationSource, ShardDigests, encode_linear_planes, encode_linears_planes, served_recipe)
 from tessera.fused import pack_fused, parse_fused, shared_input_global_scale  # noqa: E402
 from tessera.serving.backend import validate_platform_token
 from tessera.serving.contract import (  # noqa: E402
@@ -4026,6 +4026,7 @@ def _main(resources):
             source_digest_cache = SourceDigestCache(args.source_digest_cache, source=args.src)
         except ValueError as exc:
             raise SystemExit(str(exc)) from exc
+    fresh_shards = ShardDigests(source_digest_cache) if args.partition and not cached_export else None
     cached_manifest = cached_manifest_sha256 = None
     if cache_path is not None:
         from tessera.cached_unit import read_manifest_snapshot
@@ -4098,7 +4099,7 @@ def _main(resources):
         # counted.
         identity = export_identity(args.src, options, args.partition_runtime_image,
                                    exporter_code_root(), shards=read_shards,
-                                   digest_cache=source_digest_cache)
+                                   digest_cache=fresh_shards or source_digest_cache)
         if producer_receipt is not None:
             # The receipt rides INSIDE the identity: the merge's exact
             # comparison then refuses joins across producers, and joins
@@ -4267,6 +4268,8 @@ def _main(resources):
     def open_shard(shard):
         if verified is not None:
             return verified.open(shard)
+        if fresh_shards is not None:
+            return fresh_shards.open(args.src / shard)
         return safe_open(str(args.src / shard), framework="pt")
 
     started = time.time()
@@ -4931,6 +4934,8 @@ def _main(resources):
             shutil.copy2(copied if source_snapshot is not None else aux, twin / aux.name)
     if source_snapshot is not None:
         source_snapshot.require_unchanged()
+    if fresh_shards is not None:
+        fresh_shards.require_unchanged()
     (args.out / config_name).write_text(json.dumps(config, indent=2))
 
     totals = summarize_modules(module_records, passthrough_bytes, size)
