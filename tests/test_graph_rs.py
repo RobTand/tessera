@@ -498,10 +498,12 @@ GATE_INPUTS = ('pyproject.toml', 'tools/ci/gate_quarantine.json', 'tools/ci/gate
                'src/tessera/serving/runtime_contract.json')
 
 
-@pytest.mark.parametrize('case', [*SHARD_EDGES, 'node_seconds 0.9999999999999999'])
+@pytest.mark.parametrize('case', [*SHARD_EDGES, 'node_seconds 0.9999999999999999', 'node_seconds 100',
+                                  'node_seconds 100.00000000000001'])
 def test_rust_caps_shards_and_writes_node_seconds_as_python_does(tools, rust, tmp_path, monkeypatch, case):
     """#2198's shard cap and node_seconds budgets: ints of any size, a signed bool, a saturated
-    matrix, and a float that only an exact parser keeps. Each case is one sharded test file."""
+    matrix, and a float that only an exact parser keeps. Each case is one sharded test file.
+    A measured node above a third of a timeout class moves its lane to the next class (#3006)."""
     for relative in GATE_INPUTS:
         (tmp_path / relative).parent.mkdir(parents=True, exist_ok=True)
         (tmp_path / relative).write_bytes((ROOT / relative).read_bytes())
@@ -509,7 +511,7 @@ def test_rust_caps_shards_and_writes_node_seconds_as_python_does(tools, rust, tm
     (tmp_path / 'tests/conftest.py').write_text('import pytest\n')
     edge = 'tests/test_bool.py' if case.startswith('node_seconds') else case
     (tmp_path / edge).write_text('import pytest\n\n' + SHARD_EDGES[edge])
-    measured = {'test_a[1]': 0.9999999999999999, 'test_a[2]': 12} if case.startswith('node_seconds') else {}
+    measured = {'test_a[1]': float(case.split()[1]), 'test_a[2]': 12} if case.startswith('node_seconds') else {}
     (tmp_path / 'tools/ci/gate_durations.json').write_text(json.dumps({
         'lanes': {'torch': {edge: 100.0}, 'bytes': {edge: 100.0}}, 'node_seconds': {'torch': {edge: measured}}}))
     files = sorted([*GATE_INPUTS, 'tests/conftest.py', 'tools/ci/gate_durations.json', edge])
@@ -518,4 +520,5 @@ def test_rust_caps_shards_and_writes_node_seconds_as_python_does(tools, rust, tm
     assert generated['tests'] == expected['tests']
     assert generated == expected
     if measured:
-        assert '0.9999999999999999' in expected['tests']
+        assert case.split()[1] in expected['tests']
+        assert expected['tests'].count('timeout = "long"') == (measured['test_a[1]'] > 100)

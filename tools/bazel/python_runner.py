@@ -330,9 +330,10 @@ def main():
     configure_attempt(environment, scratch)
     environment['GATE_ASSIGNED_FILES'] = json.dumps([path])
     environment['GATE_DESELECT'] = json.dumps(deselect)
+    # Every key goes to the collector. A short budget does not lower the default kill line.
     environment['GATE_TEST_TIMEOUTS'] = json.dumps({
-        node: limit * rules.BUDGET_ENFORCEMENT_TOLERANCE for node, limit in config['slow'].items()
-        if node.split('::', 1)[0] == path and limit * rules.BUDGET_ENFORCEMENT_TOLERANCE > PYTEST_TIMEOUT_SECONDS})
+        node: max(limit * rules.BUDGET_ENFORCEMENT_TOLERANCE, PYTEST_TIMEOUT_SECONDS)
+        for node, limit in config['slow'].items() if node.split('::', 1)[0] == path})
     environment['PYTEST_DISABLE_PLUGIN_AUTOLOAD'] = '1'
     pytest_options = ['-p', 'gate_collect', '-p', 'pytest_timeout']
     snapshot = scratch / 'tl3b.json'

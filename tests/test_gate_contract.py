@@ -123,24 +123,45 @@ def test_grouped_junit_keeps_exact_budget_and_evidence_identity(tmp_path, name, 
     assert list(load('gate_evidence').cases(junit))[0]['nodeid'] == nodeid
 
 
-def test_collector_applies_the_measured_timeout_to_the_exact_node(tmp_path):
-    (tmp_path/'tests').mkdir()
-    (tmp_path/'tests/test_a.py').write_text(
-        'def test_slow(request):\n'
-        '    assert request.node.get_closest_marker("timeout").args == (535.5,)\n'
-        'def test_ordinary(request):\n'
-        '    assert request.node.get_closest_marker("timeout") is None\n')
+def collect(tmp_path, source, timeouts, *options, deselect=()):
+    (tmp_path/'tests').mkdir(exist_ok=True)
+    (tmp_path/'tests/test_a.py').write_text(source)
     env = dict(os.environ, PYTHONPATH=str(ROOT/'tools/ci'), PYTEST_DISABLE_PLUGIN_AUTOLOAD='1',
                GATE_COLLECTION_DIR=str(tmp_path/'collection'),
-               GATE_ASSIGNED_FILES=json.dumps(['tests/test_a.py']), GATE_DESELECT='[]',
-               GATE_TEST_TIMEOUTS=json.dumps({'tests/test_a.py::test_slow':535.5}))
-    result = subprocess.run([sys.executable, '-m', 'pytest', '-q', '-p', 'gate_collect', '-p', 'pytest_timeout',
-                             '--timeout=300', '--rootdir', str(tmp_path), str(tmp_path/'tests')],
-                            cwd=tmp_path, env=env, capture_output=True, text=True)
+               GATE_ASSIGNED_FILES=json.dumps(['tests/test_a.py']), GATE_DESELECT=json.dumps(deselect),
+               GATE_TEST_TIMEOUTS=json.dumps(timeouts))
+    return subprocess.run([sys.executable, '-m', 'pytest', '-q', '-p', 'gate_collect', '-p', 'pytest_timeout',
+                           '--timeout=300', '--rootdir', str(tmp_path), str(tmp_path/'tests'), *options],
+                          cwd=tmp_path, env=env, capture_output=True, text=True)
+
+
+def test_collector_applies_the_measured_timeout_to_the_exact_node(tmp_path):
+    result = collect(tmp_path, 'def test_slow(request):\n'
+                     '    assert request.node.get_closest_marker("timeout").args == (535.5,)\n'
+                     'def test_ordinary(request):\n'
+                     '    assert request.node.get_closest_marker("timeout") is None\n',
+                     {'tests/test_a.py::test_slow': 535.5})
     assert result.returncode == 0, result.stdout + result.stderr
 
 
-def run_bazel_probe(root, private, path, *, expected=0, **extra):
+def test_collector_refuses_a_slow_budget_that_is_no_collected_node(tmp_path):
+    source = ('import pytest\n@pytest.mark.parametrize("anchor", ["reference"])\n'
+              'def test_slow(anchor): pass\ndef test_other(): pass\n')
+    exact = 'tests/test_a.py::test_slow[reference]'
+    # The collector compares with the nodes before it removes other shards and quarantined nodes.
+    for options, deselect in [((), []), (('--gate-shard', '0', '2'), []), (('--gate-shard', '1', '2'), []), ((), [exact])]:
+        result = collect(tmp_path, source, {exact: 300}, *options, deselect=deselect)
+        assert result.returncode == 0, result.stdout + result.stderr
+    for stale in ('tests/test_a.py::test_slow', 'tests/test_a.py::test_slow[runtime]', 'tests/test_a.py::test_gone'):
+        result = collect(tmp_path, source, {exact: 300, stale: 300})
+        assert result.returncode == 4, result.stdout + result.stderr
+        assert 'slow budget is not an exact collected node: ' + stale in result.stderr
+    # A torch file collects no test in the bytes lane. That lane cannot tell a stale key from a live one.
+    result = collect(tmp_path, 'import pytest\npytest.importorskip("no_such_package_3006")\n' + source, {exact: 300})
+    assert result.returncode == 5 and 'slow budget' not in result.stderr, result.stdout + result.stderr
+
+
+def run_bazel_probe(root, private, path, *, expected=0, slow=None, **extra):
     import python_runner
 
     private.mkdir()
@@ -148,11 +169,12 @@ def run_bazel_probe(root, private, path, *, expected=0, **extra):
            if not key.startswith(('GATE_', 'TS_', 'TEST_', 'PYTEST_', 'XML_OUTPUT_'))}
     env.update(TEST_TMPDIR=str(private), PYTHONPATH=str(ROOT / 'tools/ci'), **extra)
     result = subprocess.run([sys.executable, python_runner.__file__, path, 'torch',
-                             '--budget={"seconds":300,"slow":{}}'], cwd=root, env=env,
+                             '--budget=' + json.dumps({'seconds': 300, 'slow': slow or {}})], cwd=root, env=env,
                             capture_output=True, text=True, timeout=60)
     assert result.returncode == expected, result.stdout + result.stderr
     if expected == 0:
         return json.loads((private / 'inventory.json').read_text())['nodes']
+    return result.stderr
 
 
 @pytest.fixture
@@ -290,6 +312,22 @@ def test_plugins(pytestconfig):
     path = probe_project.relative_to(tmp_path).as_posix()
     nodes = run_bazel_probe(tmp_path, tmp_path / 'action', path, PYTEST_ADDOPTS='--strict-markers')
     assert nodes == {path + '::test_plugins': 'passed'}
+
+
+def test_bazel_runner_gives_each_slow_node_its_allowance_above_the_default_kill_line(tmp_path, probe_project):
+    probe_project.write_text(
+        'import pytest\n'
+        '@pytest.mark.parametrize("budget, kill", [(100, 300), (200, 300), (357, 535.5)])\n'
+        'def test_slow(request, budget, kill):\n'
+        '    assert request.node.get_closest_marker("timeout").args == (kill,)\n'
+        'def test_ordinary(request):\n'
+        '    assert request.node.get_closest_marker("timeout") is None\n')
+    path = probe_project.relative_to(tmp_path).as_posix()
+    slow = {f'{path}::test_slow[{budget}-{kill}]': budget for budget, kill in [(100, 300), (200, 300), (357, 535.5)]}
+    assert list(run_bazel_probe(tmp_path, tmp_path / 'action', path, slow=slow).values()) == ['passed'] * 4
+    # A key below the default kill line also reaches the collector, which refuses it when it is stale.
+    refusal = run_bazel_probe(tmp_path, tmp_path / 'stale', path, expected=4, slow={path + '::test_slow[100]': 100})
+    assert 'slow budget is not an exact collected node: ' + path + '::test_slow[100]' in refusal
 
 
 def test_bazel_runner_checks_surface_when_junit_and_exit_pass(tmp_path, probe_project):
