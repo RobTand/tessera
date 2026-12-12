@@ -63,6 +63,12 @@ def test_build_lock_and_gate_workflow_changes_test_everything(path):
     assert decision['build'] == ['//...'] and decision['all_scopes']
 
 
+@pytest.mark.parametrize('name', ['Cargo.toml', 'Cargo.lock'])
+def test_a_crate_manifest_or_lock_change_alone_tests_everything(name):
+    """No target reads these files: MODULE.bazel's crate hubs do. Alone, such a change selected nothing."""
+    assert plan(['rust/crates/tessera-graph-rs/' + name])['selection'] == 'fallback'
+
+
 @pytest.mark.parametrize('path', ['tools/bazel/test_inputs.bzl', 'tools/bazel/bytes_lane.bzl'])
 def test_tables_of_rule_attributes_select_by_impact(path):
     """bazel-diff sees what they change; an edit that changes no rule hash still tests everything."""

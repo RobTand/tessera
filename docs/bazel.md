@@ -97,7 +97,8 @@ The gate population includes every `rust_test`. A change to a source file of a c
 The crate sources are files of the root package, so each crate lists them. A missing file fails the compile.
 Each `Cargo.lock` has its own `crate_universe` hub (`@crates_<name>`), which keeps the exact pins and features of each crate.
 `tessera-graph-rs` and `tessera-srcdeps-rs` lock the same Ruff revision, but one hub for the two would build `tessera-srcdeps-rs` with the `serde_json` features of `tessera-graph-rs` (`float_roundtrip`, `preserve_order`).
-`MODULE.bazel.lock` records the digest of each `Cargo.toml` and `Cargo.lock`, and CI uses `--lockfile_mode=error`. Thus, after a change to one of them or to `MODULE.bazel`, regenerate `MODULE.bazel.lock` with `bazel mod deps --lockfile_mode=update` in a Flux job. A changed lock runs every test.
+No target reads a `Cargo.toml` or a `Cargo.lock`: the hubs do. Thus a change to one of them runs every test (`tools/bazel/gate_fallback.py`).
+`MODULE.bazel.lock` records the digest of each of these files. After a change to one of them or to `MODULE.bazel`, regenerate `MODULE.bazel.lock` with `bazel mod deps --lockfile_mode=update` in a Flux job.
 
 `//tools/bazel:rust_bins` holds the four artifacts and a manifest of their runfiles paths and SHA-256 digests.
 A test with a `rust` list in `tools/bazel/test_inputs.bzl` gets them as data.

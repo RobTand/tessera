@@ -2485,6 +2485,8 @@ ts_py_library(
         "//:MODULE.bazel",
         "//:MODULE.bazel.lock",
         "//:docs/ARCHITECTURE.md",
+        "//:rust/crates/tessera-graph-rs/Cargo.lock",
+        "//:rust/crates/tessera-graph-rs/Cargo.toml",
         "//tools/bazel:build_files.py",
         "//tools/bazel:bytes_lane.bzl",
         "//tools/bazel:gate_fallback.py",
