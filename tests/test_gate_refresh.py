@@ -87,6 +87,14 @@ def test_refresh_refuses_a_partial_red_or_unnamed_run(tmp_path, change, message)
         refresher().refresh(tables, {'torch': [], 'bytes': []}, {'runs': [run]})
 
 
+def test_refresh_refuses_two_tested_commits_for_one_invocation(tmp_path):
+    run = {'commit': COMMIT, 'invocation': 'one', 'label': '//tests:test_a', 'shard': [1, 2],
+           'junit': junit(tmp_path, 'a.xml', ('test_x', 1, ''))}
+    with pytest.raises(ValueError, match='invocation one names two tested commits'):
+        refresher().refresh({'lanes': {'torch': {}, 'bytes': {}}}, {'torch': [], 'bytes': []},
+                            {'runs': [run, {**run, 'commit': LATER, 'shard': [2, 2]}]})
+
+
 def test_refresh_writes_the_tables_it_reads(tmp_path, capsys):
     tables = tmp_path / 'tools/ci'
     tables.mkdir(parents=True)

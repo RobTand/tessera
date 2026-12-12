@@ -9,9 +9,9 @@ invocation, the Bazel test label and the [index, total] shard that wrote it:
 
 A refreshed file's lane time is the largest summed JUnit time over its runs;
 its node times are the largest per node. Each refreshed file replaces its old
-entries. A run that is missing a shard, failed, timed out
-or crashed, holds another file's cases or a time that is not finite
-nonnegative seconds is refused: it is not a timing.
+entries. A run that is missing a shard, failed, timed out or crashed, holds
+another file's cases or a time that is not finite nonnegative seconds is
+refused: it is not a timing. So is an invocation whose runs name two commits.
 """
 from collections import defaultdict
 import argparse
@@ -84,10 +84,13 @@ def refresh(durations, quarantine, manifest):
     seconds = defaultdict(float)
     nodes = defaultdict(lambda: defaultdict(float))
     sources = defaultdict(list)
+    commits = {}
     for run in manifest['runs']:
         lane, path = target(run['label'])
         if not re.fullmatch(r'[0-9a-f]{40}', run.get('commit', '')):
             raise ValueError(f'{run["label"]}: the run needs its full tested commit')
+        if commits.setdefault(run['invocation'], run['commit']) != run['commit']:
+            raise ValueError(f'{run["label"]}: invocation {run["invocation"]} names two tested commits')
         shard = run['shard']
         if (not isinstance(shard, list) or len(shard) != 2 or any(type(value) is not int for value in shard)
                 or not 1 <= shard[0] <= shard[1]):
