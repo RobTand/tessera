@@ -372,11 +372,11 @@ template<bool Fold> void launch(Projection p, Work work, int mt, int wgps, hipSt
 inline void split_work(Work& work, const Projection& p, int projections) {
     int tiles = blocks_for(p.n, outputs), groups = p.k / 16;
     work.parts = split_count(tiles, groups);
+    // Above this bound, blocks * tiles >= rows * n / 4096 > 1024 / (parts * projections) >= 128,
+    // and split_count gives one slice for more than 128 tasks.
     constexpr int64_t partial_bytes = 16LL * 1024 * 1024;
-    if (int64_t(p.rows) * p.n <= partial_bytes / (work.parts * projections * sizeof(float)))
-        work.slices = work.parts;
-    else
-        work.slices = p.rows / p.top_k <= tokens || groups >= 32 ? split_count(int64_t(work.blocks) * tiles, groups) : 1;
+    bool fits = int64_t(p.rows) * p.n <= partial_bytes / (work.parts * projections * sizeof(float));
+    work.slices = fits ? work.parts : 1;
 }
 }  // namespace tessera::rdna::window
 
