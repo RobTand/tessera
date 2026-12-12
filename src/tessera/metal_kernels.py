@@ -1,7 +1,7 @@
 """MSL 4.1 kernels for the Tessera window wire on Apple Silicon (unattested, tessera#2567).
 
-Imports the standard library and ``mlx.core`` only.  The wire's geometry (window bits, tile
-rows, code arity, the widest rate) comes from ``metal_ops``, which reads it from the planes.
+Imports the standard library and ``mlx.core`` only, and refuses an MLX below ``MLX_MIN`` at
+import.  The wire's geometry (window bits, tile code arity, the widest rate) comes from ``metal_ops``, which reads it from the planes.
 Every kernel is generated as a Python string and compiled by ``mx.fast.metal_kernel``.
 
 Wire facts the kernels use (``metal_reference`` is the oracle):
@@ -33,6 +33,29 @@ import functools
 import re
 
 import mlx.core as mx
+
+#: the first MLX release that puts each input's dtype and passing mode (``constant`` below 8 elements, else
+#: ``device``) in the name of a ``metal_kernel``.  An older MLX keys its library on ``name`` alone, so it compiles a
+#: kernel again each time an input changes dtype or crosses 8 elements (tessera#3022)
+MLX_MIN = (0, 32, 0)
+#: a three-integer release, then the PEP 440 segments in their normalized spelling: pre, post, dev, local
+_MLX_VERSION = re.compile(r"(\d+)\.(\d+)\.(\d+)((?:a|b|rc)\d+)?(?:\.post\d+)?(\.dev\d+)?(?:\+[a-z0-9]+(?:[-_.][a-z0-9]+)*)?",
+                          re.ASCII)
+
+
+def _require_mlx(version) -> None:
+    """Refuse, by name, an MLX below ``MLX_MIN``, a pre-release of it, or a version that does not parse."""
+    m = _MLX_VERSION.fullmatch(version) if isinstance(version, str) else None
+    release = tuple(map(int, m.groups()[:3])) if m else ()
+    # at the floor a pre-release or a ``.dev`` build is refused: it can be older than the fix
+    if release < MLX_MIN or (release == MLX_MIN and (m[4] or m[5])):
+        floor = ".".join(map(str, MLX_MIN))
+        raise RuntimeError(
+            f"the Tessera Metal kernels need mlx >= {floor}, but mlx.core.__version__ is {version!r}: an older MLX "
+            f"compiles a kernel again each time an input changes dtype or size; run `pip install 'mlx>={floor}'`")
+
+
+_require_mlx(getattr(mx, "__version__", None))
 
 FAM_BF16, FAM_E4M3, FAM_E2M1 = 0, 1, 2
 FAM_NAME = ("bf16", "e4m3", "e2m1")

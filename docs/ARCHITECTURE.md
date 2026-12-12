@@ -14300,6 +14300,8 @@ A routed stack holds its tables by `table_plan.routed_table_plan`, as the CUDA l
 Its experts' words are one allocation per projection, each expert on a 16-byte boundary (`word_offsets`).
 A tied vocabulary is one `MetalPlanes` for both `gather_rows` and `lm_head`.
 `validate_metal_planes` and `validate_metal_routed_stack` refuse, by field, a wrong dtype, rank, contiguity, alignment, extent, permutation, run table, incoming state, table key, table shape or scale-plane form (`channel` vs `lut16`).
+Each array must be an exact `numpy.ndarray`. A subclass is refused, because a `MaskedArray` hides its masked entries from a reduction while the upload and the oracle read the raw storage.
+They also refuse an E2M1 `scale_lut` byte above `0x7E` (`fp8.POSITIVE_FINITE_E4M3FN[-1]`), as the RDNA A4 lane does. A kernel reads the byte as signed E4M3, so `0x7F` and `0xFF` are NaN scales and `0x80` to `0xFE` are negative ones (tessera#3022).
 `validate_metal_routed_stack` also refuses a stack whose gate, up and down differ in family, matching the CUDA lane's `routed_fused.fused_routed_window_supported` (`FUSED_MODULE_FIELDS` makes family a module fact).
 `MetalFusedUnit` refuses duplicate role names or roles that differ in family or `cols`, which `FUSED_MODULE_FIELDS` also makes shared. Each role keeps its own rows and rung.
 `metal_resident_bytes` counts each distinct byte of storage once; it is a count of what the arrays hold, not the exporter's price.
@@ -14334,6 +14336,7 @@ Both modules are leaves; `metal_serve` (not yet written) will bind them to `mlx`
 Three modules execute the planes on an Apple Silicon GPU through MLX. The import graph goes one way: `metal_kernels` <- `metal_ops` <- `metal_modules`.
 
 - `metal_kernels` imports only the standard library and `mlx.core`. It holds every kernel as MSL 4.1 text in Python strings, and `mx.fast.metal_kernel` compiles that text. The repository holds no `.metal` file.
+  At import it refuses, by name, an MLX below 0.32.0 (`MLX_MIN`), a pre-release of 0.32.0 and a version that does not parse (tessera#3022). A version must be three integers, then the PEP 440 pre, post, dev and local segments in their normalized spelling, and nothing more. MLX 0.32.0 is the first release that puts each input's dtype and passing mode (`constant` below 8 elements, else `device`) in the kernel name. MLX 0.31.2 and older key the library on the name alone, so they compile a kernel again each time an input changes dtype or crosses 8 elements. The floor comes from the MLX source at the `v0.31.2` and `v0.32.0` tags; only MLX 0.32.5 is measured.
   Before a source compiles, `_kernel` adds up every `threadgroup` array that the source declares. A source above 32,768 B (the M5 Pro's `maxThreadgroupMemoryLength`) is refused with its kernel name.
 - `metal_ops` uploads planes once. Each buffer is checked for its exact dtype and for 16-byte alignment, and words get `PAD_WORDS` zero words after them.
   Every kernel reads `rows_p` (in `DIMS`). Tile `t` holds `hr = min(512, rows_p - 512 t)` code rows, and a column's chunk in it is `hr / 32 * rate` words at `t * tile_words + base * hr / 512`. The window prefix comes from the whole chunk of tile `t - 1`.
@@ -14341,7 +14344,7 @@ Three modules execute the planes on an Apple Silicon GPU through MLX. The import
   A dense unit is a projection of one expert, so dense and routed units use one upload and one GEMV body.
   E4M3 table rows are widened to exact half bits through `metal_reference.e4m3fn_to_float32`, so the codes `0x7F` and `0xFF` stay NaN. The raw bytes are kept for the fp8 NAX operand. A projection that holds the same table keys as another holds the same `mx.array`.
 - The upload refuses nonzero BF16 table entries that widen to FP32 subnormals and `row_scale` values in `(0, 2^-126)`.
-  E2M1 requires a positive normal FP32 global scale. The composed block scale `fl32(e4m3 * global_scale)` must not overflow or fall in `(0, 2^-125)`.
+  E2M1 requires a positive normal FP32 global scale and finite UE4M3 scale bytes. The composed block scale `fl32(e4m3 * global_scale)` must not overflow or fall in `(0, 2^-125)`.
   A float16 `gather_rows` of a unit whose `|weight|` bound passes 65504 is refused by name.
 - Dense dispatch (`dense_path`):
   - The GEMV serves `M <= 4`, `M <= 8` (two activation tiles) on a unit with `rows` and `cols` both at least `GEMV_WIDE` = 2048, and every `M` when `K % 32 != 0`.

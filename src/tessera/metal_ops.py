@@ -7,8 +7,8 @@ projection of one expert: one upload and one GEMV body serve dense and routed un
 
 FTZ scope.  The GPU flushes FP32 subnormals to zero; ``metal_reference`` keeps them.  The upload
 refuses subnormal BF16 entries and FP32 row scales. E2M1 needs a positive normal FP32 global
-scale. The upload also refuses an E2M1 block scale ``fl32(e4m3 * global_scale)``
-in ``(0, 2^-125)``, so every E2M1 weight is normal or zero.  A BF16 or E4M3 weight ``value *
+scale and finite UE4M3 scale bytes (0 to 0x7E). The upload also refuses an E2M1 block scale
+``fl32(e4m3 * global_scale)`` in ``(0, 2^-125)``, so every E2M1 weight is normal or zero.  A BF16 or E4M3 weight ``value *
 row_scale`` below ``2^-126``, or a product ``w * x`` below it, still flushes.  So the exact-weight
 claims (``gather_rows`` in float32) hold for weights that are normal or zero, and the GEMV bound
 assumes no product underflows.
@@ -209,7 +209,7 @@ def _scale_arrays(experts: "tuple[MetalPlanes, ...]", table_max: float) -> dict:
                                                              + [np.zeros(TILE_ROWS, np.uint8)]), np.uint8),
                 splane_n=first.scale_plane.size, half=int(first.half), s16g=_upload("s16g", s16g, np.float32),
                 s16r=_upload("s16r", s16r, np.float32), gsc=_upload("global_scale", gsc, np.float32),
-                max_abs_weight=6.0 * float(np.nanmax(np.abs(s16g))))
+                max_abs_weight=6.0 * float(np.abs(s16g).max()))
 
 
 def _table_max(fam: int, rows: np.ndarray) -> float:
