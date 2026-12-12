@@ -828,6 +828,8 @@ def test_regdirect_inventory_holds_only_the_projection_planes():
     ("tessera.regdirect_op:routed_regdirect_classes", "tessera.routed_fused"),
     ("tessera.serving.tied_vocab:_fused_gather", "tessera.routed_fused"),
     ("tessera.serving.tied_vocab:_fused_gather_e2m1", "tessera.routed_fused_e2m1"),
+    ("tessera.serving.bf16_route:_materialised_path", "tessera.kernel_window_gemv"),
+    ("tessera.serving.bf16_route:holder_decode", "tessera.kernel_window_gemv"),
     ("tessera.serving.fp8_gemv:_materialised_path", "tessera.kernel_window_gemv"),
     ("tessera.serving.fp8_gemv:holder_decode", "tessera.kernel_window_gemv"),
 ])
@@ -863,7 +865,9 @@ def test_native_call_uses_tensor_device(monkeypatch, entry, extension):
             else:
                 op._init_fn(*([x] * 8), 2, 1, "value")
         elif entry.endswith("holder_decode"):
-            op(types.SimpleNamespace(device=x.device, op_args=lambda: ([x], [], 1, 1)))
+            op(types.SimpleNamespace(device=torch.device("cuda"), op_args=lambda: ([x], [], 1, 1)))
+        elif "bf16_route" in entry:
+            op(x, [torch.empty(1)], [], 1)
         else:
             op(x, x, x, [x], [], 1)
     assert called.value.args == (1,)
