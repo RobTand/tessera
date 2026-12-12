@@ -147,7 +147,6 @@ class SelectedWorkspace(bazel_gate.Workspace):
     def graph_impact(self, base):
         self.checks.append(base)
         return {'exit': 0}
-    def budget_warnings(self, targets): return []
     def run(self, *command, **kwargs):
         flags = dict(arg.split('=', 1) for arg in command if '=' in arg)
         targets = Path(flags['--target_pattern_file']).read_text().splitlines()
@@ -383,14 +382,57 @@ def test_budget_warnings_preserve_the_first_verdict_without_rerunning(status, mo
         assert 'budget_reruns' not in record
 
 
-def test_budget_warnings_collect_each_shard_without_changing_status(tmp_path, monkeypatch):
-    monkeypatch.setattr(bazel_gate, 'ROOT', tmp_path)
-    folder = tmp_path / 'bazel-testlogs/tests/test_wire/shard_1_of_2/test.outputs'
-    folder.mkdir(parents=True)
-    warning = {'nodeid': 'tests/test_fixture_wire.py::test_one', 'seconds': 10000, 'budget_seconds': 20}
-    (folder / 'budget_warnings.json').write_text(json.dumps({'warnings': [warning]}))
-    assert bazel_gate.Workspace(tmp_path).budget_warnings(['//tests:test_wire']) == [
-        {'label': '//tests:test_wire', **warning}]
+@pytest.mark.parametrize('converted', [False, True], ids=['local-uris', 'remote-uris'])
+def test_budget_warnings_are_the_files_the_invocation_names_and_no_orphan(tmp_path, monkeypatch, converted):
+    """The event shapes and directories are those of BuildBuddy invocations 1a675964 and 074f6844 (#3019)."""
+    monkeypatch.setattr(bazel_gate, 'ROOT', tmp_path)  # A reader that walks bazel-testlogs finds the orphans.
+    monkeypatch.setattr(bazel_gate.tempfile, 'gettempdir', lambda: str(tmp_path))
+    logs = tmp_path / 'bazel-testlogs/tests'
+
+    def write(outputs):
+        (logs / outputs).mkdir(parents=True)
+        (logs / outputs / 'budget_warnings.json').write_text(json.dumps({'warnings': [
+            {'nodeid': outputs, 'seconds': 99.0, 'budget_seconds': 80}]}))
+        return logs / outputs / 'budget_warnings.json'
+
+    # Older runs left these: another shard count, and the directory of a target before or after it had shards.
+    for orphan in ('test_wire/shard_1_of_2/test.outputs', 'test_wire/test.outputs',
+                   'test_export/shard_1_of_2/test.outputs'):
+        write(orphan)
+    # (label, shard, attempt, undeclared outputs with a warning). An attempt without shards has shard 1.
+    attempts = [('//tests:test_wire', shard, 1, f'test_wire/shard_{shard}_of_8/test.outputs' if shard in (2, 7) else '')
+                for shard in range(1, 9)]
+    attempts += [('//tests:test_export', 1, 1, 'test_export/test_attempts/attempt_1.outputs'),
+                 ('//tests:test_export', 1, 2, 'test_export/test.outputs')]
+
+    def bazel(*command, **kwargs):
+        flags = dict(arg.split('=', 1) for arg in command if '=' in arg)
+        local = '--nobuild_event_json_file_path_conversion' in command and not converted
+        events = [{'id': {'testSummary': {'label': label}}, 'testSummary': {'overallStatus': 'PASSED'}}
+                  for label in ('//tests:test_export', '//tests:test_wire')]
+        for label, shard, attempt, outputs in attempts:
+            files = {'test.log': logs / 'test.log'}
+            if outputs:
+                files['test.outputs/budget_warnings.json'] = write(outputs)
+            events.append({'id': {'testResult': {'label': label, 'run': 1, 'shard': shard, 'attempt': attempt}},
+                           'testResult': {'testActionOutput': [
+                               {'name': name, 'uri': path.as_uri() if local else 'bytestream://remote.buildbuddy.io/x'}
+                               for name, path in files.items()]}})
+        Path(flags['--build_event_json_file']).write_text('\n'.join(map(json.dumps, events)))
+        return 0
+
+    workspace = bazel_gate.Workspace(tmp_path)
+    workspace.run = bazel
+    if converted:
+        with pytest.raises(bazel_gate.GateError, match='not in a local file: bytestream://'):
+            workspace.test(['//tests:test_export', '//tests:test_wire'], 'remote', {}, 'orphan')
+        return
+    statuses, warnings = workspace.test(['//tests:test_export', '//tests:test_wire'], 'remote', {}, 'orphan')
+    assert statuses == {'//tests:test_export': 'PASSED', '//tests:test_wire': 'PASSED'}
+    assert warnings == [
+        {'label': '//tests:' + outputs.split('/')[0], 'nodeid': outputs, 'seconds': 99.0, 'budget_seconds': 80}
+        for outputs in ('test_export/test.outputs', 'test_export/test_attempts/attempt_1.outputs',
+                        'test_wire/shard_2_of_8/test.outputs', 'test_wire/shard_7_of_8/test.outputs')]
 
 
 def test_remote_summary_reports_budget_warnings_on_pr_and_postmerge():
