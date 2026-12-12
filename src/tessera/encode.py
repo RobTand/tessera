@@ -1806,11 +1806,15 @@ def _rtn_sse(groups: torch.Tensor, scale: torch.Tensor, emit: torch.Tensor) -> t
 
 
 class _FiniteCheck(NamedTuple):
-    finite: torch.Tensor
+    checks: list[tuple[torch.Tensor, str]]
 
 
 def _run_finite_checks(reqs):
-    return torch.stack([r.finite for r in reqs]).tolist()
+    flags, errors = zip(*(pair for r in reqs for pair in r.checks))
+    for valid, message in zip(torch.stack(flags).tolist(), errors):
+        if not valid:
+            raise GrammarError(message)
+    return [None] * len(reqs)
 
 
 def _mx_alphabet(grid, forests, body, window_bits, window_sigma, window_seed, group, device):
@@ -3501,14 +3505,38 @@ def _encode_unit_steps(
         if fitted is not None:
             rw = rw * fitted.sv.to(device, torch.float64).square()
         row_weight32 = (rw / rw.max()).float().clamp_min(torch.finfo(torch.float32).tiny)
-    # One refusal for every body and scale plane (tessera#2841).
-    finite = work.isfinite().all()
-    if not ((yield _FiniteCheck(finite)) if _batched else bool(finite)):
-        raise GrammarError(
-            "nonfinite weights are refused: no scale plane has a word that says "
-            "a block held NaN or inf, and no body has a code for one; clean the "
-            "weight before encoding"
-        )
+    checks = [(work.isfinite().all(), "nonfinite weights are refused: no scale plane has a "
+                                      "word that says a block held NaN or inf")]
+    ldl_factor = None
+    if ldl is not None:
+        if ldl.shape != (cols, cols):
+            raise GrammarError(
+                f"the LDL factor is {tuple(ldl.shape)}, expected ({cols}, {cols}) "
+                "-- one row and column per input feature of THIS unit"
+            )
+        if ldl_block < 1:
+            raise GrammarError(f"the LDLQ block must be at least one column, got {ldl_block}")
+        if cols % ldl_block:
+            raise GrammarError(
+                f"{cols} input features is not a multiple of the LDLQ block {ldl_block}; "
+                "block_ldl refuses the same shape, so the factor and the schedule "
+                "cannot both be right"
+            )
+        if not _ldl_checked:
+            require_ldl_diagonal(ldl, ldl_block)
+        key = ("ldl", id(ldl))
+        if key not in _shared_tables:
+            factor = ldl.to(device=device, dtype=torch.float32)
+            blocks = cols // ldl_block
+            finite = factor.isfinite().reshape(blocks, ldl_block, blocks, ldl_block).all(dim=(1, 3))
+            _shared_tables[key] = factor, ~((~finite).tril(-1).any())
+        ldl_factor, valid = _shared_tables[key]
+        checks.append((valid, "LDL feedback blocks must be finite in float32"))
+    request = _FiniteCheck(checks)
+    if _batched:
+        yield request
+    else:
+        _run_finite_checks([request])
 
     peak = _grid_peak(grid)
     scale_plane = ScalePlaneKind(scale_plane)
@@ -3910,30 +3938,6 @@ def _encode_unit_steps(
             f"the amax plane is written byte for byte and the argument "
             f"would be silently ignored"
         )
-    if ldl is not None:
-        if ldl.shape != (cols, cols):
-            raise GrammarError(
-                f"the LDL factor is {tuple(ldl.shape)}, expected ({cols}, {cols}) "
-                "-- one row and column per input feature of THIS unit"
-            )
-        if ldl_block < 1:
-            raise GrammarError(f"the LDLQ block must be at least one column, got {ldl_block}")
-        if cols % ldl_block:
-            raise GrammarError(
-                f"{cols} input features is not a multiple of the LDLQ block {ldl_block}; "
-                "block_ldl refuses the same shape, so the factor and the schedule "
-                "cannot both be right"
-            )
-        if not _ldl_checked:
-            require_ldl_diagonal(ldl, ldl_block)
-        # LDLQ used to refuse every plane but CHANNEL, on the reasoning that a
-        # block plane's within-row column spans "would have to be scheduled
-        # with the blocks".  They do not: the plane is read ONCE per pass,
-        # before the block loop (``scale = current_scale()``), and refit ONCE
-        # after it, so every block of every pass quantises against the same
-        # fixed plane whatever its column granularity.  The schedule and the
-        # plane never interleave, and the identity-factor tests pin that on the
-        # LUT plane's two bodies as they already did on CHANNEL.
     schedule = _Schedule(
         rates=rates, rows=rows, arity=arity, body=body, body_dtype=body_dtype,
         vectors=vectors, forests=forests, code=code, completion=completion, span=span,
@@ -3941,17 +3945,6 @@ def _encode_unit_steps(
         ldl_block=ldl_block, reach_floor=refit_reach_floor,
     )
     planes = (anchors, body_bits, completion_bits, codes)
-    ldl_factor = None
-    if ldl is not None:
-        key = ("ldl", id(ldl))
-        if key not in _shared_tables:
-            factor = ldl.to(device=device, dtype=torch.float32)
-            blocks = cols // ldl_block
-            finite = factor.isfinite().reshape(blocks, ldl_block, blocks, ldl_block).all(dim=(1, 3))
-            _shared_tables[key] = factor, ~((~finite).tril(-1).any())
-        ldl_factor, valid = _shared_tables[key]
-        if not ((yield _FiniteCheck(valid)) if _batched else bool(valid)):
-            raise GrammarError("LDL feedback blocks must be finite in float32")
     ldlq_target = None
     units = None
     ldlq_base = work.float() if ldl is not None else None
