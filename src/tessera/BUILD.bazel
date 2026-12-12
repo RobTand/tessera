@@ -1342,6 +1342,7 @@ ts_py_library(
     deps = [
         ":__init__",
         ":errors",
+        ":kernel_window_gemv",
         ":rdna_quant",
         ":wire",
     ],
@@ -1413,7 +1414,6 @@ ts_py_library(
     deps = [
         ":__init__",
         ":errors",
-        ":kernel_window_gemv",
         ":lazy_neg",
         ":moe_activation",
         ":rdna_fragment_wire",
@@ -1467,7 +1467,6 @@ ts_py_library(
     deps = [
         ":__init__",
         ":errors",
-        ":kernel_window_gemv",
         ":lazy_neg",
         ":moe_activation",
         ":rdna_fragment_wire",
@@ -1503,6 +1502,7 @@ ts_py_library(
     deps = [
         ":__init__",
         ":errors",
+        ":kernel_window_gemv",
         ":lazy_neg",
         ":native_window_moe",
         ":rdna_quant",

@@ -274,3 +274,26 @@ def test_policy_rejects_unvalidated_quarantine_shapes(tmp_path, monkeypatch, cap
     monkeypatch.setattr(policy.gate_select.urllib.request, 'urlopen', urlopen)
     assert policy.main(['--base', base]) == 1
     assert 'quarantine schema' in capsys.readouterr().err
+
+
+@pytest.mark.parametrize('owner,code', [({'state': 'closed'}, 1), ({'state': 'open', 'pull_request': {}}, 1), (None, 75)])
+def test_retry_requires_an_open_owner_even_without_quarantine(tmp_path, monkeypatch, owner, code):
+    import io, json, subprocess
+    subprocess.run(['git', 'init', '-q', str(tmp_path)], check=True)
+    path = tmp_path / QUARANTINE
+    path.parent.mkdir(parents=True)
+    path.write_text(json.dumps({'lanes': {'bytes': [], 'torch': []}, 'issues': {}}))
+    (tmp_path / 'tests').mkdir()
+    (tmp_path / 'tests/test_old.py').write_text('def test_known_bad(): pass')
+    path.with_name('gate_flaky.json').write_text(json.dumps({_OLD: {'issue': 1, 'reason': 'probe'}}))
+    base = _commit(tmp_path)
+    policy = policy_at(tmp_path, monkeypatch)
+
+    def fetch(request, timeout):
+        assert request.full_url.endswith('/1')
+        if owner is None:
+            raise TimeoutError()
+        return io.BytesIO(json.dumps(owner).encode())
+
+    monkeypatch.setattr(policy.gate_select.urllib.request, 'urlopen', fetch)
+    assert policy.main(['--base', base]) == code

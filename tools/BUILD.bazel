@@ -244,6 +244,7 @@ ts_py_library(
     ],
     data = [
         "ci/gate_budget.json",
+        "ci/gate_flaky.json",
     ],
     deps = [
         ":ci/gate_budget",
@@ -271,6 +272,7 @@ ts_py_library(
         "ci/gate_select.py",
     ],
     data = [
+        "//tools/bazel:build_files.py",
         "ci/gate_quarantine.json",
     ],
 )
@@ -788,6 +790,7 @@ ts_py_library(
         "//src/tessera:__init__",
         "//src/tessera:arithmetic_models",
         "//src/tessera:image_metadata",
+        "//src/tessera:metadata",
         "//src/tessera:rdna_regdirect_launch",
         "//src/tessera:serving/__init__",
         "//src/tessera:serving/backend",

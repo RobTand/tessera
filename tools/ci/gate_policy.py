@@ -54,15 +54,19 @@ def main(argv=None):
         changed = subprocess.run(['git', 'diff', '--name-only', '--no-renames', '-z', args.base, 'HEAD'], cwd=ROOT,
                                  capture_output=True, check=True).stdout.decode('utf-8', 'surrogateescape').split('\0')[:-1]
         gate_select.quarantine_policy(entries, gate_select.exclusion_entries(baseline)
-                                      if baseline is not None else None, changed)
-        gate_select.check_quarantine_owners(entries)
+                                      if baseline is not None else None, changed, root=ROOT)
+        retries = ROOT / 'tools/ci/gate_flaky.json'
+        marks = json.loads(retries.read_text()) if retries.exists() else {}
+        if not isinstance(marks, dict):
+            raise ValueError('retry marks must map exact nodes to owners')
+        gate_select.check_quarantine_owners([*entries, *marks.values()])
     except ValueError as error:
         print('GATE_POLICY_FAILURE: ' + str(error), file=sys.stderr)
         return 1
     except (OSError, RuntimeError, subprocess.CalledProcessError) as error:
         print('NO_VERDICT: ' + str(error), file=sys.stderr)
         return 75
-    print('GATE_POLICY_PASS: budgets, quarantine and its owners')
+    print('GATE_POLICY_PASS: budgets, quarantine and retry owners')
     return 0
 
 

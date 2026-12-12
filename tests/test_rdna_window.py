@@ -288,7 +288,7 @@ def test_public_operations_on_rdna(family):
     wide, depth = 2112, 512
     tiles = (wide + (1024 if pair else 512) - 1) // (1024 if pair else 512)
     words = torch.zeros(tiles * depth * 16, dtype=torch.int32, device="cuda")
-    rep = SimpleNamespace(words=words, perm=torch.arange(depth, dtype=torch.int32, device="cuda"),
+    rep = SimpleNamespace(word_layout="legacy", words=words, perm=torch.arange(depth, dtype=torch.int32, device="cuda"),
                           runs=torch.tensor([[1, 0, depth, 0]], dtype=torch.int32, device="cuda"))
     common = dict(rep=rep, rows=wide, cols=depth, initial_state=None, row_offset=0, window_bits=10)
     if pair:
@@ -583,7 +583,7 @@ def test_swiglu_clamp_preserves_nan(n, k):
     from tessera import rdna_window as w
 
     words = torch.zeros(((n + 511) // 512) * k * 16, dtype=torch.int32, device="cuda")
-    rep = SimpleNamespace(words=words, perm=torch.arange(k, dtype=torch.int32, device="cuda"),
+    rep = SimpleNamespace(word_layout="legacy", words=words, perm=torch.arange(k, dtype=torch.int32, device="cuda"),
                           runs=words.new_tensor([[1, 0, k, 0]]))
     unit = SimpleNamespace(rep=rep, rows=n, cols=k, window_bits=10, row_offset=0, initial_state=None,
                            family="value", table=words.new_ones((1024,)).bfloat16())
@@ -634,7 +634,7 @@ def test_prepare_window_e4m3_refuses_negative_table_inputs(monkeypatch, field):
     from tessera.errors import GrammarError
 
     monkeypatch.setattr(w, "_extension", lambda *_: pytest.fail("entered JIT before negative-view check"))
-    rep = SimpleNamespace(words=torch.zeros(16, dtype=torch.int32))
+    rep = SimpleNamespace(word_layout="legacy", words=torch.zeros(16, dtype=torch.int32))
     unit = SimpleNamespace(
         rep=rep, family="e4m3", rows=4, cols=16, window_bits=10, row_offset=0, initial_state=None,
         scale=torch.ones(4), native=torch.zeros(4, dtype=torch.uint8),
@@ -719,7 +719,7 @@ def test_lazy_negative_views_on_rdna(family):
     pair = family == "TESSERA_E2M1_K2"
     fam_id = 2 if pair else (0 if family == "TESSERA_BF16_K1" else 1)
     words = torch.zeros(k * 16, dtype=torch.int32, device="cuda")
-    rep = SimpleNamespace(words=words, perm=torch.arange(k, dtype=torch.int32, device="cuda"),
+    rep = SimpleNamespace(word_layout="legacy", words=words, perm=torch.arange(k, dtype=torch.int32, device="cuda"),
                           runs=words.new_tensor([[1, 0, k, 0]]))
     common = dict(rep=rep, rows=n, cols=k, window_bits=bits, row_offset=0, initial_state=None)
     if pair:
@@ -795,3 +795,17 @@ def test_lazy_negative_views_on_rdna(family):
         args[idx] = args[idx]._neg_view()
         with pytest.raises(ValueError, match="negative view"):
             ext.prepare(*args)
+
+
+def test_piece_major_refused_before_extension(monkeypatch):
+    torch = pytest.importorskip("torch")
+    from tessera import rdna_window
+    from tessera.errors import GrammarError
+    from window_pack_reference import pack_bitstream
+
+    rep = pack_bitstream(torch.arange(512 * 16).view(512, 16) % 16, [4] * 16)
+    unit = SimpleNamespace(rep=rep.with_word_layout("piece_major"), family="value", scale=torch.ones(512),
+                           table=torch.arange(1024).bfloat16(), initial_state=None, row_offset=0)
+    monkeypatch.setattr(rdna_window, "_extension", lambda *_: pytest.fail("looked up extension"))
+    with pytest.raises(GrammarError, match="rdna_window.*piece_major"):
+        rdna_window.prepare_window(unit)

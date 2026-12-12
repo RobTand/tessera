@@ -227,7 +227,7 @@ def everything(reason, tests):
             'build': ['//...'], 'scopes': [], 'all_scopes': True}
 
 
-def gate_decision(changed, deleted, impacted, used_sources, tests):
+def gate_decision(changed, deleted, impacted, used_sources, tests, retries=frozenset()):
     """Decide what to test. Pure; every input comes from git or Bazel.
 
     A Python file no target reads means the BUILD files are stale: fail. Any
@@ -236,6 +236,8 @@ def gate_decision(changed, deleted, impacted, used_sources, tests):
     """
     if not changed and not deleted:
         raise GateError('no changed files between base and head; refusing to pass an empty diff')
+    if missing := retries - tests:
+        raise GateError(f'missing retry test targets: {sorted(missing)}')
     forced = fallback_files(changed | deleted)
     if forced:
         return everything(forced, tests)
@@ -249,7 +251,8 @@ def gate_decision(changed, deleted, impacted, used_sources, tests):
         return everything(relevant, tests)
     if not impacted and relevant:
         raise GateError('bazel-diff found no impacted targets for build-relevant changes')
-    selected = sorted(label for label in impacted if label in tests)
+    impacted = impacted | retries
+    selected = sorted(impacted & tests)
     scopes = sorted({label.split(':', 1)[0] for label in impacted if label.startswith('//')})
     build = sorted(label for label in impacted if label not in tests)
     return {'selection': 'impacted' if impacted else 'irrelevant', 'reason': [], 'selected': selected,
@@ -344,6 +347,11 @@ class Workspace:
 
     def tests(self, architecture='amd64'):
         return set(map(canonical_label, self.query(population_query(architecture))))
+
+    def retry_targets(self):
+        # The generated filegroup names every file with an exact-node retry mark.
+        return {canonical_label(label).removesuffix('.py')
+                for label in self.query('labels(srcs, //tests:gate_flaky_inputs)')}
 
     def used_sources(self):
         labels = self.query('kind("source file", deps(//...))') + self.query('buildfiles(//...)')
@@ -647,7 +655,7 @@ def gate_pr(workspace, base, head, metadata):
     impacted = set() if forced or not reads else workspace.bazel_diff(base, head)
     workspace.checkout(head)
     tests = workspace.tests('amd64')
-    decision = gate_decision(changed, deleted, impacted, used, tests)
+    decision = gate_decision(changed, deleted, impacted, used, tests, workspace.retry_targets())
     durations = {'selection': round(time.monotonic() - started, 1)}
     selected, build = decision['selected'], decision['build']
     with pending_checks(workspace, base) as checks:
@@ -686,7 +694,7 @@ def gate_main(workspace, base, head, metadata):
         forced = fallback_files(changed | deleted)
         impacted = set() if forced else workspace.bazel_diff(base, head)
         workspace.checkout(head)
-        selection = gate_decision(changed, deleted, impacted, used, workspace.tests('amd64'))
+        selection = gate_decision(changed, deleted, impacted, used, workspace.tests('amd64'), workspace.retry_targets())
     except GateError as error:
         workspace.checkout(head)
         selection_error = str(error)

@@ -132,6 +132,9 @@ class SelectedWorkspace(bazel_gate.Workspace):
     def used_sources(self): return USED
     def bazel_diff(self, base, head): return self.impacted
     def tests(self, architecture): return set(self.population)
+    def query(self, expression):
+        assert expression == 'labels(srcs, //tests:gate_flaky_inputs)'
+        return getattr(self, 'retry_files', [])
     def inputs_check(self):
         self.checks.append('inputs')
         return []
@@ -336,6 +339,7 @@ def test_budget_warnings_preserve_the_first_verdict_without_rerunning(status, mo
                'seconds': 10000, 'budget_seconds': 20}
 
     class Workspace(bazel_gate.Workspace):
+        def retry_targets(self): return set()
         def __init__(self):
             self.calls = []
             self.last_test_exit = 0
@@ -1315,6 +1319,7 @@ def test_generated_input_failure_matches_final_verdict(
         def used_sources(self): return USED
         def bazel_diff(self, base, head): return {'//tests:test_wire'}
         def tests(self, architecture): return {'//tests:test_wire'}
+        def retry_targets(self): return set()
         def graph_impact(self, base): return None
         def build(self, *args): return True
         def test(self, *args): return {'//tests:test_wire': 'PASSED'}, [warning]
@@ -1366,6 +1371,7 @@ def pipeline_workspace(mode='pr', impacted=('//tests:test_wire',)):
     workspace.used_sources.return_value = USED
     workspace.bazel_diff.return_value = set(impacted)
     workspace.tests.return_value = TESTS
+    workspace.retry_targets.return_value = set()
     workspace.inputs_check.return_value = []
     workspace.graph_impact.return_value = None
     workspace.build.return_value = True
@@ -1953,3 +1959,21 @@ def test_failure_owns_a_shard_acknowledged_during_cleanup(tmp_path, monkeypatch,
         remote_gate.execute(Client(), args)
     assert cancelled == ['1', '0']
     assert sorted(record.read_text().splitlines()) == ['0', '1', 'plan']
+
+
+def test_runner_refuses_lost_tests_but_accepts_module_skip(tl3b_run):
+    path, receipt, run = tl3b_run
+    assert run('import pytest\npytest.skip("needs MLX", allow_module_level=True)') == 0
+    assert run('def check_lost(): pass') != 0
+    assert run('def test_one(): pass', '--deselect=' + path + '::test_one') == 0
+    assert json.loads((receipt.parent / 'inventory.json').read_text())['discovered'] == 1
+
+
+def test_retry_file_is_selected_even_when_only_another_target_changed(tmp_path):
+    ws = SelectedWorkspace(tmp_path, 1)
+    ws.retry_files = ['@@//tests:t01.py']
+    result = bazel_gate.gate_pr(ws, SelectedArgs.base, SelectedArgs.head, {})
+    assert result['selected'] == ws.population[:2]
+    ws.retry_files = ['//tests:missing.py']
+    with pytest.raises(bazel_gate.GateError, match='missing'):
+        bazel_gate.gate_pr(ws, SelectedArgs.base, SelectedArgs.head, {})

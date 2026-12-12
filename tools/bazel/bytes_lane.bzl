@@ -111,6 +111,7 @@ BYTES_UNCOLLECTABLE = {
     "tests/test_merge_guard.py": "imports torch",
     "tests/test_merge_tessera_parts.py": "imports torch",
     "tests/test_merged_linear_partitions.py": "skips without torch",
+    "tests/test_metal_bench.py": "skips without numpy",
     "tests/test_metal_kernels.py": "skips without numpy",
     "tests/test_metal_ngram.py": "skips without numpy",
     "tests/test_metal_planes.py": "skips without numpy",

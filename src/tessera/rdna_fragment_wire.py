@@ -33,11 +33,11 @@ class RDNAFragmentWire:
 
     def tile_rows(self, tiles) -> RDNAFragmentWire:
         """Keep the given 64-row tiles of a one-expert wire, in order, as complete tiles."""
-        index = torch.as_tensor(tiles, dtype=torch.long)
+        index = torch.as_tensor(tiles, dtype=torch.long, device="cpu")
         t, p = self.seeds.shape[1:3]
         words = self.words[int(self.expert_offsets[0]):int(self.expert_offsets[1])].reshape(t, p, -1)[index]
         return RDNAFragmentWire(words.reshape(-1), self.seeds[:, index], self.kperm, self.rate_offsets,
-                                torch.tensor([0, words.numel()]), 64 * len(index), self.window_bits)
+                                self.expert_offsets.new_tensor([0, words.numel()]), 64 * len(index), self.window_bits)
 
 
 def _projection_count(group):
@@ -130,6 +130,25 @@ def repack_codes(codes, rates, *, projection_group, window_bits, start_state=Non
             lo, hi = prefix[expert, slot:slot + 2] * 32
             dest[:, :, lo:hi] = packed.view("<i4").swapaxes(-1, -2).reshape(tiles, p, rate * 32)
     return RDNAFragmentWire(*(torch.from_numpy(x) for x in (words, seeds, perm, prefix, offsets)), n, window_bits)
+
+
+def repack_channel_stack(pairs, schedules, device):
+    """Stage BF16 and E4M3 codes on the CPU before the single wire transfer."""
+    from .kernel_window_gemv import unpack_tile_words
+
+    first = pairs[0][0]
+    p = len(pairs[0])
+    codes = torch.empty((len(pairs), p, first.rows, first.cols), dtype=torch.uint8, device="cpu")
+    for i, pair in enumerate(pairs):
+        for j, unit in enumerate(pair):
+            codes[i, j] = unpack_tile_words(unit.rep, device="cpu", dtype=torch.uint8)
+    starts = torch.stack([torch.stack([u.initial_state.cpu() if u.initial_state is not None
+                                       else torch.zeros(first.cols, dtype=torch.int32, device="cpu")
+                                       for u in pair]) for pair in pairs])
+    # Version-tracked index planes let each forward reuse the preparation checks.
+    with torch.inference_mode(False):
+        return repack_codes(codes, schedules, projection_group="down" if p == 1 else "gate_up",
+                            window_bits=first.window_bits, start_state=starts).to(device)
 
 
 def repack_fragment(body_planes, rates, *, rows, cols, projection_group, window_bits, initial_state=None, start_state=None):

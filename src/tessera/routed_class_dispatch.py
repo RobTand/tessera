@@ -230,6 +230,10 @@ def _rdna_topk_route_planes(router_logits, *, top_k, scoring_func="sigmoid", ren
     chosen = scores.gather(1, ids)
     weights = chosen
     if renormalize:
+        # At sigmoid underflow log(sigmoid(x)) rounds to x. Softmax drops a common offset.
+        selected = x.gather(1, ids)
+        shifted = torch.exp(selected - selected.amax(1, keepdim=True))
+        chosen = torch.where((chosen == 0).all(1, keepdim=True), shifted, chosen)
         total = torch.zeros(tokens, dtype=torch.float32, device=x.device)
         for column in chosen.unbind(1):
             total = total + column

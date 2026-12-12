@@ -127,6 +127,7 @@ Tier 1 `PinnedHostTier` pins only the spans a rank owns (`owned=`), or whole uni
 ## Standalone RDNA window projections
 
 `tessera.rdna_window` consumes compact channel and group-16 LUT window units on gfx1201.
+It requires legacy word order before it loads a native extension.
 The gfx1151 target is compile-only.
 On gfx1151, `tests/test_rdna_window.py` checks the public operations against the `gfx1151.wmma.ones_complement.v1` bound.
 The standalone driver `tests/csrc/test_rdna_window.hip` applies the same bound to its projections and to its E2M1 cancellation probe ([issue 2460](https://github.com/RobTand/tessera/issues/2460)).
@@ -440,13 +441,14 @@ The script uses only the Python standard library and never treats pull request f
 `ci.yml` runs `pure` before publishing a `v*` tag and on fork PRs when they open, reopen or receive commits.
 Same-repo PRs and Mergify drafts use `Boundary` for the no-torch proofs and `Bazel` for the selected bytes tests in `gate.yml`.
 
-The hosted gate compares quarantine with its PR base. Growth requires a change limited to quarantine and documentation; the initial policy is reviewed with the gate. The plan rejects files outside its tracked test population. Runtime collection matches whole files or exact nodes, and authenticated owner checks refuse closed issues and PRs. GitHub unavailability gives no verdict.
+The hosted gate compares quarantine with its PR base. Growth permits only the quarantine table, its exact generated `tests/BUILD.bazel` and optional documentation. The initial policy is reviewed with the gate. The plan rejects files outside its tracked test population. Runtime collection matches whole files or exact nodes, and authenticated owner checks refuse closed issues and PRs. GitHub unavailability gives no verdict.
 
 The class guard integration test waits for explicit workload readiness and retains the production TERM grace; its cooperative handler records TERM before exiting. A deliberate handler pause covers slow scheduling without imposing a shorter cleanup policy.
 
 Documentation-only gate changes run the fast standalone, packaging and provenance tier, except wire schema documentation which still forces full. The reverse-import selector excludes only three named kernel-generated proc records from unknown repository reads; arbitrary external paths and proc aliases retain conservative consumers. Unknown data reads respect the same proven lazy import guards as unknown source loaders; explicit changed-module edges remain conservative. Selector edits force the full gate.
 
 The Bazel and Boundary jobs use `tools/ci/remote_gate.py git-refs` to select the base and head commits. Torch lanes require CPU torch and zero uncollected modules at the runner and aggregate boundaries.
+The Bazel runner records discovery before shard assignment and deselection. Pytest exit 5 requires a recorded module skip, a bytes-lane dependency exclusion, or evidence that the gate assigned no discovered test to this shard after quarantine.
 
 The Bazel build described in `docs/bazel.md` derives one target per test file and CPU lane from dependency evidence (#1589). BUILD generation rejects every multi-module import cycle and names its members. It shares the hosted pins and collection policy, including file inputs validated by the flaky-node table. Repository-wide Git checks use the uncached amd64 runner lane; hermetic actions use the amd64 pool or BuildBuddy hosted arm64 executors.
 
@@ -1566,6 +1568,8 @@ An optional `expert_inverse` [E] int32 maps each expert ID to its storage ID ins
 Eager routing above 16 routes validates all IDs and reads the largest expert count once per routing table.
 Stream capture and eager routes of at most 16 use the average count and check the IDs on the device.
 `routed_class_dispatch.rdna_topk_route` (`topk_route` on each binding) starts from router logits [T, E] (FP32, BF16 or FP16): sigmoid or softmax FP32 scores, an optional FP32 selection-only bias, `top_k <= 16` successive maxima (a number beats NaN, a larger score wins, then the lower expert; +0 equals -0), the chosen scores summed in rank order for renormalization, then `routed_scaling_factor`.
+If all selected scores underflow to zero, both paths subtract the maximum selected logit and normalize the exponentials in rank order.
+The softmax offset cancels. At sigmoid underflow, the log of the sigmoid rounds to the logit in FP32.
 On ROCm, `topk_route_pack_kernel` does the selection and the same `route_pack_waves` sort in one launch when `topk_route_waves` gives each token its own wave: at most 32 waves, `4 * W * (E + 1) + 6 * routes` bytes of LDS, and at most `topk_fused_scan_steps` (80) steps of `W * ceil((E + 1) / 32)` for the wave-0 cursor scan. The rule comes from forced timings on gfx1201 and gfx1151 ([issue 2588](https://github.com/RobTand/tessera/issues/2588)). A wave picks its tokens one after another, and one more pick costs more than the split path's extra launch, so two tokens per wave lose. The scan bound is the largest measured point at which fused still wins. At E=256 top_k=8, fused routes up to 8 tokens. More tokens run `topk_select_kernel` and `route_pack_kernel` with the same picks, so both paths write the same bytes, and `_rdna_topk_route_planes` is the torch reference in the same FP32 order.
 In both kernels, one wave scores each of the first 256 experts once per token and keeps the selection key and score in registers (`route_held_chunks = 8`, three VGPRs per lane per chunk) for all `top_k` ranks. Experts past 256 are scored again at each rank. Scores are deterministic, so the picks do not change.
 Its IDs lie in `[0, E)` by construction; any supplied storage permutation triggers a device bounds check, while identity order passes no permutation.
@@ -2350,7 +2354,11 @@ orchestration gates: the artifact gate consumes the frozen binding and
 authenticates the actual loaded arm/audit bytes BEFORE any resource is taken
 (never a hardcoded or stale export identity), and the #872 generation gate
 requires the complete paired decoded-text/length-finish population before an
-arm may SHIP. Fieldless historical manifests keep their explicit
+arm may SHIP. Each arm must cover all distinct positive lengths in the frozen
+panel and the exact positive count of timed trials at each length. The warmup
+and every timed response must end with `length`, the expected prompt and
+positive completion counts and `[DONE]` before the cell contributes latency.
+Fieldless historical manifests keep their explicit
 pathname-only model check; a malformed or drifting new binding never falls
 back to it. A differing export source/contract needs an explicit reviewed
 exception reason, which is a deviation record and never admission authority.
@@ -12000,9 +12008,9 @@ the dispatch counts per window and priced module, the resident byte audit, the s
 and the number of scored windows.
 Each scored window must cover every priced module. `--platform` is `gfx1151`, `gfx1201` or a CUDA
 token such as `sm_121`, and it must equal the token probed from the device: `gcnArchName` on HIP,
-the compute capability on CUDA. Every dispatch must report a served route on that platform. A dense
-or routed pair must be a launch that `dispatch_spec.ROUTE_LAUNCHES` serves for the module's structure
-on that platform. RDNA admits only the register-direct pairs, and CUDA admits none of them.
+the compute capability on CUDA. Every dispatch must report a served route on that platform. The config scheme and manifest must agree on each module's family, structure and activation contract.
+The event must match that contract and the resident policy. Dense and routed pairs must be resident batch
+launches in `dispatch_spec.ROUTE_LAUNCHES` for that family, contract, structure and platform. RDNA admits only the register-direct pairs, and CUDA admits none of them.
 `torch_window` and `torch_materialize_stock` are not launches in that table, so they are refused.
 The scorer hashes the student config, serving manifest, optional weight index, and shards before and after vLLM loads the model.
 
@@ -14307,7 +14315,8 @@ Three modules execute the planes on an Apple Silicon GPU through MLX. The import
   `MetalArrays.require_item` refuses, by name, a GEMV `rb`, a NAX `tn` or a P1 `tn` whose items would read past `rows_p`. A P1 lane past the chunk's rows decodes nothing.
   A dense unit is a projection of one expert, so dense and routed units use one upload and one GEMV body.
   E4M3 table rows are widened to exact half bits through `metal_reference.e4m3fn_to_float32`, so the codes `0x7F` and `0xFF` stay NaN. The raw bytes are kept for the fp8 NAX operand. A projection that holds the same table keys as another holds the same `mx.array`.
-- The upload refuses values that the GPU would flush to zero (FTZ): a `row_scale` in `(0, 2^-126)` and an E2M1 block scale `fl32(e4m3 * global_scale)` in `(0, 2^-125)`.
+- The upload refuses nonzero BF16 table entries that widen to FP32 subnormals and `row_scale` values in `(0, 2^-126)`.
+  E2M1 requires a positive normal FP32 global scale. The composed block scale `fl32(e4m3 * global_scale)` must not overflow or fall in `(0, 2^-125)`.
   A float16 `gather_rows` of a unit whose `|weight|` bound passes 65504 is refused by name.
 - Dense dispatch (`dense_path`):
   - The GEMV serves `M <= 4`, `M <= 8` (two activation tiles) on a unit with `rows` and `cols` both at least `GEMV_WIDE` = 2048, and every `M` when `K % 32 != 0`.
@@ -14331,6 +14340,8 @@ Three modules execute the planes on an Apple Silicon GPU through MLX. The import
 `tests/test_metal_kernels.py` holds each arm against `metal_reference` with its own bound (including routed `bfloat16`/`float32` activations, `tm = 32` NAX and the `K % 32 != 0` fallback). It also compiles, with `xcrun metal -std=metal4.1 -Wall -Wextra`, each structural variant that the dispatch emits, at the test units' rate ceilings and at every widened BF16 ceiling 9–14.
 It runs only where `mlx.core` imports and `mx.metal.is_available()` is true. On every other host it skips at module load, so a Linux pass is not evidence for it.
 `runtime_contract.json` still makes no claim about Metal. These kernels are not served-KL evidence.
+`tools/metal_bench.py` checks a representative call of each timed Tessera arm at its output dtype. It rejects nonfinite outputs and parity ratios before reduction.
+Stream controls read disjoint word ranges and count only the words read. The receipt records distinct bytes per cycle. This does not establish a DRAM cache miss.
 The M5 Pro receipts for parity, the audit and the AC benchmarks are in `docs/measurements/2026-12-06-metal-m5pro-kernels.md`. The dispatch crossovers, the routed T = 1 schedule and the launch-floor probes are in `docs/measurements/2026-12-07-metal-m5pro-perf.md`.
 Still open:
 - `#2648`: most of the earlier "launch floor" is `tools/metal_bench.py` waiting on one `mx.eval` per pass over 3 copies. One eval per rep removes that wait, but it doubles some large routed calls, so the bench method is not changed yet. The rest is MLX 0.32.5 committing a command buffer once the distinct inputs bound since the last commit pass about 50 M elements, at 9–10 µs per commit. Only `MLX_MAX_MB_PER_BUFFER` changes that.

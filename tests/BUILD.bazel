@@ -680,9 +680,6 @@ ts_py_library(
 
 filegroup(
     name = "gate_flaky_inputs",
-    srcs = [
-        "test_graph_attest_d30_memory_guard.py",
-    ],
 )
 
 ts_py_library(
@@ -2324,9 +2321,6 @@ ts_py_test(
         "//tools/bazel:generate.sh",
         "//tools/bazel:requirements.py",
     ],
-    deps = [
-        "//tools:ci/gate_select",
-    ],
     lane = "torch",
     args = [
         "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
@@ -2342,9 +2336,6 @@ ts_py_test(
         "//tools/bazel:build_files.py",
         "//tools/bazel:generate.sh",
         "//tools/bazel:requirements.py",
-    ],
-    deps = [
-        "//tools:ci/gate_select",
     ],
     lane = "bytes",
     args = [
@@ -2374,6 +2365,7 @@ ts_py_library(
     deps = [
         "//src/tessera:__init__",
         "//tools:ci/bazel_parity",
+        "//tools:ci/gate_select",
         ":accounting_source_support",
         ":conftest",
     ],
@@ -3342,6 +3334,7 @@ ts_py_library(
         "test_merge_tessera_parts.py",
         "test_merged_linear_partitions.py",
         "test_metadata.py",
+        "test_metal_bench.py",
         "test_metal_kernels.py",
         "test_metal_models.py",
         "test_metal_ngram.py",
@@ -9349,6 +9342,7 @@ ts_py_library(
     ],
     data = [
         "//:docs/ci_gate.md",
+        "//tools:ci/gate_flaky.json",
         "//tools:ci/gate_quarantine.json",
     ],
     deps = [
@@ -11803,6 +11797,7 @@ ts_py_library(
         "test_merge_tessera_parts.py",
         "test_merged_linear_partitions.py",
         "test_metadata.py",
+        "test_metal_bench.py",
         "test_metal_kernels.py",
         "test_metal_models.py",
         "test_metal_ngram.py",
@@ -14132,6 +14127,47 @@ ts_py_library(
         "//src/tessera:serving/__init__",
         "//src/tessera:serving/contract",
         "//src/tessera:serving/scheme",
+    ],
+)
+
+ts_py_test(
+    name = "test_metal_bench",
+    path = "tests/test_metal_bench.py",
+    library = ":test_metal_bench_lib",
+    deps = [
+        "//src/tessera:metal_modules",
+    ],
+    lane = "torch",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_test(
+    name = "test_metal_bench.bytes",
+    path = "tests/test_metal_bench.py",
+    library = ":test_metal_bench_lib",
+    deps = [
+        "//src/tessera:metal_modules",
+    ],
+    lane = "bytes",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_library(
+    name = "test_metal_bench_lib",
+    srcs = [
+        "test_metal_bench.py",
+    ],
+    deps = [
+        "//src/tessera:__init__",
+        "//src/tessera:metal_reference",
+        "//tools:__init__",
+        "//tools:metal_bench",
     ],
 )
 

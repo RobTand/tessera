@@ -936,6 +936,16 @@ __device__ __forceinline__ RoutePick route_topk(const TopkRoute& r, int64_t t) {
         if (lane == k) pick = {int(~unsigned(win)), score};
         last = win;
     }
+    if (r.renormalize && sum == 0.f) {
+        // Softmax loses a common offset. Where exp(-x) overflowed, log(sigmoid(x)) rounds to x.
+        const float x = lane < r.top_k ? route_float(r.logits, r.logit, row + pick.id) : -INFINITY;
+        float shift = x;
+        for (int d = 16; d; d >>= 1)
+            shift = fmaxf(shift, __uint_as_float(route_lane(__float_as_uint(shift), lane ^ d)));
+        pick.weight = expf(x - shift);
+        for (int k = 0; k < r.top_k; ++k)
+            sum += __uint_as_float(route_lane(__float_as_uint(pick.weight), k));
+    }
     if (r.renormalize) pick.weight /= sum;
     if (r.scale != 1.f) pick.weight *= r.scale;
     return pick;

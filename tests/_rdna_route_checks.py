@@ -223,6 +223,17 @@ def topk_matches_reference(rd):
     if rdna_quant.probed_platform_token(0, torch) not in rdna_quant.SUPPORTED_RDNA_ARCHS:
         pytest.skip("requires gfx1151 or gfx1201")
     ext = rd._extension(torch.empty(1, device="cuda"))
+    for tokens in (1, 64):  # Fused and split selection.
+        for score, row, bias in ((0, [-100., -101.], None), (1, [0., -200., -201.], [0., 2., 2.])):
+            logits = torch.tensor(row, device="cuda").repeat(tokens, 1)
+            correction = None if bias is None else torch.tensor(bias, device="cuda")
+            for k in (1, 2):
+                got = ext.topk_route_pack(logits, k, score, True, 1., correction)
+                weights = got[2][got[1].long().argsort()].view(tokens, k)
+                assert weights.isfinite().all()
+                torch.testing.assert_close(weights.sum(1), torch.ones(tokens, device="cuda"))
+                expected = torch.tensor([0., -1.], device="cuda")[:k].softmax(0)
+                torch.testing.assert_close(weights, expected.expand_as(weights))
     rng = torch.Generator().manual_seed(2492)
     checked = 0
     for experts, top_k, token_counts in ((1, 1, (0, 3)), (5, 5, (4,)), (32, 4, (1, 4, 8, 32, 64, 2725, 2726)),
