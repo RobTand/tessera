@@ -34,6 +34,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, replace
 import io
 import json
+import math
 import os
 import resource
 import sys
@@ -214,13 +215,22 @@ def _score(layer: LayerData, gate_q, up_q, temperature=None):
         raise GrammarError(f"{layer.name}: the held-out source yielded no tokens")
     if temperature is None:
         return torch.cat(logits_ref).std().item()
-    return {"gate_up_err": num / den, "layer_err": out_num / out_den, "kl": kl / rows}
+    for name, norm in (("gate/up", den), ("layer", out_den)):
+        if not math.isfinite(norm) or norm <= 0:
+            raise GrammarError(f"{layer.name}: {name} reference norm must be finite and positive")
+    scores = {"gate_up_err": num / den, "layer_err": out_num / out_den, "kl": kl / rows}
+    if not all(map(math.isfinite, scores.values())):
+        raise GrammarError(f"{layer.name}: non-finite held-out error")
+    return scores
 
 
 def _logit_temperature(layer: LayerData, target_std=2.0):
     """One scalar from the reference alone, so both arms read the same softmax."""
     zero = torch.zeros_like(layer.gate)
-    return target_std / _score(layer, zero, zero, temperature=None)
+    std = _score(layer, zero, zero, temperature=None)
+    if not math.isfinite(std) or std <= 0 or not math.isfinite(target_std / std):
+        raise GrammarError(f"{layer.name}: undefined temperature for reference logit deviation {std}")
+    return target_std / std
 
 
 _GUARD_LOCK = threading.Lock()
@@ -325,7 +335,8 @@ def run_layer(layer: LayerData, *, eps=DEFAULT_EPS, rungs=DEFAULT_RUNGS,
         if row["A"]["bytes"] != row["B"]["bytes"]:
             raise GrammarError(f"{layer.name} q256 {q256}: arm bytes differ "
                                f"({row['A']['bytes']} vs {row['B']['bytes']}); not a matched-byte A/B")
-        row["B_over_A"] = {k: row["B"][k] / row["A"][k] for k in ("gate_up_err", "layer_err", "kl")}
+        row["B_over_A"] = {k: row["B"][k] / row["A"][k] if row["A"][k] else None
+                           for k in ("gate_up_err", "layer_err", "kl")}
         rows.append(row)
     return {"layer": layer.name, "eps": eps, "rungs": rows, "stream": streams,
             "ru_oublock_delta": ru1.ru_oublock - ru0.ru_oublock, "ru_maxrss": ru1.ru_maxrss}
@@ -344,7 +355,7 @@ def run_ab(layers: Iterable[LayerData], *, rungs=DEFAULT_RUNGS, **kwargs) -> dic
         if tuple(r["q256"] for r in report["rungs"]) != rungs:
             raise GrammarError(f"{report['layer']}: rows {[r['q256'] for r in report['rungs']]} "
                                f"are not the requested rungs {list(rungs)}")
-    wins = all(r["B_over_A"][k] < 1.0 for rep in reports for r in rep["rungs"]
+    wins = all(r["B"][k] < r["A"][k] for rep in reports for r in rep["rungs"]
                for k in ("gate_up_err", "kl"))
     return {"schema": SCHEMA, "label": "screen: held-out layer error and a logit-KL proxy; "
             "not served KL against a BF16 teacher", "layers": reports, "B_wins": wins}
