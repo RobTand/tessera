@@ -528,7 +528,7 @@ def install_branch_capture(config: Any, breakable=_breakable_enabled) -> bool:
     if bounds is None and not reasons:
         return False
     with _LOCK:
-        if _STATE.installed:
+        if not reasons and _STATE.installed:
             if _STATE.bounds != bounds:
                 raise RuntimeError(f"tessera.glm53_graphs: installed for bounds {_STATE.bounds}, "
                                    f"asked again for {bounds}")
