@@ -314,7 +314,10 @@ def test_swap_preserves_body_and_index(exported, tmp_path, stock_body):
     assert set(actual) == {WIRE, "model.norm.weight", linear}
     assert torch.equal(actual[linear], p[linear])
     assert torch.equal(p["model.norm.weight"].view(torch.uint8), actual["model.norm.weight"].view(torch.uint8))
-    assert set(json.loads((out / "model.safetensors.index.json").read_text())["weight_map"]) == set(actual)
+    index = json.loads((out / "model.safetensors.index.json").read_text())
+    assert set(index["weight_map"]) == set(actual)
+    assert index == dict(weight_map=dict.fromkeys(actual, "model.safetensors"),
+                         metadata=dict(total_size=(out / "model.safetensors").stat().st_size))
     quant = json.loads((out / "config.json").read_text())["quantization_config"]
     assert quant["ignore"] == ["model.layers.0.self_attn.qkv_proj"]
     assert quant["schema_minor"] > 0 and quant["tp_agnostic"]

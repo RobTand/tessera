@@ -247,3 +247,101 @@ def test_encode_settings_replay_a_config_at_its_own_meaning(single_w_export):
     assert grid_from_config(config) == K2
     with pytest.raises(GrammarError, match="digest"):
         grid_from_config({**config, "grid": {**config["grid"], "arity": 1}})
+
+
+@pytest.fixture
+def export_source(tmp_path):
+    from safetensors.torch import save_file
+
+    src = tmp_path / "src"
+    src.mkdir()
+    for name in ("w", "w.tessera"):
+        save_file({name: _w(rows=4)}, src / (name + ".safetensors"))
+    return src
+
+
+@pytest.mark.parametrize("alias", ["directory", "hardlink", "symlink"])
+def test_stream_refuses_source_alias_before_writing(export_source, tmp_path, alias):
+    from tessera.export import export_checkpoint_streaming
+
+    src, out = export_source, tmp_path / "out"
+    shard = src / "w.tessera.safetensors"
+    original = shard.read_bytes()
+    if alias == "directory":
+        out.symlink_to(src, target_is_directory=True)
+    else:
+        out.mkdir()
+        target = out / shard.name
+        (target.hardlink_to if alias == "hardlink" else target.symlink_to)(shard)
+    with pytest.raises(ValueError, match="source"):
+        export_checkpoint_streaming(src, out, {}, grid=K2, device="cpu")
+    assert shard.read_bytes() == original
+    assert alias == "directory" or not (out / "w.safetensors").exists()
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("seal", ["model.safetensors.index.json", "tessera_config.json"])
+def test_export_preserves_previous_checkpoint(export_source, tmp_path, stream, seal):
+    from tessera.export import export_checkpoint_streaming
+
+    (tmp_path / seal).write_text("old")
+    with pytest.raises(FileExistsError, match=seal):
+        if stream:
+            export_checkpoint_streaming(export_source, tmp_path, {}, grid=K2, device="cpu")
+        else:
+            export_checkpoint({"x": torch.ones(1)}, {}, tmp_path, grid=K2)
+    assert (tmp_path / seal).read_text() == "old"
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_export_refuses_global_key_collision(export_source, tmp_path, stream):
+    from tessera.export import export_checkpoint_streaming
+
+    out = tmp_path / "out"
+    with pytest.raises(ValueError, match=r"w.*w\.tessera"):
+        if stream:
+            export_checkpoint_streaming(export_source, out, {"w": 896}, grid=K2, device="cpu",
+                                        shard_filter={"w.safetensors"}, scale_refit=0)
+        else:
+            export_checkpoint({"w": _w(rows=4), "w.tessera": torch.ones(1)}, {"w": 896},
+                              out, grid=K2, scale_refit=0)
+    assert not out.exists()
+
+
+@pytest.mark.parametrize("position", [1, 2])
+def test_stream_detects_replaced_shard(export_source, tmp_path, position):
+    from safetensors.torch import save_file
+    from tessera.export import export_checkpoint_streaming
+
+    out = tmp_path / "out"
+
+    def replace_second(current, *_):
+        if current == position:
+            new = tmp_path / "new"
+            save_file({"w.tessera": _w(rows=4, seed=9)}, new)
+            new.replace(export_source / "w.tessera.safetensors")
+
+    with pytest.raises(ValueError, match="w.tessera.safetensors"):
+        export_checkpoint_streaming(export_source, out, {}, grid=K2, device="cpu", progress=replace_second)
+    assert not (out / "tessera_config.json").exists()
+
+
+def test_stream_reserves_config_and_seals_last(export_source, tmp_path):
+    from tessera.export import export_checkpoint_streaming
+
+    out = tmp_path / "out"
+    (export_source / "tessera_config.json").write_text("{}")
+    export_checkpoint_streaming(export_source, out, {}, grid=K2, device="cpu")
+    assert read_checkpoint_config(out)["plan"] == {}
+    failed = tmp_path / "failed"
+    (failed / "aux.txt").mkdir(parents=True)
+    (failed / "aux.txt" / "aux.txt").mkdir()
+    (export_source / "aux.txt").write_text("aux")
+    with pytest.raises(OSError):
+        export_checkpoint_streaming(export_source, failed, {}, grid=K2, device="cpu")
+    assert not (failed / "tessera_config.json").exists()
+
+
+def test_stream_releases_report_blobs(sharded_export):
+    _, _, report = sharded_export
+    assert all(u.exact_bytes and not u.blob for u in report.units)

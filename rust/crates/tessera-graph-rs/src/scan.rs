@@ -224,34 +224,22 @@ impl<'t> Scanner<'t> {
             .map_or(&[], Vec::as_slice)
     }
 
-    fn bind_names(&self, target: Id) -> Vec<Id> {
+    fn bind(&mut self, scope: usize, target: Id, value: Binding, references: bool, delete: bool) {
         let tree = self.tree;
         match tree.k(target) {
-            K::Name { .. } => vec![target],
-            K::Tuple { elts, .. } | K::List { elts, .. }
-                if elts.iter().all(|&e| matches!(tree.k(e), K::Name { .. })) =>
-            {
-                elts.clone()
+            K::Name { id, ctx } if delete || *ctx == Ctx::Store => {
+                if references {
+                    self.references.push((target, scope));
+                }
+                self.add(scope, id, value);
             }
-            _ => tree
-                .walk(target)
-                .into_iter()
-                .filter(|&n| matches!(tree.k(n), K::Name { .. }))
-                .collect(),
-        }
-    }
-
-    fn bind(&mut self, scope: usize, target: Id, value: Binding, references: bool, delete: bool) {
-        for name in self.bind_names(target) {
-            if references {
-                self.references.push((name, scope));
+            K::Tuple { elts, .. } | K::List { elts, .. } => {
+                for &item in elts {
+                    self.bind(scope, item, value.clone(), references, delete);
+                }
             }
-            if let K::Name { id, ctx } = self.tree.k(name)
-                && (delete || *ctx == Ctx::Store)
-            {
-                let id = id.clone();
-                self.add(scope, &id, value.clone());
-            }
+            K::Starred { value: item, .. } => self.bind(scope, *item, value, references, delete),
+            _ => {}
         }
     }
 
@@ -285,6 +273,7 @@ impl<'t> Scanner<'t> {
     }
 
     fn assign(&mut self, target: Id, value: Option<Id>) {
+        self.visit(target);
         let scope = self.scope;
         self.bind(
             scope,
@@ -377,6 +366,7 @@ impl<'t> Scanner<'t> {
             }
             K::AugAssign { target, value } => {
                 self.bind(self.scope, *target, Binding::Unknown, true, false);
+                self.visit(*target);
                 self.visit(*value);
             }
             K::NamedExpr { target, value } => {
@@ -419,6 +409,7 @@ impl<'t> Scanner<'t> {
             K::Delete { targets } => {
                 for &target in targets {
                     self.bind(self.scope, target, Binding::Unknown, true, true);
+                    self.visit(target);
                 }
             }
             K::MatchCase { pattern, .. } => {
@@ -1640,6 +1631,20 @@ mod tests {
             .collect();
         values.sort();
         (found, values)
+    }
+
+    #[test]
+    fn reads_inside_targets() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("data.json"), "{}").unwrap();
+        let root = PPath::new(&root.path().canonicalize().unwrap().to_string_lossy());
+        for stmt in ["d[K] = 1", "d[K]: int = 1", "d[K] += 1", "del d[K]"] {
+            let source = format!("from pathlib import Path\n{stmt}")
+                .replace('K', "(Path(__file__).parent / 'data.json').read_text()");
+            let tree = parse(&source).unwrap();
+            let scanner = Scanner::scan(&tree, &root.join("m.py").to_string(), root.clone());
+            assert!(scanner.file_imports().contains(&root.join("data.json")), "{stmt}");
+        }
     }
 
     #[test]
