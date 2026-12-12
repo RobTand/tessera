@@ -717,6 +717,27 @@ def test_native_refuses_lazy_negative_views_on_rdna(rd):
             ext.reduce(routed, [shared._neg_view()], out, 1)
 
 
+@pytest.mark.parametrize("plane,dim,reason", [
+    (1, 1, "fragment metadata"), (1, 4, "fragment metadata"), (2, 1, "fragment metadata"),
+    (3, 1, "fragment metadata"), (4, 0, "fragment metadata"), (5, 0, "table shape"), (5, 2, "table shape"),
+    (6, 4, "scale shape"), (7, 2, "scale shape"), (8, 1, "scale shape"),
+])
+def test_native_run_refuses_plane_extents_on_rdna(rd, plane, dim, reason):
+    """#3021: the kernel reads each plane by raw pointer, so the native entry refuses an extent the seeds do not give.
+
+    Each bad plane holds the valid plane two times along one axis, so a kernel that runs reads nothing outside it.
+    """
+    torch = live()
+    unit, _, _ = sample((4,), n=16, l=10)
+    planes = list(rd.repack_a4_unit(unit).to("cuda").planes())
+    out = torch.empty((1, 1, 16, 16), device="cuda", dtype=torch.uint8)
+    run = rd._extension(out).run
+    run(planes, (), (), out, 16, 10, 1, float("inf"), 1., 0)
+    planes[plane] = torch.cat((planes[plane], planes[plane]), dim).contiguous()
+    with pytest.raises(RuntimeError, match=reason):
+        run(planes, (), (), out, 16, 10, 1, float("inf"), 1., 0)
+
+
 def test_split_k_order_invariant_across_batches_and_routing(rd):
     """Non-associative FP32 cancellation must produce identical outputs across M, routing, and fused ops."""
     torch = live()

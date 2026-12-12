@@ -445,6 +445,25 @@ __device__ __forceinline__ int routed_live_splits(const Params& p, unsigned item
                                      planned_splits, p.lds_bytes, kGfx11, Paired);
     return choose_splits<true>(int64_t(items) * tiles, spec);
 }
+
+// The bits of one wave of a rate-R group for the W4A16 and W4A8 decoders.
+template<int R, bool Stream>
+__device__ __forceinline__ uint64_t wire_bits(const uint32_t* words, int wave) {
+#if defined(TESSERA_RDNA_GFX12)
+    if constexpr (R == 4 && Stream) return __builtin_nontemporal_load(words);
+#endif
+    unsigned offset = (wave * (8 * R)) & 31;
+    uint64_t bits = words[0] >> offset;
+    if (offset + 8 * R > 32) bits |= uint64_t(words[32]) << (32 - offset);
+    if (offset + 8 * R > 64) bits |= uint64_t(words[64]) << (64 - offset);
+    return bits;
+}
+
+template<int Past>
+__device__ __forceinline__ unsigned previous(unsigned x) {
+    // DPP row_shr zeroes the first Past lanes of each 16-lane row.
+    return __builtin_amdgcn_mov_dpp(x, 0x110 + Past, 15, 15, true);
+}
 #endif
 
 // Route tables for every routed binding: one stable counting sort of [tokens, top_k] expert IDs.
@@ -565,6 +584,35 @@ static_assert(gather_tile_slot(248319, 320, 319) == 3879LL * 320 + 319);
 static_assert(gather_blocks(int64_t(1) << 40, 320) == UINT32_MAX / gather_threads && !gather_blocks(0, 128));
 
 #if defined(__HIPCC__)
+// The activation row of route pos: its token (mode 0), its sorted position (1) or its flat slot (2).
+template<class Args>
+__device__ __forceinline__ int arow(const Args& p, int pos, int flat) {
+    return p.a_row_mode == 1 ? pos : (p.a_row_mode == 0 ? int(unsigned(flat) / unsigned(p.top_k)) : flat);
+}
+
+// The last expert whose prefix entry is at or below item.
+__device__ __forceinline__ int expert_for(const int* prefix, int experts, unsigned item) {
+    int lo = 0;
+    while (lo + 1 < experts) {
+        int mid = lo + (experts - lo) / 2;
+        if (prefix[mid] <= item) lo = mid;
+        else experts = mid;
+    }
+    return lo;
+}
+
+// Sorted rates make equality with R over a prefix monotonic.
+__device__ __forceinline__ int run_end(const int* prefix, int s, int last, int r) {
+    if (int64_t(last - s) * r == prefix[last] - prefix[s]) return last;
+    int lo = s + 1, hi = last;
+    while (lo < hi) {
+        int mid = lo + (hi - lo) / 2;
+        if (prefix[mid + 1] - prefix[mid] == r) lo = mid + 1;
+        else hi = mid;
+    }
+    return lo;
+}
+
 // The bin of expert ID id: its storage ID, or the sentinel bin E when either is out of range.
 __device__ __forceinline__ int route_bin(const RoutePack& p, int64_t id) {
     const int experts = p.bins - 1;
@@ -1081,6 +1129,52 @@ inline void def_route_pack(pybind11::module_& m) {
           arg("renormalize"), arg("routed_scaling_factor"), arg("bias") = pybind11::none(),
           arg("expert_inverse") = pybind11::none());
     m.attr("route_pack_max_experts") = route_max_experts;
+}
+
+inline void require_planes(const std::vector<at::Tensor>& planes, const at::Tensor& out) {
+    for (const auto& t : planes) {
+        TORCH_CHECK(!t.is_neg(), "RDNA planes must not be lazy negative views");
+        TORCH_CHECK(t.device() == out.device() && t.is_contiguous(), "RDNA planes must be contiguous on ", out.device());
+    }
+}
+
+// A contiguous tensor view can start partway through a storage word.
+inline at::Tensor aligned(const at::Tensor& t, uintptr_t bytes) {
+    return reinterpret_cast<uintptr_t>(t.const_data_ptr()) % bytes ? t.clone() : t;
+}
+
+// Refuse fragment planes whose extents differ from the seed geometry [E, tiles, P, groups, tail...] before a
+// kernel reads them by raw pointer: the tiles of `rows`, the index planes of each expert and the table bank
+// [1 or E, 1 or P, 2**window]. wire holds words, seeds, kperm, rate_offsets, expert_offsets and tables first.
+inline void require_fragment_extents(const std::vector<at::Tensor>& wire, size_t planes, at::IntArrayRef seed_tail,
+                                     int rows, int window) {
+    TORCH_CHECK(wire.size() == planes && wire[1].dim() == int64_t(4 + seed_tail.size()) && wire[5].dim() == 3,
+                "invalid RDNA wire or tables");
+    const auto& seeds = wire[1];
+    const auto& tables = wire[5];
+    const int64_t e = seeds.size(0), proj = seeds.size(2), groups = seeds.size(3);
+    TORCH_CHECK(rows > 0 && window >= 10 && window <= 14 && groups > 0 && e > 0, "invalid RDNA dimensions");
+    TORCH_CHECK(seeds.size(1) == (rows - 1) / 64 + 1 && seeds.sizes().slice(4) == seed_tail &&
+                wire[2].numel() == e * groups && wire[3].numel() == e * (groups + 1) && wire[4].numel() == e + 1,
+                "invalid RDNA fragment metadata shape");
+    TORCH_CHECK((tables.size(0) == 1 || tables.size(0) == e) && tables.size(2) == (1 << window),
+                "invalid RDNA table shape");
+    TORCH_CHECK(tables.size(1) == 1 || tables.size(1) == proj, "invalid RDNA table projection count");
+}
+
+// The token sum of each register-direct binding: flat BF16 routes [tokens * top_k, width] and an optional shared row.
+inline void reduce(const at::Tensor& routed, const std::vector<at::Tensor>& shared, at::Tensor out, int top_k) {
+    TORCH_CHECK(out.is_cuda() && out.is_contiguous() && out.dim() == 2 && top_k > 0 &&
+                out.size(0) <= INT32_MAX && out.size(1) <= INT32_MAX, "invalid RDNA sum output");
+    TORCH_CHECK(!out.is_neg(), "RDNA sum output must not be a lazy negative view");
+    const c10::DeviceGuard guard(out.device());
+    require_planes({routed}, out); require_planes(shared, out);
+    TORCH_CHECK(routed.sizes() == at::IntArrayRef({out.size(0) * top_k, out.size(1)}) &&
+                (shared.empty() || (shared.size() == 1 && shared[0].sizes() == out.sizes())), "invalid RDNA sum shapes");
+    auto bits = [](const at::Tensor& t) { return reinterpret_cast<const uint16_t*>(t.mutable_data_ptr<at::BFloat16>()); };
+    C10_HIP_CHECK(sum_routes(bits(routed), shared.empty() ? nullptr : bits(shared[0]),
+        reinterpret_cast<uint16_t*>(out.mutable_data_ptr<at::BFloat16>()), out.size(0), top_k, out.size(1),
+        c10::hip::getCurrentHIPStream()));
 }
 
 // Refuse an output that holds a byte of a contiguous plane the launch reads, before a plane is cloned or the

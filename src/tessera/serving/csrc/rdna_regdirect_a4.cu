@@ -56,11 +56,6 @@ struct TokenOutput {
     int* inverse;
 };
 
-template<class Args>
-__device__ __forceinline__ int arow(const Args& p, int pos, int flat) {
-    return p.a_row_mode == 1 ? pos : (p.a_row_mode == 0 ? int(unsigned(flat) / unsigned(p.top_k)) : flat);
-}
-
 template<int P> struct Ratios {
     float values[P];
     template<class Args>
@@ -81,16 +76,6 @@ __device__ __forceinline__ uint16_t output(const Args& p, float gate, float up, 
         if (p.route_weight) y = __fmul_rn(y, p.route_weight[pos]);
     }
     return round_bf16(y);
-}
-
-__device__ __forceinline__ int expert_for(const int* prefix, int experts, unsigned item) {
-    int e = 0;
-    while (e + 1 < experts) {
-        int mid = e + (experts - e) / 2;
-        if (prefix[mid] <= item) e = mid;
-        else experts = mid;
-    }
-    return e;
 }
 
 #if defined(TESSERA_RDNA_GFX11) || defined(TESSERA_RDNA_GFX12)
@@ -202,18 +187,6 @@ __device__ __forceinline__ Fp16Fragment operand(Fp16Pairs pairs, uint16_t scale_
 
 __device__ __forceinline__ Fp16Fragment activation_operand(uint64_t bytes, uint16_t scale_bits, int lane) {
     return operand(activation_fp16_pairs(bytes, lane >> 4), scale_bits, lane);
-}
-
-// Sorted rates make equality with R over a prefix monotonic.
-__device__ __forceinline__ int run_end(const int* prefix, int s, int last, int r) {
-    if (int64_t(last - s) * r == prefix[last] - prefix[s]) return last;
-    int lo = s + 1, hi = last;
-    while (lo < hi) {
-        int mid = lo + (hi - lo) / 2;
-        if (prefix[mid + 1] - prefix[mid] == r) lo = mid + 1;
-        else hi = mid;
-    }
-    return lo;
 }
 #endif
 
@@ -836,18 +809,8 @@ using tessera::rdna::sum_routes;
 namespace {
 using namespace tessera::rdna::a4;
 using Tensors = std::vector<at::Tensor>;
-
-void require_planes(const Tensors& planes, const at::Tensor& out) {
-    for (const auto& t : planes) {
-        TORCH_CHECK(!t.is_neg(), "RDNA planes must not be lazy negative views");
-        TORCH_CHECK(t.device() == out.device() && t.is_contiguous(), "RDNA planes must be contiguous on ", out.device());
-    }
-}
-
-// A contiguous tensor view can start partway through a storage word.
-at::Tensor aligned(const at::Tensor& t, uintptr_t bytes) {
-    return reinterpret_cast<uintptr_t>(t.const_data_ptr()) % bytes ? t.clone() : t;
-}
+using tessera::rdna::aligned;
+using tessera::rdna::require_planes;
 
 void run(const Tensors& wire, const Tensors& inputs, const Tensors& routing, at::Tensor out,
          int rows, int window, int top_k, float limit, float input_global, int routed_bm,
@@ -861,10 +824,13 @@ void run(const Tensors& wire, const Tensors& inputs, const Tensors& routing, at:
     const c10::DeviceGuard guard(out.device());
     require_planes(wire, out); require_planes(inputs, out); require_planes(routing, out);
     tessera::rdna::require_disjoint_output(out, {&wire, &inputs, &routing});
-    TORCH_CHECK(wire.size() == 9 && wire[1].dim() == 5 && wire[5].dim() == 3, "invalid W4A4 weights");
+    tessera::rdna::require_fragment_extents(wire, 9, {16}, rows, window);
     const auto& seeds = wire[1];
     const auto tables = aligned(wire[5], 16);
     int e = seeds.size(0), proj = seeds.size(2), groups = seeds.size(3), nt = tables.size(1);
+    TORCH_CHECK(wire[6].sizes() == at::IntArrayRef({e, seeds.size(1), proj, groups, 32}) &&
+                wire[7].sizes() == at::IntArrayRef({e, proj, 16}) && wire[8].sizes() == at::IntArrayRef({e, proj}),
+                "invalid W4A4 scale shape");
     if (out_scales) {
         const char* error = quant_error(proj, rows, output_global);
         TORCH_CHECK(!error, error);
@@ -874,8 +840,7 @@ void run(const Tensors& wire, const Tensors& inputs, const Tensors& routing, at:
                 "routed_down_sum requires one projection and a route index");
     TORCH_CHECK(!shared || sum_tokens, "shared requires a token sum");
     TORCH_CHECK(std::isfinite(input_global) && input_global > 0, "input_global must be finite and positive in FP32");
-    TORCH_CHECK(rows > 0 && rows % 2 == 0 && window >= 10 && window <= 14 && groups > 0 && e > 0 &&
-                top_k > 0 && (proj == 1 || proj == 2) && (nt == 1 || nt == proj), "invalid W4A4 dimensions");
+    TORCH_CHECK(rows % 2 == 0 && top_k > 0 && (proj == 1 || proj == 2), "invalid W4A4 dimensions");
     Params p{};
     TORCH_CHECK(uintptr_t(wire[0].const_data_ptr()) % 16 == 0, "words must be 16-byte aligned");
     p.words = wire[0].mutable_data_ptr<int32_t>(); p.seeds = seeds.mutable_data_ptr<int16_t>();
@@ -999,20 +964,6 @@ void gather(const Tensors& wire, const at::Tensor& ids, at::Tensor out, int rows
     p.experts = p.table_experts = 1; p.rows = rows; p.groups = int(groups); p.window = window;
     C10_HIP_CHECK(gather_launch(gather_kernel_for(window), p, g, c10::hip::getCurrentHIPStream()));
 }
-
-void reduce(const at::Tensor& routed, const Tensors& shared, at::Tensor out, int top_k) {
-    TORCH_CHECK(out.is_cuda() && out.is_contiguous() && out.dim() == 2 && top_k > 0 &&
-                out.size(0) <= INT32_MAX && out.size(1) <= INT32_MAX, "invalid RDNA sum output");
-    TORCH_CHECK(!out.is_neg(), "RDNA sum output must not be a lazy negative view");
-    const c10::DeviceGuard guard(out.device());
-    require_planes({routed}, out); require_planes(shared, out);
-    TORCH_CHECK(routed.sizes() == at::IntArrayRef({out.size(0) * top_k, out.size(1)}) &&
-                (shared.empty() || (shared.size() == 1 && shared[0].sizes() == out.sizes())), "invalid RDNA sum shapes");
-    auto bits = [](const at::Tensor& t) { return reinterpret_cast<const uint16_t*>(t.mutable_data_ptr<at::BFloat16>()); };
-    C10_HIP_CHECK(sum_routes(bits(routed), shared.empty() ? nullptr : bits(shared[0]),
-        reinterpret_cast<uint16_t*>(out.mutable_data_ptr<at::BFloat16>()), out.size(0), top_k, out.size(1),
-        c10::hip::getCurrentHIPStream()));
-}
 }  // namespace
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
@@ -1020,7 +971,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("run", &run, arg("wire"), arg("inputs"), arg("routing"), arg("out"), arg("rows"), arg("window"),
           arg("top_k"), arg("limit"), arg("input_global"), arg("routed_bm"), arg("out_scales") = pybind11::none(),
           arg("output_global") = 1.f, arg("sum_tokens") = false, arg("shared") = pybind11::none());
-    m.def("reduce", &reduce);
+    m.def("reduce", &tessera::rdna::reduce);
     m.def("gather", &gather);
     tessera::rdna::def_route_pack(m);
 }
