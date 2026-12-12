@@ -278,7 +278,8 @@ class MetalTiedVocab:
 
 def _array(name, value, dtype, ndim, shape=None):
     dtype = np.dtype(dtype)
-    if not (isinstance(value, np.ndarray) and value.dtype == dtype and value.ndim == ndim
+    # an exact ndarray: a subclass can change what a check reads (a MaskedArray reduces over its unmasked entries only)
+    if not (type(value) is np.ndarray and value.dtype == dtype and value.ndim == ndim
             and value.flags.c_contiguous):
         raise GrammarError(f"{name}: expected a {ndim}-D C-contiguous {dtype.name} ndarray")
     if value.ctypes.data % ALIGN:

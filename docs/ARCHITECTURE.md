@@ -14300,6 +14300,7 @@ A routed stack holds its tables by `table_plan.routed_table_plan`, as the CUDA l
 Its experts' words are one allocation per projection, each expert on a 16-byte boundary (`word_offsets`).
 A tied vocabulary is one `MetalPlanes` for both `gather_rows` and `lm_head`.
 `validate_metal_planes` and `validate_metal_routed_stack` refuse, by field, a wrong dtype, rank, contiguity, alignment, extent, permutation, run table, incoming state, table key, table shape or scale-plane form (`channel` vs `lut16`).
+Each array must be an exact `numpy.ndarray`. A subclass is refused, because a `MaskedArray` hides its masked entries from a reduction while the upload and the oracle read the raw storage.
 They also refuse an E2M1 `scale_lut` byte above `0x7E` (`fp8.POSITIVE_FINITE_E4M3FN[-1]`), as the RDNA A4 lane does. A kernel reads the byte as signed E4M3, so `0x7F` and `0xFF` are NaN scales and `0x80` to `0xFE` are negative ones (tessera#3022).
 `validate_metal_routed_stack` also refuses a stack whose gate, up and down differ in family, matching the CUDA lane's `routed_fused.fused_routed_window_supported` (`FUSED_MODULE_FIELDS` makes family a module fact).
 `MetalFusedUnit` refuses duplicate role names or roles that differ in family or `cols`, which `FUSED_MODULE_FIELDS` also makes shared. Each role keeps its own rows and rung.

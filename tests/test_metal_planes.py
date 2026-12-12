@@ -552,6 +552,20 @@ def test_an_e2m1_scale_byte_is_served_only_as_a_finite_nonnegative_e4m3_value():
                 mp.validate_metal_planes(forged, bank)
 
 
+@pytest.mark.parametrize("family, field, value", [
+    ("TESSERA_E2M1_K2", "scale_lut", 0x7F), ("TESSERA_E2M1_K2", "scale_lut", 0xB8), ("TESSERA_E4M3_K1", "row_scale", np.nan),
+], ids=["nan-scale-byte", "negative-scale-byte", "nan-row-scale"])
+def test_a_masked_array_cannot_hide_a_value_from_the_validator(family, field, value):
+    """A ``MaskedArray`` reduces over its unmasked entries only, and the upload and the oracle read the raw storage."""
+    planes, bank = _prepared(family)
+    raw = _writable_copy(getattr(planes, field))
+    raw[5] = value
+    hidden = np.ma.masked_array(raw, mask=np.arange(raw.size) == 5)
+    assert hidden.ctypes.data == raw.ctypes.data and np.ma.is_masked(hidden[5])
+    with pytest.raises(GrammarError, match=f"{field}: expected a 1-D C-contiguous"):
+        mp.validate_metal_planes(_replace(planes, **{field: hidden}), bank)
+
+
 # -- routed stacks -----------------------------------------------------------
 
 
