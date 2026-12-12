@@ -106,7 +106,7 @@ def mixed_producer_inputs(tmp_path_factory):
     for index, (name, unit, owner) in enumerate(units):
         identity = exporter.cached_input_identity(producers[owner], weight, name, unit, E4M3_GRID, 1024)
         key = identity['unit']
-        original = originals[key] = with_unit_id(blob, name) if unit is not None else blob
+        original = originals[key] = with_unit_id(blob, name)
         records[key] = {'file': f'unit-{index % 3}.tessera', 'blob_bytes': len(original),
                         'blob_sha256': hashlib.sha256(original).hexdigest(), 'identity': identity}
         owners[key] = owner

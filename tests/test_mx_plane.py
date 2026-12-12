@@ -55,7 +55,7 @@ from tessera.fused import pack_fused, parse_fused
 from tessera.grammar import bresenham_rate_schedule, root_from_q256
 from tessera.manifest import BodyKind, ScalePlane, ScalePlaneKind
 from tessera.moe_layout import pack_moe_wires, unpack_moe_wires
-from tessera.planes import PlaneKind
+from tessera.planes import PlaneKind, PlaneLayout
 from tessera.slicing import can_shard, shard_granularity, slice_unit
 from tessera.stock import materialize_stock
 from tessera.unit_artifact import build_unit_artifact, encoder_profile_id, parse_unit_artifact
@@ -507,6 +507,8 @@ def test_unsupported_combinations_are_refused_where_bytes_are_decided():
 def test_the_writer_refuses_a_unit_that_is_not_the_plane_it_claims():
     w = _weights()
     unit = _mx_unit(w)
+    with pytest.raises(ManifestError, match="MX.*LEGACY"):
+        build_unit_artifact(unit, "u", E4M3_GRID, 6 * 256, None, layout=PlaneLayout.LEGACY)
     wrong_refine = _mx_unit(w)
     wrong_refine.scale_refine = torch.zeros(4, dtype=torch.uint8)
     with pytest.raises(GrammarError, match="no SCALE_REFINE"):

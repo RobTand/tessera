@@ -39,6 +39,18 @@ def test_dynamic_stack_needs_no_donor():
     assert export.validate_nvfp4_routed_input_scales({stack: record}, {}, None) == {}
 
 
+@pytest.mark.parametrize("name,rung", [("BF16", 1024), ("E4M3", 1024), ("E2M1x2", 896)])
+def test_stock_size_matches_materialized_tensors(name, rung):
+    grid = export.grid_for(name)
+    weight = torch.randn(32, 32, generator=torch.Generator().manual_seed(1))
+    wire, unit, forests = export.encode_linear_planes(
+        weight, grid=grid, q256=rung, name="w.weight", scale_refit=0,
+        **_recipe_kwargs(served_recipe(grid, rung)))
+    expected = export.stock_bytes(export.materialize_stock(unit, forests, export.DEFAULT_CODE))
+    metadata = export.parse_unit_metadata(wire.blob)
+    assert export._stock_size(metadata, unit, wire, export.family_for(grid)) == expected
+
+
 def test_dense_price_keeps_one_weight_multiplier_per_role():
     role = dict(rows=128, cols=256, rates=[6] * 256, arity=2, half=16,
                 tile_rows=512, window_bits=14)
@@ -448,6 +460,10 @@ def test_unbacked_activation_export(tmp_path, monkeypatch, grid, rung, operator,
                         partial(export.encode_linears_planes, scale_refit=0))
     monkeypatch.setattr(sys, "argv", [*sys.argv, "--no-verify"])
     if override:
+        def unnecessary(*args, **kwargs):
+            pytest.fail("wire export expanded expert BODY or materialized stock weights")
+
+        monkeypatch.setattr(export, "parse_unit_artifact" if routed else "materialize_stock", unnecessary)
         export.main()
         manifest = json.loads((out / "tessera_serving_manifest.json").read_text())
         overrides = manifest["serving_gate"]["unserveable_overrides"]

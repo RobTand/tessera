@@ -74,6 +74,23 @@ def test_fragment_bytes_equal_window_replay(group, steps):
     assert packed.expert_offsets[-1] == ends[-1] + 3 * 8 * 32 * sum(slot_rates)
 
 
+def test_fragment_scratch_fits_one_tile():
+    from torch.utils._python_dispatch import TorchDispatchMode
+
+    codes = torch.zeros((2, 512, 64), dtype=torch.int16)
+
+    class CheckScratch(TorchDispatchMode):
+        def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+            result = func(*args, **(kwargs or {}))
+            if isinstance(result, torch.Tensor):
+                assert result.nbytes <= 2 * 128 * 64 * 8
+            return result
+
+    with CheckScratch():
+        packed = fragment_wire.repack_codes(codes, (5,) * 64, projection_group="gate_up")
+    assert not packed.words.any()
+
+
 def _field(words, lane, bit, width, stride):
     word, offset = divmod(bit, 32)
     value = int(words[word * stride + lane]) & 0xFFFFFFFF

@@ -170,30 +170,21 @@ impl<'t> Scanner<'t> {
 
     /// `_Scope.bind` in scope `scope`.
     fn bind(&mut self, scope: usize, target: Id, value: Bind, delete: bool) {
-        let names: Vec<Id> = match self.kind(target) {
-            Kind::Name { .. } => vec![target],
+        match self.kind(target) {
+            Kind::Name { id, ctx } if delete || *ctx == Ctx::Store => {
+                self.scopes[scope].push(id, value);
+            }
             Kind::Seq {
                 class: "Tuple" | "List",
                 elts,
                 ..
-            } if elts
-                .iter()
-                .all(|e| matches!(self.kind(*e), Kind::Name { .. })) =>
-            {
-                elts.clone()
+            } => {
+                for &item in elts {
+                    self.bind(scope, item, value.clone(), delete);
+                }
             }
-            _ => self
-                .walk(target)
-                .into_iter()
-                .filter(|n| matches!(self.kind(*n), Kind::Name { .. }))
-                .collect(),
-        };
-        for name in names {
-            if let Kind::Name { id, ctx } = self.kind(name)
-                && (delete || *ctx == Ctx::Store)
-            {
-                self.scopes[scope].push(id, value.clone());
-            }
+            Kind::Starred => self.bind(scope, self.tree.nodes[target].children[0], value, delete),
+            _ => {}
         }
     }
 
@@ -222,6 +213,7 @@ impl<'t> Scanner<'t> {
     }
 
     fn assign(&mut self, target: Id, value: Option<Id>) {
+        self.visit(target);
         self.bind(
             self.current,
             target,
@@ -289,6 +281,7 @@ impl<'t> Scanner<'t> {
             }
             Kind::AugAssign { target, value } => {
                 self.bind(self.current, *target, Bind::Null, false);
+                self.visit(*target);
                 self.visit(*value);
             }
             Kind::NamedExpr { target, value } => {
@@ -348,6 +341,7 @@ impl<'t> Scanner<'t> {
             Kind::Delete { targets } => {
                 for target in targets {
                     self.bind(self.current, *target, Bind::Null, true);
+                    self.visit(*target);
                 }
             }
             Kind::MatchCase { pattern } => {
@@ -744,14 +738,11 @@ fn is_dir(path: &PyPath) -> R<bool> {
     }
 }
 
-/// `fnmatch.translate(pattern)` matched in full, for patterns without `[`.
-fn fnmatch(pattern: &[char], name: &[char]) -> bool {
-    match pattern.split_first() {
-        None => name.is_empty(),
-        Some(('*', rest)) => (0..=name.len()).any(|skip| fnmatch(rest, &name[skip..])),
-        Some(('?', rest)) => !name.is_empty() && fnmatch(rest, &name[1..]),
-        Some((c, rest)) => name.first() == Some(c) && fnmatch(rest, &name[1..]),
-    }
+/// Compile one component. The caller declines bracket expressions.
+fn component_pattern(pattern: &str) -> R<regex::Regex> {
+    let body = regex::escape(pattern).replace(r"\*", ".*").replace(r"\?", ".");
+    regex::Regex::new(&format!(r"(?s)\A{body}\z"))
+        .map_err(|error| Stop::Decline(error.to_string()))
 }
 
 /// Python's `repr` of an ASCII `str`.
@@ -1197,14 +1188,14 @@ impl<'s, 't> Resolver<'s, 't> {
         let Ok(entries) = std::fs::read_dir(os_path(base)?) else {
             return Ok(Vec::new());
         };
-        let pattern: Vec<char> = pattern.chars().collect();
+        let pattern = component_pattern(pattern)?;
         let mut found = Vec::new();
         for entry in entries {
             let Ok(entry) = entry else {
                 return Ok(Vec::new());
             };
             let name = utf8(entry.file_name())?;
-            if fnmatch(&pattern, &name.chars().collect::<Vec<_>>()) {
+            if pattern.is_match(&name) {
                 found.push(base.join_str(&name));
             }
         }
@@ -2161,5 +2152,23 @@ pub fn describe(tree: &Tree, bind: &Bind) -> String {
         Bind::Qualified(s) => format!("qualified:{s}"),
         Bind::Null => "None".into(),
         Bind::File(_) => "file".into(),
+    }
+}
+
+#[test]
+fn reads_inside_targets() {
+    let root = std::env::current_dir().unwrap();
+    let file = root.join("consumer.py");
+    for stmt in ["d[K] = 1", "d[K]: int = 1", "d[K] += 1", "del d[K]"] {
+        let source = format!("from pathlib import Path\n{stmt}")
+            .replace('K', "(Path(__file__).parent / 'Cargo.toml').read_text()");
+        let tree = crate::tree::parse_source(&source).unwrap();
+        let scanner = Scanner::scan(&tree, file.to_str().unwrap(), None);
+        let reads = Resolver::new(&scanner, root.to_str().unwrap())
+            .file_imports(false, &HashSet::new)
+            .ok()
+            .unwrap();
+        let target = root.join("Cargo.toml");
+        assert!(reads.found.contains(target.to_str().unwrap()), "{stmt}: {reads:?}");
     }
 }

@@ -406,6 +406,22 @@ def test_a_partitioned_export_seals_the_snapshot_it_planned(tmp_path, monkeypatc
     assert manifest["plan"] == plan
 
 
+def test_partition_rejects_replaced_source(tmp_path, monkeypatch):
+    claim = exporter.claim_export_outputs
+
+    def replace_after_hash(*args, **kwargs):
+        claim(*args, **kwargs)
+        replacement = tmp_path / "new"
+        save_file({NAME: _tensor(32, 32, 1)}, replacement)
+        replacement.replace(tmp_path / "src" / "model.safetensors")
+
+    monkeypatch.setattr(exporter, "claim_export_outputs", replace_after_hash)
+    with pytest.raises(ValueError, match="model.safetensors"):
+        _run(tmp_path, monkeypatch, {NAME: _tensor(32, 32, 0)}, {NAME: dict(QUANTIZED)},
+             "--partition", "0/1", "--partition-runtime-image", "example/runtime@sha256:" + "0" * 64)
+    assert not (tmp_path / "out" / "tessera_serving_manifest.json").exists()
+
+
 def test_a_passthrough_plan_entry_refuses_a_quantized_emitted_role():
     """The complete-plan gate skipped ``PASSTHROUGH``/``BF16`` entries, so an
     explicit negative obligation was the one plan statement nothing checked.

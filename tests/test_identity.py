@@ -135,3 +135,22 @@ def test_name_novelty_passes_on_a_clean_registry():
 def test_name_novelty_fails_on_a_collision():
     with pytest.raises(IdentityError, match="name-novelty"):
         check_name_novelty(["NVFP4", "TESSERA_E2M1_R512"])
+
+
+def test_assignment_digest_distinguishes_channel_scales():
+    from fractions import Fraction
+    from tessera.manifest import (
+        CANONICAL_PLANE_ORDER, ArrangementMode, Geometry, Manifest, ScalePlane, TerminalRecord,
+    )
+
+    terminal = TerminalRecord("slot", 0, (0,) * len(CANONICAL_PLANE_ORDER), 0, Fraction(0), bytes(32))
+    records = []
+    for scale in (1, 3):
+        manifest = Manifest(bytes(32), branch(), Geometry(1, 32, 32, 32, 16, 32),
+                            ArrangementMode.STORED, (2,) * 32, (), (terminal,), bytes(32),
+                            scale_plane=ScalePlane.channel(scale))
+        legacy = AssignmentRecord(manifest.encoder_profile_id, manifest.terminal_ids(version=1)["slot"],
+                                  manifest.branch, terminal.payload_digest)
+        assert legacy.record_digest().hex() == "0bfb780a6345377927b38679338c3d1ac4e4bbaac3bd60e21d26db59fe5442ac"
+        records.append(AssignmentRecord.from_manifest(manifest, "slot").record_digest())
+    assert records[0] != records[1]
