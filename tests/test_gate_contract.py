@@ -1,6 +1,7 @@
 """Gate budget, workflow and Bazel runner contracts."""
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import json
 import os
@@ -27,20 +28,58 @@ def load(name):
     return module
 
 
+def committed(root, table):
+    """Commit `table` as the budget table of the repository at `root`, and return the table's path."""
+    path = root / 'tools/ci/gate_budget.json'
+    if not path.exists():
+        subprocess.run(['git', 'init', '-q', str(root)], check=True)
+        path.parent.mkdir(parents=True)
+    path.write_text(json.dumps(table))
+    subprocess.run(['git', 'add', '.'], cwd=root, check=True)
+    subprocess.run(['git', '-c', 'user.name=test', '-c', 'user.email=test@example.invalid',
+                    'commit', '-qm', 'base'], cwd=root, check=True)
+    return path
+
+
 @pytest.mark.parametrize('config', [{'seconds': 21, 'slow': {}},
                                    {'seconds': 20, 'slow': {'new::test': 30}}])
 def test_budget_cannot_grow_against_base(tmp_path, config):
     policy = load('gate_policy')
-    subprocess.run(['git', 'init', '-q', str(tmp_path)], check=True)
-    path = tmp_path / 'tools/ci/gate_budget.json'
-    path.parent.mkdir(parents=True)
-    path.write_text(json.dumps({'seconds': 20, 'slow': {}}))
-    subprocess.run(['git', 'add', '.'], cwd=tmp_path, check=True)
-    subprocess.run(['git', '-c', 'user.name=test', '-c', 'user.email=test@example.invalid',
-                    'commit', '-qm', 'base'], cwd=tmp_path, check=True)
-    path.write_text(json.dumps(config))
+    committed(tmp_path, {'seconds': 20, 'slow': {}}).write_text(json.dumps(config))
     with pytest.raises(policy.gate_budget.BudgetFailure, match='may not grow'):
         policy.budget_policy(tmp_path, 'HEAD')
+
+
+def test_the_pinned_recalibration_is_one_change_of_whole_tables_once(tmp_path, monkeypatch):
+    """#3017: the pinned base and head tables pass over the pinned base commit. A head with one more
+    byte and each growth after the head became the base are refused. So is the same head over a
+    restored base table: a later commit of the table ends the pin."""
+    policy = load('gate_policy')
+    base, head = {'seconds': 20, 'slow': {'old::test': 30}}, {'seconds': 20, 'slow': {'old::test': 45, 'new::test': 30}}
+    grown = [json.dumps({**head, **more}) for more in (
+        {'seconds': 21}, {'slow': {**head['slow'], 'old::test': 46}}, {'slow': {**head['slow'], 'later::test': 30}})]
+    monkeypatch.setattr(policy, 'RECALIBRATION', tuple(
+        hashlib.sha256(json.dumps(table).encode()).hexdigest() for table in (base, head)), raising=False)
+
+    def refused(*texts):
+        for text in texts:
+            path.write_text(text)
+            with pytest.raises(policy.gate_budget.BudgetFailure, match='may not grow'):
+                policy.budget_policy(tmp_path, 'HEAD')
+
+    path = committed(tmp_path, base)
+    monkeypatch.setattr(policy, 'RECALIBRATION_BASE', subprocess.run(
+        ['git', 'rev-parse', 'HEAD'], cwd=tmp_path, capture_output=True, text=True, check=True).stdout.strip(),
+        raising=False)
+    path.write_text(json.dumps(head))
+    policy.budget_policy(tmp_path, 'HEAD')
+    refused(json.dumps(head) + '\n', *grown)
+    committed(tmp_path, head)
+    refused(*grown)
+    path.write_text(json.dumps(base))
+    policy.budget_policy(tmp_path, 'HEAD')
+    committed(tmp_path, base)
+    refused(json.dumps(head))
 
 
 def test_budget_tolerance_and_measurement_mode(tmp_path):
