@@ -22,9 +22,11 @@ import gate_select  # noqa: E402
 
 BUDGET = 'tools/ci/gate_budget.json'
 # The one growth (Rob, 2026-12-12, #3017): the slow list recalibrated to the self-hosted pool,
-# as the SHA-256 of the base table and of the head table. No later base has the first digest.
+# as the SHA-256 of the base table and of the head table, and the last commit of the base that
+# changed the table. Each later commit of the table, a restore included, ends the pin.
 RECALIBRATION = ('22fca679390fdd8f513cca25bb21699e24ac1ad01be01026197fe137f8dfef92',
                  'abca38e8c5df9a7652e0821fdc47cb4d7c06f33c37ba1962cefa3f36ec258f44')
+RECALIBRATION_BASE = 'b8a9983edfaffb240a2fae4fc8246eb015ce8450'
 
 
 def budget_policy(root, base):
@@ -40,7 +42,10 @@ def budget_policy(root, base):
     baseline, current = (gate_budget._budget_limits(json.loads(table)) for table in tables)
     if baseline.get('enforce', False) and not current.get('enforce', False):
         raise gate_budget.BudgetFailure('Enforced test budgets may not be disabled')
-    if tuple(hashlib.sha256(table).hexdigest() for table in tables) != RECALIBRATION and (
+    pinned = tuple(hashlib.sha256(table).hexdigest() for table in tables) == RECALIBRATION and subprocess.run(
+        ['git', 'rev-list', '-1', base, '--', BUDGET], cwd=root, text=True, capture_output=True,
+        check=True).stdout.strip() == RECALIBRATION_BASE
+    if not pinned and (
             current['seconds'] > baseline['seconds'] or
             not current['slow'].keys() <= baseline['slow'].keys() or
             any(limit > baseline['slow'][name] for name, limit in current['slow'].items())):

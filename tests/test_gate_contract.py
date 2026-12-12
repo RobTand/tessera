@@ -50,9 +50,10 @@ def test_budget_cannot_grow_against_base(tmp_path, config):
         policy.budget_policy(tmp_path, 'HEAD')
 
 
-def test_the_pinned_recalibration_is_one_pair_of_whole_tables(tmp_path, monkeypatch):
-    """#3017: the pinned base and head tables pass. A head with one more byte, the head over
-    another base, and each growth after the head became the base are refused."""
+def test_the_pinned_recalibration_is_one_change_of_whole_tables_once(tmp_path, monkeypatch):
+    """#3017: the pinned base and head tables pass over the pinned base commit. A head with one more
+    byte and each growth after the head became the base are refused. So is the same head over a
+    restored base table: a later commit of the table ends the pin."""
     policy = load('gate_policy')
     base, head = {'seconds': 20, 'slow': {'old::test': 30}}, {'seconds': 20, 'slow': {'old::test': 45, 'new::test': 30}}
     grown = [json.dumps({**head, **more}) for more in (
@@ -67,13 +68,18 @@ def test_the_pinned_recalibration_is_one_pair_of_whole_tables(tmp_path, monkeypa
                 policy.budget_policy(tmp_path, 'HEAD')
 
     path = committed(tmp_path, base)
+    monkeypatch.setattr(policy, 'RECALIBRATION_BASE', subprocess.run(
+        ['git', 'rev-parse', 'HEAD'], cwd=tmp_path, capture_output=True, text=True, check=True).stdout.strip(),
+        raising=False)
     path.write_text(json.dumps(head))
     policy.budget_policy(tmp_path, 'HEAD')
     refused(json.dumps(head) + '\n', *grown)
-    committed(tmp_path, {'seconds': 20, 'slow': {}})
-    refused(json.dumps(head))
     committed(tmp_path, head)
     refused(*grown)
+    path.write_text(json.dumps(base))
+    policy.budget_policy(tmp_path, 'HEAD')
+    committed(tmp_path, base)
+    refused(json.dumps(head))
 
 
 def test_budget_tolerance_and_measurement_mode(tmp_path):
