@@ -3237,6 +3237,7 @@ ts_py_library(
         "test_fused_frame_api.py",
         "test_fused_member_rungs.py",
         "test_fused_qkv_architecture.py",
+        "test_gate_boundary.py",
         "test_gate_contract.py",
         "test_gate_evidence.py",
         "test_gate_fail_closed.py",
@@ -9167,6 +9168,44 @@ ts_py_library(
 )
 
 ts_py_test(
+    name = "test_gate_boundary",
+    path = "tests/test_gate_boundary.py",
+    library = ":test_gate_boundary_lib",
+    deps = [
+        "//tools:check_wheel",
+    ],
+    lane = "torch",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_test(
+    name = "test_gate_boundary.bytes",
+    path = "tests/test_gate_boundary.py",
+    library = ":test_gate_boundary_lib",
+    deps = [
+        "//tools:check_wheel",
+    ],
+    lane = "bytes",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_library(
+    name = "test_gate_boundary_lib",
+    srcs = [
+        "test_gate_boundary.py",
+    ],
+    deps = [
+        "//tools:ci/gate_boundary",
+    ],
+)
+
+ts_py_test(
     name = "test_gate_contract",
     path = "tests/test_gate_contract.py",
     library = ":test_gate_contract_lib",
@@ -11701,6 +11740,7 @@ ts_py_library(
         "test_fused_frame_api.py",
         "test_fused_member_rungs.py",
         "test_fused_qkv_architecture.py",
+        "test_gate_boundary.py",
         "test_gate_contract.py",
         "test_gate_evidence.py",
         "test_gate_fail_closed.py",
