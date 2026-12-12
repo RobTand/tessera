@@ -427,8 +427,7 @@ void require_global(float input_global) {
 }
 
 // The experts of one routed projection. Preparation writes one descriptor per expert to the device.
-// The descriptors hold raw addresses, and a caller can replace or resize the storage of a tensor that
-// it holds. Thus the stack keeps its own alias of each plane, and each storage refuses a resize.
+// The descriptors hold raw addresses, so the stack keeps an alias of each plane (see Prepared).
 struct Stack {
     std::vector<Tensor> planes;  // The descriptor table, then an alias of each plane that the table reads.
     int count, n, k, table_capacity;
@@ -454,10 +453,7 @@ Stack prepare_experts(const std::vector<Prepared*>& gate, const std::vector<Prep
             TORCH_CHECK(w->n == s.n && w->k == s.k && w->bits == g.bits && w->words.device() == gate[0]->words.device(),
                         "expert projection shapes, device or paired window_bits differ");
             TORCH_CHECK(w->max_rate <= 8, "routed window rate exceeds 8");
-            for (const auto& t : w->tensors()) {
-                t.storage().unsafeGetStorageImpl()->set_resizable(false);
-                s.planes.push_back(t.alias());
-            }
+            for (auto& t : w->tensors()) s.planes.push_back(std::move(t));
         }
         table[e] = {weight(g, input_global), weight(u, input_global), 1 << g.bits};
         s.table_capacity = std::max(s.table_capacity, table_entries<family>(g.bits, s.pair,
@@ -571,7 +567,7 @@ Tensor sum(const Tensor& routed, int top_k, Maybe shared) {
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     pybind11::class_<Prepared>(m, "Prepared", pybind11::module_local())
-        .def("tensors", &Prepared::tensors).def_readonly("table", &Prepared::table);
+        .def("tensors", &Prepared::tensors).def_property_readonly("table", &Prepared::shared_table);
     pybind11::class_<Stack>(m, "Stack", pybind11::module_local()).def("tensors", &Stack::tensors);
     m.def("prepare", &prepare_planes<family>);
     m.def("prepare_experts", &prepare_experts);

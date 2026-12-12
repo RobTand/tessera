@@ -447,6 +447,27 @@ def test_shared_table_checks_all_bytes(compact_unit):
         prepare_window(unit, table=shared)
 
 
+def test_window_keeps_its_planes_when_a_caller_replaces_them(compact_unit):
+    """#3021: a dense launch reads raw addresses, so a caller must not move or release a plane."""
+    import torch
+    from tessera.rdna_window import prepare_window
+
+    shared = compact_unit.table.clone()
+    window = prepare_window(compact_unit, table=shared)
+    held = [(plane.data_ptr(), plane.clone()) for plane in window._native.tensors()]
+    assert window.table.data_ptr() == shared.data_ptr() == held[2][0]
+    # The caller replaces the table that it shares, then each plane that the window returns.
+    shared.set_(torch.zeros_like(shared))
+    for plane in window._native.tensors():
+        plane.set_(torch.zeros_like(plane))
+    assert window.table.data_ptr() == held[2][0]
+    for plane, (address, words) in zip(window._native.tensors(), held, strict=True):
+        assert plane.data_ptr() == address and torch.equal(plane, words)
+        # A resize moves the bytes of a storage, so the window refuses it.
+        with pytest.raises(RuntimeError, match="not resizable"):
+            plane.untyped_storage().resize_(2 * plane.nbytes)
+
+
 @pytest.mark.parametrize("tile", [0, 1, 2])
 def test_tile_seeds_match_wire_history(compact_unit, tile):
     import torch
@@ -805,6 +826,50 @@ def test_stack_keeps_the_tables_that_a_caller_replaces_on_rdna(family):
         plane.set_(torch.zeros_like(plane))
     for eager, expected in zip(run(), want, strict=True):
         assert torch.equal(eager.view(torch.int16), expected.view(torch.int16))
+
+
+@pytest.mark.parametrize("family", ["TESSERA_BF16_K1", "TESSERA_E4M3_K1", "TESSERA_E2M1_K2"])
+def test_dense_window_keeps_the_table_that_a_caller_replaces_on_rdna(family):
+    """#3021: no stack holds this window, so the window must keep the table that it shares."""
+    torch = pytest.importorskip("torch")
+    if not torch.version.hip or not torch.cuda.is_available():
+        pytest.skip("requires a ROCm wave32 device")
+    arch = torch.cuda.get_device_properties(0).gcnArchName.split(":")[0]
+    if arch not in ("gfx1151", "gfx1201"):
+        pytest.skip("requires gfx1151 or gfx1201")
+    from tessera import rdna_window as w
+
+    tables = []
+    ((window, *_), *_), rows = _random_experts(torch, w, family, 1, 68, 64, arch == "gfx1201", tables)
+    table = tables[0]
+    assert window.table.data_ptr() == table.data_ptr()
+    x, scale = rows(16)
+    if family == "TESSERA_E4M3_K1":
+        x = x.view(torch.float8_e4m3fn)
+
+    def run():
+        return w.dense(x, window, a_scale=scale, input_global=4. if family == "TESSERA_E2M1_K2" else 1.)
+
+    want = run().clone()
+    with torch.inference_mode(), torch.cuda.device(x.device):
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            captured = run()
+    # The captured launch holds the raw address of the table. The caller now replaces that table.
+    held = table.data_ptr(), table.data_ptr() + table.nbytes
+    table.set_(table.clone())
+    # Other bytes go to each block that the allocator has free.
+    junk = [torch.zeros_like(table) for _ in range(4096)]
+    graph.replay()
+    for got in (run(), captured):
+        assert torch.equal(got.view(torch.int16), want.view(torch.int16))
+    assert not any(held[0] < block.data_ptr() + block.nbytes and block.data_ptr() < held[1] for block in junk)
+    # A resize moves the bytes of a storage, and the window returns aliases of the planes that it keeps.
+    for plane in window._native.tensors():
+        with pytest.raises(RuntimeError, match="not resizable"):
+            plane.untyped_storage().resize_(2 * plane.nbytes)
+        plane.set_(torch.zeros_like(plane))
+    assert torch.equal(run().view(torch.int16), want.view(torch.int16))
 
 
 @pytest.mark.parametrize("field", [
