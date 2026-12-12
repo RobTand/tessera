@@ -7548,6 +7548,10 @@ contract correction; no released-schema migration is provided.
 
 ### 3.1b The encoder has a batch axis, and it is the same encoder
 
+When verification is active, the writer compares the decoded bytes with
+the producer’s final codes and compact scales. A valid body word that
+selects a different weight fails this check.
+
 The encoder checks the LDL feedback blocks in FP32 before use. The TCQ
 reference, graph, CUDA and Triton paths report invalid branch metrics and
 final costs. The encoder reads the batch flag with the final error and
