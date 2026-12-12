@@ -117,12 +117,13 @@ qualified. Until it is, the CUDA-gated surface has no qualified route.
 
 ## Timing tables
 
-`tools/ci/gate_durations.json` gives each test file's time in each lane, and node times for sharded files. The generator reads them to set shard counts, timeout classes and shard balance ([bazel.md](bazel.md)).
-`tools/ci/gate_refresh.py --manifest MANIFEST.json` refreshes the files that a manifest names from Bazel `test.xml` files. The manifest gives the tested commit and, for each `test.xml`, its BuildBuddy invocation, test label and shard.
-A file's lane time is its largest summed JUnit time over the runs, with every shard included. Quarantined nodes are left out. Node times come from sharded runs only.
-The tool refuses a run that is missing a shard, that failed, timed out or crashed, that holds another file's cases, or that has a time that is not finite nonnegative seconds. It records the commit, invocations, shards and `test.xml` digests under `bazel_source`.
+`tools/ci/gate_durations.json` gives each test file's time in each lane, and node times for refreshed files. The generator reads them to set shard counts, timeout classes and shard balance ([bazel.md](bazel.md)).
+`tools/ci/gate_refresh.py --manifest MANIFEST.json` refreshes the files that a manifest names from Bazel `test.xml` files. The manifest gives, for each `test.xml`, its tested commit, BuildBuddy invocation, test label and shard, so one refresh can take runs of more than one commit.
+A file's lane time is its largest summed JUnit time over the runs, with every shard included. Quarantined nodes are left out. A node time is the largest time of that node over the runs. A file that ran in one shard keeps its node times: its new file time can give it more shards, and a slow node must then hold the timeout class.
+The tool refuses a run that is missing a shard, that failed, timed out or crashed, that holds another file's cases, or that has a time that is not finite nonnegative seconds. It refuses an invocation whose runs name two tested commits. It records the commit, invocations, shards and `test.xml` digests under `bazel_source`.
 Files that no manifest names keep their earlier hosted estimates and the provenance of those estimates.
 The tool does not change budgets: `tools/ci/gate_policy.py` refuses budget growth.
+The loaded runs of 2026-12-12 showed a node time move by a factor of 1.7 between two runs, so a refresh takes more than one loaded run.
 
 ## Per-test budgets and quarantine
 
@@ -134,6 +135,26 @@ The retained observations name each consumer, architecture, run, and attempt.
 Exceptions for cases above the default use twice the largest
 observed case duration, rounded up. The default and exception list cannot
 grow against the event's base commit. Enforcement uses the runner's 1.5 tolerance.
+The gate now runs on the self-hosted amd64 pool, where a loaded run is slower
+than the hosted runners that gave the first exceptions. One recalibration
+(Rob, 2026-12-12, [the loaded pool budget issue](https://github.com/RobTand/tessera/issues/3017))
+applied the exception rule to the loaded fallback runs 48951981390,
+48958800444 and 48965488194: nine cases above the default got an exception,
+and four exceptions below twice their largest loaded time grew to it.
+One of the four, the 216-second exception, uses 107.664 seconds from run
+48943480693, an impacted selection of 15 tests and not a loaded fallback
+run; the three fallback runs alone give 206 seconds.
+`slow_source` in the table names the run, tested commit, BuildBuddy
+invocation, shard, `test.xml` digest and seconds of each largest time. With
+the 1.5 tolerance, the node timeout of each of these cases is at least three
+times its largest loaded time. The default stays at 80 seconds: its named consumers
+took at most 20.982 seconds in those runs.
+`tools/ci/gate_policy.py` admits that growth once. The pin names the SHA-256
+of the base table, the SHA-256 of the head table, and the last commit of the
+base that changed the table (`git rev-list -1 <base> -- tools/ci/gate_budget.json`).
+A table that differs from that head by one byte is under the growth rule.
+Each later commit of the table, a restore of the old table included, gives
+each later base another last commit, so the pin admits no second change.
 An unavailable base commit gives no verdict. These are hang limits, not a
 fine-grained cost ratchet. The tolerance is a runner constant. The default pytest timeout is 300 seconds;
 when a measured slow-node budget times 1.5 exceeds that cap, the collector

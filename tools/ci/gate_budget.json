@@ -224,14 +224,184 @@
     ]
   },
   "slow": {
-    "tests/test_audit_byte_baseline.py::test_cpu_class_export_read_roundtrip_preserves_source_wire_bytes[False]": 520,
+    "tests/test_audit_byte_baseline.py::test_cpu_class_export_read_roundtrip_preserves_source_wire_bytes[False]": 737,
     "tests/test_audit_byte_baseline.py::test_cpu_class_export_read_roundtrip_preserves_source_wire_bytes[True]": 522,
+    "tests/test_audit_byte_baseline.py::test_cpu_gather_reads_tile_history_and_the_cut_start_state[choice3-None]": 200,
     "tests/test_audit_byte_baseline.py::test_projection_matrix_reaches_padding_and_all_direct_buffer_dtypes": 290,
+    "tests/test_audit_byte_baseline.py::test_resident_fragment_matrix_preserves_served_bytes": 264,
+    "tests/test_audit_byte_baseline.py::test_the_batch_matrix_joins_the_exporter_shape": 248,
     "tests/test_export_plan_cache.py::test_a_second_pass_over_many_shapes_recomputes_nothing": 278,
-    "tests/test_export_serving.py::test_joined_expert_encodes_group_across_names_and_write_the_one_unit_bytes[5]": 180,
+    "tests/test_export_routed_resident_pricing.py::test_routed_stack_bytes_are_the_native_owner_allocation[exported0-reference]": 227,
+    "tests/test_export_routed_resident_pricing.py::test_the_repricer_refuses_a_wire_that_is_not_its_roles": 252,
+    "tests/test_export_serving.py::test_joined_expert_encodes_group_across_names_and_write_the_one_unit_bytes[5]": 216,
+    "tests/test_export_serving_activation.py::test_mixed_export_reuses_every_dense_and_routed_wire": 226,
+    "tests/test_export_serving_phases.py::test_dense_handoff_across_processes": 218,
     "tests/test_native_shape_time_scopes.py::test_routed_tp2_panel_validates": 175,
-    "tests/test_producer_plan_public.py::test_substack_projection_keeps_uniform_plan_and_prices_units[False]": 284,
-    "tests/test_producer_plan_public.py::test_substack_projection_keeps_uniform_plan_and_prices_units[True]": 298
+    "tests/test_producer_plan_public.py::test_substack_projection_keeps_uniform_plan_and_prices_units[False]": 285,
+    "tests/test_producer_plan_public.py::test_substack_projection_keeps_uniform_plan_and_prices_units[True]": 308,
+    "tests/test_serving_parts.py::test_partitioned_expert_wires_equal_one_process_export": 299,
+    "tests/test_t8_batch_probe.py::test_actual_cpu_batch_and_anchor_keep_reads_outside_both_timers": 388
+  },
+  "slow_source": {
+    "rule": "ceil(2 * maximum observed seconds of the node on the loaded self-hosted amd64 pool)",
+    "observations": [
+      {
+        "node": "tests/test_audit_byte_baseline.py::test_cpu_class_export_read_roundtrip_preserves_source_wire_bytes[False]",
+        "seconds": 368.079,
+        "run": "48965488194",
+        "commit": "de5bb7708eb15bea86480b1bf9b49d024573caf2",
+        "invocation": "df93ae06-718e-47f6-b2cb-028796c0b819",
+        "shard": [
+          1,
+          8
+        ],
+        "junit_sha256": "556b2b8054091940a9a23ae4ef12113a1f286cdcbc6270044f3fd985af7cb470"
+      },
+      {
+        "node": "tests/test_audit_byte_baseline.py::test_cpu_gather_reads_tile_history_and_the_cut_start_state[choice3-None]",
+        "seconds": 99.528,
+        "run": "48965488194",
+        "commit": "de5bb7708eb15bea86480b1bf9b49d024573caf2",
+        "invocation": "df93ae06-718e-47f6-b2cb-028796c0b819",
+        "shard": [
+          5,
+          8
+        ],
+        "junit_sha256": "7e81b0399f044b7fb97cf5c457702eb7473e7a6258eae805a2220716ad39b681"
+      },
+      {
+        "node": "tests/test_audit_byte_baseline.py::test_resident_fragment_matrix_preserves_served_bytes",
+        "seconds": 131.533,
+        "run": "48951981390",
+        "commit": "d4bcdcafea89f01f58a0699ea6cc24d2aae1988c",
+        "invocation": "0e53b713-7ee1-4c46-ad0e-9d3fabab1856",
+        "shard": [
+          7,
+          8
+        ],
+        "junit_sha256": "1652cde5b7f25d7a370b9816da2d1928747fb2014900ec92fcf763244044220d"
+      },
+      {
+        "node": "tests/test_audit_byte_baseline.py::test_the_batch_matrix_joins_the_exporter_shape",
+        "seconds": 123.547,
+        "run": "48951981390",
+        "commit": "d4bcdcafea89f01f58a0699ea6cc24d2aae1988c",
+        "invocation": "0e53b713-7ee1-4c46-ad0e-9d3fabab1856",
+        "shard": [
+          2,
+          8
+        ],
+        "junit_sha256": "fe6976671afb81e0c3c4c2c1c962aa903078886727e3f1678667ba85e176a2c9"
+      },
+      {
+        "node": "tests/test_export_routed_resident_pricing.py::test_routed_stack_bytes_are_the_native_owner_allocation[exported0-reference]",
+        "seconds": 113.416,
+        "run": "48951981390",
+        "commit": "d4bcdcafea89f01f58a0699ea6cc24d2aae1988c",
+        "invocation": "8673023b-f175-46e8-bf7b-31de7e28120c",
+        "shard": [
+          1,
+          2
+        ],
+        "junit_sha256": "db17a4b564a3b1c159ed772cb47095c7755c32e9ddfbc56fa87b4ae02d548df7"
+      },
+      {
+        "node": "tests/test_export_routed_resident_pricing.py::test_the_repricer_refuses_a_wire_that_is_not_its_roles",
+        "seconds": 125.635,
+        "run": "48965488194",
+        "commit": "de5bb7708eb15bea86480b1bf9b49d024573caf2",
+        "invocation": "534ac2cf-5219-48fd-831d-5ae848eef7f1",
+        "shard": [
+          2,
+          8
+        ],
+        "junit_sha256": "0e3b93916175c2251feaf509b796dd06eb70b89b203e68db5076aa6df40416ea"
+      },
+      {
+        "node": "tests/test_export_serving.py::test_joined_expert_encodes_group_across_names_and_write_the_one_unit_bytes[5]",
+        "seconds": 107.664,
+        "run": "48943480693",
+        "commit": "c68bee70e0d40f7b05c3fc7bb8147c3392ad1a45",
+        "invocation": "ad0bd00a-9252-489a-b7fe-c5b62ef8d850",
+        "shard": [
+          2,
+          8
+        ],
+        "junit_sha256": "6086cfbadb3ebb19992340e7852dacd54240c965415518606e2e9919b7ba52cc"
+      },
+      {
+        "node": "tests/test_export_serving_activation.py::test_mixed_export_reuses_every_dense_and_routed_wire",
+        "seconds": 112.765,
+        "run": "48951981390",
+        "commit": "d4bcdcafea89f01f58a0699ea6cc24d2aae1988c",
+        "invocation": "76986331-8260-4c1d-a1b3-7e81d689e71c",
+        "shard": [
+          1,
+          5
+        ],
+        "junit_sha256": "ba70da79cd4ba899e66f716441e922cc6cff347d19930ec8195e015fc437d0cb"
+      },
+      {
+        "node": "tests/test_export_serving_phases.py::test_dense_handoff_across_processes",
+        "seconds": 108.664,
+        "run": "48965488194",
+        "commit": "de5bb7708eb15bea86480b1bf9b49d024573caf2",
+        "invocation": "08fe4c6a-b9f3-42e4-a989-96a5a44b14d2",
+        "shard": [
+          1,
+          1
+        ],
+        "junit_sha256": "257744a5ba51371e5529d4ba5e27460252bdbdd455e9f6a9385c19390d099053"
+      },
+      {
+        "node": "tests/test_producer_plan_public.py::test_substack_projection_keeps_uniform_plan_and_prices_units[False]",
+        "seconds": 142.019,
+        "run": "48965488194",
+        "commit": "de5bb7708eb15bea86480b1bf9b49d024573caf2",
+        "invocation": "6e23aa82-6d8d-4b47-8a0a-9ced189d5c2a",
+        "shard": [
+          2,
+          3
+        ],
+        "junit_sha256": "d4ec42761f23865c32d91b6bc5861a6e9568c47089b22d406f6c1f746fc101a6"
+      },
+      {
+        "node": "tests/test_producer_plan_public.py::test_substack_projection_keeps_uniform_plan_and_prices_units[True]",
+        "seconds": 153.725,
+        "run": "48965488194",
+        "commit": "de5bb7708eb15bea86480b1bf9b49d024573caf2",
+        "invocation": "6e23aa82-6d8d-4b47-8a0a-9ced189d5c2a",
+        "shard": [
+          1,
+          3
+        ],
+        "junit_sha256": "0560149a5680eaddaa85b1c88e4c3bd845777aa57051bfa171d4d4c395b88ae0"
+      },
+      {
+        "node": "tests/test_serving_parts.py::test_partitioned_expert_wires_equal_one_process_export",
+        "seconds": 149.127,
+        "run": "48965488194",
+        "commit": "de5bb7708eb15bea86480b1bf9b49d024573caf2",
+        "invocation": "6e23aa82-6d8d-4b47-8a0a-9ced189d5c2a",
+        "shard": [
+          1,
+          1
+        ],
+        "junit_sha256": "49a8d9f750ed4fc9825c81b2c22a799f75f0df3da86cecc79d18cbeb6b258b4a"
+      },
+      {
+        "node": "tests/test_t8_batch_probe.py::test_actual_cpu_batch_and_anchor_keep_reads_outside_both_timers",
+        "seconds": 193.556,
+        "run": "48951981390",
+        "commit": "d4bcdcafea89f01f58a0699ea6cc24d2aae1988c",
+        "invocation": "0437af8a-7982-4b49-aeff-9fe98e74747e",
+        "shard": [
+          1,
+          1
+        ],
+        "junit_sha256": "f99cb7f09e8e92a25bb3f03239e1c8ab78419604f768bdf2607b570652e27e9c"
+      }
+    ]
   },
   "source": [
     {
