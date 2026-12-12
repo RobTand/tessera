@@ -282,7 +282,7 @@ def _wire_binade(g: float, top: float) -> float:
 class _ChannelInit(NamedTuple):
     work: torch.Tensor
     sigma: float
-    reach: float | None
+    reach: float | torch.Tensor | None
     row_weight: torch.Tensor | None = None
 
 
@@ -400,6 +400,10 @@ def _initial_targets(work, sigma, reach):
     rms = (w / (small * large)[:, None]).square().mean(dim=1).sqrt() * large
     row_sigma = torch.full_like(rms, float(sigma))
     floor = over = None
+    if isinstance(reach, torch.Tensor):
+        floor = (w.abs() / reach).amax(dim=1)
+        scale = (rms / row_sigma) * small.double()
+        return torch.maximum(scale, floor), floor, floor > scale
     if reach is not None:
         if not reach > 0:
             raise GrammarError(f"the body's reach must be positive grid units, got {reach}")

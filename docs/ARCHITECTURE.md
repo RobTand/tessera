@@ -7552,6 +7552,10 @@ When verification is active, the writer compares the decoded bytes with
 the producer’s final codes and compact scales. A valid body word that
 selects a different weight fails this check.
 
+For TCQ, each column uses the codes that its rate and completion depth
+can reach. MX uses those codes to compare block scales. CHANNEL uses
+their largest magnitudes for the initial row floor and any refit floor.
+
 The trellis multiplies the bounded Fisher factor by the squared scale in
 FP64. It divides each column by its maximum before conversion to FP32.
 CHANNEL retains the original masses for its weighted median.
