@@ -159,7 +159,10 @@ class _Replay:
             require_batch(x, r, self.width, self.experts)
             for t in (x, r):
                 digest.update(f"{t.dtype} {tuple(t.shape)}\n".encode())
-                digest.update(t.detach().resolve_neg().cpu().contiguous().view(torch.uint8).numpy())
+                # A singleton last column can be contiguous with any stride.
+                data = t.detach().resolve_neg().cpu().contiguous().unsqueeze(-1)
+                digest.update(data.view(torch.uint8).numpy())
+                del data
             yield x, r
         current = digest.hexdigest()
         if self.digest is not None and current != self.digest:
