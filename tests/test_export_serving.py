@@ -488,8 +488,8 @@ def test_a_joined_batch_reads_each_tensor_once_and_hands_it_back_to_the_loop():
     assert not joined.staged and not joined.done
 
 
-@pytest.fixture(scope="module")
-def joined_reference(tmp_path_factory):
+@pytest.fixture
+def joined_reference(tmp_path_factory, monkeypatch):
     hidden, inter, q256 = 128, 192, 896
     config = _config()
     config["text_config"].update(hidden_size=hidden, moe_intermediate_size=inter)
@@ -498,7 +498,9 @@ def joined_reference(tmp_path_factory):
         (hidden, inter) if projection == "down_proj" else (inter, hidden), generator=generator)
         for expert in range(EXPERTS) for projection in ("gate_proj", "up_proj", "down_proj")}
     inputs = (tensors, {STACK: {"grid": "E4M3", "q256": q256}}, "--device", "cpu", *PART_ARGV)
-    with pytest.MonkeyPatch.context() as patch:
+    # Bound CPU traceback scratch per chunk in both real encodes. Keep all refits.
+    monkeypatch.setattr("tessera.window_cost.WINDOW_CHUNK_BYTES", 8 << 20)
+    with monkeypatch.context() as patch:
         out = _export(tmp_path_factory.mktemp("one"), patch, *inputs, config=config)
     assert json.loads((out.parent / "src/config.json").read_text()) == config
     assert json.loads((out.parent / "plan.json").read_text()) == inputs[1]
