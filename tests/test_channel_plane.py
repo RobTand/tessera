@@ -1031,6 +1031,15 @@ def test_bounded_row_weight_and_extreme_scale_normalize_together(monkeypatch):
     assert torch.equal(observed[0], expected)
 
 
+@pytest.mark.parametrize("field", ["refit_metric", "refit_metric_trailing"])
+def test_direct_encode_refuses_nonfinite_off_diagonal(field):
+    metric = torch.eye(32, dtype=torch.float64)
+    metric[0, 1] = metric[1, 0] = 2.0**200
+    with pytest.raises(GrammarError, match=field):
+        encode_unit(torch.ones(2, 32), build_forest(1), (1,) * 32, CODE,
+                    scale_plane=CHANNEL, scale_refit=1, completion=0, **{field: metric})
+
+
 def test_median_overflow_keeps_the_smallest_tie_breaker():
     mass = torch.tensor([2.0**1023] * 4 + [2.0**-1000], dtype=torch.float64)
     assert channel_global(torch.tensor([1., 2., 4., 8., 16.]), mass) == 4.
