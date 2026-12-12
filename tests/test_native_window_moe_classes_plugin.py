@@ -374,7 +374,7 @@ def test_plugin_refuses_unpriced_native_library(monkeypatch, choice):
             _callback(layer, storage, shard, wires[storage, shard])
             assert method._rank_local_intake.placed_projections() == 1
         else:
-            with pytest.raises(ValueError, match="synthetic.experts.*native_library.*--target-platform"):
+            with pytest.raises(ValueError, match=r"model\.mlp\.experts.*native_library.*--target-platform"):
                 _callback(layer, storage, shard, wires[storage, shard])
             assert method._rank_local_intake is None
 
