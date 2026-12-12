@@ -31,7 +31,7 @@ import argparse
 import builtins
 from collections.abc import Callable, Iterable
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import io
 import json
 import os
@@ -47,7 +47,7 @@ from .compensate import block_ldl, regularize_hessian
 from .decode import reconstruct_unit
 from .errors import GrammarError
 from .export import DEFAULT_CODE, DEFAULT_LDLQ_BLOCK, DEFAULT_LDLQ_SIGMA, encode_linears_planes
-from .moe_hessian_streaming import DEFAULT_EPS, convex_eps, require_batch, stream_layers
+from .moe_hessian_streaming import DEFAULT_EPS, _Replay, convex_eps, stream_layers
 
 SCHEMA = "tessera.moe_hessian_ab.v1"
 #: Rungs of the arity-1 E2M1 grid that land at 2.02 / 2.52 / 2.76 bpp.
@@ -184,7 +184,6 @@ def _score(layer: LayerData, gate_q, up_q, temperature=None):
     rows = 0
     logits_ref = []
     for x, p in layer.heldout():
-        require_batch(x, p, layer.gate.shape[2], layer.gate.shape[0])
         x, p = x.double(), p.double()
         y = torch.zeros_like(x)
         yq = torch.zeros_like(x)
@@ -303,6 +302,7 @@ def run_layer(layer: LayerData, *, eps=DEFAULT_EPS, rungs=DEFAULT_RUNGS,
               block=DEFAULT_LDLQ_BLOCK, scale_refit=4, budget_bytes=None) -> dict:
     """A against B on one layer at every rung; bytes are checked equal."""
     rungs = _rungs(rungs)
+    layer = replace(layer, heldout=_Replay(layer.heldout, layer.gate.shape[2], layer.gate.shape[0]))
     temperature = _logit_temperature(layer)
     ru0 = resource.getrusage(resource.RUSAGE_SELF)
     arms, streams = {}, {}
@@ -311,6 +311,8 @@ def run_layer(layer: LayerData, *, eps=DEFAULT_EPS, rungs=DEFAULT_RUNGS,
             layer, arm_eps, rungs, shared_factor=arm == "A", block=block,
             scale_refit=scale_refit, budget_bytes=budget_bytes)
         streams[arm] = {**receipt.__dict__, "disk_write_attempts": len(attempts)}
+    if streams["A"]["calibration_sha256"] != streams["B"]["calibration_sha256"]:
+        raise GrammarError(f"{layer.name}: calibration is not replayable across arms")
     ru1 = resource.getrusage(resource.RUSAGE_SELF)
     rows = []
     for q256 in rungs:
