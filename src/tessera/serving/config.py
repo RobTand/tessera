@@ -619,7 +619,7 @@ class TesseraConfig(QuantizationConfig):
             if prefix == "lm_head":
                 self._require_a_cutter(prefix)
                 self._declare_once()
-                method = build_tied_method(self._tied_scheme, layer, model)
+                method = build_tied_method(dict(self._tied_scheme, source_target=VOCAB_OWNER), layer, model)
                 prepare = method.process_weights_after_loading
                 grid = self._tied_scheme["grid"]
 

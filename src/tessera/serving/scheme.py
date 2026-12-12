@@ -1019,9 +1019,10 @@ def validate_tessera_scheme(scheme: Mapping, target: str, *, lm_head: bool = Fal
             raise ValueError(f"{target}: tied_vocab requires a supported explicit activation_contract")
         if declared["columns"] % 16:
             raise ValueError(f"{target}: tied_vocab requires complete 16-column groups on every platform")
-    if structure == STRUCTURE_DENSE and "source_target" in scheme:
+    if "source_target" in scheme:
         declared["source_target"] = scheme["source_target"]
-        declared["bare_head_alias"] = scheme.get("bare_head_alias") is True
+        if structure == STRUCTURE_DENSE:
+            declared["bare_head_alias"] = scheme.get("bare_head_alias") is True
     declared["structure"] = structure
     return declared
 
