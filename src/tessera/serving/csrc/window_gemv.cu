@@ -369,7 +369,7 @@ __global__ void __launch_bounds__(512, (MT >= 8) ? 1 : 2) window_gemv_kernel(Par
 
     // Store the next tile in the idle buffer before the dot. Keeping eight
     // prefetched values per lane across the reduction would spill registers.
-    auto stage_x = [&](const Item& item, float* xs) {
+    auto fetch_x = [&](const Item& item, float* xs) {
         if (static_cast<unsigned>(item.ncols) > static_cast<unsigned>(p.max_cols)) device_trap();
 #pragma unroll
         for (int q = 0; q < X_PREFETCH; ++q) {
@@ -381,7 +381,7 @@ __global__ void __launch_bounds__(512, (MT >= 8) ? 1 : 2) window_gemv_kernel(Par
             }
         }
     };
-    stage_x(it, xs0);
+    fetch_x(it, xs0);
     __syncthreads();
     float* xs = xs0;
     float* xs_next = xs1;
@@ -390,7 +390,7 @@ __global__ void __launch_bounds__(512, (MT >= 8) ? 1 : 2) window_gemv_kernel(Par
         const int64_t next_idx = int64_t(item_idx) + gridDim.x;
         const bool has_next = next_idx < p.n_items;
         Item nit;
-        if (has_next) { nit = p.items[next_idx]; stage_x(nit, xs_next); }
+        if (has_next) { nit = p.items[next_idx]; fetch_x(nit, xs_next); }
 
         if (it.tile != item_idx / p.splits) device_trap();
         dispatch_item<L, RPL, MT, TBL, ABL_GATHER, ABL_LOAD, ABL_FMA>(
