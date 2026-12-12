@@ -822,6 +822,8 @@ def build_tessera_moe_method(scheme: Mapping, prefix: str, mode: str, layer, *,
     groups = declared["groups"]
 
     class TesseraMoEMethod(RdnaRoutingMethod, FusedMoEMethodBase):
+        note_dispatch = None
+
         def __init__(self, moe):
             super().__init__(moe)
             self._routing_config = routing_model_config()
@@ -987,6 +989,11 @@ def build_tessera_moe_method(scheme: Mapping, prefix: str, mode: str, layer, *,
             layer.tessera_backend = 'native'
             self._research_phase = 'ready'
             self._bind_routing(layer, self._native)
+            if self.note_dispatch:
+                table = getattr(self._native, "table_gate", None)
+                dtype = (table.dtype if table is not None else
+                         torch.bfloat16 if family == TESSERA_BF16 else torch.uint8)
+                self.note_dispatch(prefix, *self._native.launch_pair, record_platform(), dtype)
 
         def get_fused_moe_quant_config(self, layer):
             return None

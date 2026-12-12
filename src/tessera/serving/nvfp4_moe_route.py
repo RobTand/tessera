@@ -225,6 +225,8 @@ def build_tessera_nvfp4_moe_method(scheme: Mapping, prefix: str, mode: str, laye
     class TesseraNvFp4MoEMethod(RdnaRoutingMethod, FusedMoEMethodBase):
         """NVFP4 W4A4 routed experts, decoded from Tessera E2M1x2 wires."""
 
+        note_dispatch = None
+
         def __init__(self, moe) -> None:
             if getattr(moe, "has_bias", False):
                 raise ValueError(f"{prefix}: native NVFP4 does not execute expert bias")
@@ -547,6 +549,8 @@ def build_tessera_nvfp4_moe_method(scheme: Mapping, prefix: str, mode: str, laye
             if two_term:
                 install_short_conv_profile_output()
             self._bind_routing(layer, layer.tessera_routed_fused)
+            if self.note_dispatch:
+                self.note_dispatch(prefix, *layer.tessera_routed_fused.launch_pair, record_platform(), torch.uint8)
 
         def get_fused_moe_quant_config(self, layer):
             """The native lane's quant config: alphas only, no stock tensors.

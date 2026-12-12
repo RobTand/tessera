@@ -28,7 +28,7 @@ from .scheme import (FUSED_WINDOW_DENSE_E2M1_SYMBOL, GROUP_SIZE, ROUTES, STRUCTU
                      TESSERA_NVFP4, e2m1_shape_reason, launch_pairs,
                      parse_compact_blob_for_scheme, require_full_activation_k, window_nvfp4_two_term, validate_tessera_scheme)
 from .sharding import plan_shard_for_layer, require_axis_supported
-from .telemetry import DECODER_NATIVE_FUSED_WINDOW_DENSE_E2M1, emit_route, route_shape
+from .telemetry import DECODER_NATIVE_FUSED_WINDOW_DENSE_E2M1, emit_route, record_platform, route_shape
 
 __all__ = [
     "ACTIVATION_CONTRACT",
@@ -168,6 +168,8 @@ def build_tessera_nvfp4_method(scheme, prefix: str, mode: str):
     class TesseraNvfp4LinearMethod(LinearMethodBase):
         """W4A4 Tessera linear."""
 
+        note_dispatch = None
+
         def __init__(self, mode: str) -> None:
             self._mode = mode
 
@@ -264,6 +266,8 @@ def build_tessera_nvfp4_method(scheme, prefix: str, mode: str):
                 layer.tessera_symbol, layer.tessera_decoder = (
                     DENSE_WINDOW_NVFP4_T2 if two_term else (GEMM_SYMBOL, DECODER_NATIVE_FUSED_WINDOW_DENSE_E2M1))
             layer.tessera_roles = [name for name, _wire in members]
+            if self.note_dispatch:
+                self.note_dispatch(prefix, layer.tessera_symbol, layer.tessera_decoder, record_platform(), torch.uint8)
             del layer.wire_bytes
             if two_term:
                 install_short_conv_profile_output()

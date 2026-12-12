@@ -62,7 +62,7 @@ from .scheme import (FUSED_WINDOW_DENSE_SYMBOL, ROUTES, TESSERA_BF16, WINDOW_GEM
 from .sharding import plan_shard_for_layer, require_axis_supported
 from .telemetry import (DECODER_NATIVE_FUSED_WINDOW_DENSE_BF16,
                         DECODER_NATIVE_WINDOW_GEMM_BF16, DECODER_TORCH_WINDOW,
-                        DECODER_WINDOW_GEMV, emit_route, route_shape)
+                        DECODER_WINDOW_GEMV, emit_route, record_platform, route_shape)
 from .window import (PreparedModuleAxis, PreparedWindow, _fingerprint, prepare_window,
                      require_expert_ids)
 
@@ -828,8 +828,8 @@ def build_tessera_bf16_method(scheme, prefix: str, mode: str):
             layer.register_buffer("row_scale", prepared.row_scale().contiguous(),
                                   persistent=False)
             del layer.wire_bytes
-            # One graph, one op, declared here: the FP8 route's rule (#91).
-            note_traced_dispatch(prefix, prepared.symbol)
+            dtype = prepared.fused_roles[0].table16.dtype if prepared.lane == "fused" else torch.bfloat16
+            note_traced_dispatch(prefix, prepared.symbol, prepared.decoder, record_platform(), dtype)
 
         # -- residency declaration (#580) -------------------------------
         def resident_tensors(self, layer):

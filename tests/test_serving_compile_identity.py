@@ -244,3 +244,8 @@ for name in MODULES:
     note_traced_dispatch(name, FIRST_OP)
 assert again.compute_hash() == hashes[FIRST_OP]
 """)
+
+
+def test_conflicting_plugin_version_is_refused():
+    with pytest.raises(RuntimeError, match="version"):
+        declare_compile_identity_in(_config(extra={TESSERA_KEY: {"version": "stale"}}))

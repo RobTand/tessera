@@ -49,7 +49,7 @@ from .sharding import AXIS_COLUMNS, plan_shard_for_layer, require_axis_supported
 from .telemetry import (DECODER_NATIVE_FUSED_WINDOW_DENSE,
                         DECODER_NATIVE_FUSED_WINDOW_DENSE_E4M3MMA, DECODER_NATIVE_WINDOW_GEMM,
                         DECODER_NATIVE_WINDOW_DECODE_ONCE_E4M3,
-                        DECODER_TORCH_WINDOW, emit_route, route_shape)
+                        DECODER_TORCH_WINDOW, emit_route, record_platform, route_shape)
 from .window import (PreparedModuleAxis, PreparedWindow, _fingerprint, prepare_window,
                      require_expert_ids)
 
@@ -468,15 +468,11 @@ def build_tessera_fp8_method(scheme, prefix: str, mode: str):
                 else:
                     native_ops.require_native_fp8_quant(f"{prefix}: the Tessera FP8 route's A side")
             del layer.wire_bytes
-            # The dispatch is ONE graph for every M and both residencies, and
-            # the op it contains is a property of this module: declare it here
-            # so vLLM's compile-cache key covers it (issue #91's rule).  A
-            # module holding a decode-once copy declares a different fact
-            # (window op | decode-once op), so flag-on and flag-off modules
-            # never share a key; that lane is eager-only
-            # (``PreparedDenseNativeModule.apply`` refuses under compile).
-            note_traced_dispatch(prefix, prepared.symbol if prepared.decoded is None
-                                 else f"{prepared.symbol}|{DECODE_ONCE_DENSE_SYMBOL}")
+            symbol = (prepared.symbol if prepared.decoded is None
+                      else f"{prepared.symbol}|{DECODE_ONCE_DENSE_SYMBOL}")
+            dtype = (prepared.fused_roles[0].table16.dtype if prepared.lane == "fused"
+                     else torch.float16 if prepared.launch_pair == DENSE_WINDOW_FP8_F16 else torch.uint8)
+            note_traced_dispatch(prefix, symbol, prepared.decoder, record_platform(), dtype)
             if two_term:
                 install_short_conv_profile_output()
 

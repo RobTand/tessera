@@ -99,7 +99,7 @@ from vllm.model_executor.layers.quantization.base_config import (
 from ..structure import STRUCTURE_TIED_VOCAB
 from ..vocab_geometry import VOCAB_OWNER
 from ..metadata import SUPPORTED_QUANT_METHODS, activation_quant_method
-from .compile_identity import declare_compile_identity
+from .compile_identity import declare_compile_identity, note_traced_dispatch
 from .lane import build_tessera_method, serve_mode
 from .scheme import (STRUCTURE_DENSE, STRUCTURE_EMBEDDING, STRUCTURE_ROUTED_MOE, TESSERA_MODE_ENV, is_tessera_scheme,
                      validate_tessera_scheme)
@@ -122,6 +122,13 @@ _MOE_SEED_NAMES = ("RoutedExperts", "FusedMoE", "SharedFusedMoE")
 
 def _compile_digest(value: Mapping) -> str:
     return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def _track_dispatch(method):
+    """Give the loaded route a sink for the launch it selects."""
+    if hasattr(method, "note_dispatch"):
+        method.note_dispatch = note_traced_dispatch
+    return method
 
 
 def _lm_head_class():
@@ -612,7 +619,22 @@ class TesseraConfig(QuantizationConfig):
             if prefix == "lm_head":
                 self._require_a_cutter(prefix)
                 self._declare_once()
-                return build_tied_method(self._tied_scheme, layer, model)
+                method = build_tied_method(self._tied_scheme, layer, model)
+                prepare = method.process_weights_after_loading
+
+                def prepare_tied(owner):
+                    prepare(owner)
+                    native = owner.prepared
+                    device = native.device
+                    platform = torch.cuda.get_device_name(device) if device.type == "cuda" else device.type
+                    table = getattr(getattr(native, "role", None), "table16", None)
+                    dtype = (table.dtype if table is not None else
+                             torch.bfloat16 if self._tied_scheme["grid"] == "BF16" else torch.uint8)
+                    note_traced_dispatch(VOCAB_OWNER, *native.gather_pair, platform, dtype)
+                    note_traced_dispatch(prefix, *native.launch_pair, platform, dtype)
+
+                method.process_weights_after_loading = prepare_tied
+                return method
         scheme = target_scheme.get(lookup_prefix)
         if scheme is not None:
             scheme = dict(scheme, source_target=self._source_target_for(target_scheme, lookup_prefix))
@@ -645,9 +667,8 @@ class TesseraConfig(QuantizationConfig):
 
                 if (self._research_selected_moe is not None
                         and ResearchSelectedMoeConfig.applies_to(scheme)):
-                    return build_tessera_moe_method(
-                        scheme, prefix, self._mode, layer,
-                        research_selected=self._research_selected_moe)
+                    return _track_dispatch(build_tessera_moe_method(
+                        scheme, prefix, self._mode, layer, research_selected=self._research_selected_moe))
                 # FAMILY = BUILDER, the way FAMILY = ROUTE holds for a Linear.
                 # A family with no builder goes through the FP8 builder's front
                 # door, whose first refusal names it (``refuse_a_family_with_no_
@@ -656,7 +677,7 @@ class TesseraConfig(QuantizationConfig):
                 module_name, builder_name = MOE_BUILDERS.get(
                     scheme.get("family"), MOE_BUILDERS[TESSERA_FP8])
                 builder = getattr(import_module(module_name), builder_name)
-                return builder(scheme, prefix, self._mode, layer)
+                return _track_dispatch(builder(scheme, prefix, self._mode, layer))
             if scheme is not None:
                 raise ValueError(
                     f"tessera target {prefix!r}: this is a routed-MoE expert stack but its "
@@ -678,7 +699,7 @@ class TesseraConfig(QuantizationConfig):
                 from .projection_routes import adapt_method
 
                 method = build_tessera_method(scheme, prefix, self._mode)
-                return adapt_method(method, scheme, prefix, layer)
+                return _track_dispatch(adapt_method(method, scheme, prefix, layer))
             if lookup_prefix in ignored:
                 return UnquantizedLinearMethod()
             raise ValueError(
@@ -700,14 +721,20 @@ class TesseraConfig(QuantizationConfig):
 
                 self._require_a_cutter(prefix)
                 self._declare_once()
-                return build_tessera_head_method(scheme, prefix, self._mode, layer)
+                return _track_dispatch(build_tessera_head_method(scheme, prefix, self._mode, layer))
         # Auto-topology discrete-GPU pinned-host gather for untied passthrough
         # input embeddings (fails closed to stock VRAM on UMA/MPS/unknown;
         # declared STRUCTURE_EMBEDDING always takes precedence above).
         from .pinned_embedding import build_pinned_embedding_method, should_use_pinned_embedding
 
-        if should_use_pinned_embedding(self, layer, prefix):
-            return build_pinned_embedding_method(prefix, layer)
+        from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead, VocabParallelEmbedding
+
+        if isinstance(layer, VocabParallelEmbedding) and not isinstance(layer, ParallelLMHead):
+            pinned = should_use_pinned_embedding(self, layer, prefix)
+            self._declare_once()
+            note_traced_dispatch(prefix, "PinnedHostEmbedding.forward" if pinned else "device_embedding")
+            if pinned:
+                return build_pinned_embedding_method(prefix, layer)
         # vLLM owns undeclared embeddings, heads and attention.
         return None
 
