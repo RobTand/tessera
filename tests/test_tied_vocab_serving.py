@@ -191,6 +191,13 @@ def test_lfm_tie_and_load(exported, runtime_modules, monkeypatch):
                 p.weight_loader(p, payload[key])
                 with pytest.raises(ValueError, match="duplicate"):
                     p.weight_loader(p, payload[key])
+            if tp == 1:
+                blob = payload[WIRE].numpy().tobytes()
+                wrong = bytearray(blob.replace(KEY.encode(), b"other.embed_tokens.weight", 1))
+                wire.copy_(torch.frombuffer(wrong, dtype=torch.uint8))
+                with pytest.raises(ValueError, match="unit_id"):
+                    embed.quant_method.process_weights_after_loading(embed)
+                wire.copy_(payload[WIRE])
             for _, obj in root.named_modules():
                 if hasattr(obj, "quant_method"):
                     obj.quant_method.process_weights_after_loading(obj)

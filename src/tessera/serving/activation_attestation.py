@@ -488,6 +488,16 @@ def _row_terms(contract, name, platform, generated, at):
                 if (not isinstance(value, str) or len(value) != stride * len(labels)
                         or not re.fullmatch("[0-9a-f]+", value)):
                     raise ValueError(f"{at}.{ident}.{field} has invalid bytes or length")
+            if name == NVFP4_T2:
+                if any(label is not None and not 0 < int(bits, 16) < 0x7f800000
+                       for label, bits in zip(labels, scales)):
+                    raise ValueError(f"{at}.{ident}.row_scale_f32_bits must be finite and positive")
+                if ident == "Z":
+                    if scales != ["3f800000"]:
+                        raise ValueError(f"{at}.Z.row_scale_f32_bits must encode one")
+                    for field in fields:
+                        if int(term[field], 16):
+                            raise ValueError(f"{at}.Z.{field} must be zero")
         by_id[ident] = v["terms"]
     if by_id.keys() != placements.keys() or len(bindings) != 1:
         raise ValueError(f"{at}.vectors must cover the frozen placements from one op and kernel_build")

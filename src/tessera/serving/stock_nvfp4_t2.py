@@ -135,6 +135,11 @@ def install():
     class Bound(cls):
         is_monolithic = False
 
+        def resident_tensors(self, layer):
+            # The kernel broadcasts one reciprocal per expert across all rows.
+            yield "w13_inverse", self.stock_t2.w13[2][:, 0]
+            yield "w2_inverse", self.stock_t2.w2[2][:, 0]
+
         def get_fused_moe_quant_config(self, layer):
             return None
 

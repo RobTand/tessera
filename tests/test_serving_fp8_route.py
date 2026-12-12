@@ -424,3 +424,34 @@ def test_rdna_triton_fallback_refuses_decode_once(monkeypatch):
     finally:
         compile_identity.reset_for_tests()
         flags.reset_for_tests(e4m3_prefill.FLAG)
+
+
+def test_fused_compile_identity_tracks_the_prepared_operands(monkeypatch):
+    from types import SimpleNamespace
+    from tessera.serving import compile_identity, flags, e4m3_prefill
+
+    _install_vllm_stubs(monkeypatch)
+    monkeypatch.setattr(native_ops, "require_native_fp8_quant", lambda *a: None)
+    monkeypatch.setattr(route, "parse_compact_blob_for_scheme", lambda *a, **k: ())
+    monkeypatch.delenv(e4m3_prefill.FLAG, raising=False)
+    flags.reset_for_tests(e4m3_prefill.FLAG)
+
+    def identity(library, dtype, platform):
+        cfg = SimpleNamespace(additional_config={})
+        compile_identity.declare_compile_identity_in(cfg, serve_mode=MODE_RESIDENT)
+        monkeypatch.setattr(telemetry, "_PLATFORM", platform)
+        pair = route.DENSE_FUSED_MMA_E4M3_LAUNCH if library == "e4m3mma" else route.DENSE_FUSED_LAUNCH
+        role = SimpleNamespace(table16=torch.empty(1, dtype=dtype))
+        native = SimpleNamespace(launch_pair=pair, symbol=pair[0], decoder=pair[1], decoded=None,
+                                 lane="fused", lane_reason=None, role_names=("weight",), fused_roles=(role,),
+                                 row_scale=lambda: torch.ones(256), device=torch.device("cpu"))
+        monkeypatch.setattr(route, "prepare_dense_native_module", lambda *a, **k: native)
+        method = route.build_tessera_fp8_method(_scheme(), "test.layer", MODE_RESIDENT)
+        layer = _Layer()
+        method.create_weights(layer, 1024, [256], 1024, 256, torch.bfloat16)
+        method.process_weights_after_loading(layer)
+        return cfg.additional_config
+
+    a = identity("e4m3mma", torch.uint8, "sm_121")
+    assert a != identity("e4m3", torch.int16, "sm_121")
+    assert a != identity("e4m3mma", torch.uint8, "sm_120")

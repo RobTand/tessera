@@ -404,6 +404,11 @@ def test_qwen4_nested_embedding_export_mapper_and_shared_mtp_replay(
     rank = make_rank(0, 0, 96, tp=1, padded=128)
     method = rank.quant_method = dispatch.get_quant_method(rank, QWEN4_VLLM_TARGET)
     method.create_weights(rank, 64, [128], 64, 128, torch.bfloat16, torch.Tensor.copy_)
+    # Use the same-length runtime name to isolate the checkpoint owner check.
+    wrong = bytearray(blob.replace(QWEN4_KEY.encode(), (QWEN4_VLLM_TARGET + ".weight").encode(), 1))
+    rank.wire_bytes.weight_loader(rank.wire_bytes, torch.frombuffer(wrong, dtype=torch.uint8))
+    with pytest.raises(ValueError, match="unit_id"):
+        method.process_weights_after_loading(rank)
     rank.wire_bytes.weight_loader(rank.wire_bytes, payload[QWEN4_TARGET + ".wire_bytes"])
     method.process_weights_after_loading(rank)
     assert not list(rank.parameters()) and not hasattr(rank, "weight")

@@ -145,16 +145,16 @@ class ExpertCache:
         self.served_by: dict[str, int] = {}
         self.failed: str | None = None
         self._stepping = threading.Lock()
-        self._filled: dict[int, torch.cuda.Event] = {}
+        self._submitter = None
+        self._writers = {}
+        self._readers = {}
 
     def step(self, topk_ids: torch.Tensor | Sequence[int]) -> torch.Tensor:
         """Admit this step's experts, fetch this rank's share of each miss, and map each ID to its slot.
 
-        Steps run one at a time: ``admit`` records a miss's slot before its fetch,
-        so a concurrent step must not see that slot as a hit until the fetch ends.
-        On a GPU a fill can still be in flight on the stream that enqueued it, so
-        each fill records an event, and the current stream waits on the event of
-        every slot it is about to overwrite or return. No host synchronization.
+        On CUDA, one host thread submits all steps. Queue each read on the
+        step's current stream before the next step. At eviction, wait_stream
+        records an event after those reads. A single stream needs no events.
         """
         with self._stepping:
             return self._step(topk_ids)
@@ -172,9 +172,13 @@ class ExpertCache:
         ids = ids.resolve_neg().to("cpu", torch.int64)
         flat = ids.reshape(-1).tolist()
         stream = torch.cuda.current_stream(self.slots.device) if self.slots.is_cuda else None
+        if stream is not None and self._submitter not in (None, threading.current_thread()):
+            raise RuntimeError("CUDA expert cache steps must run on one submitting thread")
         for expert, slot, _ in self.policy.admit(flat):
-            if stream is not None and slot in self._filled:
-                stream.wait_event(self._filled[slot])
+            if stream is not None:
+                for reader in self._readers.pop(slot, ()):
+                    if reader != stream:
+                        stream.wait_stream(reader)
             try:
                 tiers = self.layout.fill(self.store, self.unit_ids[expert], self.tp_rank, self.tp_size,
                                          self.slots[slot])
@@ -184,12 +188,14 @@ class ExpertCache:
             for tier in tiers:
                 self.served_by[tier] = self.served_by.get(tier, 0) + 1
             if stream is not None:
-                self._filled[slot] = torch.cuda.Event()
-                self._filled[slot].record(stream)
-        if stream is not None:
+                self._writers[slot] = stream
+        if stream is not None and flat:
+            self._submitter = threading.current_thread()
             for slot in {self.policy.slot_of[e] for e in flat}:
-                if slot in self._filled:
-                    stream.wait_event(self._filled[slot])
+                readers = self._readers.setdefault(slot, set())
+                if stream not in readers and stream != self._writers[slot]:
+                    stream.wait_stream(self._writers[slot])
+                readers.add(stream)
         return torch.tensor([self.policy.slot_of[e] for e in flat], dtype=torch.int32, device="cpu").view(ids.shape)
 
     def named_tensors(self):

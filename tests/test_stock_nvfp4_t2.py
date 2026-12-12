@@ -240,3 +240,20 @@ def test_expert_hook_t1_padding(stock_interface, monkeypatch, enabled, rows):
             assert torch.equal(served, mask)
         else:
             assert served is None
+
+
+def test_bound_declares_only_the_compact_reciprocals(stock_interface, monkeypatch):
+    from tessera.serving import stock_nvfp4_t2 as adapter
+
+    stock, layer, *_ = stock_interface
+    assert adapter.install()
+    scales = torch.tensor([2., 3.]), torch.tensor([4., 5.])
+    binding = SimpleNamespace(w13=(None, None, scales[0][:, None].expand(2, 128)),
+                              w2=(None, None, scales[1][:, None].expand(2, 64)), calls=torch.zeros(1))
+    monkeypatch.setattr(adapter, "prepare", lambda *_: binding)
+    method = stock()
+    method.process_weights_after_loading(layer)
+    tensors = [tensor for _, tensor in method.resident_tensors(layer)]
+    assert len(tensors) == 2
+    for actual, source in zip(tensors, scales):
+        assert actual.data_ptr() == source.data_ptr() and torch.equal(actual, source)
