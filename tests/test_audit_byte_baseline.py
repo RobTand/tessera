@@ -144,18 +144,15 @@ def test_the_value_matrix_catches_the_channel_refit_mutation(monkeypatch):
     kept = module.encode_value_case(case, payload)
 
     copy = _scale_channel_at(CHANNEL_HOLD)
-    # ``encode_unit`` imports ``refit_channel_scale`` inside its refit loop, so
-    # the module attribute is what a call resolves.
-    monkeypatch.setattr(tessera.scale_channel, "refit_channel_scale",
-                        copy.refit_channel_scale)
+    # Single and batched refits both apply the hold in _land_refit.
+    monkeypatch.setattr(tessera.scale_channel, "_land_refit", copy._land_refit)
     assert module.encode_value_case(case, payload) == kept, (
         "the recompiled copy of scale_channel does not reproduce the real "
         "function's bytes, so the mutation arm below proves nothing"
     )
 
     mutant = _scale_channel_at("valid = (A > 0)")
-    monkeypatch.setattr(tessera.scale_channel, "refit_channel_scale",
-                        mutant.refit_channel_scale)
+    monkeypatch.setattr(tessera.scale_channel, "_land_refit", mutant._land_refit)
     assert module.encode_value_case(case, payload) != kept, (
         f"value case {case.label!r} encodes the same bytes with and without the "
         f"CHANNEL refit's {CHANNEL_HOLD!r} hold, so the byte proof would report "
@@ -210,8 +207,7 @@ def test_the_shape_matrix_alone_is_blind_to_that_mutation(monkeypatch):
     kept = module.encode_shape_case(label, grid, q256, rows, cols, "scale")
 
     mutant = _scale_channel_at("valid = (A > 0)")
-    monkeypatch.setattr(tessera.scale_channel, "refit_channel_scale",
-                        mutant.refit_channel_scale)
+    monkeypatch.setattr(tessera.scale_channel, "_land_refit", mutant._land_refit)
     assert module.encode_shape_case(label, grid, q256, rows, cols, "scale") == kept, (
         "a randn shape case now moves under the CHANNEL hold mutation. That is "
         "better coverage, not a regression -- but the harness docstring and "
