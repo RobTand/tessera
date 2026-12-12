@@ -132,6 +132,13 @@ The gfx1151 target is compile-only.
 On gfx1151, `tests/test_rdna_window.py` checks the public operations against the `gfx1151.wmma.ones_complement.v1` bound.
 The standalone driver `tests/csrc/test_rdna_window.hip` applies the same bound to its projections and to its E2M1 cancellation probe ([issue 2460](https://github.com/RobTand/tessera/issues/2460)).
 On gfx1201, both require bit parity.
+A routed call takes a prepared expert stack and a route plan.
+`prepare_experts` writes one descriptor for each expert to the device one time. E2M1 fixes `input_global` there.
+`route_plan` is the route of the register-direct lanes (`routed_class_dispatch.rdna_route`): one `route_pack` launch writes the offsets, the sorted slots and the M-block prefixes on the device.
+The window kernels read these tables and the live block count on the device. Thus a routed call reads no route table on the host, and a HIP graph can capture it.
+An eager plan of more than 16 routes reads one scalar, the largest expert count. It uses that count to select the M-block width and to refuse a bad expert ID by name.
+A captured plan, and a plan of 16 routes or fewer, read nothing. They select the width from the route count and check the IDs with a device assertion.
+`resident_bytes` does not price the descriptor table of a stack (152 bytes for each expert). `prepared_bytes` counts it.
 There are no gfx1151 performance measurements.
 Its Python entry points cover dense projections, routed gate/up, SwiGLU, routed down and both token sums.
 `token_sum` runs a grid-stride 128-thread kernel and clamps its X grid to `min(MaxGridDimX, UINT32_MAX / 128)` (`33,554,431`) via `sum_grid_x`.
