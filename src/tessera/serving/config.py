@@ -611,7 +611,7 @@ class TesseraConfig(QuantizationConfig):
         lookup_prefix, target_scheme, ignored = self._module_lookup(prefix)
 
         if self._tied_scheme:
-            from .tied_vocab import build_tied_method, require_tied_runtime
+            from .tied_vocab import build_tied_method, gather_pair, require_tied_runtime
 
             model = require_tied_runtime(self._mode)
             if target_scheme.get(VOCAB_OWNER) != self._tied_scheme or prefix == VOCAB_OWNER:
@@ -621,16 +621,20 @@ class TesseraConfig(QuantizationConfig):
                 self._declare_once()
                 method = build_tied_method(self._tied_scheme, layer, model)
                 prepare = method.process_weights_after_loading
+                grid = self._tied_scheme["grid"]
 
                 def prepare_tied(owner):
                     prepare(owner)
                     native = owner.prepared
-                    device = native.device
-                    platform = torch.cuda.get_device_name(device) if device.type == "cuda" else device.type
+                    platform = native.device.type
+                    if platform == "cuda":
+                        props = torch.cuda.get_device_properties(native.device)
+                        platform = getattr(props, "gcnArchName", None) or (props.major, props.minor)
                     table = getattr(getattr(native, "role", None), "table16", None)
                     dtype = (table.dtype if table is not None else
-                             torch.bfloat16 if self._tied_scheme["grid"] == "BF16" else torch.uint8)
-                    note_traced_dispatch(VOCAB_OWNER, *native.gather_pair, platform, dtype)
+                             torch.bfloat16 if grid == "BF16" else torch.uint8)
+                    gather = getattr(native, "gather_pair", None) or gather_pair(grid)
+                    note_traced_dispatch(VOCAB_OWNER, *gather, platform, dtype)
                     note_traced_dispatch(prefix, *native.launch_pair, platform, dtype)
 
                 method.process_weights_after_loading = prepare_tied
