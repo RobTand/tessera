@@ -271,6 +271,7 @@ ts_py_library(
         "ci/gate_select.py",
     ],
     data = [
+        "//tools/bazel:build_files.py",
         "ci/gate_quarantine.json",
     ],
 )

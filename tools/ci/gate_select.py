@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import sys
 import urllib.request
 import urllib.error
 import json
@@ -52,7 +53,7 @@ def exclusion_entries(config):
 QUARANTINE_PATH = 'tools/ci/gate_quarantine.json'
 
 
-def quarantine_policy(entries: list[dict], baseline: list[dict] | None, changed: list[str]) -> None:
+def quarantine_policy(entries: list[dict], baseline: list[dict] | None, changed: list[str], *, root=None) -> None:
     if baseline is None:
         return  # Initial policy, like the budget bootstrap, is reviewed with the gate.
     previous = {(row['lane'], row['target']): row for row in baseline}
@@ -61,6 +62,11 @@ def quarantine_policy(entries: list[dict], baseline: list[dict] | None, changed:
         old = previous.get((row['lane'], target), previous.get((row['lane'], target.split('::', 1)[0])))
         return old is not None and row['issue'] == old['issue']
     growth = [row['target'] for row in entries if not covered(row)]
+    if growth and root is not None and QUARANTINE_PATH in changed and 'tests/BUILD.bazel' in changed:
+        generator = Path(__file__).resolve().parents[1] / 'bazel/build_files.py'
+        if subprocess.run([sys.executable, '-B', generator, '--root', root, '--check']).returncode:
+            raise ValueError('quarantine requires the exact generated tests/BUILD.bazel')
+        changed = set(changed) - {'tests/BUILD.bazel'}
     isolated = QUARANTINE_PATH in changed and all(
         path == QUARANTINE_PATH or path.startswith('docs/') and path.endswith(('.md', '.rst')) or
         path in {'README.md', 'CHANGELOG.md'} for path in changed)

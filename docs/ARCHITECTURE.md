@@ -441,7 +441,7 @@ The script uses only the Python standard library and never treats pull request f
 `ci.yml` runs `pure` before publishing a `v*` tag and on fork PRs when they open, reopen or receive commits.
 Same-repo PRs and Mergify drafts use `Boundary` for the no-torch proofs and `Bazel` for the selected bytes tests in `gate.yml`.
 
-The hosted gate compares quarantine with its PR base. Growth requires a change limited to quarantine and documentation; the initial policy is reviewed with the gate. The plan rejects files outside its tracked test population. Runtime collection matches whole files or exact nodes, and authenticated owner checks refuse closed issues and PRs. GitHub unavailability gives no verdict.
+The hosted gate compares quarantine with its PR base. Growth permits only the quarantine table, its exact generated `tests/BUILD.bazel` and optional documentation. The initial policy is reviewed with the gate. The plan rejects files outside its tracked test population. Runtime collection matches whole files or exact nodes, and authenticated owner checks refuse closed issues and PRs. GitHub unavailability gives no verdict.
 
 The class guard integration test waits for explicit workload readiness and retains the production TERM grace; its cooperative handler records TERM before exiting. A deliberate handler pause covers slow scheduling without imposing a shorter cleanup policy.
 

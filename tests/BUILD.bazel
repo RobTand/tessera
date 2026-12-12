@@ -2324,9 +2324,6 @@ ts_py_test(
         "//tools/bazel:generate.sh",
         "//tools/bazel:requirements.py",
     ],
-    deps = [
-        "//tools:ci/gate_select",
-    ],
     lane = "torch",
     args = [
         "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
@@ -2342,9 +2339,6 @@ ts_py_test(
         "//tools/bazel:build_files.py",
         "//tools/bazel:generate.sh",
         "//tools/bazel:requirements.py",
-    ],
-    deps = [
-        "//tools:ci/gate_select",
     ],
     lane = "bytes",
     args = [
@@ -2374,6 +2368,7 @@ ts_py_library(
     deps = [
         "//src/tessera:__init__",
         "//tools:ci/bazel_parity",
+        "//tools:ci/gate_select",
         ":accounting_source_support",
         ":conftest",
     ],

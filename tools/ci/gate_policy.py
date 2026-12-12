@@ -54,7 +54,7 @@ def main(argv=None):
         changed = subprocess.run(['git', 'diff', '--name-only', '--no-renames', '-z', args.base, 'HEAD'], cwd=ROOT,
                                  capture_output=True, check=True).stdout.decode('utf-8', 'surrogateescape').split('\0')[:-1]
         gate_select.quarantine_policy(entries, gate_select.exclusion_entries(baseline)
-                                      if baseline is not None else None, changed)
+                                      if baseline is not None else None, changed, root=ROOT)
         gate_select.check_quarantine_owners(entries)
     except ValueError as error:
         print('GATE_POLICY_FAILURE: ' + str(error), file=sys.stderr)
