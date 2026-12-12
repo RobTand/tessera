@@ -1305,3 +1305,37 @@ def test_grouped_route_extent_matches_dispatch(monkeypatch):
             torch.zeros((1, 8), dtype=torch.uint8), torch.ones((1, 1), dtype=torch.uint8),
             stack, torch.ones(1), expert_offsets=torch.tensor([0, 1]),
             token_ids=torch.tensor([0]), num_routes=2, block_n=32, block_k=16)
+
+
+@pytest.mark.parametrize("offsets,ids", [
+    ([0, 0], [0]), ([0, 2], [0]), ([1, 1], [0]), ([0, 1, 0, 1], [0]),
+    ([0, 1], [-1]), ([0, 1], [1]), ([0, 1], [2**32]), ([0, 2**32 + 1], [0]),
+    ([0, 1], [0.9]), ([0, 1], [False]), ([0., 1.], [0]), ([False, True], [0]),
+])
+def test_invalid_grouped_dispatch_cannot_reach_a4(monkeypatch, offsets, ids):
+    from tessera import kernel_a4 as a4
+
+    monkeypatch.setattr(a4, "require_native_fp4_mma", lambda *_: None)
+    monkeypatch.setattr(a4, "_require_unit_tensor", lambda *_: None)
+    monkeypatch.setattr(a4, "_a4_span2_grouped_kernel", {}, raising=False)
+    stack = A4UnitStack.stack([_small_a4_unit()] * (len(offsets) - 1))
+    with pytest.raises(GrammarError, match="expert_offsets|token_ids"):
+        a4_span2_grouped_gemm(
+            torch.zeros((1, 8), dtype=torch.uint8), torch.ones((1, 1), dtype=torch.uint8),
+            stack, torch.ones(stack.experts), expert_offsets=torch.tensor(offsets),
+            token_ids=torch.tensor(ids), block_n=32, block_k=16)
+
+
+@pytest.mark.parametrize("stop,token", [(0, 0), (2, 0), (1, 1)])
+def test_prepared_wire_checks_routes_before_quantization(monkeypatch, stop, token):
+    from types import SimpleNamespace
+    from tessera import kernel_a4_wire as wire
+
+    monkeypatch.setattr(wire, "require_native_fp4_mma", lambda *_: None)
+    monkeypatch.setattr(wire, "a4_quantize_activation", lambda *_: pytest.fail("invalid dispatch"))
+    x = torch.ones(1, 128, dtype=torch.bfloat16)
+    unit = SimpleNamespace(rows=64, cols=128, body=x)
+    reader = SimpleNamespace(unit=unit, units=[unit], gs=torch.ones(1))
+    with pytest.raises(GrammarError, match="expert_offsets|route_ids|token_ids"):
+        wire.PreparedA4Wire.__call__(reader, x, expert_offsets=torch.tensor([0, stop], dtype=torch.int32),
+                                    route_ids=torch.tensor([token], dtype=torch.int32), num_routes=1)

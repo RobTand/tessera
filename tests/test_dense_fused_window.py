@@ -1577,7 +1577,7 @@ def test_dense_forward_roles_refuses_negative_view_in_second_role(family):
     role = rf.prepare_dense_role(_role(family)[1])
     _, x, scale = _inputs(family, 1, COLS, 2112)
     second = dataclasses.replace(role, wscale=torch._neg_view(role.wscale))
-    with pytest.raises(RuntimeError, match="wscale.*negative view"):
+    with pytest.raises(GrammarError, match="wscale.*negative view"):
         _roles_out([role, second], x, scale)
 
 
@@ -1698,3 +1698,37 @@ def test_dense_l2_groups_match_cache_sized_row_batches(family, two_term, k_split
         pieces = [forward(part.contiguous(), scale[..., i:i + batch].contiguous() if scale is not None else None)
                   for i, part in zip(range(0, m, batch), x.split(batch, dim=-2))]
         assert torch.equal(full.view(torch.int16), torch.cat(pieces).view(torch.int16)), (m, group, nsb)
+
+
+def test_unsplit_e2m1_has_no_partial_traffic():
+    # GB10, R4 per pair. Both candidates fit one wave. Only S=2 transfers partials.
+    assert rf.dense_k_split_bandwidth(64, 6144, 3072, 48, tile_words=64 * 3072,
+                                      tile_rows=1024, block_rows=256, split_max=24) == 1
+
+
+@pytest.mark.parametrize("writer", ["counter", "out", "executed"])
+def test_dense_rejects_overlap_before_any_role_writes(monkeypatch, writer):
+    calls = []
+    lib = types.SimpleNamespace(dense_forward=lambda *a: calls.append(a),
+                                dense_forward_roles_t2=lambda *a: calls.append(a))
+    monkeypatch.setattr(rf, "_ext", lambda *a, **kw: lib)
+    monkeypatch.setattr(rf, "_sm_count", lambda _: 48)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+
+    def role():
+        return rf.FusedDenseWindowRole("e4m3", 128, 256, torch.ones(256, dtype=torch.int32),
+            torch.ones(512, dtype=torch.uint8), torch.zeros(256, dtype=torch.int32),
+            torch.zeros(1, dtype=torch.int32), torch.ones(128), torch.zeros(8, dtype=torch.int32),
+            torch.zeros(16, dtype=torch.int32), 16384, 8)
+
+    first, last = role(), role()
+    before = last.words.clone()
+    with pytest.raises(GrammarError, match=f"{writer} overlaps"):
+        if writer == "counter":
+            rf.dense_forward(last, torch.zeros(1, 256), torch.ones(1), torch.empty(1, 128), last.words[:1])
+        else:
+            out = last.wscale.view(torch.bfloat16)[None] if writer == "out" else torch.empty(1, 256)
+            counts = last.table16.view(torch.int64)[:4] if writer == "executed" else None
+            rf.dense_forward_roles_t2([first, last], torch.zeros(2, 1, 256), torch.ones(2, 1),
+                                      out, fixup=False, executed=counts)
+    assert torch.equal(last.words, before) and not calls

@@ -387,3 +387,19 @@ def test_mixed_shape_aliased_table_is_cloned_off_parent_storage(monkeypatch):
     assert owner.down.codes_all is owner.gate.codes_all
     assert torch.equal(owner.gate.codes_all, up_codes[:1])
     assert torch.equal(owner.up.codes_all, up_codes)
+
+
+def test_gate_up_cannot_write_counters_into_down_weights(monkeypatch):
+    from tessera.errors import GrammarError
+
+    monkeypatch.setattr(fe, "fused_routed_e2m1_supported", lambda *_: None)
+    monkeypatch.setattr(fe, "_ext", lambda *a, **kw: None)
+    monkeypatch.setattr(fe, "quantize_t2", lambda x: pytest.fail("started gate/up before checking down"))
+    bundles = _e2m1_bundles()
+    owner = fe.FusedRoutedE2M1MoE.from_bundles(bundles.gate, bundles.up, bundles.down, two_term_act=True)
+    words = owner.classes[0].down.words
+    before = words.clone()
+    with pytest.raises(GrammarError, match="counters overlaps .*down.words"):
+        owner(torch.ones(1, 512, dtype=torch.bfloat16), torch.zeros(1, 1, dtype=torch.int32),
+              torch.ones(1, 1), counters=words.reshape(-1).view(torch.int64)[:4])
+    assert torch.equal(words, before)
