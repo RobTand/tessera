@@ -176,37 +176,31 @@ def test_the_two_layouts_write_one_payload_for_a_shipped_units_weight():
     )
 
 
+class _HistoricalPayloadDrift(AssertionError):
+    """The fresh and shipped plane regions differ in byte content."""
+
+
 @needs_cuda
 @box_artifacts.require("runs", *CHECKPOINT, "model.safetensors")
 @box_artifacts.require("models", "Qwen3-0.6B", "model.safetensors")
 @pytest.mark.xfail(
     strict=True,
+    raises=_HistoricalPayloadDrift,
     reason=(
-        "not the layout (measured 2026-09-05 on sparklina): origin/master "
-        "5bec67b, the tree before schema minor 7, calling the exporter's dense "
-        "path with its defaults and no Hessian, re-encodes this unit to a "
-        "region differing from the disk in 63952 of 1591296 bytes, first at "
-        "16838 (BODY), last at 1591290 (DIAG_SV), payload_digest unequal -- "
-        "and this tree differs at the same bytes.  The likely cause is the "
-        "encoder moving since 8070ec6 (the unit is minor 3 with no reach "
-        "record; the reach-aware start became the default the same day); the "
-        "invocation that wrote the checkpoint is not recorded, so that is not "
-        "proven.  Turns green when the checkpoint is re-exported by the "
-        "encoder that ships, or an encode reproduces the disk; strict, so "
-        "either event is noticed.  #198 records this historical artifact and "
-        "the slightly lower same-source weight SSE of the current rendering "
-        "in evidence.artifact and docs/measurements/encoder-evidence-scope-2026-09-05.md; "
-        "the remaining xfail tracks byte equality, not an unscoped quality claim."
+        "On 2026-09-05, sparklina showed the same byte differences before "
+        "schema minor 7 (5bec67b) and after it. With defaults and no Hessian, "
+        "the dense export differed from disk in 63952 of 1591296 bytes, "
+        "first at 16838 (BODY), last at 1591290 (DIAG_SV). The digests differed. "
+        "The original command is unknown, so the cause remains unproved. "
+        "See #198, evidence.artifact and docs/measurements/encoder-evidence-scope-2026-09-05.md "
+        "for the weight SSE comparison. A byte match must trigger a strict XPASS."
     ),
 )
 def test_a_shipped_unit_re_encoded_by_this_tree_is_the_on_disk_payload():
-    """Claim 2, the half the encoder owns: this tree's encode of the shipped
-    unit's weight against the bytes on disk (written 2026-09-02 at
-    ``8070ec6``, minor 3, no reach record).  The assertion names the first
-    differing byte and the plane it falls in, so a failure here is a fact
-    about the encoder's drift since that commit, attributable by running the
-    same comparison on the tree before schema minor 7 -- not a fact about the
-    layout, which the test above isolates.  It is, today: see the xfail."""
+    """Compare the fresh encode with the minor 3 unit from ``8070ec6``.
+
+    Only the historical byte mismatch can satisfy the strict xfail.
+    """
     from tessera.container import plane_ranges
 
     _target, _scheme, member, _grid, exported, _unit, _forests = _shipped_unit_and_fresh_encode()
@@ -216,17 +210,16 @@ def test_a_shipped_unit_re_encoded_by_this_tree_is_the_on_disk_payload():
         zip(old.manifest.plane_order, old.terminal.plane_elements)
     )
     a, b = fresh.plane_region, old.plane_region
-    diffs = [i for i, (x, y) in enumerate(zip(a, b)) if x != y]
-    where = {
-        d.kind.name: (off, off + total)
-        for d, off, _content, total in plane_ranges(old.manifest, old.terminal) if total
-    }
-    inside = [k for k, (lo, hi) in where.items() if diffs and lo <= diffs[0] < hi]
-    assert a == b, (
-        f"{len(diffs)} of {len(b)} region bytes differ from the on-disk unit, "
-        f"first at {diffs[:1]} (in {inside}), last at {diffs[-1:]}; "
-        f"payload_digest equal: {fresh.manifest.payload_digest == old.manifest.payload_digest}"
-    )
+    assert len(a) == len(b)
+    if a != b:
+        diffs = [i for i, (x, y) in enumerate(zip(a, b)) if x != y]
+        inside = [d.kind.name for d, off, _, size in plane_ranges(old.manifest, old.terminal)
+                  if off <= diffs[0] < off + size]
+        raise _HistoricalPayloadDrift(
+            f"{len(diffs)} of {len(b)} region bytes differ from the on-disk unit, "
+            f"first at {diffs[0]} (in {inside}), last at {diffs[-1]}, "
+            f"payload_digest equal: {fresh.manifest.payload_digest == old.manifest.payload_digest}"
+        )
     assert fresh.manifest.payload_digest == old.manifest.payload_digest
     assert torch.equal(
         read_unit_artifact(exported.blob, device="cuda"),

@@ -3241,6 +3241,7 @@ ts_py_library(
         "test_full_grammar.py",
         "test_fused.py",
         "test_fused_available_hip.py",
+        "test_fused_bound.py",
         "test_fused_frame_api.py",
         "test_fused_member_rungs.py",
         "test_fused_qkv_architecture.py",
@@ -8989,6 +8990,38 @@ ts_py_library(
 )
 
 ts_py_test(
+    name = "test_fused_bound",
+    path = "tests/test_fused_bound.py",
+    library = ":test_fused_bound_lib",
+    lane = "torch",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_test(
+    name = "test_fused_bound.bytes",
+    path = "tests/test_fused_bound.py",
+    library = ":test_fused_bound_lib",
+    lane = "bytes",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_library(
+    name = "test_fused_bound_lib",
+    srcs = [
+        "test_fused_bound.py",
+    ],
+    deps = [
+        ":fused_bound",
+    ],
+)
+
+ts_py_test(
     name = "test_fused_frame_api",
     path = "tests/test_fused_frame_api.py",
     library = ":test_fused_frame_api_lib",
@@ -11670,6 +11703,7 @@ ts_py_library(
         "test_full_grammar.py",
         "test_fused.py",
         "test_fused_available_hip.py",
+        "test_fused_bound.py",
         "test_fused_frame_api.py",
         "test_fused_member_rungs.py",
         "test_fused_qkv_architecture.py",
