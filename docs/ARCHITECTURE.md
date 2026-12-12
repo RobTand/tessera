@@ -8968,7 +8968,9 @@ The decoder reads the packed WINDOW words directly; no whole-weight stock
 tile or generic FP8/BF16 substitute exists on this route.
 
 Dense T1 intake prepares `DenseE2M1Role` objects. The forward quantizes the
-activation once, then calls `dense_forward_quantized` for each role.
+activation once, then calls `_dense_forward_quantized` for each role.
+The E2M1 and WINDOW plugin paths check borrowed activations and scales for lazy negation before the empty return.
+They allocate their own outputs and counters. Public dense entries also check caller buffers for overlap before any write.
 Dense preparation checks the column order within each rate run. Each role writes into its own output view, including empty batches.
 The roles retain separate LUTs and share one frozen four-byte activation global for quantization and all epilogue ratios.
 The shared `scheme.e2m1_shape_reason` rule checks whole and rank-local

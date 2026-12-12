@@ -1024,6 +1024,11 @@ def dense_forward_quantized(role: DenseE2M1Role, packed: torch.Tensor, scales: t
     uint8 bytes or a float8_e4m3fn view. No activation conversion occurs here.
     Each role applies its FP32 ratio before its BF16 output boundary.
     """
+    _require_writes(role.named_tensors(), out, None, packed=packed, scales=scales)
+    return _dense_forward_quantized(role, packed, scales, k_split=k_split, out=out)
+
+
+def _dense_forward_quantized(role, packed, scales, *, k_split, out):
     if packed.dtype != torch.uint8 or packed.dim() != 2 or int(packed.shape[1]) != role.cols // 2:
         raise GrammarError(
             f"packed must be uint8 [M, {role.cols // 2}], got {packed.dtype} {tuple(packed.shape)}")
@@ -1032,7 +1037,6 @@ def dense_forward_quantized(role: DenseE2M1Role, packed: torch.Tensor, scales: t
             or tuple(scales.shape) != (m, role.cols // 16)):
         raise GrammarError(
             f"scales must be UE4M3 [{m}, {role.cols // 16}], got {scales.dtype} {tuple(scales.shape)}")
-    _require_writes(role.named_tensors(), out, None, packed=packed, scales=scales)
     device = packed.device
     if device != role.gs.device or scales.device != device:
         raise GrammarError("packed activations, scales and the dense role must share one device")
@@ -1093,8 +1097,12 @@ def dense_forward_quantized_t2(role, packed, scales, globals_, *, k_split=1, out
     """Apply the caller's two terms. A TP column slice retains the full input's row multipliers."""
     if not isinstance(role, DenseE2M1RoleT2):
         raise GrammarError("dense_forward_t2 requires a T2 role with its weight_global")
-    device = role.words.device
     _require_writes(role.named_tensors(), out, counters, packed=packed, scales=scales, globals_=globals_)
+    return _dense_forward_quantized_t2(role, packed, scales, globals_, k_split=k_split, out=out, counters=counters)
+
+
+def _dense_forward_quantized_t2(role, packed, scales, globals_, *, k_split, out, counters=None):
+    device = role.words.device
     packed, scales, globals_ = _t2_operands(packed, scales, globals_, role.cols, device)
     if type(k_split) is not int:
         raise GrammarError("k_split must be an integer")

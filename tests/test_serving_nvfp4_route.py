@@ -427,8 +427,8 @@ def test_each_dense_role_launches_at_the_modelled_k_split(monkeypatch, two_term)
     def forward(role, *quantized, k_split=1, out):
         seen.append((role.rows, k_split))
 
-    monkeypatch.setattr(route, "dense_forward_quantized_t2", forward)
-    monkeypatch.setattr(route, "dense_forward_quantized", forward)
+    monkeypatch.setattr(route, "_dense_forward_quantized_t2", forward)
+    monkeypatch.setattr(route, "_dense_forward_quantized", forward)
     monkeypatch.setattr(nvfp4_quant, "quantize_nvfp4_multi_term_cuda", lambda x, terms: ())
     monkeypatch.setattr(route, "a4_quantize_activation", lambda x, gs: ())
     cols, rows = 2048, [512, 2048]          # shared gate rows, then a role of 8 blocks

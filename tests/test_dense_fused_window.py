@@ -790,7 +790,7 @@ def test_dense_op_refuses_bad_module_launch_on_value_family(bad, monkeypatch):
 
     monkeypatch.setenv(rf.ENV_DENSE_MODULE, bad)
     called = []
-    monkeypatch.setattr(rf, "dense_forward", lambda *a, **kw: called.append(a))
+    monkeypatch.setattr(rf, "_dense_forward", lambda *a, **kw: called.append(a))
     empty = torch.empty(0)
     with pytest.raises(GrammarError, match="TESSERA_DENSE_MODULE_LAUNCH"):
         native_window._run_dense(
@@ -811,7 +811,8 @@ def test_dense_module_launch_groups_mixed_rung_sibling_roles(two_term, monkeypat
     monkeypatch.setenv(rf.ENV_DENSE_MODULE, "1")
     calls = []
 
-    def fake_forward(roles, x, a_scale, out):
+    def fake_forward(roles, x, a_scale, out, **options):
+        assert options == dict(fixup=True, two_term=two_term)
         first = roles[0]
         for role in roles:
             if (role.cols, role.tile_words, role.slot_words) != (first.cols, first.tile_words, first.slot_words):
@@ -822,7 +823,7 @@ def test_dense_module_launch_groups_mixed_rung_sibling_roles(two_term, monkeypat
             out.narrow(1, off, role.rows).fill_(float(role.tile_words))
             off += role.rows
 
-    monkeypatch.setattr(rf, "dense_forward_roles_t2" if two_term else "dense_forward_roles", fake_forward)
+    monkeypatch.setattr(rf, "_dense_roles", fake_forward)
     if two_term:
         monkeypatch.setattr(
             rf, "quantize_e4m3_two_term_packed",
