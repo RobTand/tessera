@@ -182,6 +182,17 @@ def check_refit_metric(metric: torch.Tensor, cols: int) -> torch.Tensor:
     return metric
 
 
+def _refit_checks(metric, cols, field):
+    check_refit_metric(metric, cols)
+    if metric.is_complex():
+        raise GrammarError(f"{field} must be real")
+    diagonal = metric if metric.ndim == 1 else metric.diagonal()
+    return (
+        ((diagonal >= 0).all(), f"{field} diagonal must contain finite non-negative values"),
+        (metric.float().isfinite().all(), f"{field} must contain only finite values in float32"),
+    )
+
+
 def channel_global(scale: torch.Tensor, row_weight: "torch.Tensor | None" = None) -> float:
     """A power of two that puts the median row scale near one.
 
@@ -562,6 +573,10 @@ def refit_channel_scale(
     fixed at the initial plane, which is where a row weight enters
     (``initial_channel_scale``).
     """
+    if metric is not None:
+        for valid, message in _refit_checks(metric, work.shape[1], "refit_metric"):
+            if not valid:
+                raise GrammarError(message)
     A, B = _refit_quadratic(work, units, metric)
     return _land_refit(A, B, stored, floor, global_scale, _bump_below_floor)
 

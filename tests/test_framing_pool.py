@@ -257,3 +257,13 @@ def test_verify_rejects_a_valid_body_word_that_changes_the_selected_code(monkeyp
     monkeypatch.setattr(linear_encoding, "prepare_unit", change_last_word)
     with pytest.raises(GrammarError, match="bytes do not decode"):
         encode_linears_planes([w], **opts)
+
+
+@pytest.mark.parametrize("field", ["refit_metric", "refit_metric_trailing"])
+@pytest.mark.parametrize("full", [False, True])
+def test_export_checks_all_metric_entries_in_float32(field, full):
+    metric = torch.eye(32, dtype=torch.float64) if full else torch.ones(32, dtype=torch.float64)
+    metric.reshape(-1)[1] = 2.0**200
+    with pytest.raises(GrammarError, match=field):
+        encode_linears_planes([torch.ones(16, 32)], stamp=lambda: None, grid=E4M3_GRID,
+                              q256=1024, scale_refit=1, **{field: [metric]})

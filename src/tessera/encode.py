@@ -75,7 +75,8 @@ from .manifest import WINDOW_BITS_MAX, BodyKind, RotationState, ScalePlaneKind
 from .errors import GrammarError, NonFiniteWindowCost
 from .window_cost import WindowCost, require_window_chunk, traceback_dtype, traceback_row_bytes, window_chunk
 from .grammar import require_release_defined, require_scale_groups
-from .scale_channel import _ChannelInit, _ChannelRefit, _run_channel_inits, _run_channel_refits, check_row_weight
+from .scale_channel import (_ChannelInit, _ChannelRefit, _refit_checks, _run_channel_inits,
+                            _run_channel_refits, check_row_weight)
 from .scale_codec import GROUP_WEIGHTS
 from .trellis import SUBSET_COUNT, ConvCode, TCQ
 
@@ -3532,6 +3533,11 @@ def _encode_unit_steps(
             _shared_tables[key] = factor, ~((~finite).tril(-1).any())
         ldl_factor, valid = _shared_tables[key]
         checks.append((valid, "LDL feedback blocks must be finite in float32"))
+    for field, metric in (("refit_metric", refit_metric), ("refit_metric_trailing", refit_metric_trailing)):
+        key = ("metric", id(metric))
+        if metric is not None and key not in _shared_tables:
+            checks.extend((flag.to(device), message) for flag, message in _refit_checks(metric, cols, field))
+            _shared_tables[key] = True
     request = _FiniteCheck(checks)
     if _batched:
         yield request
@@ -4008,12 +4014,13 @@ def _encode_unit_steps(
                 # can walk out past the table's last entry.
                 seen = work.float() if ldlq_target is None else ldlq_target
                 floor = seen.abs().amax(dim=1) / float(body_reach)
-            if _batched:
-                channel_rows, effective_rows = yield _ChannelRefit(
-                    work, units, channel_rows, global_scale, metric_now, floor)
+            if _batched or metric_now is not None:
+                request = _ChannelRefit(work, units, channel_rows, global_scale, metric_now, floor)
+                channel_rows, effective_rows = ((yield request) if _batched
+                                                else _run_channel_refits([request])[0])
             else:
                 channel_rows, effective_rows = refit_channel_scale(
-                    work, units, channel_rows, global_scale, metric=metric_now, floor=floor)
+                    work, units, channel_rows, global_scale, floor=floor)
         elif scale_plane is ScalePlaneKind.LUT:
             refit_kwargs = dict(
                 metric=metric_now, gauss_seidel=refit_gauss_seidel,
