@@ -68,14 +68,12 @@ __all__ = ["regularize_hessian", "block_ldl", "compensated_targets",
 def regularize_hessian(
     H: torch.Tensor, *, count: int | None = None, sigma_reg: float = 0.025
 ) -> torch.Tensor:
-    """Mean-normalise and damp a raw second-moment matrix.
+    """Apply the optional count and damp a raw second-moment matrix.
 
     ``sigma_reg`` defaults to EXL3's own 0.025 so the two arms of a head-to-head
     are damped alike; a comparison that hands one side a different regulariser
-    is measuring the regulariser.  Dead input channels (an exactly zero
-    diagonal) are given unit weight rather than being left singular -- a zero
-    row of ``H`` contributes nothing to the loss, so any finite value is
-    equivalent and only the Cholesky cares.
+    is measuring the regulariser. Replace nonpositive diagonal entries
+    with the mean of the positive entries, or one if none are positive.
     """
     if H.ndim != 2 or H.shape[0] != H.shape[1]:
         raise GrammarError(f"H must be square, got {tuple(H.shape)}")
@@ -93,26 +91,21 @@ def regularize_hessian(
 def block_ldl(H: torch.Tensor, block: int) -> torch.Tensor:
     """Unit-block-lower ``L`` with ``H = L D L^T``, ``D`` block-diagonal.
 
-    Ports ``exllamav3``'s ``block_ldl``.  The block diagonal comes out as the
-    identity, so a compensation slice taken strictly *below* the current block
-    never reads it -- which is what makes the diagonal block "uncompensated":
-    the ``block`` columns quantised together see no correction from each other.
-    Smaller blocks therefore compensate more.  How small a block may get is
-    the *caller's* constraint and not this factorisation's, so the floor is
-    stated where the path is known: :func:`compensated_targets` stitches
-    independently-encoded slices and floors at the encoder's scale group and
-    rotation block, since a group's scale is fit to whatever target the group
-    ends up with and cannot be fit to half of one, while
-    ``encode.encode_unit(ldl=...)`` reads one plane per pass across every
-    block and refits it after the loop, so nothing there floors the schedule
-    above a single column.
+    Each diagonal block is the identity. Only earlier blocks receive
+    feedback, so smaller blocks compensate more. The caller sets the
+    minimum width. See :func:`choose_ldl_block`.
     """
+    return _block_ldl(_cholesky(H, block), block)
+
+
+def _cholesky(H: torch.Tensor, block: int) -> torch.Tensor:
+    if H.ndim != 2 or H.shape[0] != H.shape[1]:
+        raise GrammarError(f"H must be square, got {tuple(H.shape)}")
     n = H.shape[0]
-    if n % block:
+    if block < 1 or block > n or n % block:
         raise GrammarError(f"{n} inputs is not a multiple of the LDL block {block}")
-    m = n // block
     try:
-        L = torch.linalg.cholesky(H)
+        return torch.linalg.cholesky(H)
     except Exception as exc:                        # noqa: BLE001 - re-raised
         raise GrammarError(
             "Cholesky failed on the regularised Hessian: it is not positive "
@@ -120,12 +113,21 @@ def block_ldl(H: torch.Tensor, block: int) -> torch.Tensor:
             "uncompensated encode -- a silent fallback prices a compensated arm "
             "that never ran."
         ) from exc
-    diag_blocks = torch.diagonal(
-        L.reshape(m, block, m, block), dim1=0, dim2=2
-    ).permute(2, 0, 1)                                        # [m, b, b]
+
+
+def _diagonal_blocks(C: torch.Tensor, block: int) -> torch.Tensor:
+    m = C.shape[0] // block
+    return C.view(m, block, m, block).diagonal(dim1=0, dim2=2).movedim(-1, 0)
+
+
+def _block_ldl(L: torch.Tensor, block: int) -> torch.Tensor:
+    """Normalize a private Cholesky factor in place after block selection."""
+    n = L.shape[0]
+    m = n // block
+    diag_blocks = _diagonal_blocks(L, block)
     view = L.view(n, m, block)
     for index in range(m):
-        # Right-divide by the unit-triangular diagonal block without forming
+        # Right-divide by the triangular diagonal block without forming
         # its inverse: ``X = A @ inv(D)`` is ``D^T X^T = A^T``, and ``D`` is
         # lower-triangular from the Cholesky factor, so ``D^T`` is upper.
         view[:, index, :] = torch.linalg.solve_triangular(
@@ -142,23 +144,11 @@ def block_ldl(H: torch.Tensor, block: int) -> torch.Tensor:
 def block_penalty(H_reg: torch.Tensor, block: int) -> float:
     """Predicted LDLQ proxy loss at ``block``, relative to full feedback.
 
-    ``block_ldl`` zeroes the strictly-lower part of each diagonal block, so a
-    column sees earlier columns from earlier *blocks* only.  What that costs is
-    not a taste and does not need a sweep -- it is a closed form in the Hessian
-    the encoder already holds.
-
-    With ``H = L D L^T`` (``L`` unit lower), LDLQ's proxy loss is
-    ``sum_j D_jj ||eta_j||^2`` when every column sees every earlier column's
-    error, and ``sum_j H_jj ||eta_j||^2`` when none does -- and
-    ``H_jj = D_jj + sum_{k<j} L[j,k]^2 D_kk``.  Block-``b`` feedback keeps the
-    cross-block terms and drops the within-block ones, so the loss interpolates
-    exactly between those two ends:
-
-        Loss(b) ~ tr(D) + S(b),
-        S(b) = sum over diagonal blocks of sum_{j>k in the block} L[j,k]^2 D_kk
-
-    taking ``||eta_j||^2`` as column-independent, which is what a fixed grid
-    with per-column scales gives.  This function returns ``1 + S(b)/tr(D)``.
+    For a regularised H with Cholesky factor C, scalar LDL gives
+    ``L[i,j] = C[i,j] / C[j,j]`` and ``D[j] = C[j,j]²``. Each skipped
+    pair therefore costs ``L[i,j]² D[j] = C[i,j]²``. For equal error
+    variance across columns, the relative penalty is one plus the
+    sum of these squares inside diagonal blocks, divided by tr(D).
 
     Validated against the measured sweeps of tessera#60, both at 4.00 bpp:
 
@@ -185,89 +175,67 @@ def block_penalty(H_reg: torch.Tensor, block: int) -> float:
     damping changes ``D`` and so changes the answer, and regularising twice
     would price a Hessian no encode uses.
     """
-    n = H_reg.shape[0]
-    if H_reg.ndim != 2 or H_reg.shape[1] != n:
-        raise GrammarError(f"H must be square, got {tuple(H_reg.shape)}")
-    if block < 1 or n % block:
-        raise GrammarError(f"{n} inputs is not a multiple of the LDL block {block}")
-    try:
-        C = torch.linalg.cholesky(H_reg.float())
-    except Exception as exc:                        # noqa: BLE001 - re-raised
-        raise GrammarError(
-            "Cholesky failed on the regularised Hessian: it is not positive "
-            "definite. Raise sigma_reg rather than pricing a block size on a "
-            "Hessian no encode could use."
-        ) from exc
-    d = torch.diagonal(C)
-    L = C / d.unsqueeze(0)                 # unit lower: L[i, j] = C[i, j]/C[j, j]
-    D = d ** 2
-    skipped = 0.0
-    for start in range(0, n, block):
-        tri = torch.tril(L[start:start + block, start:start + block], diagonal=-1)
-        skipped += float(((tri ** 2) * D[start:start + block].unsqueeze(0)).sum())
-    return 1.0 + skipped / float(D.sum())
+    C = _cholesky(H_reg.float(), block)
+    return _penalties(C, block, block)[block]
+
+
+def _penalties(C: torch.Tensor, floor: int, limit: int) -> dict[int, float]:
+    """Sum each skipped pair once, at the first width that contains it."""
+    # Start at the odd divisor so a single price and a search use the
+    # same reduction order, even for a floor such as 3 or 6.
+    width = floor // (floor & -floor)
+    trace = C.diagonal().double().square().sum()
+    bins = {}
+    while width <= limit and C.shape[0] % width == 0:
+        if width == 1:
+            bins[width] = torch.zeros_like(trace)
+        else:
+            tiles = _diagonal_blocks(C, width)
+            # A doubling adds only the lower-left rectangle of each tile.
+            half = width // 2
+            new = tiles.tril(-1) if width % 2 else tiles[:, half:, :half]
+            bins[width] = new.to(torch.float64, copy=True).square_().sum()
+        width *= 2
+    # Transfer one short vector. CPU cumsum keeps every prefix identical
+    # whether the caller asks for one price or the whole search.
+    sums = torch.stack([trace, *bins.values()]).cpu()
+    prices = (1 + sums[1:].cumsum(0) / sums[0]).tolist()
+    return dict(zip(bins, prices))
 
 
 def choose_ldl_block(
     H_reg: torch.Tensor, *, max_penalty: float, floor: int
 ) -> int:
-    """Largest power-of-two block whose predicted penalty is within budget.
+    """Double the floor while the width divides H and meets the budget.
 
-    ``max_penalty`` is the caller's exchange rate, not a constant of the
-    method: encode time goes as roughly ``1/block`` (measured on GLM experts,
-    ``block * seconds`` is 5184 / 6100 / 6060 / 7347 across 16 / 32 / 128 /
-    256), so halving the block roughly doubles the encode and buys whatever
-    ``block_penalty`` says it buys.  Passing a budget states that trade once,
-    where a constant hides it.
-
-    ``floor`` is the smallest block **the caller's own path** allows, and it
-    has no default on purpose.  The two paths that consume an LDL block have
-    different floors, and the one that has a floor is not the one production
-    takes:
-
-    * :func:`compensated_targets` stitches independently-encoded slices, so a
-      block must be aligned to the encoder's scale group *and* its rotation
-      block or the slices stop equalling the spans of a whole-matrix encode.
-      Its floor is a block both of those divide, read off the encoder the
-      caller holds -- a narrower slice is refused by the encoder itself.
-    * ``encode.encode_unit(ldl=..., ldl_block=...)`` -- the path every LDLQ arm
-      in this repo is measured on -- has no such floor.  The scale plane is
-      read once per pass *before* the block loop and refit once *after* it, so
-      every block quantises against the same plane whatever its width and no
-      scale is ever fit to part of a group.  Its floor is 1.
-
-    What going wrong looks like: a 16 that is right for the stitching path,
-    inherited by the production path, silently deletes every block below 16 --
-    which is where the whole of the measured win lives.  ``1645c23`` validated
-    ``block_penalty`` against measured dense-Qwen ``b8`` and ``b4`` arms and
-    shipped a chooser that, floored at 16, could not return either of them,
-    and nothing raised.  A floor is a property of the caller's path, so the
-    caller states it and this function never guesses.
-
-    A budget the floor itself cannot meet is refused rather than quietly served
-    with the floor -- the caller asked for a quality its path cannot reach, and
-    the refusal names what the floor does cost so a real budget can be set.  At
-    ``floor=1`` that refusal is unreachable rather than dead: a block of one
-    skips nothing, so ``block_penalty`` is exactly 1.0 there and every legal
-    budget meets it.
+    The caller sets the floor (tessera#95). Independent slices in
+    :func:`compensated_targets` need both scale group and rotation alignment.
+    ``encode_unit`` reads one scale plane across all blocks, so its floor is 1.
+    Refuse a budget below the cost at the floor. A single column skips
+    no pairs and costs exactly 1.
     """
-    if max_penalty < 1.0:
+    return _choose_ldl_block(H_reg, max_penalty=max_penalty, floor=floor)[0]
+
+
+def _choose_ldl_block(
+    H_reg: torch.Tensor, *, max_penalty: float, floor: int
+) -> tuple[int, torch.Tensor]:
+    """Return the chosen width and the Cholesky factor for the final solves."""
+    if not max_penalty >= 1.0:
         raise GrammarError(
             f"max_penalty is a ratio against full feedback and is at least 1.0, "
             f"got {max_penalty}")
-    n = H_reg.shape[0]
-    at_floor = block_penalty(H_reg, floor)
-    if at_floor > max_penalty:
+    C = _cholesky(H_reg.float(), floor)
+    prices = _penalties(C, floor, C.shape[0])
+    at_floor = prices[floor]
+    if not at_floor <= max_penalty:
         raise GrammarError(
             f"no legal block meets a budget of {max_penalty}: the smallest "
             f"block the caller's path allows is {floor}, and it already costs "
             f"{at_floor:.6f} of full feedback. Raise the budget, or state the "
             f"floor this path really has -- the stitching path's scale-group "
             f"floor is not the encode_unit path's.")
-    best, b = floor, floor * 2
-    while b <= n and n % b == 0 and block_penalty(H_reg, b) <= max_penalty:
-        best, b = b, b * 2
-    return best
+    return max(b for b, cost in prices.items() if b >= floor and cost <= max_penalty), C
 
 
 def compensated_targets(

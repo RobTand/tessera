@@ -1,12 +1,4 @@
-"""One disk-backed unit is read and factored once for all the planes it is priced at.
-
-A campaign calls ``ActivationSource.for_unit`` for one unit at every format it
-prices, back to back.  ``(H, ldl, ldl_block)`` depend on the unit, its width,
-the device and the rotation -- never on the plane, the grid or the rate -- so
-a reference owner's unit is read, authenticated and factored once and held in
-one slot.  Every test here counts the owner's reads, because a test that never
-reaches a held unit says nothing about one.
-"""
+"""Check metric validation and reuse of one verified unit across scale planes."""
 import sys
 from pathlib import Path
 
@@ -15,13 +7,13 @@ import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from tessera import compensate
-from tessera.activation_source import ActivationSource
+from tessera.activation_source import ActivationSource, column_importance_tensor
 from tessera.errors import GrammarError
 from tessera.export import HESSIAN_IDENTITY
 from tessera.hessian_capture import ReferenceHessians
 from tessera.manifest import RotationState, ScalePlaneKind
 from reuse_authority_fixture import CANONICAL_CAPTURE
-from hessian_reference_support import build_reference
+from hessian_reference_support import PROVENANCE, build_reference
 
 PLANES = (ScalePlaneKind.LUT, ScalePlaneKind.CHANNEL, ScalePlaneKind.S6B)
 
@@ -44,6 +36,89 @@ def _source(handoff, **settings):
     settings.setdefault("ldlq_block", 2)
     return ActivationSource.from_capture(
         handoff, canonical_capture=CANONICAL_CAPTURE, **settings)
+
+
+@pytest.mark.parametrize("alpha", ["nan", "inf", "-inf"])
+def test_nonfinite_diagonal_power_is_invalid(alpha):
+    with pytest.raises(GrammarError, match="finite"):
+        ActivationSource({}, PROVENANCE, refit_objective=f"h^{alpha}")
+
+
+def test_zero_channel_refuses_negative_power_on_held_unit(tmp_path):
+    H = torch.diag(torch.tensor([0., 1., 2., 3.]))
+    source = _source(build_reference(tmp_path, H={"a": H})[0],
+                     refit_objective_trailing={"lut16": "h^-1", "channel": "hessian"})
+    with source.hessians:
+        source.for_unit("a", 4, scale_plane=ScalePlaneKind.CHANNEL)
+        with pytest.raises(GrammarError, match="refit_metric_trailing.*finite non-negative"):
+            source.for_unit("a", 4, scale_plane=ScalePlaneKind.LUT)
+
+
+@pytest.mark.parametrize("field", ["Hessian", "refit_metric"])
+@pytest.mark.parametrize("value, reason", [(1., "symmetric"), (float("nan"), "finite"), (1e100, "finite")])
+def test_invalid_off_diagonal_cannot_reach_ldl_or_refit(field, value, reason):
+    H = torch.eye(2, dtype=torch.float64)
+    H[0, 1] = value
+    with pytest.raises(GrammarError, match=f"{field}.*{reason}"):
+        if field == "Hessian":
+            source = ActivationSource({"a": H}, PROVENANCE, ldlq_block=1)
+            source.for_unit("a", 2, scale_plane=ScalePlaneKind.CHANNEL)
+        else:
+            column_importance_tensor(torch.ones(1, 2), ldl=torch.eye(2), ldl_block=1, refit_metric=H)
+
+
+@pytest.mark.parametrize("ridge", [0, 1e-2])
+def test_rotation_removes_capture_skew_before_channels_cancel(ridge):
+    v = torch.tensor([1.5] * 4 + [-1.5] * 4)
+    H = torch.outer(v, v) + ridge * torch.eye(8)
+    H[0, 4] += 5e-6
+    H[4, 0] -= 5e-6
+    source = ActivationSource({"a": H}, PROVENANCE, ldlq_block=2, refit_objective="hessian")
+    expected = (H[0, 0] - 2.25) * torch.eye(8)
+    expected[4, 4] += 18  # v is the fourth non-constant Hadamard column.
+    assert torch.equal(source.for_unit("a", 8, rotation=RotationState.R_IN_ONLY)["refit_metric"], expected)
+    assert H[0, 4] != H[4, 0]
+
+
+@pytest.mark.parametrize("ridge, with_diagonals", [(0, False), (1, False), (0, True)])
+def test_rotation_allows_cancellation_on_quiet_channels(ridge, with_diagonals):
+    v = torch.tensor([[2.0**45, 0, 0, 0, -2.0**45, 0, 0, 0],
+                      [2.0**35, 0, 0, 0, 0, -2.0**35, 1, -1]])
+    H = v.T @ v + ridge * torch.eye(8)
+    source = ActivationSource({"a": H}, PROVENANCE, ldlq_block=2, refit_objective="hessian")
+    # Inverse Hadamard of [4096, 1, ..., 1] amplifies the cancelled channel.
+    weight = torch.tensor([[4103.] + [4095.] * 7]) / 8**0.5
+    kw = source.for_unit("a", 8, rotation=RotationState.R_IN_ONLY,
+                         with_diagonals=with_diagonals, weight=weight)
+    metric = kw["refit_metric"]
+    if with_diagonals:
+        assert metric[0, 5] == metric[5, 0]
+    else:
+        assert metric[4, 4] >= 2.0**89
+    _, diag = column_importance_tensor(
+        torch.ones(1, 8), ldl=kw["ldl"], ldl_block=2, refit_metric=metric)
+    assert torch.equal(diag, metric.diagonal().double())
+
+
+def test_capture_roundoff_does_not_hide_asymmetry_between_quiet_channels():
+    H = torch.eye(4)
+    H[0, 0] = 2.0**90
+    H[1, 2] = 1e-5
+    source = ActivationSource({"a": H}, PROVENANCE, ldlq_sigma=None, refit_objective="hessian")
+    assert torch.equal(source.for_unit("a", 4)["refit_metric"], H)
+    H[1, 2] = 1e-3
+    with pytest.raises(GrammarError, match="Hessian must be symmetric"):
+        ActivationSource({"a": H}, PROVENANCE, ldlq_sigma=None).for_unit(
+            "a", 4, scale_plane=ScalePlaneKind.CHANNEL)
+
+
+def test_diagonal_transport_refuses_off_diagonal_overflow_without_ldl():
+    H = torch.eye(4)
+    H[0, 1] = H[1, 0] = torch.finfo(H.dtype).max
+    source = ActivationSource({"a": H}, PROVENANCE, ldlq_sigma=None)
+    with pytest.raises(GrammarError, match="transported Hessian.*finite"):
+        source.for_unit("a", 4, scale_plane=ScalePlaneKind.CHANNEL, with_diagonals=True,
+                        weight=torch.tensor([[1., 1., 0., 0.]]))
 
 
 def _reads(monkeypatch):
