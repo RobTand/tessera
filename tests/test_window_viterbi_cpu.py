@@ -545,3 +545,16 @@ def test_reference_torch_path_skips_sse_sync_when_want_sse_is_false(impl, weight
         chunk=chunk, impl=impl, want_sse=False)
     assert sse is None
     assert states.shape == (steps, cols)
+
+
+def test_fused_window_refuses_a_float64_front():
+    targets, table = torch.tensor([[4097.], [1.]]), torch.tensor([[0.], [1.]])
+    old = torch.get_default_dtype()
+    try:
+        torch.set_default_dtype(torch.float64)
+        states, cost = encode.viterbi_window(targets, table, 1, 1)
+        assert states.tolist() == [[1], [1]] and cost == 2**24
+        with pytest.raises(GrammarError, match="float64"):
+            encode.viterbi_window(targets, table, 1, 1, impl="fused")
+    finally:
+        torch.set_default_dtype(old)

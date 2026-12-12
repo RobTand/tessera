@@ -182,6 +182,17 @@ def check_refit_metric(metric: torch.Tensor, cols: int) -> torch.Tensor:
     return metric
 
 
+def _refit_checks(metric, cols, field):
+    check_refit_metric(metric, cols)
+    if metric.is_complex():
+        raise GrammarError(f"{field} must be real")
+    diagonal = metric if metric.ndim == 1 else metric.diagonal()
+    return (
+        ((diagonal >= 0).all(), f"{field} diagonal must contain finite non-negative values"),
+        (metric.float().isfinite().all(), f"{field} must contain only finite values in float32"),
+    )
+
+
 def channel_global(scale: torch.Tensor, row_weight: "torch.Tensor | None" = None) -> float:
     """A power of two that puts the median row scale near one.
 
@@ -271,7 +282,9 @@ def _weighted_lower_median(mass: "list[float]") -> int:
         try:
             diff = math.fsum(terms)
         except OverflowError:
-            diff = math.fsum(math.ldexp(m, -100) for m in terms)
+            ratios = [m.as_integer_ratio() for m in terms]
+            common = max(d for _, d in ratios)
+            diff = sum(n * (common // d) for n, d in ratios)
         if diff >= 0:
             hi = mid
         else:
@@ -295,7 +308,7 @@ def _wire_binade(g: float, top: float) -> float:
 class _ChannelInit(NamedTuple):
     work: torch.Tensor
     sigma: float
-    reach: float | None
+    reach: float | torch.Tensor | None
     row_weight: torch.Tensor | None = None
 
 
@@ -339,7 +352,7 @@ def land_channel_scale(
 
 
 def initial_channel_scale(
-    work: torch.Tensor, sigma: float, reach: "float | None" = None,
+    work: torch.Tensor, sigma: float, reach: "float | torch.Tensor | None" = None,
     row_weight: "torch.Tensor | None" = None,
 ) -> "tuple[torch.Tensor, torch.Tensor, float]":
     """The initial plane: every row's RMS lands on ``sigma`` grid units, and
@@ -347,7 +360,8 @@ def initial_channel_scale(
     ``reach``.
 
     ``reach`` is the largest magnitude, in grid units, the body can emit: the
-    window table's extreme entry, or the largest anchor a TCQ forest reaches.
+    window table's extreme entry, or the largest reachable TCQ value for
+    each column's rate and completion depth.
     A row whose largest weight would land beyond it starts lower instead, at
     the sigma that puts that weight exactly on the reach, because nothing
     downstream recovers a clipped weight -- the trellis can only emit the
@@ -419,6 +433,10 @@ def _initial_targets(work, sigma, reach):
     rms = (w / binade[:, None]).pow(2).mean(dim=1).sqrt() * binade
     row_sigma = torch.full_like(rms, float(sigma))
     floor = over = None
+    if isinstance(reach, torch.Tensor):
+        floor = (w.abs() / reach).amax(dim=1)
+        scale = rms / row_sigma
+        return torch.maximum(scale, floor), floor, floor > scale
     if reach is not None:
         if not reach > 0:
             raise GrammarError(f"the body's reach must be positive grid units, got {reach}")
@@ -560,6 +578,10 @@ def refit_channel_scale(
     fixed at the initial plane, which is where a row weight enters
     (``initial_channel_scale``).
     """
+    if metric is not None:
+        for valid, message in _refit_checks(metric, work.shape[1], "refit_metric"):
+            if not valid:
+                raise GrammarError(message)
     A, B = _refit_quadratic(work, units, metric)
     return _land_refit(A, B, stored, floor, global_scale, _bump_below_floor)
 
@@ -587,7 +609,7 @@ def _refit_quadratic(work, units, metric):
 def _land_refit(A, B, stored, floor, global_scale, bump):
     old_eff = stored.float() * global_scale
     valid = (A > 0) & (B > 0)
-    candidate = torch.where(valid, B / A.clamp_min(1e-30), old_eff)
+    candidate = torch.where(valid, B / torch.where(valid, A, 1.0), old_eff)
     new_stored, new_eff = land_channel_scale(candidate, global_scale)
     # Compare the factored quadratic difference. Subtracting separately
     # rounded losses erases improvements below their shared magnitude

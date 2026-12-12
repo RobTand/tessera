@@ -236,3 +236,10 @@ def test_second_link_preserves_nvfp4_mapping(tmp_path, token):
     from _jit_output_check import check_mapped_output
 
     check_mapped_output(_load_nvfp4, tmp_path, token)
+
+
+def test_half_decode_divides_before_rounding_the_multiplier():
+    x = torch.full((1, 64), 1 / 32)
+    terms = quantize_nvfp4_multi_term(x, 1)
+    decoded = dequantize_nvfp4_multi_term(*terms, dtype=torch.float16)
+    assert decoded.dtype == torch.float16 and torch.equal(decoded, x.half())

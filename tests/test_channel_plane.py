@@ -810,3 +810,109 @@ def test_a_weighted_binade_lands_on_a_ratio_the_wire_can_write():
     landed = channel_global(deep, torch.tensor([100.0, 1.0, 1.0]))
     assert landed == 2.0 ** -63
     ScalePlane.channel(landed)                          # the manifest's own check
+
+
+@pytest.mark.parametrize("bad", [float("nan"), 2.0**200])
+@pytest.mark.parametrize("count", [1, 2])
+def test_tcq_checks_the_used_ldl_blocks_in_float32(bad, count):
+    factor = torch.eye(64, dtype=torch.float64)
+    factor[0, 32] = bad
+    args = [torch.zeros(2, 64)] * count, build_forest(1), (1,) * 64, CODE
+    opts = dict(ldl=[factor] * count, ldl_block=32, scale_refit=0, completion=0)
+    assert len(encode_units(*args, **opts)) == count
+    factor[32, 0] = bad
+    with pytest.raises(GrammarError, match="LDL.*finite"):
+        encode_units(*args, **opts)
+
+
+@pytest.mark.parametrize("bad", [float("nan"), 2.0**100])
+def test_tcq_refuses_invalid_cost_even_without_sse(bad):
+    from tessera.encode import viterbi_columns
+
+    args = torch.tensor([[bad]]), build_forest(1), CODE, 0
+    with pytest.raises(GrammarError, match="TCQ"):
+        viterbi_columns(*args)
+    flag = torch.tensor(False)
+    anchors, _, cost = viterbi_columns(*args, want_sse=False, nonfinite=flag)
+    assert flag and cost is None and 0 <= anchors.item() < 4
+    _, bits, _ = viterbi_columns(*args, want_sse=False)
+    assert bits.item() == -1
+    viterbi_columns(torch.ones(1, 1), *args[1:], want_sse=False, nonfinite=flag)
+    assert flag
+
+
+def test_tcq_rejects_overflow_after_finite_ldl_feedback():
+    factor = torch.eye(64)
+    factor[32, 0] = 2.0**100
+    with pytest.raises(GrammarError, match="TCQ"):
+        encode_unit(_weights(rows=2, cols=64), build_forest(1), (1,) * 64, CODE,
+                    ldl=factor, ldl_block=32, scale_refit=0, completion=0)
+
+
+def test_row_weight_and_scale_cancel_before_rounding(monkeypatch):
+    from tessera import encode
+
+    run = encode.viterbi_columns
+    observed = []
+
+    def capture(*args, **kwargs):
+        observed.append(kwargs["weights"])
+        return run(*args, **kwargs)
+
+    monkeypatch.setattr(encode, "viterbi_columns", capture)
+    work = torch.full((2, 32), 6.)
+    work[0] *= 2.0**-80
+    encode_unit(work, build_forest(1), (1,) * 32, CODE, scale_headroom=1,
+                trellis_weighting="scale", scale_refit=0, completion=0,
+                row_weight=torch.tensor([1., 2.0**-160], dtype=torch.float64))
+    assert torch.equal(observed[0], torch.ones_like(work))
+
+
+def test_median_overflow_keeps_the_smallest_tie_breaker():
+    mass = torch.tensor([2.0**1023] * 4 + [2.0**-1000], dtype=torch.float64)
+    assert channel_global(torch.tensor([1., 2., 4., 8., 16.]), mass) == 4.
+
+
+def test_channel_refit_checks_off_diagonal_and_keeps_small_positive_curvature():
+    units = torch.ones(1, 32)
+    stored = torch.ones(1, dtype=torch.float16)
+    metric = torch.eye(32) * 2.0**-120
+    word, _ = refit_channel_scale(units * 2, units, stored, 1., metric=metric.diagonal())
+    assert word.item() == 2.
+    metric[0, 1] = metric[1, 0] = torch.nan
+    with pytest.raises(GrammarError, match="finite"):
+        refit_channel_scale(units * 2, units, stored, 1., metric=metric)
+
+
+@pytest.mark.parametrize("plane", [CHANNEL, ScalePlaneKind.MX])
+@pytest.mark.parametrize("completion", [0, 1])
+def test_scales_use_only_the_columns_reachable_tcq_codes(plane, completion):
+    from tessera.alphabet import AnchorForest
+
+    def forest(rate, peak):
+        n = 2 << rate
+        levels = [[E4M3_GRID.values.index(peak * sign * (i + 1) / (n // 2))
+                   for sign in (-1, 1) for i in range(start, start + n // 2)]
+                  for start in (0, n // 2)]
+        tail = [i for i in range(256) if i not in levels[0] + levels[1]]
+        blocks = []
+        for i, (root, child) in enumerate(zip(*levels)):
+            block = [root, *tail[i::n]]
+            block.insert(128 // n, child)
+            blocks.append(tuple(block))
+        return AnchorForest(rate, tuple(blocks), E4M3_GRID)
+
+    forests = {1: forest(1, 1.), 2: forest(2, 4.)}
+    schedules = [(1,) * 32, (2,) * 32, (1, 2) * 16]
+    work = torch.ones(1, 32)
+    units = encode_units([work] * 3, forests, schedules, CODE, completion=completion, scale_refit=0,
+                         scale_plane=plane, channel_sigma=8. if plane == CHANNEL else None)
+    for unit, expected in zip(units, [1., 0.25, 1.]):
+        assert torch.equal(unit_scale_field(unit, 1, 32), work * (expected / 2**completion))
+    if plane == ScalePlaneKind.MX:
+        # At the larger scale the rate-2 columns cannot emit 0.5 grid units. The smaller scale
+        # misses only the first column. A union of both alphabets ties.
+        work[:, 1:] = 0.5 / 2**completion
+        unit = encode_unit(work, forests, (1,) + (2,) * 31, CODE, completion=completion,
+                           scale_refit=0, scale_plane=plane)
+        assert (unit_scale_field(unit, 1, 32) == 0.5 / 2**completion).all()

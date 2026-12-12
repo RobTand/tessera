@@ -896,12 +896,18 @@ def _triton_override_active() -> bool:
 _CUDA_RATES = {"a1": range(2, 15), "a2_u8": range(3, 9)}
 
 
+def _front_refusal():
+    if torch.get_default_dtype() == torch.float64:
+        return "the fused window Viterbi cannot reproduce the float64 reference front"
+    return None
+
+
 def _select_cuda_kind(device, window_bits: int, rate: int, arity: int,
                       has_u8_table: bool) -> "str | None":
     """Return the CUDA C++ kernel variant for this shape, or ``None`` for Triton."""
     kind = "a1" if arity == 1 else "a2_u8" if arity == 2 and has_u8_table else None
     if (kind is None or window_bits != 14 or rate not in _CUDA_RATES[kind]
-            or _triton_override_active()):
+            or _front_refusal() or _triton_override_active()):
         return None
     return kind if _cuda_ext(device) is not None else None
 
@@ -1405,6 +1411,8 @@ def viterbi_window_fused(targets, vectors, window_bits: int, rate: int,
     device through the pass. With ``want_sse=False``, the encoder skips the
     accumulator, the chunk sums and the host read. It returns ``None`` for the cost.
     """
+    if refusal := _front_refusal():
+        raise ValueError(refusal)
     if chunk is not None:
         chunk = require_window_chunk(chunk)
     device = targets.device

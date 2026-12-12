@@ -229,3 +229,30 @@ def test_a_guard_restores_the_originals_when_its_body_raises():
     with disk_write_guard() as attempts:                # and the next one starts clean
         pass
     assert attempts == []
+
+
+@pytest.mark.parametrize("field", ["calibration", "heldout"])
+def test_arms_refuse_resampled_tokens(field):
+    layer = synthetic_layer("s", seed=0, **TINY)
+    source = getattr(layer, field)
+    calls = 0
+
+    def resampled():
+        nonlocal calls
+        calls += 1
+        for x, p in source():
+            yield (x if calls == 1 else x.flip(0)), p
+
+    with pytest.raises(GrammarError, match="not replayable"):
+        run_layer(dataclasses.replace(layer, **{field: resampled}), **RUN)
+
+
+def test_zero_kl_tie_has_no_ratio_or_win():
+    layer = synthetic_layer("s", seed=0, **TINY)
+    tied = dataclasses.replace(layer, readout=layer.readout[:1].repeat(2, 1))
+    report = run_ab([tied], **RUN)
+    row, = report["layers"][0]["rungs"]
+    assert row["A"]["kl"] == row["B"]["kl"] == 0
+    assert row["B_over_A"]["kl"] is None and not report["B_wins"]
+    with pytest.raises(GrammarError, match="temperature"):
+        run_layer(dataclasses.replace(tied, readout=torch.zeros_like(tied.readout)), **RUN)

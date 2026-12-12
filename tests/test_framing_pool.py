@@ -238,3 +238,32 @@ def test_batch_stages_wire_fields_once_and_reports_the_first_bad_unit(monkeypatc
                     frame()
                 break
             assert frame()[2] == exports[i][0].blob
+
+
+def test_verify_rejects_a_valid_body_word_that_changes_the_selected_code(monkeypatch):
+    original = linear_encoding.prepare_unit
+
+    def change_last_word(unit, *args, **kwargs):
+        state = unit.anchors[-1, 0].item()
+        for bit in range(unit.rates[0]):
+            if unit.window_codes[state ^ (1 << bit)] != unit.codes[-1, 0]:
+                unit.body_bits[-1, 0] ^= 1 << bit
+                return original(unit, *args, **kwargs)
+        pytest.fail("the fixture needs a distinct last code")
+
+    w = torch.randn(16, 32, generator=torch.Generator().manual_seed(17))
+    opts = dict(stamp=lambda: None, grid=E4M3_GRID, q256=1024, scale_refit=0)
+    encode_linears_planes([w], **opts)
+    monkeypatch.setattr(linear_encoding, "prepare_unit", change_last_word)
+    with pytest.raises(GrammarError, match="bytes do not decode"):
+        encode_linears_planes([w], **opts)
+
+
+@pytest.mark.parametrize("field", ["refit_metric", "refit_metric_trailing"])
+@pytest.mark.parametrize("full", [False, True])
+def test_export_checks_all_metric_entries_in_float32(field, full):
+    metric = torch.eye(32, dtype=torch.float64) if full else torch.ones(32, dtype=torch.float64)
+    metric.reshape(-1)[1] = 2.0**200
+    with pytest.raises(GrammarError, match=field):
+        encode_linears_planes([torch.ones(16, 32)], stamp=lambda: None, grid=E4M3_GRID,
+                              q256=1024, scale_refit=1, **{field: [metric]})

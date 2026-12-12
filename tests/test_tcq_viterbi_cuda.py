@@ -778,3 +778,17 @@ def test_malformed_inputs_are_refused_by_name(change, match):
     change(args)
     with pytest.raises(RuntimeError, match=match):
         _call(ext, args)
+
+
+@pytest.mark.parametrize("name,rate,span", [("E2M1", 1, 1), ("E2M1x2", 7, 2)])
+def test_nonfinite_metrics_keep_legal_anchors_and_set_the_flag(spy, monkeypatch, name, rate, span):
+    forest = forest_for(name, rate)
+    x = torch.full((span * forest.grid.arity, 1), torch.nan, device="cuda")
+    for native in (True, False):
+        if not native:
+            monkeypatch.setattr(tcq_fused, "_cuda_ext", lambda device: None)
+        flag = torch.tensor(False, device="cuda")
+        anchors, _, cost = viterbi_columns(x, forest, CODE, 0, span=span, impl="fused",
+                                           want_sse=False, nonfinite=flag)
+        assert cost is None and flag and ((0 <= anchors) & (anchors < len(forest.blocks))).all()
+        assert spy.calls == 1

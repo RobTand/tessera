@@ -244,3 +244,27 @@ def test_persistent_tcq_plan_survives_inference_mode_transition(monkeypatch):
         assert torch.equal(got[0], want_second[0]) and torch.equal(got[1], want_second[1]) and got[2] == want_second[2]
     assert next(iter(_tcq_maps()[0].values())) is plan2
     tcq_plan_cache_clear()
+
+
+def test_alternating_streams_own_their_graph_results():
+    from tessera.encode import _tcq_maps
+
+    tcq_plan_cache_clear()
+    forest = build_forest(1, grid=grid("E2M1"))
+    streams = [torch.cuda.Stream(), torch.cuda.Stream()]
+    inputs = [torch.full((64, 32), value, device="cuda") for value in (-2., 2.)]
+    expected = [viterbi_columns(x, forest, ConvCode(), 0, impl="reference") for x in inputs]
+    caller = torch.cuda.current_stream()
+    for stream in streams:
+        stream.wait_stream(caller)
+    results = []
+    for i in (0, 1, 0, 1):
+        with torch.cuda.stream(streams[i]):
+            results.append(viterbi_columns(inputs[i], forest, ConvCode(), 0,
+                                           impl="graph", want_sse=False))
+    plan, = _tcq_maps()[0].values()
+    assert plan.graph is not None
+    tcq_plan_cache_clear()
+    assert plan.done.query()
+    for (anchors, bits, cost), (a, b, _) in zip(results, expected * 2):
+        assert cost is None and torch.equal(anchors, a) and torch.equal(bits, b)
