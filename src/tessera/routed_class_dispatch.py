@@ -40,7 +40,9 @@ class RoutedClassKernel(Protocol):
 
 
 class RoutedWindowKernel(RoutedClassKernel, Protocol):
-    """A WINDOW binding also owns the native token reduction."""
+    """A WINDOW binding also owns the native worklist and token reduction."""
+
+    module: object
 
     def token_sum(self, routed: torch.Tensor, shared: torch.Tensor | None,
                   out: torch.Tensor, top_k: int) -> None:

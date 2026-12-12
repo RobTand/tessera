@@ -2092,7 +2092,8 @@ It replaces the per-layer chain of fills, `scatter_add_`, CUB scans, the stable 
 One CTA counts each expert, scans the offsets and each width's prefix with one warp each, then places the routes chunk by chunk with `__match_any_sync` ranks.
 Each thread loads its route of the next chunk before it places the current one, so a chunk takes two barriers and no global load waits between them (tessera#2550).
 The torch body of `_routing_tables` is the bitwise reference: `tests/test_route_worklist.py` compares every plane, `rw_sorted` through its int32 view, in eager and in graph replay.
-CPU routes, HIP and bindings without the entry (register-direct, RDNA) take the torch body. `tessera::routed_window_classes` (the mixed-class custom op) also keeps it.
+The registered mixed WINDOW and register-direct operators use the worklist from their CUDA token reduction library.
+CPU routes and bindings without this library keep the torch path.
 The worklist serves up to `WORKLIST_EXPERTS_MAX` = 1228 experts: the shared memory a block takes without an opt-in, at 40 bytes per expert. A layer with more experts takes the torch body.
 The uniform forward does not read class tables or class-prefix starts, and it does not fork dispatch streams.
 The mandatory artifact metadata and inverse remap remain. The decoder and resident byte price do not change.
