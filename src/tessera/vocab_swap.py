@@ -112,6 +112,7 @@ def swap_vocab(src, bf16, out, spec, *, device, input_global_scale=None):
                     raise ValueError("source vocabulary must match configured BF16 geometry")
                 passthrough -= old.nbytes
             save_file(dict(payload, **additions), dest / WEIGHTS, metadata=body.metadata())
+        file_size = (dest / WEIGHTS).stat().st_size
         with safe_open(str(dest / WEIGHTS), framework="pt") as saved:
             if set(saved.keys()) != set(before) | set(additions):
                 raise ValueError("vocabulary swap changed checkpoint keys")
@@ -121,7 +122,7 @@ def swap_vocab(src, bf16, out, spec, *, device, input_global_scale=None):
                     raise ValueError(f"vocabulary swap verification failed for {key}")
             if (src / INDEX).exists():
                 index["weight_map"] = dict.fromkeys(saved.keys(), WEIGHTS)
-                index.setdefault("metadata", {})["total_size"] = sum(saved.get_tensor(key).nbytes for key in saved.keys())
+                index.setdefault("metadata", {})["total_size"] = file_size
                 _write_json(dest / INDEX, index)
 
         for name in list(groups):
@@ -141,7 +142,7 @@ def swap_vocab(src, bf16, out, spec, *, device, input_global_scale=None):
             items.pop("embedding_gather_bytes", None)
             items["tied_vocab_bytes"] = record["resident_bytes_by_rank"][rank["rank"]]
             rank["total_bytes"] = sum(items.values())
-        manifest["totals"] = dict(summarize_modules(modules, passthrough, (dest / WEIGHTS).stat().st_size), per_rank=fit)
+        manifest["totals"] = dict(summarize_modules(modules, passthrough, file_size), per_rank=fit)
         plan_json = dict(manifest.get("plan") or {}, **{EMBEDDING_WEIGHT: spec})
         _write_json(dest / "tessera_plan.json", plan_json)
         body_git = manifest.get("git")
