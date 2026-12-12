@@ -39,7 +39,10 @@ def _checkout_version() -> str | None:
     try:
         import tomllib
     except ModuleNotFoundError:
-        import tomli as tomllib
+        try:
+            import tomli as tomllib
+        except ModuleNotFoundError:
+            return None
     project = tomllib.loads(text).get("project", {})
     # A vendored copy of this package can sit beside a foreign pyproject.
     if project.get("name") != DISTRIBUTION:
