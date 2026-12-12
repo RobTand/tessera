@@ -106,6 +106,8 @@ def test_wire_round_trip_of_a_channel_plane(grid, q256, body, window):
     recovered = read_unit_artifact(blob)
     assert torch.equal(recovered, reconstruct_unit(unit, forest, CODE))
     assert blob[10] == 3, "schema minor 3"
+    with pytest.raises(ManifestError, match="LEGACY"):
+        manifest.encode(schema_minor=7)
     art = parse(blob)
     assert art.manifest.scale_plane.kind is CHANNEL
     assert art.manifest.scale_plane.table == b""

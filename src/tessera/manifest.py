@@ -844,6 +844,8 @@ class Manifest:
         return 0 if legacy else 1
 
     def __post_init__(self) -> None:
+        if self.layout is PlaneLayout.LEGACY and self.scale_plane.kind is ScalePlaneKind.MX:
+            raise ManifestError("MX requires LADDER layout. LEGACY ends at schema minor 6.")
         if len(self.encoder_profile_id) != DIGEST_BYTES:
             raise ManifestError("malformed encoder_profile_id")
         if self.encoder_fixture_id is not None and (
@@ -1170,6 +1172,8 @@ class Manifest:
         decode a span-2 body as span 1 and produce plausible garbage.
         """
         minor = self.schema_minor if schema_minor is None else schema_minor
+        if minor >= 7 and self.layout is PlaneLayout.LEGACY:
+            raise ManifestError(f"schema minor {minor} requires LADDER layout, got LEGACY")
         if minor < self.schema_minor:
             raise ManifestError(
                 f"schema minor {minor} cannot express a {self.body.name} body at "
