@@ -391,6 +391,19 @@ def test_pr_branch_reads_shell_syntax_as_data(tmp_path):
     assert not marker.exists()
 
 
+def test_gate_checks_out_the_target_before_reading_pins_or_policy():
+    workflow = (WORKFLOWS / 'gate.yml').read_text()
+    target = "${{ env.BATCH_DRAFT == 'true' && github.event.pull_request.head.sha || github.sha }}"
+    for job in ('bazel', 'boundary', 'pr-gate', 'gate'):
+        steps = _job_block(workflow, job).split('\n      - ')[1:]
+        assert steps[0].startswith('uses: actions/checkout@')
+        ref = '&gate-ref ' + target if job == 'bazel' else '*gate-ref'
+        assert '          ref: ' + ref in steps[0].splitlines()
+        assert not any('checkout' in step for step in steps[1:])
+    boundary = _job_block(workflow, 'boundary')
+    assert boundary.index('git-refs') < boundary.index('actions/setup-python@') < boundary.index('pip install')
+
+
 def test_gate_cancellation_uses_the_admitting_steps_record():
     workflow = (WORKFLOWS / 'gate.yml').read_text()
     for job, step_id in [('bazel', 'gate'), ('post-merge', 'full')]:
