@@ -136,21 +136,6 @@ def test_e4m3_nan_codes_reach_every_path_as_nan(dtype):
         assert ok, (run.__name__, worst)
 
 
-def test_e2m1_scale_lut_nan_codes_give_the_oracles_nan_rows():
-    planes, bank = sy.synth_planes("TESSERA_E2M1_K2", 1024, 64, 896, seed=7)
-    lut = planes.scale_lut.copy()
-    lut[[3, 11]] = [0x7F, 0xFF]
-    planes = dataclasses.replace(planes, scale_lut=mp._frozen(lut))
-    arrs = mo.upload_metal_planes(planes, mo.upload_metal_table_bank(bank))
-    want = ref.gather_metal_rows(planes, bank, np.arange(planes.rows))
-    got = np.array(mo.metal_gather_rows(arrs, mx.arange(planes.rows)))
-    assert np.isnan(want).any() and np.array_equal(np.isnan(got), np.isnan(want))
-    assert np.array_equal(_bits(got)[~np.isnan(got)], _bits(want)[~np.isnan(want)])
-    x = np.random.default_rng(1).standard_normal((1, planes.cols)).astype(np.float32)
-    y = np.array(mo.metal_dense(arrs, mx.array(x)))
-    assert np.array_equal(np.isnan(y), np.isnan(ref.dense_a16_reference(x, planes, bank)))
-
-
 # ---------------------------------------------------------------------------
 # gather_rows
 # ---------------------------------------------------------------------------

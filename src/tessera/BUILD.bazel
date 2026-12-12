@@ -1118,6 +1118,7 @@ ts_py_library(
         ":__init__",
         ":compact_prep",
         ":errors",
+        ":fp8",
         ":lane_planes",
         ":manifest",
         ":serving/__init__",

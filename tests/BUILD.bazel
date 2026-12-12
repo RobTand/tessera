@@ -14212,6 +14212,7 @@ ts_py_library(
     ],
     deps = [
         "//src/tessera:__init__",
+        "//src/tessera:metal_kernels",
         "//src/tessera:metal_reference",
         "//tools:__init__",
         "//tools:metal_bench",
