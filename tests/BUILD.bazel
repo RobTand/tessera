@@ -476,12 +476,17 @@ ts_py_library(
         "csrc/rdna_window_isa.py",
     ],
     data = [
+        "//src/tessera:serving/csrc/rdna_regdirect_common.cuh",
         "//src/tessera:serving/csrc/rdna_window.cu",
         "//src/tessera:serving/csrc/rdna_window_prepare.cuh",
         "//src/tessera:serving/csrc/rdna_window_reader.cuh",
         "//src/tessera:serving/csrc/rdna_wmma.cuh",
         "csrc/rdna_wmma_bounds.h",
         "csrc/test_rdna_window.hip",
+    ],
+    deps = [
+        ":_rdna_sum_routes_isa",
+        ":csrc/rdna_route_isa",
     ],
 )
 
@@ -19502,6 +19507,7 @@ ts_py_library(
         "test_rdna_window.py",
     ],
     data = [
+        "//src/tessera:serving/csrc/rdna_regdirect_common.cuh",
         "//src/tessera:serving/csrc/rdna_window.cu",
         "//src/tessera:serving/csrc/rdna_window_prepare.cuh",
         "//src/tessera:serving/csrc/rdna_window_reader.cuh",

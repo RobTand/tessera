@@ -229,6 +229,12 @@ def test_public_operations_on_rdna(family):
     compact = w.prepare_window(unit, table=larger_table[:table.numel()])
     assert compact.table.untyped_storage().nbytes() == table.nbytes
     assert w.prepare_window(unit, table=compact.table).table.data_ptr() == compact.table.data_ptr()
+    input_global = 4. if pair else 1.
+    pairs = w.prepare_experts([window] * 3, [window] * 3, input_global=input_global)
+    downs = w.prepare_experts([window] * 3, input_global=input_global)
+    # A routed stack adds its descriptor table to the planes of its windows.
+    assert w.prepared_bytes(window, pairs, downs) == w.prepared_bytes(window) + sum(
+        stack._native.tensors()[0].nbytes for stack in (pairs, downs))
     for m in (*range(10), 17, 33):
         rows = torch.arange(m)[:, None]
         a = (rows + col) % 4
@@ -242,26 +248,25 @@ def test_public_operations_on_rdna(family):
             real = a.float()
         else:
             q, scales, real = a.bfloat16(), None, a.float()
-        args = dict(a_scale=scales.cuda() if scales is not None else None, input_global=4. if pair else 1.)
+        args = dict(a_scale=scales.cuda() if scales is not None else None)
         q = q.cuda()
         bounds = _window_bounds(arch, real, weight, scales if family == "TESSERA_E4M3_K1" else 1.,
                                 1. if pair else channel)
         with torch.cuda.stream(torch.cuda.Stream()):
             torch.cuda.current_stream().wait_stream(torch.cuda.default_stream())
-            dense = w.dense(q, window, **args)
+            dense = w.dense(q, window, input_global=input_global, **args)
             shared = dense.cpu()
             _check_bounds(shared, bounds)
             if pair:
-                _check_bounds(w.dense(q, seeded, a4_mode="folded", **args).cpu(), bounds)
+                _check_bounds(w.dense(q, seeded, a4_mode="folded", input_global=input_global, **args).cpu(), bounds)
             ids = ((rows % 2) * 2).expand(m, 2).contiguous()
             routes = w.route_plan(ids.cuda(), 3)
-            experts = [window] * 3
-            flat = w.routed_gate_up(q, experts, experts, routes, fused=False, **args)
+            flat = w.routed_gate_up(q, pairs, routes, fused=False, **args)
             want = bounds.repeat_interleave(2, 1)
             _check_bounds(flat.cpu(), torch.cat((want, want), -1))
             order = torch.argsort(ids.flatten(), stable=True)
             for limit in (2., float("inf")):
-                fused = w.routed_gate_up(q, experts, experts, routes, limit=limit, **args)
+                fused = w.routed_gate_up(q, pairs, routes, limit=limit, **args)
                 _check_bounds(fused.cpu(), _swiglu_bounds(want[:, order], limit))
             rw = torch.tensor([.5, -.25]).expand(m, 2).contiguous()
             down_args = dict(args)
@@ -272,10 +277,10 @@ def test_public_operations_on_rdna(family):
             flat_args = dict(args)
             if scales is not None:
                 flat_args["a_scale"] = scales.repeat_interleave(2, 0).cuda()
-            flat_down = w.routed_down(flat_x.view(q.dtype), experts, routes, sorted_input=False,
+            flat_down = w.routed_down(flat_x.view(q.dtype), downs, routes, sorted_input=False,
                                       route_weight=rw.cuda(), **flat_args)
             down_x = flat_x[order.cuda()].view(q.dtype)
-            down = w.routed_down(down_x, experts, routes, route_weight=rw.cuda(), **down_args)
+            down = w.routed_down(down_x, downs, routes, route_weight=rw.cuda(), **down_args)
             routed = want * rw.reshape(-1, 1)
             _check_bounds(flat_down.cpu(), routed)
             slots = down.cpu()
@@ -307,6 +312,7 @@ def test_public_operations_on_rdna(family):
     else:
         fixed.native.fill_(0x40)
     doubled = w.prepare_window(fixed)
+    pairs = w.prepare_experts([prepared, doubled], [doubled, prepared])
     for m in (1, 65, 193):
         if pair:
             raw = words.new_zeros((m, depth // 2)).byte()
@@ -330,14 +336,13 @@ def test_public_operations_on_rdna(family):
             # The 386-slot plan exceeds 16 MiB and puts all four K parts in one slice.
             ids = (torch.arange(m)[:, None] + torch.arange(2)) % 2
             routes = w.route_plan(ids.cuda(), 2)
-            gates, ups = [prepared, doubled], [doubled, prepared]
             slot = ids.flatten()
             value = (torch.arange(m) % 2 == 0).repeat_interleave(2) * expected
             gate = (1 + slot) * value
             up = (2 - slot) * value
             torch.cuda.reset_peak_memory_stats()
             before = torch.cuda.memory_allocated()
-            flat = w.routed_gate_up(routed, gates, ups, routes, fused=False, a4_mode=mode, **params).cpu()
+            flat = w.routed_gate_up(routed, pairs, routes, fused=False, a4_mode=mode, **params).cpu()
             peak = torch.cuda.max_memory_allocated() - before
             slice_bytes = 2 * slot.numel() * wide * 4
             if m == 193:
@@ -348,7 +353,7 @@ def test_public_operations_on_rdna(family):
             assert torch.all(flat[:, wide:] == up[:, None])
             order = slot.argsort(stable=True)
             act = (torch.nn.functional.silu(gate) * up).bfloat16()[order]
-            fused = w.routed_gate_up(routed, gates, ups, routes, a4_mode=mode, **params).cpu()
+            fused = w.routed_gate_up(routed, pairs, routes, a4_mode=mode, **params).cpu()
             assert torch.all(fused == act[:, None])
 
     if family == "TESSERA_BF16_K1":
@@ -500,8 +505,8 @@ def test_native_swiglu_limit(monkeypatch, limit):
     from tessera import rdna_window as w
 
     monkeypatch.setattr(w, "_extension", lambda *_: SimpleNamespace(project=lambda *args: args[-3]))
-    experts = [w.Window(0, None)]
-    assert w.routed_gate_up(None, experts, experts, None, limit=limit) == (float("inf") if limit is None else limit)
+    experts = w.Experts(0, None)
+    assert w.routed_gate_up(None, experts, None, limit=limit) == (float("inf") if limit is None else limit)
 
 
 @pytest.mark.parametrize("limit", [0., -1., -float("inf"), float("nan"), "invalid"])
@@ -511,9 +516,8 @@ def test_invalid_swiglu_limit(monkeypatch, limit):
     from tessera.errors import GrammarError
 
     monkeypatch.setattr(w, "_extension", lambda *_: SimpleNamespace(project=lambda *_: None))
-    experts = [w.Window(0, None)]
     with pytest.raises(GrammarError, match="limit"):
-        w.routed_gate_up(None, experts, experts, None, limit=limit)
+        w.routed_gate_up(None, w.Experts(0, None), None, limit=limit)
 
 
 def test_loader_stages_sources_and_keeps_intermediates(monkeypatch, tmp_path):
@@ -549,6 +553,7 @@ def test_loader_stages_sources_and_keeps_intermediates(monkeypatch, tmp_path):
         ROOT / "src/tessera/serving/csrc/rdna_window.cu",
         ROOT / "src/tessera/serving/csrc/rdna_window_reader.cuh",
         ROOT / "src/tessera/serving/csrc/rdna_window_prepare.cuh",
+        ROOT / "src/tessera/serving/csrc/rdna_regdirect_common.cuh",
         ROOT / "src/tessera/serving/csrc/rdna_wmma.cuh",
     ):
         assert (workspace / path.name).read_bytes() == path.read_bytes()
@@ -560,17 +565,39 @@ def test_route_plan_only_schedules_active_blocks():
 
     ids = torch.tensor([[1, 3]] * 65 + [[3, 3]] * 2)
     plan = route_plan(ids, 5)
-    assert plan._bounds.tolist() == [0, 0, 65, 65, 134, 134]
-    slots = plan._order.tolist()
-    for prefix, block in zip(plan._schedule[1:].tolist(), (16, 32, 64)):
-        items = []
+    bounds, slots = plan.offsets.tolist(), plan.flat_sorted.tolist()
+    assert bounds == [0, 0, 65, 65, 134, 134]
+    assert set(plan.prefixes) == {16, 32, 64}
+    for block, prefix in plan.prefixes.items():
+        items, prefix = [], prefix.tolist()
         for expert, (left, right) in enumerate(zip(prefix, prefix[1:])):
             for item in range(left, right):
-                first = plan._bounds[expert].item() + (item - left) * block
-                rows = slots[first:min(first + block, plan._bounds[expert + 1].item())]
+                first = bounds[expert] + (item - left) * block
+                rows = slots[first:min(first + block, bounds[expert + 1])]
                 assert rows and all(ids.flatten()[slot].item() == expert for slot in rows)
                 items.extend(rows)
         assert sorted(items) == list(range(ids.numel()))
+
+
+@pytest.mark.parametrize("peak,down,pair", [(16, 16, 16), (17, 32, 32), (32, 32, 32), (33, 64, 32)])
+def test_routed_launch_reads_route_tables_and_widest_block(monkeypatch, peak, down, pair):
+    torch = pytest.importorskip("torch")
+    from tessera import rdna_window as w
+
+    calls = []
+    monkeypatch.setattr(w, "_extension", lambda *_: SimpleNamespace(project=lambda *args: calls.append(args)))
+    # Expert 2 has the peak. Experts 0 and 3 are empty.
+    routes = w.route_plan(torch.tensor([[2]] * peak + [[1]]), 4)
+    experts = w.Experts(0, object())
+    w.routed_down(None, experts, routes)
+    w.routed_gate_up(None, experts, routes)
+    for (_, dense, stack, _, tables, width, _, top_k, *_), block in zip(calls, (down, pair), strict=True):
+        assert dense is None and stack is experts._native and (width, top_k) == (block, 1)
+        offsets, order, prefix = tables
+        assert offsets.tolist() == [0, 0, 1, peak + 1, peak + 1]
+        assert order.tolist() == [peak, *range(peak)]
+        blocks = -(-peak // block)
+        assert prefix.tolist() == [0, 0, 1, 1 + blocks, 1 + blocks]
 
 
 @pytest.mark.parametrize("n,k", [(20, 16), (2112, 512)], ids=["single-slice", "split-k"])
@@ -595,11 +622,189 @@ def test_swiglu_clamp_preserves_nan(n, k):
 
     x = torch.full((1, k), 1. / k, dtype=torch.bfloat16, device="cuda")
     routes = w.route_plan(words.new_zeros((1, 1)), 1)
-    actual = w.routed_gate_up(x, [gate], [up], routes, limit=2.).cpu()
+    actual = w.routed_gate_up(x, w.prepare_experts([gate], [up]), routes, limit=2.).cpu()
     clamped = 2. * torch.nn.functional.silu(torch.tensor(2.)).item()
     expected = torch.tensor([[nan, nan, clamped, -clamped]], dtype=torch.bfloat16).repeat(1, n // 4)
     torch.testing.assert_close(actual, expected, rtol=0, atol=0, equal_nan=True)
     assert torch.all(actual.view(torch.int16)[actual.isnan()] == 0x7fff)
+
+
+def _random_experts(torch, w, family, experts, n, k, signed, tables=None):
+    """Prepare gate, up and down windows of experts with distinct random tables. Return them and a row maker.
+
+    Supply a list as tables to share each composed table with the caller. The list receives the tables.
+    """
+    rng = torch.Generator().manual_seed(3002)
+    pair, e4m3 = family == "TESSERA_E2M1_K2", family == "TESSERA_E4M3_K1"
+
+    def rand(high, *shape):
+        return torch.randint(high, shape, generator=rng)
+
+    def nibbles(*shape):
+        return (rand(256, *shape) & (0xff if signed else 0x77)).byte().cuda()
+
+    rep = SimpleNamespace(word_layout="legacy", words=(rand(2**32, 32 * k) - 2**31).int().cuda(),
+                          perm=torch.arange(k, dtype=torch.int32, device="cuda"),
+                          runs=torch.tensor([[2, 0, k, 0]], dtype=torch.int32, device="cuda"))
+    common = dict(rep=rep, rows=n, cols=k, window_bits=10, row_offset=0, initial_state=None)
+    channel = (1 + torch.arange(n) % 3).float().cuda()
+    plane, lut = rand(256, k // 16, n // 2).byte().cuda(), torch.arange(48, 64).byte().cuda()
+    palette = torch.arange(0x20, 0x40)
+    palette = (torch.cat((palette, palette | 0x80)) if signed else palette).byte().cuda()
+
+    def window(role, expert):
+        scale = 1. + .5 * ((expert + role) % 3)  # The split-K reducer reads only the scale of an expert.
+        if pair:
+            unit = SimpleNamespace(**common, arity=2, half=16, codes=nibbles(1024), scale_plane=plane, scale_lut=lut,
+                                   global_scale=scale)
+        elif e4m3:
+            unit = SimpleNamespace(**common, family="e4m3", scale=channel * scale, native=palette,
+                                   codes_of_state=rand(palette.numel(), 1024).byte().cuda())
+        else:
+            unit = SimpleNamespace(**common, family="value", scale=channel * scale,
+                                   table=((rand(17, 1024) - 8 * signed) / 4).bfloat16().cuda())
+        if tables is None:
+            return w.prepare_window(unit)
+        tables.append(unit.codes if pair else unit.native[unit.codes_of_state.long()] if e4m3 else unit.table)
+        return w.prepare_window(unit, table=tables[-1])
+
+    def rows(m):
+        """Return activation rows as bytes or BF16, and their scales."""
+        if pair:
+            return nibbles(m, k // 2), (48 + 8 * rand(3, m, k // 16)).byte().cuda()
+        if e4m3:
+            return palette[rand(palette.numel(), m, k).cuda()], ((1 + rand(3, m)) * .5).float().cuda()
+        return ((rand(9, m, k) - 4 * signed) / 2).bfloat16().cuda(), None
+
+    return [[window(role, expert) for expert in range(experts)] for role in range(3)], rows
+
+
+@pytest.mark.parametrize("k", [16, 64], ids=["one-part", "split-k"])
+@pytest.mark.parametrize("family", ["TESSERA_BF16_K1", "TESSERA_E4M3_K1", "TESSERA_E2M1_K2"])
+def test_device_routes_equal_dense_rows_and_replay_on_rdna(family, k):
+    torch = pytest.importorskip("torch")
+    if not torch.version.hip or not torch.cuda.is_available():
+        pytest.skip("requires a ROCm wave32 device")
+    arch = torch.cuda.get_device_properties(0).gcnArchName.split(":")[0]
+    if arch not in ("gfx1151", "gfx1201"):
+        pytest.skip("requires gfx1151 or gfx1201")
+    from tessera import rdna_window as w
+
+    experts, top, n = 256, 8, 68
+    input_global = 4. if family == "TESSERA_E2M1_K2" else 1.
+    # gfx1151 WMMA is exact only without signed cancellation or a -0 product, so its fixture has no sign.
+    (gates, ups, downs), rows = _random_experts(torch, w, family, experts, n, k, signed=arch == "gfx1201")
+    pairs = w.prepare_experts(gates, ups, input_global=input_global)
+    singles = w.prepare_experts(downs, input_global=input_global)
+    assert w.prepared_bytes(*downs, singles) == w.prepared_bytes(*downs) + singles._native.tensors()[0].nbytes
+
+    def typed(x):
+        return x.view(torch.float8_e4m3fn) if family == "TESSERA_E4M3_K1" else x
+
+    def bits(y):
+        return y.view(torch.int16)
+
+    def dense_rows(windows, x, scale, ids):
+        """Project each flat slot through its expert alone. A dense launch reads no route plan."""
+        out = torch.empty((ids.numel(), n), dtype=torch.bfloat16, device="cuda")
+        for expert in ids.unique().tolist():
+            slots = (ids.flatten() == expert).nonzero().flatten()
+            out[slots] = w.dense(typed(x[slots]), windows[expert], a_scale=None if scale is None else scale[slots],
+                                 input_global=input_global)
+        return out
+
+    for m in (1, 16, 128):
+        x, scale = rows(m)
+        flat_x, flat_scale = x.repeat_interleave(top, 0), None if scale is None else scale.repeat_interleave(top, 0)
+        rng = torch.Generator().manual_seed(m)
+        spread = torch.stack([torch.randperm(experts, generator=rng)[:top] for _ in range(m)])
+        # Top-k IDs (248 empty experts at M=1), one set of 8 experts for all tokens, and each expert in turn.
+        id_sets = (spread, spread[:1].expand(m, top).contiguous(), (torch.arange(m * top) % experts).view(m, top))
+        ids = spread.cuda()
+
+        def run(plan):
+            flat = w.routed_gate_up(typed(x), pairs, plan, fused=False, a_scale=scale)
+            fused = w.routed_gate_up(typed(x), pairs, plan, limit=2., a_scale=scale)
+            down = w.routed_down(typed(flat_x), singles, plan, sorted_input=False, a_scale=flat_scale)
+            return flat, fused, down, w.token_sum(down, top)
+
+        run(w.route_plan(ids, experts))  # Load each extension before the capture.
+        with torch.inference_mode(), torch.cuda.device(ids.device):
+            graph = torch.cuda.CUDAGraph()
+            # A capture refuses a device-to-host read, so the plan and the launches stay on the device.
+            with torch.cuda.graph(graph):
+                captured = run(w.route_plan(ids, experts))
+            for other in id_sets:
+                ids.copy_(other)
+                graph.replay()
+                plan, host = w.route_plan(ids, experts), w.route_plan(other, experts)
+                assert torch.equal(plan.offsets.cpu(), host.offsets)
+                assert torch.equal(plan.flat_sorted.cpu(), host.flat_sorted)
+                assert plan.prefixes.keys() == host.prefixes.keys()
+                assert all(torch.equal(plan.prefixes[block].cpu(), host.prefixes[block]) for block in host.prefixes)
+                # The capture sizes its M blocks from the route count. The eager plan reads the largest expert.
+                eager = run(plan)
+                for replayed, direct in zip(captured, eager, strict=True):
+                    assert torch.equal(bits(replayed), bits(direct))
+                gate_up = [dense_rows(windows, flat_x, flat_scale, ids) for windows in (gates, ups)]
+                assert torch.equal(bits(eager[0]), bits(torch.cat(gate_up, 1)))
+                assert torch.equal(bits(eager[2]), bits(dense_rows(downs, flat_x, flat_scale, ids)))
+
+
+@pytest.mark.parametrize("family", ["TESSERA_BF16_K1", "TESSERA_E4M3_K1", "TESSERA_E2M1_K2"])
+def test_stack_keeps_the_tables_that_a_caller_replaces_on_rdna(family):
+    torch = pytest.importorskip("torch")
+    if not torch.version.hip or not torch.cuda.is_available():
+        pytest.skip("requires a ROCm wave32 device")
+    arch = torch.cuda.get_device_properties(0).gcnArchName.split(":")[0]
+    if arch not in ("gfx1151", "gfx1201"):
+        pytest.skip("requires gfx1151 or gfx1201")
+    from tessera import rdna_window as w
+
+    experts, top, n, k, m = 8, 2, 68, 64, 16
+    input_global = 4. if family == "TESSERA_E2M1_K2" else 1.
+    tables = []
+    (gates, ups, downs), rows = _random_experts(torch, w, family, experts, n, k, arch == "gfx1201", tables)
+    assert all(window.table.data_ptr() == table.data_ptr() for window, table in zip((*gates, *ups, *downs), tables))
+    pairs = w.prepare_experts(gates, ups, input_global=input_global)
+    singles = w.prepare_experts(downs, input_global=input_global)
+    x, scale = rows(m)
+    flat_x, flat_scale = x.repeat_interleave(top, 0), None if scale is None else scale.repeat_interleave(top, 0)
+    if family == "TESSERA_E4M3_K1":
+        x, flat_x = x.view(torch.float8_e4m3fn), flat_x.view(torch.float8_e4m3fn)
+    ids = (torch.arange(m * top) % experts).view(m, top).cuda()
+
+    def run():
+        plan = w.route_plan(ids, experts)
+        return (w.routed_gate_up(x, pairs, plan, fused=False, a_scale=scale),
+                w.routed_down(flat_x, singles, plan, sorted_input=False, a_scale=flat_scale))
+
+    want = [y.clone() for y in run()]
+    with torch.inference_mode(), torch.cuda.device(ids.device):
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            captured = run()
+    # The descriptors hold raw addresses. The caller now replaces each table that it shares with a window.
+    held = [(table.data_ptr(), table.data_ptr() + table.nbytes) for table in tables]
+    for table in tables:
+        table.set_(table.clone())
+    # Other bytes go to each block that the allocator has free.
+    junk = [torch.zeros_like(tables[0]) for _ in range(4096)]
+    graph.replay()
+    for eager, replayed, expected in zip(run(), captured, want, strict=True):
+        assert torch.equal(eager.view(torch.int16), expected.view(torch.int16))
+        assert torch.equal(replayed.view(torch.int16), expected.view(torch.int16))
+    assert not any(first < block.data_ptr() + block.nbytes and block.data_ptr() < end
+                   for block in junk for first, end in held)
+    # A resize moves the bytes of a storage, so the stack refuses it.
+    storage = pairs._native.tensors()[1].untyped_storage()
+    with pytest.raises(RuntimeError, match="not resizable"):
+        storage.resize_(2 * storage.nbytes())
+    # The stack returns aliases, so a caller cannot replace a plane that the stack keeps.
+    for plane in (*pairs._native.tensors()[1:], *singles._native.tensors()[1:]):
+        plane.set_(torch.zeros_like(plane))
+    for eager, expected in zip(run(), want, strict=True):
+        assert torch.equal(eager.view(torch.int16), expected.view(torch.int16))
 
 
 @pytest.mark.parametrize("field", [
@@ -678,7 +883,7 @@ def test_lazy_negative_inputs_reach_native(monkeypatch, case):
         x = torch.ones(1, 16, dtype=torch.bfloat16)
         routes = w.route_plan(torch.zeros(1, 1, dtype=torch.int32), 1)
         src = torch.tensor([0.5])
-        w.routed_down(x, [w.Window(0, None)], routes, route_weight=src._neg_view())
+        w.routed_down(x, w.Experts(0, None), routes, route_weight=src._neg_view())
         actual = calls[0][6]
         assert not actual.is_neg() and torch.equal(actual.view(torch.uint8), (-src).view(torch.uint8))
     elif case == "token_sum":
@@ -737,6 +942,7 @@ def test_lazy_negative_views_on_rdna(family):
         a_scale = None if fam_id == 0 else torch.ones((2,), device="cuda", dtype=torch.float32)
 
     prepared = w.prepare_window(unit)
+    stack = w.prepare_experts([prepared])
     ext = w._extension(x, fam_id)
     routes = w.route_plan(torch.zeros((2, 1), dtype=torch.int32, device="cuda"), 1)
     rw = torch.full((2,), 0.5, dtype=torch.float32, device="cuda")
@@ -746,8 +952,8 @@ def test_lazy_negative_views_on_rdna(family):
         assert torch.equal(w.dense(x._neg_view(), prepared, a_scale=a_scale), -y)
         if a_scale is not None:
             assert torch.equal(w.dense(x, prepared, a_scale=a_scale._neg_view()), -y)
-        down = w.routed_down(x, [prepared], routes, a_scale=a_scale, route_weight=rw)
-        assert torch.equal(w.routed_down(x, [prepared], routes, a_scale=a_scale, route_weight=rw._neg_view()), -down)
+        down = w.routed_down(x, stack, routes, a_scale=a_scale, route_weight=rw)
+        assert torch.equal(w.routed_down(x, stack, routes, a_scale=a_scale, route_weight=rw._neg_view()), -down)
         if fam_id == 0:
             shared = torch.full((1, n), 3., device="cuda", dtype=torch.bfloat16)
             assert torch.equal(w.token_sum(down._neg_view(), 2), -w.token_sum(down, 2))
@@ -767,16 +973,17 @@ def test_lazy_negative_views_on_rdna(family):
         rr = w.route_plan(torch.zeros((rows_n, 1), dtype=torch.int32, device="cuda"), 1)
         rwr = rw[:rows_n]
         with pytest.raises(ValueError, match="negative view"):
-            ext.project(xr._neg_view(), [prepared._native], [], sr, None, None, None, 1, 0, 0, 0., 1., False)
+            ext.project(xr._neg_view(), prepared._native, None, sr, [], 0, None, 1, 0, 0, 0., 1., False)
         if sr is not None:
             with pytest.raises(ValueError, match="negative view"):
-                ext.project(xr, [prepared._native], [], sr._neg_view(), None, None, None, 1, 0, 0, 0., 1., False)
+                ext.project(xr, prepared._native, None, sr._neg_view(), [], 0, None, 1, 0, 0, 0., 1., False)
+        tables = [rr.offsets, rr.flat_sorted, rr.prefixes[16]]
+        for table in range(len(tables)):
+            negative = [t._neg_view() if i == table else t for i, t in enumerate(tables)]
+            with pytest.raises(ValueError, match="negative view"):
+                ext.project(xr, None, stack._native, sr, negative, 16, rwr, 1, 0, 1, 0., 1., False)
         with pytest.raises(ValueError, match="negative view"):
-            ext.project(xr, [prepared._native], [], sr, rr._order._neg_view(), rr._schedule, rwr, 1, 0, 1, 0., 1., False)
-        with pytest.raises(ValueError, match="negative view"):
-            ext.project(xr, [prepared._native], [], sr, rr._order, rr._schedule._neg_view(), rwr, 1, 0, 1, 0., 1., False)
-        with pytest.raises(ValueError, match="negative view"):
-            ext.project(xr, [prepared._native], [], sr, rr._order, rr._schedule, rwr._neg_view(), 1, 0, 1, 0., 1., False)
+            ext.project(xr, None, stack._native, sr, tables, 16, rwr._neg_view(), 1, 0, 1, 0., 1., False)
         if fam_id == 0:
             routed_bf16 = torch.ones((rows_n, n), device="cuda", dtype=torch.bfloat16)
             shared_bf16 = torch.ones((rows_n, n), device="cuda", dtype=torch.bfloat16)

@@ -23,6 +23,7 @@ def _load(arch, family):
         root / "rdna_window.cu",
         root / "rdna_window_reader.cuh",
         root / "rdna_window_prepare.cuh",
+        root / "rdna_regdirect_common.cuh",
         root / "rdna_wmma.cuh",
     )
     files = {path.name: path.read_bytes() for path in sources}
@@ -124,80 +125,86 @@ def resident_bytes(family, rows, rates, window_bits, *, has_init=False, tile_see
 
 
 def prepared_bytes(*windows):
-    """Count each backing allocation held by these prepared weights once."""
+    """Count each backing allocation held by these prepared weights and expert tables once."""
     from .serving.residency import resident_storage_bytes
 
     return resident_storage_bytes(("RDNA weight", t) for w in windows for t in w._native.tensors())
 
 
-@dataclass(frozen=True)
-class Routes:
-    _order: object
-    _schedule: object
-    top_k: int
-
-    @property
-    def _bounds(self):
-        return self._schedule[0]
-
-
-def route_plan(expert_ids, num_experts):
-    """Group flat slots by expert. Preserve slot order within each expert."""
-    import torch
-
-    if expert_ids.ndim != 2 or expert_ids.size(1) == 0 or num_experts <= 0:
-        raise ValueError("expert_ids must be [tokens,top_k] with positive top_k and num_experts")
-    if expert_ids.dtype not in (torch.int32, torch.int64) or expert_ids.numel() > 2**31 - 1:
-        raise ValueError("expert_ids must contain int32 or int64 indices and fit int32 slot counts")
-    ids, order = expert_ids.flatten().sort(stable=True)
-    keys = torch.arange(num_experts + 1, dtype=ids.dtype, device=ids.device)
-    bounds = torch.searchsorted(ids, keys, out_int32=True).cpu()
-    if int(bounds[0]) or int(bounds[-1]) != ids.numel():
-        raise ValueError("expert_ids outside [0,num_experts)")
-    # The grouped launch copies one prefix with its expert descriptors. Empty experts add no blocks.
-    sizes = torch.tensor([16, 32, 64], dtype=torch.int64, device="cpu")[:, None]
-    schedule = bounds.new_zeros((4, num_experts + 1))
-    schedule[0] = bounds
-    schedule[1:, 1:] = ((bounds.diff() + sizes - 1) // sizes).cumsum(1)
-    return Routes(order.int(), schedule, expert_ids.size(1))
-
-
-def _project(x, gate, up, routes, op, source, a_scale, input_global, a4_mode, limit, route_weight):
-    if not gate or any(w.family != gate[0].family for w in (*gate, *up)):
-        raise ValueError("provide at least one expert and use one family per launch")
-    family = gate[0].family
+def _checked_global(family, input_global):
     if not (isinstance(input_global, (int, float)) and not isinstance(input_global, bool)
             and isfinite(input_global) and input_global > 0):
         raise GrammarError("input_global must be finite and positive")
     if family != 2 and input_global != 1.:
         raise GrammarError("input_global must equal 1 for BF16 and E4M3")
+    return input_global
+
+
+@dataclass(frozen=True)
+class Experts:
+    family: int
+    _native: object
+
+
+def prepare_experts(gates, ups=(), *, input_global=1.):
+    """Write the device descriptor table of one routed projection: gate with up, or down alone.
+
+    Prepare it once. A routed call then reads no expert on the host. E2M1 fixes input_global here.
+    """
+    if not gates or any(w.family != gates[0].family for w in (*gates, *ups)):
+        raise ValueError("provide at least one expert and use one family per launch")
+    family = gates[0].family
+    native = _extension(gates[0].table, family).prepare_experts(
+        [w._native for w in gates], [w._native for w in ups], _checked_global(family, input_global))
+    return Experts(family, native)
+
+
+def route_plan(expert_ids, num_experts):
+    """Group flat slots by expert on the routing device. Preserve slot order within each expert.
+
+    This is the route of the RDNA register-direct lanes: one route_pack launch on ROCm.
+    A captured plan, and a plan of 16 routes or fewer, read nothing on the host.
+    A longer eager plan reads one scalar, the largest expert count.
+    """
+    import torch
+    from .routed_class_dispatch import rdna_route
+
+    # route_pack also sorts weights. The window kernels read route weights by flat slot.
+    weights = torch.empty(expert_ids.shape, dtype=torch.float32, device=expert_ids.device)
+    return rdna_route(expert_ids, weights, num_experts, (16, 32, 64), lambda ids: _extension(ids, 0))
+
+
+def _project(x, family, dense, experts, routes, op, source, a_scale, input_global, a4_mode, limit, route_weight):
     if a4_mode not in ("grouped", "folded") or (a4_mode == "folded" and family != 2):
         raise ValueError("a4_mode must be grouped, or folded for E2M1")
-    ext = _extension(x, family)
-    return ext.project(_resolve_neg(x), [w._native for w in gate], [w._native for w in up], _resolve_neg(a_scale),
-        routes._order if routes else None, routes._schedule if routes else None, _resolve_neg(route_weight),
-        routes.top_k if routes else 1, op, source, limit, input_global, a4_mode == "folded")
+    tables, block, top_k = [], 0, 1
+    if routes:
+        # Use the widest M block that the plan kept. A gate/up pair has no 64-route kernel.
+        block = next(b for b in ((64, 32, 16) if op == 0 else (32, 16)) if b in routes.prefixes)
+        tables, top_k = [routes.offsets, routes.flat_sorted, routes.prefixes[block]], routes.top_k
+    return _extension(x, family).project(
+        _resolve_neg(x), dense, experts, _resolve_neg(a_scale), tables, block, _resolve_neg(route_weight),
+        top_k, op, source, limit, input_global, a4_mode == "folded")
 
 
 def dense(x, weight, *, a_scale=None, input_global=1., a4_mode="grouped"):
     """Return a BF16 [M,N] projection. A4 accepts packed codes and linear UE4M3 scale bytes."""
-    return _project(x, (weight,), (), None, 0, 0, a_scale, input_global, a4_mode, 0., None)
+    return _project(x, weight.family, weight._native, None, None, 0, 0, a_scale,
+                    _checked_global(weight.family, input_global), a4_mode, 0., None)
 
 
-def routed_gate_up(x, gates, ups, routes, *, a_scale=None, input_global=1., a4_mode="grouped",
-                   fused=True, limit=inf):
+def routed_gate_up(x, experts, routes, *, a_scale=None, a4_mode="grouped", fused=True, limit=inf):
     """Return sorted SwiGLU rows, or flat [routes,2*N] gate/up projections with fused=False."""
     from .native_window_moe import checked_swiglu_limit
 
     checked = checked_swiglu_limit(None if limit == inf else limit)
-    return _project(x, gates, ups, routes, 2 if fused else 1, 0, a_scale, input_global,
+    return _project(x, experts.family, None, experts._native, routes, 2 if fused else 1, 0, a_scale, 1.,
                     a4_mode, inf if checked is None else checked, None)
 
 
-def routed_down(x, weights, routes, *, a_scale=None, input_global=1., a4_mode="grouped",
-                sorted_input=True, route_weight=None):
+def routed_down(x, experts, routes, *, a_scale=None, a4_mode="grouped", sorted_input=True, route_weight=None):
     """Write BF16 flat slots. Accept sorted or flat activation rows and optional flat route weights."""
-    return _project(x, weights, (), routes, 0, 1 if sorted_input else 2, a_scale, input_global,
+    return _project(x, experts.family, None, experts._native, routes, 0, 1 if sorted_input else 2, a_scale, 1.,
                     a4_mode, 0., route_weight)
 
 
