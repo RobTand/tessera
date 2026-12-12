@@ -1,4 +1,5 @@
 """Check the RDNA reader on CPU and the public window operations on HIP."""
+from functools import partial
 from math import exp
 import os
 from pathlib import Path
@@ -25,7 +26,7 @@ def test_host_reader_and_lds(tmp_path):
 
 
 def test_price_of_tile_history_and_shared_tables():
-    from tessera.rdna_window import resident_bytes
+    from tessera.rdna_window import EXPERT_BYTES, resident_bytes
 
     rates = (2, 3, 4, 7) * 8
     for family, rows, table_width in (("TESSERA_BF16_K1", 516, 2), ("TESSERA_E4M3_K1", 516, 1),
@@ -39,8 +40,15 @@ def test_price_of_tile_history_and_shared_tables():
             assert resident_bytes(family, rows, rates, bits, has_init=True) == base + table + 128
             assert resident_bytes(family, rows, rates, bits, tile_seeds=True) == base + table + 256
             assert resident_bytes(family, rows, rates, bits, shared_table=True) == base
-    with pytest.raises(ValueError, match="rate"):
-        resident_bytes("TESSERA_BF16_K1", 516, (9,) * 16, 12, routed=True)
+            assert resident_bytes(family, rows, rates, bits, descriptors=256) == base + table + 256 * EXPERT_BYTES
+    for stack in (dict(routed=True), dict(descriptors=1)):
+        with pytest.raises(ValueError, match="rate"):
+            resident_bytes("TESSERA_BF16_K1", 516, (9,) * 16, 12, **stack)
+    with pytest.raises(ValueError, match="descriptors"):
+        resident_bytes("TESSERA_BF16_K1", 516, rates, 12, descriptors=-1)
+    # The compiler holds the size of one descriptor equal to the priced constant.
+    source = (ROOT / "src/tessera/serving/csrc/rdna_window.cu").read_text()
+    assert f"static_assert(sizeof(Expert) == {EXPERT_BYTES}," in source
 
 
 @pytest.mark.parametrize("platform,retained,reason", [
@@ -232,9 +240,9 @@ def test_public_operations_on_rdna(family):
     input_global = 4. if pair else 1.
     pairs = w.prepare_experts([window] * 3, [window] * 3, input_global=input_global)
     downs = w.prepare_experts([window] * 3, input_global=input_global)
-    # A routed stack adds its descriptor table to the planes of its windows.
-    assert w.prepared_bytes(window, pairs, downs) == w.prepared_bytes(window) + sum(
-        stack._native.tensors()[0].nbytes for stack in (pairs, downs))
+    # Each stack adds one descriptor for each of its three experts to the planes of the window that they share.
+    assert w.prepared_bytes(window, pairs, downs) == w.resident_bytes(family, n, rates, bits, has_init=True,
+                                                                      descriptors=6)
     for m in (*range(10), 17, 33):
         rows = torch.arange(m)[:, None]
         a = (rows + col) % 4
@@ -717,7 +725,11 @@ def test_device_routes_equal_dense_rows_and_replay_on_rdna(family, k):
     (gates, ups, downs), rows = _random_experts(torch, w, family, experts, n, k, signed=arch == "gfx1201")
     pairs = w.prepare_experts(gates, ups, input_global=input_global)
     singles = w.prepare_experts(downs, input_global=input_global)
-    assert w.prepared_bytes(*downs, singles) == w.prepared_bytes(*downs) + singles._native.tensors()[0].nbytes
+    # The fixture packs each column at rate 2. One unit of a stack carries the descriptors of the stack.
+    price = partial(w.resident_bytes, family, n, (2,) * k, 10, routed=True)
+    assert all(w.prepared_bytes(window) == price() for window in (*gates, *ups, *downs))
+    for stack, units in ((pairs, 2 * experts), (singles, experts)):
+        assert w.prepared_bytes(stack) == (units - 1) * price() + price(descriptors=experts)
 
     def typed(x):
         return x.view(torch.float8_e4m3fn) if family == "TESSERA_E4M3_K1" else x
