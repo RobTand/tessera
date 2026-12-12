@@ -12007,9 +12007,9 @@ the dispatch counts per window and priced module, the resident byte audit, the s
 and the number of scored windows.
 Each scored window must cover every priced module. `--platform` is `gfx1151`, `gfx1201` or a CUDA
 token such as `sm_121`, and it must equal the token probed from the device: `gcnArchName` on HIP,
-the compute capability on CUDA. Every dispatch must report a served route on that platform. A dense
-or routed pair must be a launch that `dispatch_spec.ROUTE_LAUNCHES` serves for the module's structure
-on that platform. RDNA admits only the register-direct pairs, and CUDA admits none of them.
+the compute capability on CUDA. Every dispatch must report a served route on that platform. The config scheme and manifest must agree on each module's family, structure and activation contract.
+The event must match that contract and the resident policy. Dense and routed pairs must be resident batch
+launches in `dispatch_spec.ROUTE_LAUNCHES` for that family, contract, structure and platform. RDNA admits only the register-direct pairs, and CUDA admits none of them.
 `torch_window` and `torch_materialize_stock` are not launches in that table, so they are refused.
 The scorer hashes the student config, serving manifest, optional weight index, and shards before and after vLLM loads the model.
 

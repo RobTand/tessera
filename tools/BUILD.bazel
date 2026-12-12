@@ -788,6 +788,7 @@ ts_py_library(
         "//src/tessera:__init__",
         "//src/tessera:arithmetic_models",
         "//src/tessera:image_metadata",
+        "//src/tessera:metadata",
         "//src/tessera:rdna_regdirect_launch",
         "//src/tessera:serving/__init__",
         "//src/tessera:serving/backend",
