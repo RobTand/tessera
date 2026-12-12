@@ -73,8 +73,9 @@ def dequantize_nvfp4_multi_term(q, sf, a_global, *, dtype=torch.float32):
     if (sf.shape != (*q.shape[:2], q.shape[-1] // 8) or a_global.shape != q.shape[:2]
             or q.dtype != torch.uint8 or sf.dtype != torch.uint8 or a_global.dtype != torch.float32):
         raise ValueError("q, sf or a_global has an invalid shape or dtype")
-    decoded = _decode(q, sf, dtype) / a_global.to(dtype).unsqueeze(-1)
-    return decoded.clamp(-torch.finfo(dtype).max, torch.finfo(dtype).max).sum(0)
+    decoded = _decode(q, sf, torch.promote_types(torch.float32, dtype)) / a_global.unsqueeze(-1)
+    limit = torch.finfo(dtype).max
+    return decoded.clamp(-limit, limit).to(dtype).sum(0)
 
 
 def _weights(weight, name="weight"):
