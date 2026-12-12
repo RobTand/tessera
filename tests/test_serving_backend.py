@@ -866,7 +866,7 @@ def test_native_call_uses_tensor_device(monkeypatch, entry, extension):
                 op._init_fn(*([x] * 8), 2, 1, "value")
         elif entry.endswith("holder_decode"):
             op(types.SimpleNamespace(device=torch.device("cuda"), op_args=lambda: ([x], [], 1, 1)))
-        elif "bf16_route" in entry:
+        elif entry == "tessera.serving.bf16_route:_materialised_path":
             op(x, [torch.empty(1)], [], 1)
         else:
             op(x, x, x, [x], [], 1)
