@@ -146,7 +146,7 @@ def test_cached_blob_round_trip_keeps_original_unit_name_and_bytes(encoded, monk
 def test_accepted_wire_checks_malformed_decoder_metadata(encoded):
     api = _api()
     weight = encoded[0][:16, :32].contiguous()
-    blob = encode_linear(weight.float(), grid=E2M1_GRID, q256=768, name="tiny",
+    blob = encode_linear(weight.float(), grid=E2M1_GRID, q256=768, name="tiny.weight",
                          verify=False, scale_refit=0).blob
     identity = api.encoding_input_identity(weight, "tiny", E2M1_GRID, 768)
     record = api.make_unit_record(blob, identity, filename="tiny.tessera")
@@ -583,8 +583,7 @@ def test_complete_cached_export_preserves_dense_and_expert_originals(
     originals = []
     for index, identity in enumerate(identities):
         filename = f"unit-{index}.tessera"
-        blob = (with_unit_id(encoded[1], identity["projection"]["tensor"])
-                if "projection" in identity else encoded[1])
+        blob = with_unit_id(encoded[1], identity["unit"] + ".weight")
         originals.append(blob)
         (cache / filename).write_bytes(blob)
         records[identity["unit"]] = api.make_unit_record(blob, identity, filename=filename)
@@ -698,13 +697,14 @@ def test_dense_resume_uses_same_record_and_wire_validation(encoded):
     api = _api()
     expected = api.encoding_input_identity(encoded[0], "model.layers.0.self_attn.q_proj",
                                            E4M3_GRID, 1024)
-    record = api.make_unit_record(encoded[1], expected, filename="dense.tessera")
-    accepted = api.verify_cached_unit(encoded[1], record, expected)
-    assert accepted.blob == encoded[1]
+    blob = with_unit_id(encoded[1], expected["unit"] + ".weight")
+    record = api.make_unit_record(blob, expected, filename="dense.tessera")
+    accepted = api.verify_cached_unit(blob, record, expected)
+    assert accepted.blob == blob
     changed = api.encoding_input_identity(encoded[0], "model.layers.0.self_attn.q_proj",
                                           E4M3_GRID, 1280)
     with pytest.raises(ValueError, match="recipe"):
-        api.verify_cached_unit(encoded[1], record, changed)
+        api.verify_cached_unit(blob, record, changed)
 
 
 def test_cached_record_refuses_reach_disagreeing_with_profile(encoded):
@@ -839,9 +839,8 @@ def _calibrated_packed_export(tmp_path, calibrated_wires, monkeypatch, layout, *
     for index, identity in enumerate(identities):
         key = identity["unit"]
         weight, hessian, blob = logical[key]
-        if "projection" in identity:
-            blob = with_unit_id(blob, identity["projection"]["tensor"])
-            logical[key] = weight, hessian, blob
+        blob = with_unit_id(blob, key + ".weight")
+        logical[key] = weight, hessian, blob
         filename = f"unit-{index}.tessera"
         (cache / filename).write_bytes(blob)
         records[identity["unit"]] = api.make_unit_record(blob, identity, filename=filename)
@@ -1568,3 +1567,16 @@ def test_cached_dense_slice_identity_rejects_substitutions(tmp_path):
     with pytest.raises(ValueError, match="wire unit_id"):
         cached_unit.verify_cached_unit(other, dict(record, blob_bytes=len(other),
                                        blob_sha256=hashlib.sha256(other).hexdigest()), identity)
+
+
+def test_whole_dense_wire_must_match_planned_layer(encoded):
+    api = _api()
+    weight, blob = encoded
+    name = "model.layers.0.feed_forward.w1.weight"
+    identity = api.encoding_input_identity(-weight, name, E4M3_GRID, 1024)
+    with pytest.raises(ValueError, match="wire unit_id"):
+        api.make_unit_record(blob, identity, filename="wrong.tessera")
+    record = api.make_unit_record(blob, api.encoding_input_identity(weight, TENSOR, E4M3_GRID, 1024),
+                                  filename="wrong.tessera")
+    with pytest.raises(ValueError, match="wire unit_id"):
+        api.verify_cached_unit(blob, dict(record, identity=identity), identity)

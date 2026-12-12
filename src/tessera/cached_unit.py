@@ -498,14 +498,13 @@ def _check_wire(blob: bytes, identity: dict) -> ParsedArtifact:
         raise ValueError("cached unit projection geometry disagrees with source identity")
     artifact = parse(blob)
     manifest = artifact.manifest
-    unit_id = manifest.branch.unit_id
     if projected:
         unit_id = identity["projection"]["tensor"]
     elif "dense_role" in identity:
         unit_id = identity["dense_role"]["wire_unit_id"]
     elif "dense_slice" in identity:
         unit_id = identity["unit"]
-    elif identity["unit"] in EMBEDDING_OWNERS:
+    else:
         unit_id = identity["unit"] + ".weight"
     if manifest.branch.unit_id != unit_id:
         raise ValueError(f"cached unit wire unit_id {manifest.branch.unit_id!r} "
