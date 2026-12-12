@@ -244,6 +244,11 @@ fn test_attributes(
         .filter(|v| !v.is_null())
         .map(|v| num(v).context("duration"))
         .transpose()?;
+    let measured = node_seconds
+        .get(lane)
+        .and_then(|l| l.get(path))
+        .and_then(Value::as_object)
+        .filter(|measured| !measured.is_empty());
     if let Some(value) = file_seconds
         && value > SHARD_SECONDS
     {
@@ -259,9 +264,8 @@ fn test_attributes(
         let shards = MAX_SHARDS.min((value / SHARD_SECONDS).ceil()).min(limit);
         shard_count = Some(shards as i64);
         file_seconds = Some(value / shards);
-        if let Some(Value::Object(measured)) = node_seconds.get(lane).and_then(|l| l.get(path))
+        if let Some(measured) = measured
             && shards > 1.0
-            && !measured.is_empty()
         {
             let named = measured
                 .iter()
@@ -286,8 +290,8 @@ fn test_attributes(
         .filter(|s| *s != 0.0)
         .unwrap_or(0.0)
         .max(num(&seconds).context("budget seconds")?);
-    for limit in slow.values() {
-        needed = needed.max(num(limit).context("slow limit")?);
+    for limit in slow.values().chain(measured.into_iter().flat_map(|nodes| nodes.values())) {
+        needed = needed.max(num(limit).context("node seconds")?);
     }
     needed *= 3.0;
     let timeout = [("moderate", 300.0), ("long", 900.0), ("eternal", 3600.0)]

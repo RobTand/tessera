@@ -140,6 +140,11 @@ when a measured slow-node budget times 1.5 exceeds that cap, the collector
 uses that exact allowance for the node. The global timeout cannot stop a
 measured exception before its allowed budget. Final JUnit budget checks
 still enforce the unchanged JSON limits and tolerance.
+The Bazel runner sends every slow-node budget of a file to the collector.
+The collector refuses a budget that is not an exact collected node of that
+file. It compares before it removes other shards and quarantined nodes. A
+file that collects no test in a lane, such as a torch file in the bytes
+lane, is not compared in that lane.
 Bootstrap limits include cold-worker observations from both architecture
 assignments of the fixed partition. Timings include setup and teardown through
 xunit1 JUnit. Scheduling group

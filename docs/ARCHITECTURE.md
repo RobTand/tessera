@@ -13690,6 +13690,7 @@ Fixture groups are local to each file. A common mark can join tests across files
 The BUILD generator caps each lane's shard count when the source bounds the number of independent components.
 Bazel assigns whole components by decreasing estimated node time when the file has node measurements or slow-node budgets.
 The generator sends the target's per-lane JUnit times from `gate_durations.json` in its budget argument.
+The Bazel timeout class of a target is at least three times each of these values: its largest measured node time, the default budget and each of its slow-node budgets.
 Both runners disable pytest plugin autoload. Bazel loads the collector and timeout plugins. The hosted runner also loads xdist.
 When Bazel requests test outputs, a pytest plugin records the selected nodes for TL3b.
 The runner publishes `test.outputs/tl3b_outcomes.json` before it applies the JUnit and budget rules.
@@ -13828,6 +13829,7 @@ Scheduling group suffixes do not change budget or evidence test identities.
 Recorded slow-node budgets also set their runtime timeouts when their
 1.5-times allowance exceeds the default 300-second pytest cap; the JSON
 limits and final budget checks are unchanged.
+The collector refuses a slow-node budget that is not an exact collected node of its file.
 
 `tools/ci/gate_flaky.json` grants one retry to exact nodes owned by open
 deflake issues. The hosted planner checks owners with the quarantine client

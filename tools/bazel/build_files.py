@@ -144,19 +144,20 @@ def test_attributes(path, lane, durations, quarantine, budget, root=ROOT, node_s
     elif deselect:
         attributes['args'] += ['--deselect=' + node for node in deselect]
     seconds = durations.get(lane, {}).get(path)
+    measured = (node_seconds or {}).get(lane, {}).get(path) or {}
     if seconds is not None and seconds > SHARD_SECONDS:
         # Removing a bridge node can split its fixture component.
         limit = None if deselect else component_limit(root / path, root)
         shards = min(MAX_SHARDS, math.ceil(seconds / SHARD_SECONDS), limit or MAX_SHARDS)
         attributes['shard_count'] = shards
         seconds /= shards
-        if shards > 1 and (measured := (node_seconds or {}).get(lane, {}).get(path)):
+        if shards > 1 and measured:
             own['node_seconds'] = {path + '::' + name: value for name, value in measured.items()}
     # Bazel tokenizes args like a shell, so the JSON is shell-quoted.
     attributes['args'].insert(0, '--budget=' + shlex.quote(json.dumps(own, sort_keys=True, separators=(',', ':'))))
-    # A slow node stays in one shard. Averaging the file's time across shards
-    # must not cut off that node before its existing hosted-gate allowance.
-    needed = max(seconds or 0, own['seconds'], *own['slow'].values()) * 3
+    # A node stays in one shard. Averaging the file's time across shards must
+    # not cut off a node before its hosted-gate allowance or its measured time.
+    needed = max(seconds or 0, own['seconds'], *own['slow'].values(), *measured.values()) * 3
     attributes['timeout'] = next((name for name, limit in (
         ('moderate', 300), ('long', 900), ('eternal', 3600)) if limit >= needed), None)
     if attributes['timeout'] is None:
