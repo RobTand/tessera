@@ -13660,7 +13660,8 @@ fallback one. A census (`tools/tessera_route_census.py`) that reads
 `publish`. `.github/workflows/gate.yml` adds `pr-gate` on PR pushes and
 `gate` on authenticated Mergify batch drafts. Both run the tests bazel-diff
 selects on BuildBuddy, through Bazel (#1589): one target per test file and
-hosted lane, bytes-only and torch CPU, on amd64 per pull request and on amd64
+hosted lane, bytes-only and torch CPU, and one `rust_test` per crate of
+`rust/crates` ([Rust crates](bazel.md#rust-crates)), on amd64 per pull request and on amd64
 and arm64 in the post-merge record. A hosted boundary job keeps the no-torch proofs
 and the budget and quarantine policies. Neither covers CUDA-gated tests.
 

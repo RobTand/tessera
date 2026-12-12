@@ -1,6 +1,6 @@
 # Bazel
 
-Bazel runs the merge gate's test population on BuildBuddy, one target per test file and hosted lane (#1589):
+Bazel runs the merge gate's test population on BuildBuddy, one target per test file and hosted lane (#1589), and one `rust_test` per crate ([Rust crates](#rust-crates)):
 
 - `//tests:test_x` runs `tests/test_x.py` with the CPU torch wheel, like the hosted gate's torch lane.
 - `//tests:test_x.bytes` runs it with no torch, like the no-torch lane. A file that needs a package the lane lacks isn't collected, which is what `tests/conftest.py` decides on the hosted gate too.
@@ -86,6 +86,18 @@ The C++ that CPU tests compile at run time (torch's `cpp_extension`, Inductor's 
 3. Commit the `BUILD.bazel` changes it writes.
 
 The same applies after you add a module or an import, or a fixture a test reads. `tests/test_bazel_build.py` fails when a generated file is stale, when a gate file lacks a target in a lane, or when a target the cloud gate leaves out has no reason.
+
+## Rust crates
+
+`MODULE.bazel` adds `rules_rust` with the Rust 1.88 toolchain for amd64 and arm64 executors.
+`tools/bazel/BUILD.bazel` calls the `ts_crate` macro of `tools/bazel/rust.bzl` once for each crate in `rust/crates/`.
+The macro declares the cdylib or binary of the crate, and a `rust_test` for its unit tests.
+The gate population includes every `rust_test`. A change to a source file of a crate selects the `rust_test` of that crate, and each test that gets `//tools/bazel:rust_bins`.
+
+The crate sources are files of the root package, so each crate lists them. A missing file fails the compile.
+Each `Cargo.lock` has its own `crate_universe` hub (`@crates_<name>`), which keeps the exact pins and features of each crate.
+`tessera-graph-rs` and `tessera-srcdeps-rs` lock the same Ruff revision, but one hub for the two would build `tessera-srcdeps-rs` with the `serde_json` features of `tessera-graph-rs` (`float_roundtrip`, `preserve_order`).
+`MODULE.bazel.lock` records the digest of each `Cargo.toml` and `Cargo.lock`, and CI uses `--lockfile_mode=error`. Thus, after a change to one of them or to `MODULE.bazel`, regenerate `MODULE.bazel.lock` with `bazel mod deps --lockfile_mode=update` in a Flux job. A changed lock runs every test.
 
 ## Full shard plans
 

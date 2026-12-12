@@ -1,4 +1,5 @@
 load("@rules_python//python:py_library.bzl", "py_library")
+load(":rust.bzl", "rust_bins", "ts_crate")
 
 package(default_visibility = ["//visibility:public"])
 
@@ -69,4 +70,59 @@ py_library(
         "runtime.py",
     ],
     deps = ["//src/tessera:_dev/pytest_population"],
+)
+
+# The rust/crates engines. Their sources are files of the root package, so each
+# crate lists them; a missing file fails the compile.
+ts_crate(
+    "tessera-alphabet-rs",
+    "cdylib",
+    ["lib.rs", "engine.rs"],
+    deps = ["@crates_alphabet//:sha2"],
+)
+
+ts_crate(
+    "tessera-graph-rs",
+    "bin",
+    ["main.rs", "evidence.rs", "graph.rs", "measure.rs", "ppath.rs", "pyast.rs", "pyjson.rs", "render.rs", "scan.rs", "shard.rs"],
+    dev_deps = ["@crates_graph//:tempfile"],
+    deps = ["@crates_graph//:" + name for name in [
+        "anyhow",
+        "indexmap",
+        "rayon",
+        "regex",
+        "ruff_python_ast",
+        "ruff_python_parser",
+        "ruff_text_size",
+        "rustc-hash",
+        "rustix",
+        "serde_json",
+        "toml",
+    ]],
+)
+
+ts_crate(
+    "tessera-srcdeps-rs",
+    "bin",
+    ["main.rs", "pypath.rs", "scan.rs", "tree.rs"],
+    deps = ["@crates_srcdeps//:" + name for name in ["regex", "ruff_python_ast", "ruff_python_parser", "ruff_text_size", "serde_json"]],
+)
+
+ts_crate(
+    "tessera-wire-rs",
+    "cdylib",
+    ["lib.rs", "body.rs", "engine.rs", "ffi.rs", "pool.rs", "window.rs"],
+    deps = ["@crates_wire//:rayon"],
+)
+
+# The engines for the Python parity tests: a test that tools/bazel/test_inputs.bzl
+# gives a `rust` list carries them as data, and tools/bazel/runtime.py names them.
+rust_bins(
+    name = "rust_bins",
+    crates = {
+        ":tessera_alphabet_rs": "tessera-alphabet-rs",
+        ":tessera_graph_rs": "tessera-graph-rs",
+        ":tessera_srcdeps_rs": "tessera-srcdeps-rs",
+        ":tessera_wire_rs": "tessera-wire-rs",
+    },
 )
