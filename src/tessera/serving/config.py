@@ -41,39 +41,11 @@ them degrade to BF16:
   DOES.  Two different questions, two machine-readable fields, and a producer
   may gate on either.
 
-WHERE THE MoE ROUTE PLUGS IN.  ``get_quant_method``'s MoE branch is the seam
-(derived from vLLM's MoE layer module, never a hand-kept name list, so a
-version rename cannot slip it into the silent unquantized fallback).  A stack
-whose scheme declares ``structure: routed_moe`` goes to ITS FAMILY'S expert
-builder, read off ``scheme.MOE_BUILDERS`` exactly as a Linear's route is read
-off ``scheme.ROUTES``: ``TESSERA_FP8`` to ``moe_route``, which decodes one
-container per expert PROJECTION into the stock per-channel FP8 expert
-parameters and dispatches through vLLM's own fused-MoE kernel (the same
-``select_fp8_moe_backend`` / ``convert_to_fp8_moe_kernel_format`` /
-``make_fp8_moe_kernel`` path ``CompressedTensorsW8A8Fp8MoEMethod`` takes at
-``strategy: channel``); ``TESSERA_NVFP4`` to ``nvfp4_moe_route`` (tessera#492),
-which decodes E2M1x2 wires into the stock modelopt NVFP4 expert parameter
-set and dispatches through the same ``select_nvfp4_moe_backend`` /
-``convert_to_nvfp4_moe_kernel_format`` / ``make_nvfp4_moe_kernel`` path
-``ModelOptNvFp4FusedMoE`` takes.  A family absent from ``MOE_BUILDERS`` is
-refused by name through the FP8 builder's front door
-(``refuse_a_family_with_no_expert_route``).  ``TESSERA_BF16`` goes to
-``moe_route`` too (tessera#609): a compressed BF16 expert stack is served on
-the compact native window lane with the row scale on the fp32 epilogue,
-and has no materialising path; a SOURCE-precision BF16 stack is still
-the passthrough ``ignore`` gives.  When the checkpoint carries
-(``ResearchSelectedMoeConfig.applies_to``: FP8/E4M3, BF16/BF16) take the
-selected owner; an NVFP4 stack beside them takes its production builder.
-
-``runtime_contract.json`` v16 publishes two ``routed_moe`` cells, and only
-two: ``TESSERA_E4M3_K1`` at rung 1024 on ``sm_121``, resident/eager, decode
-and batch, attested on the exact ``eugr/spark-vllm`` image the complete
-LFM2.5-8B-A1B artifact was censused and KL-compared on
-(``docs/measurements/tessera-lfm-campaign-2026-09-04.md`` sections 7-10).
-Every other rung, image, the compiled and streamed forms and any expert or
-tensor parallelism are unattested for this structure.  That is the
-``loader_axes`` precedent: what the loader DOES is a different published
-fact from what has been served, and the cell names exactly the second.
+For routed experts, ``get_quant_method`` selects the builder from
+``scheme.MOE_BUILDERS``. FP8 and BF16 share the native WINDOW dispatcher.
+NVFP4 uses its native W4A4 builder. An explicit ``ignore`` entry lets vLLM
+load the original expert weights. Check ``lane_eligibility`` in the packaged
+contract for the exact combinations with serving evidence.
 
 MoE AND PARALLELISM. Expert parallelism assigns whole expert units; tensor
 parallelism inside an expert partitions gate/up rows and down columns. The
