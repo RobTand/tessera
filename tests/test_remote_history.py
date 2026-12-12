@@ -2,6 +2,7 @@
 import importlib.util
 from pathlib import Path
 import subprocess
+from types import SimpleNamespace
 
 import pytest
 
@@ -44,6 +45,19 @@ def partial_clone(tmp_path, monkeypatch):
     assert git(clone, 'rev-parse', '--is-shallow-repository') == 'true'
     assert git(clone, 'config', '--get', 'remote.origin.promisor') == 'true'
     return clone, head, old
+
+
+@pytest.mark.parametrize('stage', ['plan', 'selected', 'full'])
+def test_runner_checks_out_the_merge_before_gate_imports(stage):
+    base, feature, merge = 'a' * 40, 'b' * 40, 'c' * 40
+    args = SimpleNamespace(mode='pr', base=base, head=merge, checkout=feature, branch='feature',
+                           repo=remote_gate.REPOSITORY, cpu=4, memory='8GB', timeout=45)
+    labels = ['//tests:first', '//tests:second']
+    plan = remote_gate.full_shard_plan.selected_plan(base, merge, labels, labels, [], {})
+    request = remote_gate.run_request(args, full_shard=('amd64', 0) if stage == 'full' else None,
+                                      selected_shard=(0, plan) if stage == 'selected' else None)
+    assert request['commit_sha'] == merge
+    assert f'--head {merge}' in request['steps'][0]['run']
 
 
 def test_full_history_hydrates_a_real_shallow_partial_clone(partial_clone, monkeypatch):

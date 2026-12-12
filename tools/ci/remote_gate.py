@@ -297,7 +297,7 @@ def run_request(args, full_shard=None, selected_shard=None):
     return {
         'repo': args.repo,
         'branch': args.branch,
-        'commit_sha': args.checkout or args.head,
+        'commit_sha': args.head,
         # The runner image's Python 3.12 is the version Tessera's gate runs.
         'steps': [{'run': 'python3 ' + shlex.join(command)}],
         'env': {'GIT_REPO_DEFAULT_BRANCH': 'master', 'PYTHONDONTWRITEBYTECODE': '1'},
@@ -823,7 +823,6 @@ def main(argv=None):
     parser.add_argument('mode', choices=['pr', 'main'])
     parser.add_argument('--base', default='')
     parser.add_argument('--head', required=True)
-    parser.add_argument('--checkout', default='', help='commit the runner clones before the gate fetches HEAD')
     parser.add_argument('--branch', required=True)
     parser.add_argument('--repo', default=REPOSITORY)
     parser.add_argument('--prs', default='', help='comma-separated merged PR numbers')
