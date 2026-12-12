@@ -738,14 +738,11 @@ fn is_dir(path: &PyPath) -> R<bool> {
     }
 }
 
-/// `fnmatch.translate(pattern)` matched in full, for patterns without `[`.
-fn fnmatch(pattern: &[char], name: &[char]) -> bool {
-    match pattern.split_first() {
-        None => name.is_empty(),
-        Some(('*', rest)) => (0..=name.len()).any(|skip| fnmatch(rest, &name[skip..])),
-        Some(('?', rest)) => !name.is_empty() && fnmatch(rest, &name[1..]),
-        Some((c, rest)) => name.first() == Some(c) && fnmatch(rest, &name[1..]),
-    }
+/// Compile one component. The caller declines bracket expressions.
+fn component_pattern(pattern: &str) -> R<regex::Regex> {
+    let body = regex::escape(pattern).replace(r"\*", ".*").replace(r"\?", ".");
+    regex::Regex::new(&format!(r"(?s)\A{body}\z"))
+        .map_err(|error| Stop::Decline(error.to_string()))
 }
 
 /// Python's `repr` of an ASCII `str`.
@@ -1191,14 +1188,14 @@ impl<'s, 't> Resolver<'s, 't> {
         let Ok(entries) = std::fs::read_dir(os_path(base)?) else {
             return Ok(Vec::new());
         };
-        let pattern: Vec<char> = pattern.chars().collect();
+        let pattern = component_pattern(pattern)?;
         let mut found = Vec::new();
         for entry in entries {
             let Ok(entry) = entry else {
                 return Ok(Vec::new());
             };
             let name = utf8(entry.file_name())?;
-            if fnmatch(&pattern, &name.chars().collect::<Vec<_>>()) {
+            if pattern.is_match(&name) {
                 found.push(base.join_str(&name));
             }
         }
