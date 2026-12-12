@@ -992,7 +992,10 @@ def build_tessera_moe_method(scheme: Mapping, prefix: str, mode: str, layer, *,
 
         def resident_tensors(self, layer):
             if self._packed is not None:
-                yield from named_resident_tensors(self._packed, 'tessera_packed')
+                for name, tensor in named_resident_tensors(self._packed, 'tessera_packed'):
+                    if tensor.numel() or name not in ("tessera_packed.dispatch.empty",
+                                                      "tessera_packed.routed_classes.empty_scale"):
+                        yield name, tensor
             if self._expert_inverse is not None:
                 yield 'tessera_expert_inverse', self._expert_inverse
 

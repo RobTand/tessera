@@ -425,7 +425,7 @@ def test_routed_fp8_t2_serving(monkeypatch):
 
     declared = list(method.resident_tensors(layer))
     control = bind(False)
-    expected = [*control[0], *control[1], control[4].empty, inverse]
+    expected = [*control[0], *control[1], inverse]
 
     def signature(tensors):
         return Counter((t.dtype, tuple(t.shape), t.untyped_storage().nbytes()) for t in tensors)
