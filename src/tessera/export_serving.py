@@ -199,7 +199,7 @@ from tessera.serving.scheme import (  # noqa: E402
     require_head_admission, require_head_source_shape, require_lane_compatibility, validate_tessera_moe_scheme)
 from tessera.stock import (  # noqa: E402
     FLOAT_QUANTIZED, MIXED_PRECISION, NVFP4_PACK_QUANTIZED, materialize_stock,
-    share_global, stock_bytes, vllm_fp4_predicate)
+    _po2, require_untransformed, share_global, stock_bytes, vllm_fp4_predicate)
 from tessera.unit_artifact import parse_unit_artifact  # noqa: E402
 from tessera.unit_codec import parse_unit_metadata, served_table_sha256  # noqa: E402
 from tessera.checkpoint_identity import read_serving_manifest, sha256_files, unique_json_pairs  # noqa: E402
@@ -2867,6 +2867,27 @@ def _dense_hout_slice(part, total_rows: int, activation) -> "tuple[int, int] | N
     return (part.row_offset, part.source_rows)
 
 
+def _stock_size(parsed, unit, exported, family):
+    """Count the stock layout after the wire reader has checked scale words and extents."""
+    require_untransformed(unit, "materialize_stock")
+    manifest = parsed.manifest
+    rows, cols = exported.rows, exported.columns
+    if (rows, cols) != (manifest.geometry.rows, manifest.geometry.columns) or family_for(parsed.grid) != family:
+        raise GrammarError(f"{exported.name}: stock shape or family differs from the wire")
+    if manifest.scale_plane.kind != served_recipe(parsed.grid, exported.q256).scale_plane:
+        raise GrammarError(f"{exported.name}: stock scale plane differs from the served recipe")
+    count = rows * cols
+    if family == BF16:
+        return 2 * count
+    if family == FP8:
+        return count + 4 * rows
+    half = manifest.geometry.half_weights
+    if cols % 2 or cols % half:
+        raise GrammarError(f"{cols} columns do not pack to nibble pairs and per-{half} scales")
+    _po2(float(manifest.scale_plane.global_scale), "the unit's global scale")
+    return count // 2 + count // half + 4
+
+
 def encode_dense_role(weight, tensor, name, grid, q256, *, activation, device, verify,
                       row_slice=None, parent_rows=None):
     # A row slice must name its explicit ``(row_offset, source_rows)`` span when
@@ -4600,6 +4621,7 @@ def _main(resources):
             roles = []
             role_records = []
             native_a4_roles = []
+            raw_roles = []
             stock_tensors: dict[str, dict] = {}
             for part in partitions[module]:
                 member = part.tensor
@@ -4613,7 +4635,8 @@ def _main(resources):
                         weight, member, unit_name, member_grid, q256, activation=activation,
                         device=args.device, verify=not args.no_verify,
                         row_slice=rslice, parent_rows=source_rows)
-                    parsed = parse_unit_artifact(exported.blob, device=args.device)
+                    parsed = (parse_unit_metadata(exported.blob) if twin is None else
+                              parse_unit_artifact(exported.blob, device=args.device))
                     stock_code = DEFAULT_CODE
                 else:
                     from tessera.cached_unit import parse_accepted_unit
@@ -4647,13 +4670,20 @@ def _main(resources):
                                             dense_input_scales[module], f"{module} role {role!r}")
                     except GrammarError as exc:
                         raise SystemExit(str(exc)) from exc
-                roles.append((role, exported.rows, exported.blob, unit, forests))
+                roles.append((role, exported.rows, exported.blob))
                 if family == NVFP4:
                     native_a4_roles.append({"rows": exported.rows, "cols": exported.columns,
                                             "rates": unit.rates, "arity": parsed.grid.arity,
                                             "half": unit.half, "window_bits": unit.window_bits,
                                             "tile_rows": RDNA_TILE_ROWS if is_rdna_pricing_backend(_pricing_backend(args.target_platform)) else 512})
-                stock_tensors[unit_name] = materialize_stock(unit, forests, stock_code)
+                else:
+                    raw_roles.append({"rows": exported.rows, "cols": exported.columns,
+                                      "rates": unit.rates, "window_bits": unit.window_bits})
+                if twin is None:
+                    stock_size = _stock_size(parsed, unit, exported, family)
+                else:
+                    stock_tensors[unit_name] = materialize_stock(unit, forests, stock_code)
+                    stock_size = stock_bytes(stock_tensors[unit_name])
                 role_records.append({
                     "tensor": member, "role": role, "rows": exported.rows, "cols": exported.columns,
                     # Each role indexes rows within its own source tensor.
@@ -4662,7 +4692,7 @@ def _main(resources):
                     "grid": member_grid.name, "q256": q256, "family": family,
                     "wire_bytes": exported.exact_bytes, "blob_bytes": len(exported.blob),
                     "wire_bpp": float(exported.bpp), "own_global": float(unit.scale_global),
-                    "resident_bytes_stock": stock_bytes(stock_tensors[unit_name]),
+                    "resident_bytes_stock": stock_size,
                     **({"cached_blob_sha256": cache_record["blob_sha256"]}
                        if cache_record is not None else {}),
                 })
@@ -4671,7 +4701,7 @@ def _main(resources):
                     print(f"  [{done}/{total}] {unit_name}  {time.time() - started:.0f}s", flush=True)
             for member in members:
                 del weights_cache[member]
-            blob = pack_fused([(r, rows, b) for r, rows, b, _u, _f in roles])
+            blob = pack_fused(roles)
             rows_total = sum(r[1] for r in roles)
             cols = role_records[0]["cols"]
             # The module's rung is a scalar when its roles agree and the list of
@@ -4692,9 +4722,6 @@ def _main(resources):
             dense_library = None
             if family != NVFP4:
                 from tessera.window_geometry import TILE_ROWS
-                raw_roles = [{"rows": role_rows, "cols": cols, "rates": unit.rates,
-                              "window_bits": unit.window_bits}
-                             for _name, role_rows, _blob, unit, _forests in roles]
                 use_rdna_tile = (is_rdna_pricing_backend(pricing_backend)
                                  and (operator == FP8_T2 or rdna_roles_eligible(raw_roles)))
                 role_tile = RDNA_TILE_ROWS if use_rdna_tile else TILE_ROWS
