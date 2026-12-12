@@ -3609,7 +3609,8 @@ def _encode_unit_steps(
     body_dtype = torch.uint8 if max(rates) + (1 if span > 1 else 0) <= 8 else torch.int32
     anchors = torch.empty(steps, cols, dtype=torch.long, device=device)
     body_bits = torch.empty(steps, cols, dtype=body_dtype, device=device)
-    completion_bits = torch.zeros(steps, cols, dtype=torch.long, device=device)
+    completion_bits = (torch.zeros((steps, cols), dtype=torch.long, device=device) if body is BodyKind.TCQ
+                       else torch.zeros((), dtype=torch.long, device=device).expand(steps, cols))
     codes = torch.empty(steps, cols, dtype=torch.long, device=device)
     if _shared_tables is not None:
         vkey = ("vectors", id(grid), device)
