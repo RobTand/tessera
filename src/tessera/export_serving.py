@@ -2641,12 +2641,9 @@ class JoinedExpertEncode:
     ``encode_linear_planes`` writes for it alone, so joining is a machine
     schedule and moves no byte.
 
-    A REAL census checkpoint names every expert projection as its own source
-    tensor, so ``expert_units[name]`` holds ONE unit and only grouping ACROSS
-    source names within the shard ever joins anything; the key is the unit's
-    ``(stack, rows, cols)``, and down/up orientations simply flush as
-    different keys.  ``take`` returns ``(exported, blob, payload, own_global,
-    manifest)`` for one unit, encoding the unit's whole batch when its first
+    Group projections across tensor names by stack, shape and rung.
+    ``take`` returns one result from ``fresh_joined_encode``, including its
+    table digest. It encodes the whole batch when its first
     member comes up.  Members later in the shard are read from ``handle``
     once and held in ``staged`` until the loop reaches their tensor, which it
     then takes from here instead of reading it again.
