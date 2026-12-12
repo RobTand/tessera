@@ -1,5 +1,7 @@
 """Check the parity and byte counts that admit a Metal benchmark."""
 from contextlib import nullcontext
+import importlib
+import re
 import sys
 from types import SimpleNamespace as NS
 from unittest.mock import patch
@@ -16,13 +18,40 @@ def bench(monkeypatch):
     import tools
     import tessera
 
-    mx = NS(array=np.array, float16=np.float16, float32=np.float32, bfloat16="bf16",
+    mx = NS(__version__="0.32.5", array=np.array, float16=np.float16, float32=np.float32, bfloat16="bf16",
             random=NS(key=int, normal=lambda shape, key: np.ones(shape)))
     with patch.dict(sys.modules, {"mlx": NS(core=mx), "mlx.core": mx}), \
             patch.dict(vars(tools)), patch.dict(vars(tessera)), patch.object(sys, "path", sys.path.copy()):
         from tools import metal_bench as bench
         monkeypatch.setattr(bench, "RUNGS", {"TESSERA_BF16_K1": 1024})
         yield bench
+
+
+def _import_kernels(**mlx):
+    """``tessera.metal_kernels``, imported fresh over an ``mlx.core`` that holds only ``mlx`` and the dtypes."""
+    import tessera
+
+    mx = NS(float16="f16", bfloat16="bf16", float32="f32", **mlx)
+    with patch.dict(sys.modules, {"mlx": NS(core=mx), "mlx.core": mx}), patch.dict(vars(tessera)):
+        sys.modules.pop("tessera.metal_kernels", None)
+        return importlib.import_module("tessera.metal_kernels")
+
+
+@pytest.mark.parametrize("version", ["0.32.0", "0.32.0.post1", "0.32.0+abc1234", "0.32.5", "0.32.5.dev1",
+                                     "0.33.0.dev20270101+abc1234", "1.0.0"])
+def test_an_mlx_at_or_above_the_floor_imports_the_kernels(version):
+    assert _import_kernels(__version__=version).ACT
+
+
+@pytest.mark.parametrize("version", [
+    "0.31.2", "0.31.0", "0.30.9", "0.32.0.dev20260601+abc1234", "0.32.0rc1", "0.32", "", "nightly", None, 32, ...],
+    ids=lambda v: {"": "empty", ...: "absent"}.get(v, str(v)))
+def test_an_mlx_below_the_floor_or_with_no_readable_version_is_refused_by_name(version):
+    """MLX 0.31.2 and older name a kernel by ``name`` alone, and ``version.h`` said 0.32.0 before that changed."""
+    mlx = {} if version is ... else {"__version__": version}
+    found = re.escape(repr(mlx.get("__version__")))
+    with pytest.raises(RuntimeError, match=rf"mlx >= 0\.32\.0, but mlx\.core\.__version__ is {found}:"):
+        _import_kernels(**mlx)
 
 
 def test_moe_parity_rejects_nan_before_max(bench, monkeypatch):
