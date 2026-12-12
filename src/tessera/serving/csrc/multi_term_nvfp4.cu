@@ -13,6 +13,8 @@ namespace {
 constexpr unsigned FULL = 0xffffffff;
 constexpr int THREADS = 256;
 constexpr int GROUP_CHUNKS = 12;
+// Two column fragments keep the FP64 register footprint of four FP32 fragments.
+constexpr int NPW = 2, NW = 2, BN = NW * NPW * 8;
 
 template<int Width>
 __device__ __forceinline__ float max_lanes(float v) {
@@ -85,68 +87,38 @@ __device__ __forceinline__ void ldmatrix_x4(uint32_t &r0, uint32_t &r1, uint32_t
                  : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(saddr));
 }
 
-// Exact FP32-fast / FP64-boundary-fallback epilogues (built with --fmad=false):
-// When scale_safe holds (|w| == 0 or in [1e-10, 1e10]; a0, a1 in [1e-10, 1e10]) and |d| <= 1e12,
-// every nonzero NVFP4 MMA dot satisfies |d| >= 2^-20, so every nonzero intermediate stays normal
-// in FP32 with total rounding error <= 3 ULPs (T=1, relative error <= 1.79e-7 per term) or
-// <= 49 ULPs (T=2 in epilogue_t2_exact on decode/BK=128 when |sum| >= 0.125*(|v0|+|v1|)).
-// For epilogue_t1_exact (also gating |d0| == 0 or in [1e-15, 1e12]) and epilogue_t2_exact,
-// staying > 32 (T=1) or > 128 (T=2) FP32 ULPs away from the BF16 tie midpoint 0x8000 guarantees
-// bit-for-bit equality with __double2bfloat16(FP64).
-// For BK=256 prefill T=2, epilogue_t2_interval (gating |d| == 0 or in [1e-15, 1e12]) encloses the
-// exact FP64 sum inside directed-rounding FP32 bounds [sum - eps, sum + eps] (with
-// eps = __fmul_ru(5e-7f, |v0| +_ru |v1|) > ~4 * 2^-24 * (|v0| + |v1|) = 2.39e-7 * (|v0| + |v1|));
-// when both endpoints round to the identical BF16 bit pattern, monotonicity of round-to-nearest-even
-// proves bit-exact FP64 parity without any cancellation cliff, falling back to exact FP64 only when
-// the interval straddles a BF16 midpoint or signed zero.
-__device__ __forceinline__ __nv_bfloat16 epilogue_t1_exact(
-    float d0, float w, float a0, float inv0_f, bool scale_safe) {
-    float ad0 = fabsf(d0);
-    if (scale_safe && (ad0 == 0.f || (ad0 >= 1e-15f && ad0 <= 1e12f))) {
-        float v0 = __fmul_rn(__fmul_rn(d0, w), inv0_f);
-        int low16 = int(__float_as_uint(v0) & 0xffffu);
-        if (abs(low16 - 0x8000) > 32) return __float2bfloat16_rn(v0);
-    }
-    return __double2bfloat16(double(d0) * double(w) * (1.0 / double(a0)));
+// Each MMA rounds one K64 fragment. Keep that rounding out of later chunks.
+__device__ __forceinline__ void add_k64(double (&dot)[4],
+        uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+        uint32_t b0, uint32_t b1, uint32_t sa, uint32_t sb) {
+    float chunk[4] = {};
+    const uint16_t zero = 0;
+    asm volatile(
+        "mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::4X.m16n8k64.row.col.f32.e2m1.e2m1.f32.ue4m3 "
+        "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3},{%10},{%11,%12},{%13},{%14,%15};"
+        : "+f"(chunk[0]), "+f"(chunk[1]), "+f"(chunk[2]), "+f"(chunk[3])
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1),
+          "r"(sa), "h"(zero), "h"(zero), "r"(sb), "h"(zero), "h"(zero));
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) dot[i] += chunk[i];
 }
 
-__device__ __forceinline__ __nv_bfloat16 epilogue_t2_exact(
-    float d0, float d1, float w, float a0, float a1, float inv0_f, float inv1_f,
-    bool has0, bool has1, bool scale_safe) {
-    float v0 = has0 ? __fmul_rn(__fmul_rn(d0, w), inv0_f) : 0.f;
-    float v1 = has1 ? __fmul_rn(__fmul_rn(d1, w), inv1_f) : 0.f;
-    float sum = v0 + v1;
-    if (scale_safe && (!has0 || fabsf(d0) <= 1e12f) && (!has1 || fabsf(d1) <= 1e12f) &&
-        fabsf(sum) >= 0.125f * (fabsf(v0) + fabsf(v1))) {
-        int low16 = int(__float_as_uint(sum) & 0xffffu);
-        if (abs(low16 - 0x8000) > 128) return __float2bfloat16_rn(sum);
-    }
-    double r0 = has0 ? double(d0) * double(w) * (1.0 / double(a0)) : 0.0;
-    double r1 = has1 ? double(d1) * double(w) * (1.0 / double(a1)) : 0.0;
-    return __double2bfloat16(r0 + r1);
+// For T3 and T4 the upper half warp owns terms 1 and 3. All lanes shuffle.
+template<int T>
+__device__ __forceinline__ double ordered_terms(double even, double next_even) {
+    if constexpr (T == 2) return even + next_even;
+    const double odd = __shfl_down_sync(FULL, even, 16);
+    double sum = (even + odd) + next_even;
+    if constexpr (T == 4) sum += __shfl_down_sync(FULL, next_even, 16);
+    return sum;
 }
 
-__device__ __forceinline__ __nv_bfloat16 epilogue_t2_interval(
-    float d0, float d1, float w, float a0, float a1, float inv0_f, float inv1_f,
-    bool has0, bool has1, bool scale_safe) {
-    float ad0 = fabsf(d0), ad1 = fabsf(d1);
-    bool d_safe = (!has0 || ad0 == 0.f || (ad0 >= 1e-15f && ad0 <= 1e12f)) &&
-                  (!has1 || ad1 == 0.f || (ad1 >= 1e-15f && ad1 <= 1e12f));
-    if (scale_safe && d_safe) {
-        float v0 = has0 ? __fmul_rn(__fmul_rn(d0, w), inv0_f) : 0.f;
-        float v1 = has1 ? __fmul_rn(__fmul_rn(d1, w), inv1_f) : 0.f;
-        float sum = __fadd_rn(v0, v1);
-        float mag = __fadd_ru(fabsf(v0), fabsf(v1));
-        float eps = __fmul_ru(5e-7f, mag);
-        float lo = __fsub_rd(sum, eps);
-        float hi = __fadd_ru(sum, eps);
-        __nv_bfloat16 blo = __float2bfloat16_rn(lo);
-        __nv_bfloat16 bhi = __float2bfloat16_rn(hi);
-        if (__bfloat16_as_ushort(blo) == __bfloat16_as_ushort(bhi)) return blo;
-    }
-    double r0 = has0 ? double(d0) * double(w) * (1.0 / double(a0)) : 0.0;
-    double r1 = has1 ? double(d1) * double(w) * (1.0 / double(a1)) : 0.0;
-    return __double2bfloat16(r0 + r1);
+__device__ __forceinline__ __nv_bfloat16 epilogue_t1(double d, float w, double inv) {
+    return __double2bfloat16(d * w * inv);
+}
+
+__device__ __forceinline__ __nv_bfloat16 epilogue_t2(double d0, double d1, float w, double inv0, double inv1) {
+    return __double2bfloat16(d0 * w * inv0 + d1 * w * inv1);
 }
 
 // Bit-exact SiLU(g)*u -> BF16 (built with --fmad=false):
@@ -543,8 +515,7 @@ __global__ void projection(const uint8_t *q, const uint8_t *sf, const float *a,
     const int64_t high = act[1] >= 0 ? act[1] : low;
     const int64_t scale_row = sub == 0 ? low : high;
     const int64_t weight = int64_t(e) * n + min(col + g, n - 1);
-    float d[4] = {};
-    const uint16_t zero = 0;
+    double d[4] = {};
     for (int i = 0; i < k; i += 64) {
         uint32_t av[4] = {}, bv[2] = {};
         const uint8_t *lo = q + low * (k / 2) + i / 2 + 4 * sub;
@@ -557,12 +528,7 @@ __global__ void projection(const uint8_t *q, const uint8_t *sf, const float *a,
         uint32_t sa = 0, sb = 0;
         if (sub < 2) sa = word(sf + scale_row * (k / 16) + i / 16);
         if (sub == 0) sb = word(ws + weight * (k / 16) + i / 16);
-        asm volatile(
-            "mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::4X.m16n8k64.row.col.f32.e2m1.e2m1.f32.ue4m3 "
-            "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3},{%10},{%11,%12},{%13},{%14,%15};"
-            : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
-            : "r"(av[0]), "r"(av[1]), "r"(av[2]), "r"(av[3]), "r"(bv[0]), "r"(bv[1]),
-              "r"(sa), "h"(zero), "h"(zero), "r"(sb), "h"(zero), "h"(zero));
+        add_k64(d, av[0], av[1], av[2], av[3], bv[0], bv[1], sa, sb);
     }
     double inverse[2] = {};
     if constexpr (T == 1) {
@@ -582,13 +548,12 @@ __global__ void projection(const uint8_t *q, const uint8_t *sf, const float *a,
         double v[2] = {};
         #pragma unroll
         for (int h = 0; h < 2; ++h) {
-            if (act[h] >= 0) v[h] = double(d[2 * h + j]) * w * inverse[h];
+            if (act[h] >= 0) v[h] = d[2 * h + j] * w * inverse[h];
             if (T == 1 && act[h] >= 0 && c < n)
                 out[act[h] * n + c] = __double2bfloat16(v[h]);
         }
         if (T > 1) {
-            double sum = v[0] + v[1];
-            if (T >= 3) sum += __shfl_down_sync(FULL, sum, 16);
+            double sum = ordered_terms<T>(v[0], v[1]);
             if (g < routes && g < m && c < n)
                 out[(int64_t(e) * m + g) * n + c] = __double2bfloat16(sum);
         }
@@ -793,8 +758,7 @@ __global__ void routed_proj(
     const int64_t high = act1 >= 0 ? act1 : low;
     const int64_t scale_row = sub == 0 ? low : high;
     const int64_t weight = int64_t(e) * n + min(col + g, n - 1);
-    float d[4] = {};
-    const uint16_t zero = 0;
+    double d[4] = {};
     for (int i = 0; i < k; i += 64) {
         uint32_t av[4], bv[2];
         const uint8_t *lo = q + low * (k / 2) + i / 2 + 4 * sub;
@@ -806,70 +770,55 @@ __global__ void routed_proj(
         uint32_t sa = 0, sb = 0;
         if (sub < 2) sa = word(sf + scale_row * (k / 16) + i / 16);
         if (sub == 0) sb = word(ws + weight * (k / 16) + i / 16);
-        asm volatile(
-            "mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::4X.m16n8k64.row.col.f32.e2m1.e2m1.f32.ue4m3 "
-            "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3},{%10},{%11,%12},{%13},{%14,%15};"
-            : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
-            : "r"(av[0]), "r"(av[1]), "r"(av[2]), "r"(av[3]), "r"(bv[0]), "r"(bv[1]),
-              "r"(sa), "h"(zero), "h"(zero), "r"(sb), "h"(zero), "h"(zero));
+        add_k64(d, av[0], av[1], av[2], av[3], bv[0], bv[1], sa, sb);
     }
     if constexpr (Count) {
         if (blockIdx.x == 0) count_t2(stage, act0 >= 0, act1 >= 0);
     }
     const int64_t inv_row = sub == 0 ? act0 : sub == 1 ? act1 : -1;
+    const double inv = inv_row >= 0 ? 1.0 / double(a[inv_row]) : 0.0;
+    const double inv0 = __shfl_sync(FULL, inv, 0, 4);
+    const double inv1 = __shfl_sync(FULL, inv, 1, 4);
     if constexpr (T <= 2) {
-        float a_val = inv_row >= 0 ? a[inv_row] : 1.f;
-        float inv_f = inv_row >= 0 ? __fdiv_rn(1.f, a_val) : 0.f;
-        float a0 = __shfl_sync(FULL, a_val, 0, 4);
-        float a1 = __shfl_sync(FULL, a_val, 1, 4);
-        float inv0_f = __shfl_sync(FULL, inv_f, 0, 4);
-        float inv1_f = __shfl_sync(FULL, inv_f, 1, 4);
-        bool a_safe = (a0 >= 1e-10f && a0 <= 1e10f) && (a1 >= 1e-10f && a1 <= 1e10f);
         const int ccol = col + 2 * sub;
         float w0 = ccol < n ? wg[int64_t(e) * wg_expert_stride + int64_t(ccol) * wg_row_stride] : 0.f;
         float w1 = (ccol + 1) < n ? wg[int64_t(e) * wg_expert_stride + int64_t(ccol + 1) * wg_row_stride] : 0.f;
-        bool s0 = a_safe && (w0 == 0.f || (fabsf(w0) >= 1e-10f && fabsf(w0) <= 1e10f));
-        bool s1 = a_safe && (w1 == 0.f || (fabsf(w1) >= 1e-10f && fabsf(w1) <= 1e10f));
         if constexpr (T == 1) {
             if (ccol + 1 < n) {
                 if (act0 >= 0) {
-                    __nv_bfloat16 b0 = epilogue_t1_exact(d[0], w0, a0, inv0_f, s0);
-                    __nv_bfloat16 b1 = epilogue_t1_exact(d[1], w1, a0, inv0_f, s1);
+                    __nv_bfloat16 b0 = epilogue_t1(d[0], w0, inv0);
+                    __nv_bfloat16 b1 = epilogue_t1(d[1], w1, inv0);
                     *reinterpret_cast<__nv_bfloat162*>(out + int64_t(out_route0) * n + ccol) = __halves2bfloat162(b0, b1);
                 }
                 if (act1 >= 0) {
-                    __nv_bfloat16 b0 = epilogue_t1_exact(d[2], w0, a1, inv1_f, s0);
-                    __nv_bfloat16 b1 = epilogue_t1_exact(d[3], w1, a1, inv1_f, s1);
+                    __nv_bfloat16 b0 = epilogue_t1(d[2], w0, inv1);
+                    __nv_bfloat16 b1 = epilogue_t1(d[3], w1, inv1);
                     *reinterpret_cast<__nv_bfloat162*>(out + int64_t(out_route1) * n + ccol) = __halves2bfloat162(b0, b1);
                 }
             } else if (ccol < n) {
-                if (act0 >= 0) out[int64_t(out_route0) * n + ccol] = epilogue_t1_exact(d[0], w0, a0, inv0_f, s0);
-                if (act1 >= 0) out[int64_t(out_route1) * n + ccol] = epilogue_t1_exact(d[2], w0, a1, inv1_f, s0);
+                if (act0 >= 0) out[int64_t(out_route0) * n + ccol] = epilogue_t1(d[0], w0, inv0);
+                if (act1 >= 0) out[int64_t(out_route1) * n + ccol] = epilogue_t1(d[2], w0, inv1);
             }
         } else {
             if (g < routes && g < cnt) {
                 if (ccol + 1 < n) {
-                    __nv_bfloat16 b0 = epilogue_t2_exact(d[0], d[2], w0, a0, a1, inv0_f, inv1_f, act0 >= 0, act1 >= 0, s0);
-                    __nv_bfloat16 b1 = epilogue_t2_exact(d[1], d[3], w1, a0, a1, inv0_f, inv1_f, act0 >= 0, act1 >= 0, s1);
+                    __nv_bfloat16 b0 = epilogue_t2(d[0], d[2], w0, inv0, inv1);
+                    __nv_bfloat16 b1 = epilogue_t2(d[1], d[3], w1, inv0, inv1);
                     *reinterpret_cast<__nv_bfloat162*>(out + int64_t(out_route0) * n + ccol) = __halves2bfloat162(b0, b1);
                 } else if (ccol < n) {
-                    out[int64_t(out_route0) * n + ccol] = epilogue_t2_exact(
-                        d[0], d[2], w0, a0, a1, inv0_f, inv1_f, act0 >= 0, act1 >= 0, s0);
+                    out[int64_t(out_route0) * n + ccol] = epilogue_t2(
+                        d[0], d[2], w0, inv0, inv1);
                 }
             }
         }
     } else {
-        double inv_val = inv_row >= 0 ? 1.0 / double(a[inv_row]) : 0.0;
-        double inv0 = __shfl_sync(FULL, inv_val, 0, 4);
-        double inv1 = __shfl_sync(FULL, inv_val, 1, 4);
         #pragma unroll
         for (int j = 0; j < 2; ++j) {
             const int c = col + 2 * sub + j;
             float w = c < n ? wg[int64_t(e) * wg_expert_stride + int64_t(c) * wg_row_stride] : 0.f;
-            double v0 = act0 >= 0 ? double(d[j]) * w * inv0 : 0.0;
-            double v1 = act1 >= 0 ? double(d[2 + j]) * w * inv1 : 0.0;
-            double sum = v0 + v1;
-            sum += __shfl_down_sync(FULL, sum, 16);
+            double v0 = act0 >= 0 ? d[j] * w * inv0 : 0.0;
+            double v1 = act1 >= 0 ? d[2 + j] * w * inv1 : 0.0;
+            double sum = ordered_terms<T>(v0, v1);
             if (g < routes && g < cnt && c < n)
                 out[int64_t(out_route0) * n + c] = __double2bfloat16(sum);
         }
@@ -877,8 +826,8 @@ __global__ void routed_proj(
 }
 
 // Expert-major multi-chunk grouped prefill projection (Wave 5):
-// MW=4, NW=2, NPW=4 (BN=64), GW=3 (G=12 chunks = 96 T=2 routes or 192 T=1 routes), BK=128.
-// Cache-asymmetric 2-stage SMEM staging (39,936 B -> 2 CTAs/SM): A via cp.async.ca (L2-cached
+// MW=4, NW=2, NPW=2 (BN=32), GW=3 (G=12 chunks = 96 T=2 routes or 192 T=1 routes), BK=128.
+// Cache-asymmetric 2-stage SMEM staging: A via cp.async.ca (L2-cached
 // across N-tiles), B via ld.global.cs (L2 evict-first so weights never evict A or intermediates).
 template<int T, bool IsW13, bool Count = false>
 __global__ void __launch_bounds__(256, 2) routed_proj_grouped(
@@ -892,12 +841,11 @@ __global__ void __launch_bounds__(256, 2) routed_proj_grouped(
     int64_t wg_expert_stride, int64_t wg_row_stride, unsigned long long *stage) {
     static_assert(T == 1 || T == 2, "routed_proj_grouped supports T=1 and T=2");
     constexpr int routes = capacity(T);
-    constexpr int MW = 4, NW = 2, NPW = 4;
+    constexpr int MW = 4;
     static_assert(GROUP_CHUNKS % MW == 0, "GROUP_CHUNKS must divide evenly by MW");
     constexpr int GW = GROUP_CHUNKS / MW;
     constexpr int G_CTA = GROUP_CHUNKS;
     constexpr int BM = G_CTA * 16;
-    constexpr int BN = NW * NPW * 8;
     constexpr int BK = 128;
     constexpr int K_STEPS = 2;
 
@@ -964,7 +912,7 @@ __global__ void __launch_bounds__(256, 2) routed_proj_grouped(
 
     const int bs_row = tid >> 1;
     const int bs_ks = tid & 1;
-    const uint8_t *b_s_base = (tid < 128)
+    const uint8_t *b_s_base = (bs_row < BN)
         ? (ws + (int64_t(e) * n + min(cta_col + bs_row, n - 1)) * (k / 16) + bs_ks * 4)
         : nullptr;
 
@@ -997,15 +945,15 @@ __global__ void __launch_bounds__(256, 2) routed_proj_grouped(
     };
 
     issue_cp_a(0, 0);
-    uint4 bq_r = load_u128_cs(b_q_base);
+    uint4 bq_r;
+    if (b_row < BN) bq_r = load_u128_cs(b_q_base);
     uint32_t bs_r = b_s_base ? load_u32_cs(b_s_base) : 0;
-    *reinterpret_cast<uint4*>(&s_bq[0][b_ks][b_row][b_col4]) = bq_r;
+    if (b_row < BN) *reinterpret_cast<uint4*>(&s_bq[0][b_ks][b_row][b_col4]) = bq_r;
     if (b_s_base) s_bs[0][bs_ks][bs_row] = bs_r;
     cp_async_wait<0>();
     __syncthreads();
 
-    float d[GW][NPW][4] = {};
-    const uint16_t zero = 0;
+    double d[GW][NPW][4] = {};
     const int n_tiles_k = k / BK;
     int stg = 0;
 
@@ -1013,7 +961,7 @@ __global__ void __launch_bounds__(256, 2) routed_proj_grouped(
         if (kt + 1 < n_tiles_k) {
             int nki = (kt + 1) * BK;
             issue_cp_a(stg ^ 1, nki);
-            bq_r = load_u128_cs(b_q_base + (nki / 2));
+            if (b_row < BN) bq_r = load_u128_cs(b_q_base + (nki / 2));
             if (b_s_base) bs_r = load_u32_cs(b_s_base + (nki / 16));
         }
         #pragma unroll
@@ -1043,18 +991,13 @@ __global__ void __launch_bounds__(256, 2) routed_proj_grouped(
                     uint32_t sa = (sub == 0) ? s_as[stg][ks][arow0] : (sub == 1 ? s_as[stg][ks][arow1] : 0);
                     #pragma unroll
                     for (int nt = 0; nt < NPW; ++nt) {
-                        asm volatile(
-                            "mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::4X.m16n8k64.row.col.f32.e2m1.e2m1.f32.ue4m3 "
-                            "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3},{%10},{%11,%12},{%13},{%14,%15};"
-                            : "+f"(d[c][nt][0]), "+f"(d[c][nt][1]), "+f"(d[c][nt][2]), "+f"(d[c][nt][3])
-                            : "r"(av0), "r"(av1), "r"(av2), "r"(av3), "r"(bv0[nt]), "r"(bv1[nt]),
-                              "r"(sa), "h"(zero), "h"(zero), "r"(sb[nt]), "h"(zero), "h"(zero));
+                        add_k64(d[c][nt], av0, av1, av2, av3, bv0[nt], bv1[nt], sa, sb[nt]);
                     }
                 }
             }
         }
         if (kt + 1 < n_tiles_k) {
-            *reinterpret_cast<uint4*>(&s_bq[stg ^ 1][b_ks][b_row][b_col4]) = bq_r;
+            if (b_row < BN) *reinterpret_cast<uint4*>(&s_bq[stg ^ 1][b_ks][b_row][b_col4]) = bq_r;
             if (b_s_base) s_bs[stg ^ 1][bs_ks][bs_row] = bs_r;
             cp_async_wait<0>();
             __syncthreads();
@@ -1063,7 +1006,6 @@ __global__ void __launch_bounds__(256, 2) routed_proj_grouped(
     }
 
     float w_reg[NPW][2];
-    bool w_safe[NPW][2];
     #pragma unroll
     for (int nt = 0; nt < NPW; ++nt) {
         int col = cta_col + (wn * NPW + nt) * 8;
@@ -1072,7 +1014,6 @@ __global__ void __launch_bounds__(256, 2) routed_proj_grouped(
             int ccol = col + 2 * sub + j;
             float wv = ccol < n ? wg[int64_t(e) * wg_expert_stride + int64_t(ccol) * wg_row_stride] : 0.f;
             w_reg[nt][j] = wv;
-            w_safe[nt][j] = (wv == 0.f) || (fabsf(wv) >= 1e-10f && fabsf(wv) <= 1e10f);
         }
     }
     #pragma unroll
@@ -1086,13 +1027,9 @@ __global__ void __launch_bounds__(256, 2) routed_proj_grouped(
             if (blockIdx.x == 0 && wn == 0) count_t2(stage, act0 >= 0, act1 >= 0);
         }
         const int64_t inv_row = sub == 0 ? act0 : sub == 1 ? act1 : -1;
-        float a_val = inv_row >= 0 ? a[inv_row] : 1.f;
-        float inv_f = inv_row >= 0 ? __fdiv_rn(1.f, a_val) : 0.f;
-        float a0 = __shfl_sync(FULL, a_val, 0, 4);
-        float a1 = __shfl_sync(FULL, a_val, 1, 4);
-        float inv0_f = __shfl_sync(FULL, inv_f, 0, 4);
-        float inv1_f = __shfl_sync(FULL, inv_f, 1, 4);
-        bool a_safe = (a0 >= 1e-10f && a0 <= 1e10f) && (a1 >= 1e-10f && a1 <= 1e10f);
+        const double inv = inv_row >= 0 ? 1.0 / double(a[inv_row]) : 0.0;
+        const double inv0 = __shfl_sync(FULL, inv, 0, 4);
+        const double inv1 = __shfl_sync(FULL, inv, 1, 4);
 
         if constexpr (T == 1) {
             int out_r0 = -1, out_r1 = -1;
@@ -1109,18 +1046,18 @@ __global__ void __launch_bounds__(256, 2) routed_proj_grouped(
                 int ccol = cta_col + (wn * NPW + nt) * 8 + 2 * sub;
                 if (ccol + 1 < n) {
                     if (act0 >= 0) {
-                        __nv_bfloat16 b0 = epilogue_t1_exact(d[c][nt][0], w_reg[nt][0], a0, inv0_f, a_safe && w_safe[nt][0]);
-                        __nv_bfloat16 b1 = epilogue_t1_exact(d[c][nt][1], w_reg[nt][1], a0, inv0_f, a_safe && w_safe[nt][1]);
+                        __nv_bfloat16 b0 = epilogue_t1(d[c][nt][0], w_reg[nt][0], inv0);
+                        __nv_bfloat16 b1 = epilogue_t1(d[c][nt][1], w_reg[nt][1], inv0);
                         *reinterpret_cast<__nv_bfloat162*>(out + int64_t(out_r0) * n + ccol) = __halves2bfloat162(b0, b1);
                     }
                     if (act1 >= 0) {
-                        __nv_bfloat16 b0 = epilogue_t1_exact(d[c][nt][2], w_reg[nt][0], a1, inv1_f, a_safe && w_safe[nt][0]);
-                        __nv_bfloat16 b1 = epilogue_t1_exact(d[c][nt][3], w_reg[nt][1], a1, inv1_f, a_safe && w_safe[nt][1]);
+                        __nv_bfloat16 b0 = epilogue_t1(d[c][nt][2], w_reg[nt][0], inv1);
+                        __nv_bfloat16 b1 = epilogue_t1(d[c][nt][3], w_reg[nt][1], inv1);
                         *reinterpret_cast<__nv_bfloat162*>(out + int64_t(out_r1) * n + ccol) = __halves2bfloat162(b0, b1);
                     }
                 } else if (ccol < n) {
-                    if (act0 >= 0) out[int64_t(out_r0) * n + ccol] = epilogue_t1_exact(d[c][nt][0], w_reg[nt][0], a0, inv0_f, a_safe && w_safe[nt][0]);
-                    if (act1 >= 0) out[int64_t(out_r1) * n + ccol] = epilogue_t1_exact(d[c][nt][2], w_reg[nt][0], a1, inv1_f, a_safe && w_safe[nt][0]);
+                    if (act0 >= 0) out[int64_t(out_r0) * n + ccol] = epilogue_t1(d[c][nt][0], w_reg[nt][0], inv0);
+                    if (act1 >= 0) out[int64_t(out_r1) * n + ccol] = epilogue_t1(d[c][nt][2], w_reg[nt][0], inv1);
                 }
             }
         } else {
@@ -1134,12 +1071,12 @@ __global__ void __launch_bounds__(256, 2) routed_proj_grouped(
                 for (int nt = 0; nt < NPW; ++nt) {
                     int ccol = cta_col + (wn * NPW + nt) * 8 + 2 * sub;
                     if (ccol + 1 < n) {
-                        __nv_bfloat16 b0 = epilogue_t2_exact(d[c][nt][0], d[c][nt][2], w_reg[nt][0], a0, a1, inv0_f, inv1_f, act0 >= 0, act1 >= 0, a_safe && w_safe[nt][0]);
-                        __nv_bfloat16 b1 = epilogue_t2_exact(d[c][nt][1], d[c][nt][3], w_reg[nt][1], a0, a1, inv0_f, inv1_f, act0 >= 0, act1 >= 0, a_safe && w_safe[nt][1]);
+                        __nv_bfloat16 b0 = epilogue_t2(d[c][nt][0], d[c][nt][2], w_reg[nt][0], inv0, inv1);
+                        __nv_bfloat16 b1 = epilogue_t2(d[c][nt][1], d[c][nt][3], w_reg[nt][1], inv0, inv1);
                         *reinterpret_cast<__nv_bfloat162*>(out + int64_t(out_r0) * n + ccol) = __halves2bfloat162(b0, b1);
                     } else if (ccol < n) {
-                        out[int64_t(out_r0) * n + ccol] = epilogue_t2_exact(
-                            d[c][nt][0], d[c][nt][2], w_reg[nt][0], a0, a1, inv0_f, inv1_f, act0 >= 0, act1 >= 0, a_safe && w_safe[nt][0]);
+                        out[int64_t(out_r0) * n + ccol] = epilogue_t2(
+                            d[c][nt][0], d[c][nt][2], w_reg[nt][0], inv0, inv1);
                     }
                 }
             }
@@ -1148,11 +1085,11 @@ __global__ void __launch_bounds__(256, 2) routed_proj_grouped(
 }
 
 // Wave 6 BK=256 grouped prefill projection (2 CTAs/SM, 38,400 B SMEM, 0 spills):
-// MW=4, NW=2, NPW=4 (BN=64), GW=3 (G=12 chunks = 96 T=2 routes or 192 T=1 routes), BK=256.
+// MW=4, NW=2, NPW=2 (BN=32), GW=3 (G=12 chunks = 96 T=2 routes or 192 T=1 routes), BK=256.
 // Overlaps DRAM B streaming (ld.global.cs.L2::256B -> bq_r registers, L2 evict-first so weights
 // never evict A or intermediates) with 4x ldmatrix.x4 OMMA.SF.16864 K-steps; stages L2-resident
 // A via 1-stage cp.async.ca (zero aq_r registers). When IsW13 == true, each CTA loads matching
-// HALF_BN=32 gate and up rows, applies bit-exact silu_mul_bf16_exact in registers, and writes
+// HALF_BN=16 gate and up rows, applies bit-exact silu_mul_bf16_exact in registers, and writes
 // only [R, N] BF16 (halving intermediate traffic). When IsW13 == false, writes contiguous
 // expert-sorted route_out[pos] for coalesced vectorized reduce_topk_inv_vec8.
 template<int T, bool IsW13, bool Count = false>
@@ -1167,12 +1104,11 @@ __global__ void __launch_bounds__(256, 2) routed_proj_grouped_bk256(
     int64_t wg_expert_stride, int64_t wg_row_stride, unsigned long long *stage) {
     static_assert(T == 1 || T == 2, "routed_proj_grouped_bk256 supports T=1 and T=2");
     constexpr int routes = capacity(T);
-    constexpr int MW = 4, NW = 2, NPW = 4;
+    constexpr int MW = 4;
     static_assert(GROUP_CHUNKS % MW == 0, "GROUP_CHUNKS must divide evenly by MW");
     constexpr int GW = GROUP_CHUNKS / MW;
     constexpr int G_CTA = GROUP_CHUNKS;
     constexpr int BM = G_CTA * 16;
-    constexpr int BN = NW * NPW * 8;
     constexpr int HALF_BN = BN / 2;
     constexpr int HALF_NPW = NPW / 2;
     constexpr int BK = 256;
@@ -1293,8 +1229,7 @@ __global__ void __launch_bounds__(256, 2) routed_proj_grouped_bk256(
     cp_async_wait<0>();
     __syncthreads();
 
-    float d[GW][NPW][4] = {};
-    const uint16_t zero = 0;
+    double d[GW][NPW][4] = {};
     const int n_tiles_k = k / BK;
 
     auto map_nt_blk = [&](int nt) -> int {
@@ -1339,12 +1274,7 @@ __global__ void __launch_bounds__(256, 2) routed_proj_grouped_bk256(
                     uint32_t sa = (sub == 0) ? s_as[arow0][ks] : (sub == 1 ? s_as[arow1][ks] : 0);
                     #pragma unroll
                     for (int nt = 0; nt < NPW; ++nt) {
-                        asm volatile(
-                            "mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::4X.m16n8k64.row.col.f32.e2m1.e2m1.f32.ue4m3 "
-                            "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3},{%10},{%11,%12},{%13},{%14,%15};"
-                            : "+f"(d[c][nt][0]), "+f"(d[c][nt][1]), "+f"(d[c][nt][2]), "+f"(d[c][nt][3])
-                            : "r"(av0), "r"(av1), "r"(av2), "r"(av3), "r"(bv0[nt]), "r"(bv1[nt]),
-                              "r"(sa), "h"(zero), "h"(zero), "r"(sb[nt]), "h"(zero), "h"(zero));
+                        add_k64(d[c][nt], av0, av1, av2, av3, bv0[nt], bv1[nt], sa, sb[nt]);
                     }
                 }
             }
@@ -1359,7 +1289,6 @@ __global__ void __launch_bounds__(256, 2) routed_proj_grouped_bk256(
     }
 
     float w_reg[NPW][2];
-    bool w_safe[NPW][2];
     #pragma unroll
     for (int nt = 0; nt < NPW; ++nt) {
         int col_base;
@@ -1374,7 +1303,6 @@ __global__ void __launch_bounds__(256, 2) routed_proj_grouped_bk256(
             int ccol = col_base + 2 * sub + j;
             float wv = ccol < n ? wg[int64_t(e) * wg_expert_stride + int64_t(ccol) * wg_row_stride] : 0.f;
             w_reg[nt][j] = wv;
-            w_safe[nt][j] = (wv == 0.f) || (fabsf(wv) >= 1e-10f && fabsf(wv) <= 1e10f);
         }
     }
 
@@ -1389,13 +1317,9 @@ __global__ void __launch_bounds__(256, 2) routed_proj_grouped_bk256(
             if (blockIdx.x == 0 && wn == 0) count_t2(stage, act0 >= 0, act1 >= 0);
         }
         const int64_t inv_row = sub == 0 ? act0 : sub == 1 ? act1 : -1;
-        float a_val = inv_row >= 0 ? a[inv_row] : 1.f;
-        float inv_f = inv_row >= 0 ? __fdiv_rn(1.f, a_val) : 0.f;
-        float a0 = __shfl_sync(FULL, a_val, 0, 4);
-        float a1 = __shfl_sync(FULL, a_val, 1, 4);
-        float inv0_f = __shfl_sync(FULL, inv_f, 0, 4);
-        float inv1_f = __shfl_sync(FULL, inv_f, 1, 4);
-        bool a_safe = (a0 >= 1e-10f && a0 <= 1e10f) && (a1 >= 1e-10f && a1 <= 1e10f);
+        const double inv = inv_row >= 0 ? 1.0 / double(a[inv_row]) : 0.0;
+        const double inv0 = __shfl_sync(FULL, inv, 0, 4);
+        const double inv1 = __shfl_sync(FULL, inv, 1, 4);
 
         if constexpr (IsW13) {
             if constexpr (T == 1) {
@@ -1407,18 +1331,18 @@ __global__ void __launch_bounds__(256, 2) routed_proj_grouped_bk256(
                     int unt = nt + HALF_NPW;
                     if (out_col + 1 < half_n) {
                         if (act0 >= 0) {
-                            __nv_bfloat16 g0 = epilogue_t1_exact(d[c][nt][0], w_reg[nt][0], a0, inv0_f, a_safe && w_safe[nt][0]);
-                            __nv_bfloat16 g1 = epilogue_t1_exact(d[c][nt][1], w_reg[nt][1], a0, inv0_f, a_safe && w_safe[nt][1]);
-                            __nv_bfloat16 u0 = epilogue_t1_exact(d[c][unt][0], w_reg[unt][0], a0, inv0_f, a_safe && w_safe[unt][0]);
-                            __nv_bfloat16 u1 = epilogue_t1_exact(d[c][unt][1], w_reg[unt][1], a0, inv0_f, a_safe && w_safe[unt][1]);
+                            __nv_bfloat16 g0 = epilogue_t1(d[c][nt][0], w_reg[nt][0], inv0);
+                            __nv_bfloat16 g1 = epilogue_t1(d[c][nt][1], w_reg[nt][1], inv0);
+                            __nv_bfloat16 u0 = epilogue_t1(d[c][unt][0], w_reg[unt][0], inv0);
+                            __nv_bfloat16 u1 = epilogue_t1(d[c][unt][1], w_reg[unt][1], inv0);
                             *reinterpret_cast<__nv_bfloat162*>(out + int64_t(p0) * half_n + out_col) =
                                 __halves2bfloat162(silu_mul_bf16_exact(g0, u0), silu_mul_bf16_exact(g1, u1));
                         }
                         if (act1 >= 0) {
-                            __nv_bfloat16 g0 = epilogue_t1_exact(d[c][nt][2], w_reg[nt][0], a1, inv1_f, a_safe && w_safe[nt][0]);
-                            __nv_bfloat16 g1 = epilogue_t1_exact(d[c][nt][3], w_reg[nt][1], a1, inv1_f, a_safe && w_safe[nt][1]);
-                            __nv_bfloat16 u0 = epilogue_t1_exact(d[c][unt][2], w_reg[unt][0], a1, inv1_f, a_safe && w_safe[unt][0]);
-                            __nv_bfloat16 u1 = epilogue_t1_exact(d[c][unt][3], w_reg[unt][1], a1, inv1_f, a_safe && w_safe[unt][1]);
+                            __nv_bfloat16 g0 = epilogue_t1(d[c][nt][2], w_reg[nt][0], inv1);
+                            __nv_bfloat16 g1 = epilogue_t1(d[c][nt][3], w_reg[nt][1], inv1);
+                            __nv_bfloat16 u0 = epilogue_t1(d[c][unt][2], w_reg[unt][0], inv1);
+                            __nv_bfloat16 u1 = epilogue_t1(d[c][unt][3], w_reg[unt][1], inv1);
                             *reinterpret_cast<__nv_bfloat162*>(out + int64_t(p1) * half_n + out_col) =
                                 __halves2bfloat162(silu_mul_bf16_exact(g0, u0), silu_mul_bf16_exact(g1, u1));
                         }
@@ -1432,10 +1356,10 @@ __global__ void __launch_bounds__(256, 2) routed_proj_grouped_bk256(
                         int out_col = cta_col + (wn * HALF_NPW + nt) * 8 + 2 * sub;
                         int unt = nt + HALF_NPW;
                         if (out_col + 1 < half_n) {
-                            __nv_bfloat16 g0 = epilogue_t2_interval(d[c][nt][0], d[c][nt][2], w_reg[nt][0], a0, a1, inv0_f, inv1_f, act0 >= 0, act1 >= 0, a_safe && w_safe[nt][0]);
-                            __nv_bfloat16 g1 = epilogue_t2_interval(d[c][nt][1], d[c][nt][3], w_reg[nt][1], a0, a1, inv0_f, inv1_f, act0 >= 0, act1 >= 0, a_safe && w_safe[nt][1]);
-                            __nv_bfloat16 u0 = epilogue_t2_interval(d[c][unt][0], d[c][unt][2], w_reg[unt][0], a0, a1, inv0_f, inv1_f, act0 >= 0, act1 >= 0, a_safe && w_safe[unt][0]);
-                            __nv_bfloat16 u1 = epilogue_t2_interval(d[c][unt][1], d[c][unt][3], w_reg[unt][1], a0, a1, inv0_f, inv1_f, act0 >= 0, act1 >= 0, a_safe && w_safe[unt][1]);
+                            __nv_bfloat16 g0 = epilogue_t2(d[c][nt][0], d[c][nt][2], w_reg[nt][0], inv0, inv1);
+                            __nv_bfloat16 g1 = epilogue_t2(d[c][nt][1], d[c][nt][3], w_reg[nt][1], inv0, inv1);
+                            __nv_bfloat16 u0 = epilogue_t2(d[c][unt][0], d[c][unt][2], w_reg[unt][0], inv0, inv1);
+                            __nv_bfloat16 u1 = epilogue_t2(d[c][unt][1], d[c][unt][3], w_reg[unt][1], inv0, inv1);
                             *reinterpret_cast<__nv_bfloat162*>(out + int64_t(p0) * half_n + out_col) =
                                 __halves2bfloat162(silu_mul_bf16_exact(g0, u0), silu_mul_bf16_exact(g1, u1));
                         }
@@ -1451,13 +1375,13 @@ __global__ void __launch_bounds__(256, 2) routed_proj_grouped_bk256(
                     int ccol = cta_col + (wn * NPW + nt) * 8 + 2 * sub;
                     if (ccol + 1 < n) {
                         if (act0 >= 0) {
-                            __nv_bfloat16 b0 = epilogue_t1_exact(d[c][nt][0], w_reg[nt][0], a0, inv0_f, a_safe && w_safe[nt][0]);
-                            __nv_bfloat16 b1 = epilogue_t1_exact(d[c][nt][1], w_reg[nt][1], a0, inv0_f, a_safe && w_safe[nt][1]);
+                            __nv_bfloat16 b0 = epilogue_t1(d[c][nt][0], w_reg[nt][0], inv0);
+                            __nv_bfloat16 b1 = epilogue_t1(d[c][nt][1], w_reg[nt][1], inv0);
                             *reinterpret_cast<__nv_bfloat162*>(out + int64_t(p0) * n + ccol) = __halves2bfloat162(b0, b1);
                         }
                         if (act1 >= 0) {
-                            __nv_bfloat16 b0 = epilogue_t1_exact(d[c][nt][2], w_reg[nt][0], a1, inv1_f, a_safe && w_safe[nt][0]);
-                            __nv_bfloat16 b1 = epilogue_t1_exact(d[c][nt][3], w_reg[nt][1], a1, inv1_f, a_safe && w_safe[nt][1]);
+                            __nv_bfloat16 b0 = epilogue_t1(d[c][nt][2], w_reg[nt][0], inv1);
+                            __nv_bfloat16 b1 = epilogue_t1(d[c][nt][3], w_reg[nt][1], inv1);
                             *reinterpret_cast<__nv_bfloat162*>(out + int64_t(p1) * n + ccol) = __halves2bfloat162(b0, b1);
                         }
                     }
@@ -1469,8 +1393,8 @@ __global__ void __launch_bounds__(256, 2) routed_proj_grouped_bk256(
                     for (int nt = 0; nt < NPW; ++nt) {
                         int ccol = cta_col + (wn * NPW + nt) * 8 + 2 * sub;
                         if (ccol + 1 < n) {
-                            __nv_bfloat16 b0 = epilogue_t2_interval(d[c][nt][0], d[c][nt][2], w_reg[nt][0], a0, a1, inv0_f, inv1_f, act0 >= 0, act1 >= 0, a_safe && w_safe[nt][0]);
-                            __nv_bfloat16 b1 = epilogue_t2_interval(d[c][nt][1], d[c][nt][3], w_reg[nt][1], a0, a1, inv0_f, inv1_f, act0 >= 0, act1 >= 0, a_safe && w_safe[nt][1]);
+                            __nv_bfloat16 b0 = epilogue_t2(d[c][nt][0], d[c][nt][2], w_reg[nt][0], inv0, inv1);
+                            __nv_bfloat16 b1 = epilogue_t2(d[c][nt][1], d[c][nt][3], w_reg[nt][1], inv0, inv1);
                             *reinterpret_cast<__nv_bfloat162*>(out + int64_t(p0) * n + ccol) = __halves2bfloat162(b0, b1);
                         }
                     }
@@ -1595,7 +1519,7 @@ void launch_routed_proj(
     unsigned long long *stage, cudaStream_t stream) {
     const int grid_y = 1 + (groups - 1) / 65535;
     const int grid_z = 1 + (groups - 1) / grid_y;
-    const dim3 grid(use_grouped ? n / 64 : (n + 7) / 8, grid_y, grid_z);
+    const dim3 grid(use_grouped ? n / BN : (n + 7) / 8, grid_y, grid_z);
     if (use_grouped_bk256) {
         if (terms == 1) {
             routed_proj_grouped_bk256<1, IsW13><<<grid, 256, 0, stream>>>(
