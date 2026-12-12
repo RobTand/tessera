@@ -1780,6 +1780,7 @@ def _partial_bytes(s, m, rows, two_term):
     return 2 * s * m * rows * (8 if two_term else 4) if s > 1 else 0
 
 
+@functools.lru_cache(maxsize=128)
 def dense_k_split_bandwidth(m: int, rows: int, cols: int, sms: int, *, tile_words: "int | None" = None,
                             blocks: "int | None" = None, two_term: bool = False, bm1: int = BM,
                             block_rows: int = BN, split_max: "int | None" = None,
@@ -1812,6 +1813,7 @@ def dense_k_split_bandwidth(m: int, rows: int, cols: int, sms: int, *, tile_word
     return best_s
 
 
+@functools.lru_cache(maxsize=128)
 def dense_k_split_makespan(m: int, rows: int, cols: int, sms: int, *, tile_words: "int | None" = None,
                            blocks: "int | None" = None, two_term: bool = False, bm1: int = BM) -> int:
     """How many ways to split K for one launch at ``m`` rows: the makespan
