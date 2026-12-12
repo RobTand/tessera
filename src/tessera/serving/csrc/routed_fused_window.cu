@@ -3768,8 +3768,8 @@ struct TermInputs {
 // at a runtime rate, and the window state is the last 14 bits of the column's
 // stream ending after the row (the E2M1 family: the tuple), preceded by the
 // previous tile's last word, the cut's start state, or zero.  The value is the
-// table entry times the row scale (E2M1: e2m1 x (ue4m3 x global)), rounded once
-// to BF16.  An ID outside [0, N) writes a zero row and reads no plane; a run
+// table entry times the row scale, rounded to BF16. If an E2M1 scale
+// overflows, apply the global factor last.  An ID outside [0, N) writes a zero row and reads no plane; a run
 // pair or column rank that would address outside the role writes zeros, so the
 // launch never traps.  The descriptor bytes are a block permutation by
 // construction (``block_desc``, ``chunk_desc``).  One launch, no host synchronisation, graph-capturable.
@@ -3854,17 +3854,21 @@ __device__ __forceinline__ bool gather_weight(const GatherParams& g, int n, int 
     const float mag = e ? __uint_as_float(((e + 126u) << 23) | (mant << 22)) : 0.5f * float(mant);
     const uint32_t sb = g.plane[int64_t(c.col >> 4) * (g.N >> 1) + (n >> 1)];
     const float value = (nib & 8u) ? -mag : mag;
-    const float scale = __fmul_rn(gather_e4m3(g.lut[(n & 1) ? sb & 15u : sb >> 4]), g.scale[0]);
+    const float group = gather_e4m3(g.lut[(n & 1) ? sb & 15u : sb >> 4]);
+    const float scale = __fmul_rn(group, g.scale[0]);
+    // The E2M1 times UE4M3 product is exact in FP32.
+    const float result = isinf(scale) ? __fmul_rn(__fmul_rn(value, group), g.scale[0])
+                                      : __fmul_rn(value, scale);
 #else
     if (!gather_map(g, j, c) || !gather_state(g, c, n, state)) return false;
     float value;
     if constexpr (FAMILY_MMA8) value = gather_e4m3(static_cast<const uint8_t*>(g.table)[state]);
     else if constexpr (FAMILY_FP8) value = __half2float(__ushort_as_half(static_cast<const uint16_t*>(g.table)[state]));
     else value = bf16_bits_to_f32(static_cast<const uint16_t*>(g.table)[state]);
-    const float scale = g.scale[n];
+    const float result = __fmul_rn(value, g.scale[n]);
 #endif
     col = c.col;
-    bits = bf16_bits_rn(__fmul_rn(value, scale));
+    bits = bf16_bits_rn(result);
     return true;
 }
 
