@@ -386,6 +386,20 @@ def test_two_class_stack_keeps_each_class_rate_and_cut_tail(runtime, monkeypatch
 
 
 @pytest.mark.parametrize("two_term", [False, True], ids=["T1", "T2"])
+def test_two_class_witness_omits_empty_arguments_and_keeps_required_scales(runtime, monkeypatch, two_term):
+    method, layer, _, _ = _two_class_owner(monkeypatch, two_term)
+    owner = layer.tessera_routed_fused
+    assert owner.dispatch.empty.numel() == 0
+    held = dict(method.resident_tensors(layer))
+    assert "tessera_routed_fused.dispatch.empty" not in held
+    assert not [name for name, tensor in held.items() if not tensor.numel()]
+    scale = owner.down.scale_plane_all
+    assert scale.numel()
+    scale.resize_(0)
+    assert dict(method.resident_tensors(layer))["tessera_routed_fused.down.scale_plane_all"] is scale
+
+
+@pytest.mark.parametrize("two_term", [False, True], ids=["T1", "T2"])
 def test_two_class_stack_holds_its_inverse_and_routes_storage_ids(runtime, monkeypatch, two_term):
     """The route holds the owner and one int32 storage inverse, priced as ``4 * experts``
     (``test_export_routed_resident_pricing``); router IDs reach the owner in storage order (tessera#2726)."""

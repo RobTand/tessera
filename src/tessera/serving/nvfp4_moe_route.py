@@ -51,6 +51,12 @@ ACTIVATION_CONTRACT = ROUTES[TESSERA_NVFP4]["activation_contract"]
 
 # The owner declares its actual bundles, descriptors, ratios and static scales.
 RESIDENT_ATTRIBUTES = ("tessera_routed_fused",)
+# E2M1 uses codes and LUT scales. The grouped interface also supplies
+# empty slots for the value table, native E4M3 bytes and row scales.
+_EMPTY_ARGUMENTS = {"tessera_routed_fused.dispatch.empty"} | {
+    f"tessera_routed_fused.{part}.{field}"
+    for part in ("gate", "up", "down") for field in ("table_all", "native_all", "scale_all")
+}
 GEMM_SYMBOL = ROUTED_FUSED_WINDOW_E2M1_SYMBOL
 #: The contract's payload family for this route's wires -- the name the
 #: platform gate and the census expectation are keyed by (#457).
@@ -574,7 +580,9 @@ def build_tessera_nvfp4_moe_method(scheme: Mapping, prefix: str, mode: str, laye
         def resident_tensors(self, layer):
             """The prepared tensors this route holds for ``layer`` outside
             registered state, by reference (``serving.residency``)."""
-            yield from layer_resident_tensors(layer, RESIDENT_ATTRIBUTES)
+            for name, tensor in layer_resident_tensors(layer, RESIDENT_ATTRIBUTES):
+                if tensor.numel() or name not in _EMPTY_ARGUMENTS:
+                    yield name, tensor
             if self._expert_inverse is not None:
                 yield "tessera_expert_inverse", self._expert_inverse
 
