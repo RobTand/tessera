@@ -14300,6 +14300,7 @@ A routed stack holds its tables by `table_plan.routed_table_plan`, as the CUDA l
 Its experts' words are one allocation per projection, each expert on a 16-byte boundary (`word_offsets`).
 A tied vocabulary is one `MetalPlanes` for both `gather_rows` and `lm_head`.
 `validate_metal_planes` and `validate_metal_routed_stack` refuse, by field, a wrong dtype, rank, contiguity, alignment, extent, permutation, run table, incoming state, table key, table shape or scale-plane form (`channel` vs `lut16`).
+They also refuse an E2M1 `scale_lut` byte above `0x7E` (`fp8.POSITIVE_FINITE_E4M3FN[-1]`), as the RDNA A4 lane does. A kernel reads the byte as signed E4M3, so `0x7F` and `0xFF` are NaN scales and `0x80` to `0xFE` are negative ones (tessera#3022).
 `validate_metal_routed_stack` also refuses a stack whose gate, up and down differ in family, matching the CUDA lane's `routed_fused.fused_routed_window_supported` (`FUSED_MODULE_FIELDS` makes family a module fact).
 `MetalFusedUnit` refuses duplicate role names or roles that differ in family or `cols`, which `FUSED_MODULE_FIELDS` also makes shared. Each role keeps its own rows and rung.
 `metal_resident_bytes` counts each distinct byte of storage once; it is a count of what the arrays hold, not the exporter's price.
@@ -14341,7 +14342,7 @@ Three modules execute the planes on an Apple Silicon GPU through MLX. The import
   A dense unit is a projection of one expert, so dense and routed units use one upload and one GEMV body.
   E4M3 table rows are widened to exact half bits through `metal_reference.e4m3fn_to_float32`, so the codes `0x7F` and `0xFF` stay NaN. The raw bytes are kept for the fp8 NAX operand. A projection that holds the same table keys as another holds the same `mx.array`.
 - The upload refuses nonzero BF16 table entries that widen to FP32 subnormals and `row_scale` values in `(0, 2^-126)`.
-  E2M1 requires a positive normal FP32 global scale. The composed block scale `fl32(e4m3 * global_scale)` must not overflow or fall in `(0, 2^-125)`.
+  E2M1 requires a positive normal FP32 global scale and finite UE4M3 scale bytes. The composed block scale `fl32(e4m3 * global_scale)` must not overflow or fall in `(0, 2^-125)`.
   A float16 `gather_rows` of a unit whose `|weight|` bound passes 65504 is refused by name.
 - Dense dispatch (`dense_path`):
   - The GEMV serves `M <= 4`, `M <= 8` (two activation tiles) on a unit with `rows` and `cols` both at least `GEMV_WIDE` = 2048, and every `M` when `K % 32 != 0`.

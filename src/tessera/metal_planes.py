@@ -24,6 +24,7 @@ from .compact_prep import (
     parse_compact_expert, prepare_window_compact, prepare_window_lut_compact,
 )
 from .errors import GrammarError
+from .fp8 import POSITIVE_FINITE_E4M3FN
 from .lane_planes import require_no_post_decode_transforms
 from .manifest import ScalePlaneKind
 from .serving.contract import cached_serving_contract
@@ -381,7 +382,9 @@ def _check_scales(planes: MetalPlanes, rows: int, cols: int, arity: int, *, plan
     if cols % half or rows % 2 or arity != 2:
         raise GrammarError(f"LUT scales need cols % half == 0 and an even row count at arity 2: cols={cols} half={half} rows={rows} arity={arity}")
     _array("scale_plane", planes.scale_plane, np.uint8, 1, (cols // half * (rows // 2),))
-    _array("scale_lut", planes.scale_lut, np.uint8, 1, (16,))
+    top = int(_array("scale_lut", planes.scale_lut, np.uint8, 1, (16,)).max())
+    if top > POSITIVE_FINITE_E4M3FN[-1]:    # a kernel reads the byte as signed E4M3: 0x7F and 0xFF are NaN, the rest negative
+        raise GrammarError(f"scale_lut: byte {top:#04x} is above {POSITIVE_FINITE_E4M3FN[-1]:#04x}, the last finite UE4M3 byte")
     with np.errstate(over="ignore", under="ignore"):
         scale = np.float32(planes.global_scale) if isinstance(planes.global_scale, float) else 0.
     if not np.isfinite(scale) or scale < np.finfo(np.float32).tiny:
