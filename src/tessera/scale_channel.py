@@ -604,7 +604,7 @@ def _refit_quadratic(work, units, metric):
 def _land_refit(A, B, stored, floor, global_scale, bump):
     old_eff = stored.float() * global_scale
     valid = (A > 0) & (B > 0)
-    candidate = torch.where(valid, B / A.clamp_min(1e-30), old_eff)
+    candidate = torch.where(valid, B / torch.where(valid, A, 1.0), old_eff)
     new_stored, new_eff = land_channel_scale(candidate, global_scale)
     # Compare the factored quadratic difference. Subtracting separately
     # rounded losses erases improvements below their shared magnitude

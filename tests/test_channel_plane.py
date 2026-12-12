@@ -867,3 +867,14 @@ def test_row_weight_and_scale_cancel_before_rounding(monkeypatch):
 def test_median_overflow_keeps_the_smallest_tie_breaker():
     mass = torch.tensor([2.0**1023] * 4 + [2.0**-1000], dtype=torch.float64)
     assert channel_global(torch.tensor([1., 2., 4., 8., 16.]), mass) == 4.
+
+
+def test_channel_refit_checks_off_diagonal_and_keeps_small_positive_curvature():
+    units = torch.ones(1, 32)
+    stored = torch.ones(1, dtype=torch.float16)
+    metric = torch.eye(32) * 2.0**-120
+    word, _ = refit_channel_scale(units * 2, units, stored, 1., metric=metric.diagonal())
+    assert word.item() == 2.
+    metric[0, 1] = metric[1, 0] = torch.nan
+    with pytest.raises(GrammarError, match="finite"):
+        refit_channel_scale(units * 2, units, stored, 1., metric=metric)

@@ -1405,7 +1405,7 @@ def _refit_scales(
     B = (W * U).sum(dim=1)
     # A half whose codes are all zero, or whose fit points the wrong way, has
     # no least-squares scale; it keeps the one it has.
-    desired = torch.where(A > 0, B / A.clamp_min(1e-30), effective)
+    desired = torch.where(A > 0, B / torch.where(A > 0, A, 1.0), effective)
     desired = torch.where(desired > 0, desired, effective)
 
     # Consecutive halves pair within a row: the guard above leaves an even
@@ -1958,7 +1958,7 @@ def _refit_scales_mx(
     A = (weighted * U).reshape(rows, -1, group).sum(dim=2).reshape(-1)
     B = (weighted * W).reshape(rows, -1, group).sum(dim=2).reshape(-1)
     valid = (A > 0) & (B > 0)
-    star = torch.where(valid, B / A.clamp_min(1e-30), effective)
+    star = torch.where(valid, B / torch.where(valid, A, 1.0), effective)
     e_lo = torch.floor(torch.log2(star.clamp_min(1e-38))).clamp(-127.0, 127.0)
     e_hi = (e_lo + 1.0).clamp(-127.0, 127.0)
     old_e = base_byte.to(torch.float32) - 127.0
@@ -2483,7 +2483,7 @@ def _refit_scales_lut_metric_steps(
         h = metric.to(W.dtype).to(W.device).reshape(1, nb, half)
         A = (Ub * Ub * h).sum(dim=2)
         B = (W.reshape(rows, nb, half) * Ub * h).sum(dim=2)
-        target = torch.where(A > 0, B / A.clamp_min(1e-30), S)
+        target = torch.where(A > 0, B / torch.where(A > 0, A, 1.0), S)
 
         def cost(C: torch.Tensor) -> torch.Tensor:
             q = A * C * C - 2.0 * B * C
@@ -2507,13 +2507,13 @@ def _refit_scales_lut_metric_steps(
             for b in range(nb):
                 lo, hi = b * half, (b + 1) * half
                 Ubb = Ub[:, b, :]
-                d = (live[:, lo:hi] * Ubb).sum(dim=1).div(A[:, b].clamp_min(1e-30))
+                d = (live[:, lo:hi] * Ubb).sum(dim=1).div(torch.where(A[:, b] > 0, A[:, b], 1.0))
                 d = torch.where(A[:, b] > 0, d, torch.zeros_like(d))
                 step[:, b] = d
                 live = live - (d.unsqueeze(1) * Ubb) @ H[lo:hi, :]
             del live
         else:
-            step = ((G.reshape(rows, nb, half) * Ub).sum(dim=2)).div(A.clamp_min(1e-30))
+            step = ((G.reshape(rows, nb, half) * Ub).sum(dim=2)).div(torch.where(A > 0, A, 1.0))
             step = torch.where(A > 0, step, torch.zeros_like(step))
         # The exact step length along that direction, per row -- rows are
         # independent under H, so each has its own line minimiser and the
@@ -2525,7 +2525,7 @@ def _refit_scales_lut_metric_steps(
         D = step.repeat_interleave(half, dim=1) * U
         num = (G * D).sum(dim=1)
         den = ((D @ H) * D).sum(dim=1)
-        t = torch.where(den > 0, num / den.clamp_min(1e-30), torch.zeros_like(num))
+        t = torch.where(den > 0, num / torch.where(den > 0, den, 1.0), torch.zeros_like(num))
         target = S + t.clamp_min(0.0).unsqueeze(1) * step
 
         def cost(C: torch.Tensor) -> torch.Tensor:
@@ -2753,7 +2753,7 @@ def _coupled_landing(W, U, Ub, H, A, C, I, table, half, start_cost,
             lo, hi = b * half, (b + 1) * half
             Ubb = Ub[:, b, :]
             Ab = A[:, b]
-            s = C[:, b] + (G[:, lo:hi] * Ubb).sum(dim=1) / Ab.clamp_min(1e-30)
+            s = C[:, b] + (G[:, lo:hi] * Ubb).sum(dim=1) / torch.where(Ab > 0, Ab, 1.0)
             j = (s[:, None] - table[None, :]).abs().argmin(dim=1)
             new = table[j]
             gain = Ab * ((C[:, b] - s) ** 2 - (new - s) ** 2)
@@ -2854,7 +2854,7 @@ def _refit_scales_lut_steps(
     # that half's enormous normalised residual.  Measured: the alternation
     # stops being monotone in true SSE.  Such a half keeps its scale.
     valid = (A > 0) & (B > 0)
-    targets = torch.where(valid, B / A.clamp_min(1e-30), effective)
+    targets = torch.where(valid, B / torch.where(valid, A, 1.0), effective)
     weights = torch.where(valid, A, torch.zeros_like(A))
     if rw is not None:
         # Each half's own target cancels its row's factor; the shared table and
