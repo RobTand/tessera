@@ -7833,10 +7833,10 @@ ts_py_test(
     ],
     lane = "torch",
     args = [
-        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{\"tests/test_export_serving.py::test_joined_expert_encodes_group_across_names_and_write_the_one_unit_bytes[5]\":357}}'",
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{\"tests/test_export_serving.py::test_joined_expert_encodes_group_across_names_and_write_the_one_unit_bytes[5]\":180}}'",
     ],
     shard_count = 8,
-    timeout = "eternal",
+    timeout = "long",
 )
 
 ts_py_test(
@@ -7854,9 +7854,9 @@ ts_py_test(
     ],
     lane = "bytes",
     args = [
-        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{\"tests/test_export_serving.py::test_joined_expert_encodes_group_across_names_and_write_the_one_unit_bytes[5]\":357}}'",
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{\"tests/test_export_serving.py::test_joined_expert_encodes_group_across_names_and_write_the_one_unit_bytes[5]\":180}}'",
     ],
-    timeout = "eternal",
+    timeout = "long",
 )
 
 ts_py_test(
