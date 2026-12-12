@@ -445,6 +445,25 @@ __device__ __forceinline__ int routed_live_splits(const Params& p, unsigned item
                                      planned_splits, p.lds_bytes, kGfx11, Paired);
     return choose_splits<true>(int64_t(items) * tiles, spec);
 }
+
+// The bits of one wave of a rate-R group for the W4A16 and W4A8 decoders.
+template<int R, bool Stream>
+__device__ __forceinline__ uint64_t wire_bits(const uint32_t* words, int wave) {
+#if defined(TESSERA_RDNA_GFX12)
+    if constexpr (R == 4 && Stream) return __builtin_nontemporal_load(words);
+#endif
+    unsigned offset = (wave * (8 * R)) & 31;
+    uint64_t bits = words[0] >> offset;
+    if (offset + 8 * R > 32) bits |= uint64_t(words[32]) << (32 - offset);
+    if (offset + 8 * R > 64) bits |= uint64_t(words[64]) << (64 - offset);
+    return bits;
+}
+
+template<int Past>
+__device__ __forceinline__ unsigned previous(unsigned x) {
+    // DPP row_shr zeroes the first Past lanes of each 16-lane row.
+    return __builtin_amdgcn_mov_dpp(x, 0x110 + Past, 15, 15, true);
+}
 #endif
 
 // Route tables for every routed binding: one stable counting sort of [tokens, top_k] expert IDs.
@@ -533,8 +552,8 @@ TESSERA_RDNA_HD constexpr int route_rank(unsigned peers, int lane) {
 }
 TESSERA_RDNA_HD constexpr int route_leader(unsigned peers) { return 31 - __builtin_clz(peers); }
 
-// Vocabulary gather for a dense E = P = 1 stack. One Wave32 block owns one (token, original K-group)
-// item; items fill the X grid and blocks stride over them. Offsets are int64 at every vocabulary.
+// Vocabulary gather for a dense E = P = 1 stack. One Wave32 block owns one (token, sorted K-group
+// slot) item; items fill the X grid and blocks stride over them. Offsets are int64 at every vocabulary.
 constexpr unsigned gather_threads = 32;
 
 struct GatherArgs {
@@ -565,6 +584,35 @@ static_assert(gather_tile_slot(248319, 320, 319) == 3879LL * 320 + 319);
 static_assert(gather_blocks(int64_t(1) << 40, 320) == UINT32_MAX / gather_threads && !gather_blocks(0, 128));
 
 #if defined(__HIPCC__)
+// The activation row of route pos: its token (mode 0), its sorted position (1) or its flat slot (2).
+template<class Args>
+__device__ __forceinline__ int arow(const Args& p, int pos, int flat) {
+    return p.a_row_mode == 1 ? pos : (p.a_row_mode == 0 ? int(unsigned(flat) / unsigned(p.top_k)) : flat);
+}
+
+// The last expert whose prefix entry is at or below item.
+__device__ __forceinline__ int expert_for(const int* prefix, int experts, unsigned item) {
+    int lo = 0;
+    while (lo + 1 < experts) {
+        int mid = lo + (experts - lo) / 2;
+        if (prefix[mid] <= item) lo = mid;
+        else experts = mid;
+    }
+    return lo;
+}
+
+// Sorted rates make equality with R over a prefix monotonic.
+__device__ __forceinline__ int run_end(const int* prefix, int s, int last, int r) {
+    if (int64_t(last - s) * r == prefix[last] - prefix[s]) return last;
+    int lo = s + 1, hi = last;
+    while (lo < hi) {
+        int mid = lo + (hi - lo) / 2;
+        if (prefix[mid + 1] - prefix[mid] == r) lo = mid + 1;
+        else hi = mid;
+    }
+    return lo;
+}
+
 // The bin of expert ID id: its storage ID, or the sentinel bin E when either is out of range.
 __device__ __forceinline__ int route_bin(const RoutePack& p, int64_t id) {
     const int experts = p.bins - 1;
@@ -737,89 +785,47 @@ __global__ void sum_routes_kernel(const uint16_t* routed, const uint16_t* shared
 #endif
 }
 
-// decode(row, orig, out_row, lane) runs on all 32 lanes, so DPP decoders see a full wave, and
-// returns false if any index plane is malformed so the output slice is zeroed with no OOB read.
-// An ID outside [0, rows) zeroes its output row and reads no weight plane.
+// decode(row, slot, out_row, lane) runs on all 32 lanes, so DPP decoders see a full wave. It returns
+// false when gather_slot refuses the slot. A block that decodes nothing zeroes the 16 columns of its
+// own index, so an ID outside [0, rows) zeroes its output row and reads no weight plane.
 template<class Decode>
 __device__ __forceinline__ void gather_rows(const GatherArgs& g, Decode decode) {
     const uint64_t items = uint64_t(g.tokens) * unsigned(g.slots);
     const int lane = threadIdx.x;
     for (uint64_t item = blockIdx.x; item < items; item += gridDim.x) {
         const int64_t token = int64_t(item / unsigned(g.slots));
-        const int orig = int(item % unsigned(g.slots));
+        const int slot = int(item % unsigned(g.slots));
         const int64_t id = g.ids64 ? static_cast<const int64_t*>(g.ids)[token] : static_cast<const int32_t*>(g.ids)[token];
         const int row = __builtin_amdgcn_readfirstlane(id >= 0 && id < g.rows ? int(id) : -1);
         uint16_t* out = g.out + token * (int64_t(g.slots) * 16);
-        if (row < 0 || !decode(row, orig, out, lane)) {
+        if (row < 0 || !decode(row, slot, out, lane)) {
             if (lane < 2) {
                 const uint4 zero = make_uint4(0, 0, 0, 0);
-                __builtin_memcpy(__builtin_assume_aligned(out + 16 * orig + 8 * lane, 16), &zero, sizeof(zero));
+                __builtin_memcpy(__builtin_assume_aligned(out + 16 * slot + 8 * lane, 16), &zero, sizeof(zero));
             }
         }
     }
 }
 
-struct GatherSlot { int slot, rate; int64_t eo0, p0, total_rate; };
+struct GatherSlot { int orig, rate; int64_t eo0, p0, total_rate; };
 
-// Validate that kperm[0..groups-1] is a full permutation of 0..groups-1, find the unique slot for
-// `orig`, verify nondecreasing rate_offsets in 1..8 across all groups, exact expert_offsets word
-// span inside words_numel, and optional 16-byte effective words alignment on all 32 lanes before
-// any weight-plane load.
-__device__ __forceinline__ bool gather_validate_slot(
+// The original K group, the rate and the word span of sorted slot `slot`. check_rdna_indices proves
+// the index planes at preparation. These O(1) bounds only keep a plane that changes after a graph
+// capture from a read or a write outside the planes.
+__device__ __forceinline__ bool gather_slot(
     const int32_t* kperm, const int32_t* prefix, const int64_t* expert_offsets, const void* words,
-    int64_t words_numel, int rows, int groups, int orig, int words_per_slot_rate, bool align16,
-    int lane, GatherSlot& s) {
-    int slot = -1, hits = 0;
-    for (int win = 0; win < groups; win += 1024) {
-        uint32_t seen = 0;
-        bool dup = false;
-        for (int base = 0; base < groups; base += 32) {
-            const int idx = base + lane;
-            const bool in = idx < groups;
-            const int kp = in ? kperm[idx] : 0;
-            bool err = false;
-            if (in) {
-                err = kp < 0 || kp >= groups;
-                if (win == 0) {
-                    const int64_t cur = int64_t(prefix[idx + 1]) - int64_t(prefix[idx]);
-                    err = err || cur < 1 || cur > 8;
-                    if (idx > 0) {
-                        const int64_t prev = int64_t(prefix[idx]) - int64_t(prefix[idx - 1]);
-                        err = err || cur < prev;
-                    }
-                }
-            }
-            if (__builtin_amdgcn_ballot_w32(err)) return false;
-            if (win == 0) {
-                const unsigned m = __builtin_amdgcn_ballot_w32(in && kp == orig);
-                hits += __builtin_popcount(m);
-                if (m) slot = base + __builtin_ctz(m);
-            }
-            const int n = groups - base < 32 ? groups - base : 32;
-            for (int j = 0; j < n; ++j) {
-                const int v = __builtin_amdgcn_readlane(kp, j);
-                const unsigned rel = unsigned(v - win);
-                if (rel < 1024u && int(rel & 31u) == lane) {
-                    const uint32_t bit = 1u << (rel >> 5);
-                    if (seen & bit) dup = true;
-                    seen |= bit;
-                }
-            }
-        }
-        if (__builtin_amdgcn_ballot_w32(dup)) return false;
-    }
-    if (hits != 1 || slot < 0 || slot >= groups) return false;
+    int64_t words_numel, int rows, int groups, int slot, int words_per_slot_rate, bool align16, GatherSlot& s) {
+    const int orig = kperm[slot];
     const int64_t eo0 = expert_offsets[0], eo1 = expert_offsets[1];
     const int64_t tiles = (int64_t(rows) + 63) >> 6;
     const int64_t total_rate = prefix[groups];
-    const int64_t p0 = prefix[slot], p1 = prefix[slot + 1];
-    const int64_t r = p1 - p0;
-    if (eo0 < 0 || eo0 > eo1 || eo1 > words_numel || prefix[0] != 0 ||
-        total_rate <= 0 || total_rate > int64_t(groups) * 8 ||
-        tiles * total_rate * words_per_slot_rate != eo1 - eo0) return false;
+    const int64_t p0 = prefix[slot], r = prefix[slot + 1] - p0;
+    // 0 <= eo0 <= eo1 <= words_numel keeps eo1 - eo0 in range. Without eo0 <= eo1 it can wrap to the word span.
+    if (unsigned(orig) >= unsigned(groups) || eo0 < 0 || eo0 > eo1 || eo1 > words_numel || p0 < 0 || r < 1 || r > 8 ||
+        p0 + r > total_rate || tiles * total_rate * words_per_slot_rate != eo1 - eo0) return false;
     if (align16 && ((reinterpret_cast<uintptr_t>(words) + size_t(eo0) * sizeof(int32_t)) & 15) != 0)
         return false;
-    s = {slot, int(r), eo0, p0, total_rate};
+    s = {orig, int(r), eo0, p0, total_rate};
     return true;
 }
 
@@ -1126,6 +1132,57 @@ inline void def_route_pack(pybind11::module_& m) {
     m.attr("route_pack_max_experts") = route_max_experts;
 }
 
+inline void require_planes(const std::vector<at::Tensor>& planes, const at::Tensor& out) {
+    for (const auto& t : planes) {
+        TORCH_CHECK(!t.is_neg(), "RDNA planes must not be lazy negative views");
+        TORCH_CHECK(t.device() == out.device() && t.is_contiguous(), "RDNA planes must be contiguous on ", out.device());
+    }
+}
+
+// A contiguous tensor view can start partway through a storage word.
+inline at::Tensor aligned(const at::Tensor& t, uintptr_t bytes) {
+    return reinterpret_cast<uintptr_t>(t.const_data_ptr()) % bytes ? t.clone() : t;
+}
+
+// Refuse fragment planes whose extents differ from the seed geometry [E, tiles, P, groups, tail...] before a
+// kernel reads them by raw pointer: the tiles of `rows`, the index planes of each expert, the table bank
+// [1 or E, 1 or P, 2**window] and a 1-D words plane that holds each group at rate 1 or more. The exact word
+// span is a content rule of check_rdna_indices. wire holds words, seeds, kperm, rate_offsets, expert_offsets
+// and tables first.
+inline void require_fragment_extents(const std::vector<at::Tensor>& wire, size_t planes, at::IntArrayRef seed_tail,
+                                     int rows, int window, int words_per_slot_rate) {
+    TORCH_CHECK(wire.size() == planes && wire[1].dim() == int64_t(4 + seed_tail.size()) && wire[5].dim() == 3,
+                "invalid RDNA wire or tables");
+    const auto& seeds = wire[1];
+    const auto& tables = wire[5];
+    const int64_t e = seeds.size(0), tiles = seeds.size(1), proj = seeds.size(2), groups = seeds.size(3);
+    TORCH_CHECK(rows > 0 && window >= 10 && window <= 14 && groups > 0 && e > 0, "invalid RDNA dimensions");
+    TORCH_CHECK(tiles == (rows - 1) / 64 + 1 && seeds.sizes().slice(4) == seed_tail &&
+                wire[2].numel() == e * groups && wire[3].numel() == e * (groups + 1) && wire[4].numel() == e + 1,
+                "invalid RDNA fragment metadata shape");
+    const int64_t min_words = e * tiles * proj * groups * words_per_slot_rate;
+    TORCH_CHECK(wire[0].dim() == 1 && wire[0].numel() >= min_words, "RDNA words need a 1-D plane of at least ",
+                min_words, " entries, got ", wire[0].sizes());
+    TORCH_CHECK((tables.size(0) == 1 || tables.size(0) == e) && tables.size(2) == (1 << window),
+                "invalid RDNA table shape");
+    TORCH_CHECK(tables.size(1) == 1 || tables.size(1) == proj, "invalid RDNA table projection count");
+}
+
+// The token sum of each register-direct binding: flat BF16 routes [tokens * top_k, width] and an optional shared row.
+inline void reduce(const at::Tensor& routed, const std::vector<at::Tensor>& shared, at::Tensor out, int top_k) {
+    TORCH_CHECK(out.is_cuda() && out.is_contiguous() && out.dim() == 2 && top_k > 0 &&
+                out.size(0) <= INT32_MAX && out.size(1) <= INT32_MAX, "invalid RDNA sum output");
+    TORCH_CHECK(!out.is_neg(), "RDNA sum output must not be a lazy negative view");
+    const c10::DeviceGuard guard(out.device());
+    require_planes({routed}, out); require_planes(shared, out);
+    TORCH_CHECK(routed.sizes() == at::IntArrayRef({out.size(0) * top_k, out.size(1)}) &&
+                (shared.empty() || (shared.size() == 1 && shared[0].sizes() == out.sizes())), "invalid RDNA sum shapes");
+    auto bits = [](const at::Tensor& t) { return reinterpret_cast<const uint16_t*>(t.mutable_data_ptr<at::BFloat16>()); };
+    C10_HIP_CHECK(sum_routes(bits(routed), shared.empty() ? nullptr : bits(shared[0]),
+        reinterpret_cast<uint16_t*>(out.mutable_data_ptr<at::BFloat16>()), out.size(0), top_k, out.size(1),
+        c10::hip::getCurrentHIPStream()));
+}
+
 // Refuse an output that holds a byte of a contiguous plane the launch reads, before a plane is cloned or the
 // kernel runs. A non-contiguous output is a [M, rows] view with unit column stride in a wider output.
 inline void require_disjoint_output(const at::Tensor& out, std::initializer_list<const std::vector<at::Tensor>*> reads) {
@@ -1170,62 +1227,12 @@ inline GatherArgs gather_args(const at::Tensor& ids, const at::Tensor& out, int6
             words_numel, int(groups), int(rows), ids.scalar_type() == at::kLong};
 }
 
-// Validate expert_offsets, rate_offsets, kperm (and optional 16-byte alignment of
-// words + expert_offsets[0]) directly from live storage whenever the stream is not capturing.
-// Retaining no host cache prevents stale alias hits, cache growth, and inference_mode failures;
-// during HIP graph capture/replay, gather_rows_kernel enforces every bound, alignment, and
-// unique-column bijection invariant on device and zeroes any invalid column slice.
-inline void gather_check_indices(const at::Tensor& words, const at::Tensor& kperm, const at::Tensor& rate_offsets,
-                                 const at::Tensor& expert_offsets, int64_t tiles, int64_t groups,
-                                 int64_t words_per_slot_rate, bool require_16b_words, hipStream_t stream) {
-    hipStreamCaptureStatus cap = hipStreamCaptureStatusNone;
-    C10_HIP_CHECK(hipStreamIsCapturing(stream, &cap));
-    if (cap != hipStreamCaptureStatusNone) return;
-
-    const int64_t w_numel = words.numel();
-    at::Tensor eo_cpu = expert_offsets.to(at::kCPU).contiguous();
-    at::Tensor ro_cpu = rate_offsets.to(at::kCPU).contiguous();
-    at::Tensor kp_cpu = kperm.to(at::kCPU).contiguous();
-    const int64_t* eo = eo_cpu.mutable_data_ptr<int64_t>();
-    const int32_t* ro = ro_cpu.mutable_data_ptr<int32_t>();
-    const int32_t* kp = kp_cpu.mutable_data_ptr<int32_t>();
-
-    TORCH_CHECK(eo[0] >= 0 && eo[0] <= eo[1] && eo[1] <= w_numel,
-                "RDNA gather expert_offsets must define a valid interval inside words");
-    if (require_16b_words) {
-        const uintptr_t eff = reinterpret_cast<uintptr_t>(words.const_data_ptr()) + size_t(eo[0]) * sizeof(int32_t);
-        TORCH_CHECK(eff % 16 == 0,
-                    "RDNA gather effective words address (words + expert_offsets[0]) must be 16-byte aligned");
-    }
-    TORCH_CHECK(ro[0] == 0, "RDNA gather rate_offsets must start at zero");
-    int64_t prev_rate = 0;
-    for (int64_t s = 0; s < groups; ++s) {
-        const int64_t rate = int64_t(ro[s + 1]) - int64_t(ro[s]);
-        TORCH_CHECK(rate >= 1 && rate <= 8 && rate >= prev_rate,
-                    "RDNA gather rate_offsets must contain sorted rates in 1..8");
-        prev_rate = rate;
-    }
-    const int64_t span = eo[1] - eo[0];
-    const int64_t unit = tiles * words_per_slot_rate;
-    const int64_t total_rate = int64_t(ro[groups]);
-    TORCH_CHECK(unit > 0 && total_rate <= span / unit && span == total_rate * unit,
-                "RDNA gather expert_offsets and rate_offsets disagree on word span");
-
-    std::vector<uint8_t> seen(size_t(groups), 0);
-    for (int64_t s = 0; s < groups; ++s) {
-        const int32_t orig = kp[s];
-        TORCH_CHECK(orig >= 0 && orig < groups && !seen[size_t(orig)],
-                    "RDNA gather kperm must be a permutation of 0..groups-1");
-        seen[size_t(orig)] = 1;
-    }
-}
-
 // Fill a BF16 or E4M3 Params with the planes of a one-expert, one-projection window stack:
 // words, seeds, kperm, rate_offsets, expert_offsets and one table of `table` entries.
 template<class Params>
 inline void gather_window(Params& p, GatherArgs& g, const std::vector<at::Tensor>& wire,
                           const at::Tensor& scales, const at::Tensor& ids, const at::Tensor& out,
-                          int rows, int window, at::ScalarType table, hipStream_t stream) {
+                          int rows, int window, at::ScalarType table) {
     TORCH_CHECK(wire.size() == 6 && wire[1].dim() == 6, "invalid RDNA wire or tables");
     const auto& seeds = wire[1];
     const int64_t groups = seeds.size(3);
@@ -1243,7 +1250,6 @@ inline void gather_window(Params& p, GatherArgs& g, const std::vector<at::Tensor
                 "RDNA gather needs a one-expert, one-projection stack with 16-byte aligned seeds, one ", table,
                 " table and FP32 [1, 1, rows] scales");
     g = gather_args(ids, out, rows, groups, wire[0].numel(), {wire[0], seeds, wire[2], wire[3], wire[4], wire[5], scales});
-    gather_check_indices(wire[0], wire[2], wire[3], wire[4], tiles, groups, 32, false, stream);
     p.words = wire[0].mutable_data_ptr<int32_t>(); p.seeds = seeds.mutable_data_ptr<int16_t>();
     p.kperm = wire[2].mutable_data_ptr<int32_t>(); p.rate_offsets = wire[3].mutable_data_ptr<int32_t>();
     p.expert_offsets = wire[4].mutable_data_ptr<int64_t>();

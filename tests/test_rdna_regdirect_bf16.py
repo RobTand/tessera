@@ -416,6 +416,11 @@ def test_live_dense_and_split_k(rd):
     with pytest.raises(RuntimeError, match="invalid RDNA table projection count"):
         rd._extension(dumped).run((*prepared.wire.planes(), bad_tables), (), (), dumped, source.rows,
                                   source.window_bits, 1, 0, inf)
+    tiles, _, groups = prepared.wire.seeds.shape[1:4]
+    short = prepared.wire.words[:32 * tiles * groups - 1]  # one entry below each group at rate 1
+    with pytest.raises(RuntimeError, match="words need"):
+        rd._extension(dumped).run((short, *prepared.wire.planes()[1:], prepared.tables), (), (), dumped, source.rows,
+                                  source.window_bits, 1, 0, inf)
     eye = torch.eye(32, device="cuda", dtype=torch.bfloat16)
     got = rd.dense(eye, prepared).cpu()
     dot = tile.float().T

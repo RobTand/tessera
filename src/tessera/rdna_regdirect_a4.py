@@ -99,12 +99,10 @@ def gather(ids, wire):
     """
     import torch
     from .alphabet import E2M1_VALUES
-    from .vocab_gather import gather_rows, validate_a4_gather_metadata, validate_gather_indices
+    from .vocab_gather import gather_rows, validate_a4_gather_metadata
 
     tiles, g = validate_a4_gather_metadata(ids, *wire.planes(), wire.rows, wire.window_bits)
-    if wire.words.device.type == "cpu":
-        validate_gather_indices(wire.words, wire.kperm, wire.rate_offsets, wire.expert_offsets,
-                                tiles, g, words_per_slot_rate=16)
+    check_rdna_indices(wire, experts=1, tiles=tiles, projections=1, groups=g, words_per_slot_rate=16)
 
     def native(flat, out):
         _extension(flat).gather(_resolve_all(wire.planes()), flat, out, wire.rows, wire.window_bits)

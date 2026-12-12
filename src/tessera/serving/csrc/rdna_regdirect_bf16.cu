@@ -29,10 +29,6 @@ struct Params {
     float* carry;
 };
 
-__device__ __forceinline__ int arow(const Params& p, int pos, int flat) {
-    return p.a_row_mode == 1 ? pos : (p.a_row_mode == 0 ? int(unsigned(flat) / unsigned(p.top_k)) : flat);
-}
-
 template<int P>
 __device__ __forceinline__ uint16_t output(const Params& p, float gate, float up, int e,
                                              int pos, int n) {
@@ -76,24 +72,6 @@ __device__ __forceinline__ Bf16Fragment operand(Half half, int lane) {
     return __builtin_bit_cast(Bf16Fragment, result);
 }
 
-template<int R, bool Stream>
-__device__ __forceinline__ uint64_t wire_bits(const uint32_t* words, int wave) {
-#if defined(TESSERA_RDNA_GFX12)
-    if constexpr (R == 4 && Stream) return __builtin_nontemporal_load(words);
-#endif
-    unsigned offset = (wave * (8 * R)) & 31;
-    uint64_t bits = words[0] >> offset;
-    if (offset + 8 * R > 32) bits |= uint64_t(words[32]) << (32 - offset);
-    if (offset + 8 * R > 64) bits |= uint64_t(words[64]) << (64 - offset);
-    return bits;
-}
-
-template<int Past>
-__device__ __forceinline__ unsigned previous(unsigned x) {
-    // DPP row_shr zeroes the first Past lanes of each 16-lane row.
-    return __builtin_amdgcn_mov_dpp(x, 0x110 + Past, 15, 15, true);
-}
-
 // Prefix doubling: lane u ORs in the rate-R codes of lanes u - 1, u - 2, ... of its 16-lane row.
 template<int R, int T = 1>
 __device__ __forceinline__ unsigned with_history(unsigned state) {
@@ -127,28 +105,6 @@ __device__ __forceinline__ Half decode8(uint64_t bits, Half history, const uint1
         values[j] = table[(state | (unsigned(history[j]) << shift)) & mask];
     }
     return values;
-}
-
-__device__ __forceinline__ int expert_for(const int* prefix, int experts, unsigned item) {
-    int lo = 0;
-    while (lo + 1 < experts) {
-        int mid = lo + (experts - lo) / 2;
-        if (prefix[mid] <= item) lo = mid;
-        else experts = mid;
-    }
-    return lo;
-}
-
-// Sorted rates make equality with R over a prefix monotonic.
-__device__ __forceinline__ int run_end(const int* prefix, int s, int last, int r) {
-    if (int64_t(last - s) * r == prefix[last] - prefix[s]) return last;
-    int lo = s + 1, hi = last;
-    while (lo < hi) {
-        int mid = lo + (hi - lo) / 2;
-        if (prefix[mid + 1] - prefix[mid] == r) lo = mid + 1;
-        else hi = mid;
-    }
-    return lo;
 }
 #endif
 
@@ -384,18 +340,18 @@ __global__ __launch_bounds__(128) void kernel(Params p, unsigned items) {
 #endif
 }
 
-// One wave decodes the 16 rows of the requested row's wave block for one original K group. The two
+// One wave decodes the 16 rows of the requested row's wave block for one sorted K group. The two
 // lanes of that row scale their eight BF16 values and store them in original column order.
 __global__ __launch_bounds__(gather_threads) void gather_rows_kernel(Params p, GatherArgs g) {
 #if defined(TESSERA_RDNA_GFX11) || defined(TESSERA_RDNA_GFX12)
-    gather_rows(g, [&](int row, int orig, uint16_t* out, int lane) -> bool {
+    gather_rows(g, [&](int row, int slot, uint16_t* out, int lane) -> bool {
         tessera::rdna::GatherSlot s{};
-        if (!tessera::rdna::gather_validate_slot(p.kperm, p.rate_offsets, p.expert_offsets, p.words, g.words_numel,
-                                                 p.rows, p.groups, orig, 32, false, lane, s)) return false;
+        if (!tessera::rdna::gather_slot(p.kperm, p.rate_offsets, p.expert_offsets, p.words, g.words_numel,
+                                        p.rows, p.groups, slot, 32, false, s)) return false;
         const int wave = (row >> 4) & 3;
         const auto* plane = reinterpret_cast<const uint32_t*>(p.words) + s.eo0
                             + int64_t(row >> 6) * s.total_rate * 32;
-        const int16_t* seed = p.seeds + gather_seed(row, p.groups, s.slot) + 8 * (lane >> 4);
+        const int16_t* seed = p.seeds + gather_seed(row, p.groups, slot) + 8 * (lane >> 4);
         auto decode = [&](auto tag) {
             constexpr int R = decltype(tag)::value;
             uint64_t bits = wire_bits<R, false>(plane + (s.p0 + wave * (8 * R) / 32) * 32 + lane, wave);
@@ -407,7 +363,7 @@ __global__ __launch_bounds__(gather_threads) void gather_rows_kernel(Params p, G
             const float scale = p.w_scale[row];
             #pragma unroll
             for (int j = 0; j < 8; ++j) values[j] = round_bf16(__fmul_rn(widen(values[j]), scale));
-            __builtin_memcpy(__builtin_assume_aligned(out + 16 * orig + 8 * (lane >> 4), 16), &values, 16);
+            __builtin_memcpy(__builtin_assume_aligned(out + 16 * s.orig + 8 * (lane >> 4), 16), &values, 16);
         };
         #define RDNA_RATE(R) case R: decode(std::integral_constant<int, R>{}); break
         switch (s.rate) {
@@ -534,18 +490,8 @@ using tessera::rdna::sum_routes;
 namespace {
 using namespace tessera::rdna::regdirect_bf16;
 using Tensors = std::vector<at::Tensor>;
-
-void require_planes(const Tensors& planes, const at::Tensor& out) {
-    for (const auto& t : planes) {
-        TORCH_CHECK(!t.is_neg(), "RDNA planes must not be lazy negative views");
-        TORCH_CHECK(t.device() == out.device() && t.is_contiguous(), "RDNA planes must be contiguous on ", out.device());
-    }
-}
-
-// A contiguous tensor view can start partway through a storage word.
-at::Tensor aligned(const at::Tensor& t, uintptr_t bytes) {
-    return reinterpret_cast<uintptr_t>(t.const_data_ptr()) % bytes ? t.clone() : t;
-}
+using tessera::rdna::aligned;
+using tessera::rdna::require_planes;
 
 struct DeviceLimits {
     int wgps = 0, cu_lds = 0;
@@ -585,17 +531,10 @@ void run(const Tensors& wire, const Tensors& inputs, const Tensors& routing, at:
     const c10::DeviceGuard guard(out.device());
     require_planes(wire, out); require_planes(inputs, out); require_planes(routing, out);
     tessera::rdna::require_disjoint_output(out, {&wire, &inputs, &routing});
-    TORCH_CHECK(wire.size() == 6 && wire[1].dim() == 6 && wire[5].dim() == 3, "invalid RDNA wire or tables");
+    tessera::rdna::require_fragment_extents(wire, 6, {4, 16}, rows, window, 32);
     const auto seeds = aligned(wire[1], 16);
     const auto tables = aligned(wire[5], 16);
     int e = seeds.size(0), proj = seeds.size(2), groups = seeds.size(3);
-    TORCH_CHECK(rows > 0 && window >= 10 && window <= 14 && groups > 0 && e > 0, "invalid RDNA dimensions");
-    TORCH_CHECK(seeds.size(1) == (rows - 1) / 64 + 1 && seeds.size(4) == 4 && seeds.size(5) == 16 &&
-                wire[2].numel() == int64_t(e) * groups && wire[3].numel() == int64_t(e) * (groups + 1) &&
-                wire[4].numel() == int64_t(e) + 1, "invalid RDNA fragment metadata shape");
-    TORCH_CHECK((tables.size(0) == 1 || tables.size(0) == e) && tables.size(2) == (1 << window),
-                "invalid RDNA table shape");
-    TORCH_CHECK(tables.size(1) == 1 || tables.size(1) == proj, "invalid RDNA table projection count");
     Params p{};
     p.words = wire[0].mutable_data_ptr<int32_t>(); p.seeds = seeds.mutable_data_ptr<int16_t>();
     p.kperm = wire[2].mutable_data_ptr<int32_t>(); p.rate_offsets = wire[3].mutable_data_ptr<int32_t>();
@@ -664,23 +603,8 @@ void gather(const Tensors& wire, const at::Tensor& scales, const at::Tensor& ids
     const c10::DeviceGuard guard(out.device());
     Params p{};
     GatherArgs g{};
-    const auto stream = c10::hip::getCurrentHIPStream();
-    tessera::rdna::gather_window(p, g, wire, scales, ids, out, rows, window, at::kBFloat16, stream);
-    C10_HIP_CHECK(gather_launch(gather_rows_kernel, p, g, stream));
-}
-
-void reduce(const at::Tensor& routed, const Tensors& shared, at::Tensor out, int top_k) {
-    TORCH_CHECK(out.is_cuda() && out.is_contiguous() && out.dim() == 2 && top_k > 0 &&
-                out.size(0) <= INT32_MAX && out.size(1) <= INT32_MAX, "invalid RDNA sum output");
-    TORCH_CHECK(!out.is_neg(), "RDNA sum output must not be a lazy negative view");
-    const c10::DeviceGuard guard(out.device());
-    require_planes({routed}, out); require_planes(shared, out);
-    TORCH_CHECK(routed.sizes() == at::IntArrayRef({out.size(0) * top_k, out.size(1)}) &&
-                (shared.empty() || (shared.size() == 1 && shared[0].sizes() == out.sizes())), "invalid RDNA sum shapes");
-    auto bits = [](const at::Tensor& t) { return reinterpret_cast<const uint16_t*>(t.mutable_data_ptr<at::BFloat16>()); };
-    C10_HIP_CHECK(sum_routes(bits(routed), shared.empty() ? nullptr : bits(shared[0]),
-        reinterpret_cast<uint16_t*>(out.mutable_data_ptr<at::BFloat16>()), out.size(0), top_k, out.size(1),
-        c10::hip::getCurrentHIPStream()));
+    tessera::rdna::gather_window(p, g, wire, scales, ids, out, rows, window, at::kBFloat16);
+    C10_HIP_CHECK(gather_launch(gather_rows_kernel, p, g, c10::hip::getCurrentHIPStream()));
 }
 }  // namespace
 
@@ -688,7 +612,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("run", &run, pybind11::arg("wire"), pybind11::arg("inputs"), pybind11::arg("routing"),
           pybind11::arg("out"), pybind11::arg("rows"), pybind11::arg("window"), pybind11::arg("top_k"),
           pybind11::arg("a_mode"), pybind11::arg("limit"), pybind11::arg("routed_bm") = 16);
-    m.def("reduce", &reduce);
+    m.def("reduce", &tessera::rdna::reduce);
     m.def("gather", &gather);
     tessera::rdna::def_route_pack(m);
 }
