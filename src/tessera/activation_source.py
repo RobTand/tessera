@@ -12,7 +12,7 @@ from typing import Mapping, NamedTuple
 
 import torch
 
-from .diagonals import checked_ldl_for_encode
+from .diagonals import checked_ldl_for_encode, rotation_block_for, transport_metric
 from .errors import GrammarError
 from .row_weight import check_row_weight
 from .hessian_capture import CAPTURE_CONTEXT, HESSIAN_IDENTITY
@@ -255,9 +255,35 @@ def _check_refit_objective(obj: str) -> None:
         )
     if obj.startswith("h^"):
         try:
-            float(obj.removeprefix("h^"))
+            alpha = float(obj.removeprefix("h^"))
         except ValueError:
             raise GrammarError(f"{obj!r} is not a diagonal power h^ALPHA") from None
+        if not math.isfinite(alpha):
+            raise GrammarError(f"{obj!r} needs a finite exponent in h^ALPHA")
+
+
+def _check_metric(H: torch.Tensor, name: str, *, captured: bool = False,
+                  symmetrize: bool = False) -> torch.Tensor:
+    """Check both triangles. Remove accepted skew before a transform can amplify it."""
+    diag = H.diagonal()
+    valid_diag = (diag.isfinite() & (diag >= 0)).all()
+    if not bool(valid_diag & H.isfinite().all()):
+        if not bool(valid_diag):
+            raise GrammarError(f"{name} diagonal must contain finite non-negative values")
+        raise GrammarError(f"{name} must contain only finite values")
+    if not torch.equal(H, H.T):
+        # FP32 Gram accumulation and diagonal scaling round each triangle
+        # separately. Bound their difference relative to sqrt(Hii Hjj).
+        scale = diag.sqrt()
+        tolerance = torch.outer(scale * 1e-4, scale)
+        if not captured:
+            # R^T H R can leave FP64 roundoff even when a diagonal cancels.
+            tolerance.add_(max(128, H.shape[0]) * torch.finfo(torch.float64).eps * diag.max())
+        if bool(((H - H.T).abs_() > tolerance).any()):
+            raise GrammarError(f"{name} must be symmetric")
+        if symmetrize:
+            return H.mul(0.5).add_(H.T, alpha=0.5)
+    return H
 
 
 def _is_zero_ieee(value, word_dtype):
@@ -663,41 +689,21 @@ class ActivationSource:
             return flag
         key = self._plane_key(scale_plane, "a per-plane refit_gauss_seidel map")
         return bool(flag.get(key, False))
+
     def block_for(self, H_reg: "torch.Tensor") -> int:
-        """The LDLQ block for a unit whose regularised Hessian is ``H_reg``.
+        """Return a fixed block without reading H, or price this unit at floor 1.
 
-        A stated ``ldlq_block`` is returned as it stands and ``H_reg`` is not
-        read -- that path is byte for byte what it always was, and costs no
-        Cholesky.  A budget is resolved here, per unit, against that unit's own
-        Hessian, at ``floor=1``: the block goes to ``encode_unit(ldl=...)``,
-        which reads the scale plane once per pass *before* the block loop and
-        refits it once after, so no scale group constrains the schedule and
-        every width down to a single column is legal (tessera#95).  Passing the
-        stitching path's floor of 16 here would delete every block below 16,
-        which on dense attention is where the whole of the measured win lives.
-
-        Why a budget and not a better constant: ``block_penalty`` at ``b=32``
-        reads 1.098 on dense Qwen attention and 1.0014 on GLM experts, a factor
-        of 70 in what the same constant costs the two populations (tessera#60).
-        A budget states the exchange rate once and lets each unit answer it,
-        which is the only spelling under which one export can serve both.
-
-        What it cannot see: the penalty is a function of ``H`` alone, so units
-        that share a Hessian get the same block however differently they spend
-        it.  ``q_proj``, ``k_proj`` and ``v_proj`` of one layer read the same
-        hidden state and have bit-identical Hessians, yet halving the block was
-        measured worth 5.5% on ``q``/``k`` against 2.0% on ``v_proj``
-        (``docs/measurements/tessera-dense4-residual-mechanism-2026-09-03.md``).
-        A budget therefore over-provisions ``v_proj`` at the rate it provisions
-        ``q``/``k``; it spends encode time where feedback is being *skipped*,
-        which is not the same claim as spending it where it pays most.
+        Units with the same Hessian get the same block. The proxy measures
+        skipped feedback and cannot predict how much each unit benefits.
         """
-        if isinstance(self.ldlq_block, int):
-            return self.ldlq_block
-        from .compensate import choose_ldl_block
+        return self._block_and_cholesky(H_reg)[0]
 
-        return choose_ldl_block(
-            H_reg, max_penalty=float(self.ldlq_block["max_penalty"]), floor=1)
+    def _block_and_cholesky(self, H_reg: torch.Tensor) -> tuple[int, torch.Tensor | None]:
+        if isinstance(self.ldlq_block, int):
+            return self.ldlq_block, None
+        from .compensate import _choose_ldl_block
+
+        return _choose_ldl_block(H_reg, max_penalty=self.ldlq_block["max_penalty"], floor=1)
 
     def for_unit(self, tensor_name: str, in_features: int,
                  device: "str | torch.device" = "cpu",
@@ -707,41 +713,16 @@ class ActivationSource:
                  weight: "torch.Tensor | None" = None,
                  row_slice: "tuple[int, int] | None" = None,
                  parent_rows: "int | None" = None) -> dict:
-        """The ``encode_linear`` keyword arguments this unit's Hessian implies.
+        """Return the ``encode_linear`` arguments for one verified Hessian.
 
-        Refuses a missing key and a shape mismatch.  Both would otherwise be
-        silent: a wrong key encodes the unit weights-only, and a Hessian of the
-        wrong width would either broadcast or fail somewhere far from here.
+        The scale plane selects the base and trailing objectives and the
+        Gauss-Seidel sweep. A disk-backed unit can share a verified read
+        across planes. Each call still checks its own objectives.
 
-        ``scale_plane`` is the plane the unit is encoded on, and it selects the
-        refit objective when this source carries the per-plane map -- and the
-        trailing objective and the Gauss-Seidel sweep likewise.  It is the
-        reason a mixed-plane export can carry a sweep at all: the resolution
-        happens per unit, at the plane the encode resolved (tessera#107).
-
-        ``rotation`` and ``with_diagonals`` are the unit's S5 transforms, and
-        this is the boundary where the metric's basis is fixed (tessera#231):
-        the captured H is in source coordinates, the encode quantises
-        ``Wwork = Dv^-1 W R Du^-1``, and every quantity derived here -- the
-        LDL factor, its block budget, the refit metrics, a diagonal-power
-        objective -- must be derived from the *transported*
-        ``H' = Du R^T H R Du`` (``diagonals.transport_metric`` states the
-        rule) or it prices a quadratic the encode does not minimise.
-        Regularisation is applied after the transport, in the basis the
-        factorisation runs in.  ``with_diagonals`` needs ``weight``: the
-        transport needs ``Du``, which is the encoder's own deterministic
-        ``fit_diagonals`` of the rotated weight, recomputed here from the
-        same tensor by the same function.  Everything ``encode_unit``
-        receives from this call is therefore in ITS working basis, which is
-        the one basis convention that also holds trivially for the
-        untransformed default.
-
-        The H handed out is proved against the capture seal
-        (``capture_sha256``): the seal is taken on the first read, whichever
-        path reads first, and every unit consumed afterwards must digest to
-        what the seal covered, or this refuses by name (tessera#302).
-        A disk-backed unit asked for again at another plane is served from
-        the one read ``_unit_metric`` holds; every refusal here still runs.
+        Both the captured and working metrics must be finite and symmetric
+        with non-negative diagonals. Compute LDL, its budget and all refits
+        in the working basis ``Du R^T H R Du`` (tessera#231). Fit ``Du``
+        from the rotated weight. Apply regularisation after transport.
         """
         key = self.unit_name(tensor_name)
         if key not in self.hessians:
@@ -756,16 +737,7 @@ class ActivationSource:
         )
         objective = self.objective_for(scale_plane)
         trailing = self.trailing_objective_for(scale_plane)
-        # ``encode_unit`` has no sentinel for "the trailing leg is plain":
-        # ``refit_metric_trailing=None`` there means *inherit the base leg*,
-        # so a plain trailing objective over a weighted base leg cannot be
-        # expressed -- the encode would weight the last pass exactly like the
-        # inner ones while the config recorded ``"plain"``.  That is the
-        # config-lying-about-the-bytes failure #103 exists to prevent, and
-        # ``encode_unit``'s own contract says refuse rather than ignore.  A
-        # plain trailing leg over a plain base leg is the same encode by both
-        # readings and is legal -- which is the S6B row of
-        # ``DEFAULT_REFIT_OBJECTIVE``.
+        # An unset trailing metric inherits the base metric (tessera#103).
         if trailing == "plain" and objective != "plain":
             raise GrammarError(
                 f"refit_objective_trailing='plain' on the "
@@ -797,7 +769,10 @@ class ActivationSource:
                     if not held:
                         zero_hessian = _is_zero_hessian(H, captured)
                     diagonal = torch.ones_like(h) if zero_hessian else h / h.mean()
-                kwargs[field] = diagonal.pow(float(choice.removeprefix("h^")))
+                weights = diagonal.pow(float(choice.removeprefix("h^")))
+                if not bool((weights.isfinite() & (weights >= 0)).all()):
+                    raise GrammarError(f"{key}: {field} {choice} must give finite non-negative weights")
+                kwargs[field] = weights
         kwargs["refit_gauss_seidel"] = self.gauss_seidel_for(scale_plane)
         if self.hout_diags is not None:
             kwargs["row_weight"] = self._slice_hout(key, row_slice=row_slice, parent_rows=parent_rows)
@@ -873,17 +848,18 @@ class ActivationSource:
                 f"{key}: H is {tuple(H.shape)} for {in_features} input features"
             )
         rotation = RotationState(rotation)
-        fitted = None
+        rotate = rotation is not RotationState.NONE
+        H = _check_metric(H, f"{key}: Hessian", captured=True, symmetrize=rotate)
+        if rotate:
+            H = transport_metric(H, rotation, rotation_block_for(rotation, in_features))
+            H = _check_metric(H, f"{key}: transported Hessian", symmetrize=with_diagonals)
         if with_diagonals:
             from .diagonals import apply_rotation, fit_diagonals
 
             if weight is None:
                 raise GrammarError(
-                    f"{key}: with_diagonals needs the unit's weight -- the "
-                    "metric transport needs Du, and Du is the encoder's own "
-                    "fit of the rotated weight. Priced from the source-basis "
-                    "H instead, the encode would minimise a different "
-                    "quadratic than the one recorded (tessera#231)"
+                    f"{key}: with_diagonals needs the unit's weight to fit Du "
+                    "in the rotated basis for metric transport (tessera#231)"
                 )
             if weight.ndim != 2 or weight.shape[1] != in_features:
                 raise GrammarError(
@@ -891,30 +867,17 @@ class ActivationSource:
                     f"{in_features} input features"
                 )
             rotated, _ = apply_rotation(weight, rotation)
-            fitted = fit_diagonals(rotated)
-        raw_diag = H.diagonal()
-        if not bool((raw_diag.isfinite() & (raw_diag >= 0)).all()):
-            raise GrammarError(
-                f"{key}: Hessian diagonal must contain finite non-negative values"
-            )
-        if rotation is not RotationState.NONE or fitted is not None:
-            from .diagonals import rotation_block_for, transport_metric
-
-            H = transport_metric(
-                H, rotation, rotation_block_for(rotation, in_features), fitted
-            )
-            work_diag = H.diagonal()
-            if not bool((work_diag.isfinite() & (work_diag >= 0)).all()):
-                raise GrammarError(
-                    f"{key}: transported Hessian diagonal must contain finite non-negative values"
-                )
+            H = transport_metric(H, RotationState.NONE, diagonals=fit_diagonals(rotated))
+            _check_metric(H, f"{key}: transported Hessian")
         ldl = hessian_diag = block = None
         if self.ldlq_sigma is not None:
-            from .compensate import block_ldl, regularize_hessian
+            from .compensate import _block_ldl, block_ldl, regularize_hessian
 
             H_reg = regularize_hessian(H, sigma_reg=float(self.ldlq_sigma))
-            block = self.block_for(H_reg)
-            ldl = block_ldl(H_reg, block)
+            if not bool(H_reg.diagonal().isfinite().all()):
+                raise GrammarError(f"{key}: regularised Hessian must be finite")
+            block, C = self._block_and_cholesky(H_reg)
+            ldl = block_ldl(H_reg, block) if C is None else _block_ldl(C, block)
             if (not isinstance(ldl, torch.Tensor) or ldl.shape != H_reg.shape
                     or ldl.device != H_reg.device or ldl.dtype != H_reg.dtype
                     or ldl.layout != torch.strided
@@ -922,7 +885,7 @@ class ActivationSource:
                 raise GrammarError(f"{key}: block_ldl must return a contiguous {H_reg.dtype} "
                                    f"factor of shape {tuple(H_reg.shape)} on {H_reg.device}")
             ldl = checked_ldl_for_encode(ldl, block)
-            del H_reg
+            del H_reg, C
             hessian_diag = H.diagonal().contiguous()
         if slot is None or verified_sha256 is None:
             return H, ldl, hessian_diag, block, False, None, captured
@@ -1356,6 +1319,7 @@ def _check_full_refit_metric(
         raise GrammarError(
             f"{prefix}{field} must be a real floating-point tensor, got {metric.dtype}"
         )
+    _check_metric(metric.float(), f"{prefix}{field}")
     return metric.diagonal()
 
 
