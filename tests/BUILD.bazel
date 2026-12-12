@@ -3593,6 +3593,7 @@ ts_py_library(
         "test_suite_flux_instance.py",
         "test_suite_source.py",
         "test_summarize_arms.py",
+        "test_t3b_cuda_serving_numerics.py",
         "test_t4_coverage.py",
         "test_t4_fused_qualify.py",
         "test_t4_prefetch_staged_qualification.py",
@@ -12052,6 +12053,7 @@ ts_py_library(
         "test_suite_flux_instance.py",
         "test_suite_source.py",
         "test_summarize_arms.py",
+        "test_t3b_cuda_serving_numerics.py",
         "test_t4_coverage.py",
         "test_t4_fused_qualify.py",
         "test_t4_prefetch_staged_qualification.py",
@@ -28516,6 +28518,56 @@ ts_py_library(
     ],
     deps = [
         "//experiments:graph_attest_nightly/summarize-arms",
+    ],
+)
+
+ts_py_test(
+    name = "test_t3b_cuda_serving_numerics",
+    path = "tests/test_t3b_cuda_serving_numerics.py",
+    library = ":test_t3b_cuda_serving_numerics_lib",
+    lane = "torch",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_test(
+    name = "test_t3b_cuda_serving_numerics.bytes",
+    path = "tests/test_t3b_cuda_serving_numerics.py",
+    library = ":test_t3b_cuda_serving_numerics_lib",
+    lane = "bytes",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_library(
+    name = "test_t3b_cuda_serving_numerics_lib",
+    srcs = [
+        "test_t3b_cuda_serving_numerics.py",
+    ],
+    data = [
+        "//src/tessera:serving/csrc/dense_schedule.cuh",
+        "//src/tessera:serving/csrc/mhc_fused.cu",
+        "//src/tessera:serving/csrc/mla_prefill_mg.cu",
+        "//src/tessera:serving/csrc/multi_term_nvfp4.cu",
+        "//src/tessera:serving/csrc/regdirect_routed.cu",
+        "//src/tessera:serving/csrc/routed_fused_window.cu",
+        "//src/tessera:serving/csrc/sm86_regdirect.cu",
+        "//src/tessera:serving/csrc/two_term_fp8_quant.cuh",
+        "//src/tessera:serving/csrc/window_gemv.cu",
+    ],
+    deps = [
+        "//src/tessera:__init__",
+        "//src/tessera:kernel_window_gemv",
+        "//src/tessera:multi_term_nvfp4",
+        "//src/tessera:routed_fused",
+        "//src/tessera:routed_fused_e2m1",
+        "//src/tessera:serving/__init__",
+        "//src/tessera:serving/mhc_fusion",
+        "//src/tessera:serving/mla_prefill",
     ],
 )
 
