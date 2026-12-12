@@ -24,8 +24,8 @@
 // tile's last word, or the zero pad on tile 0).  Every state is then a
 // funnel shift with an immediate, one mask, one shared-memory table lookup
 // and MT fused multiply-adds.  Warps in a block split an item's columns and
-// share its 512 rows, reduce through shared memory, then one coalesced
-// atomicAdd per (m, row) into the fp32 output.  The table (2^L bf16 or fp32
+// share its 512 rows. Each output sums the warps and then the column items
+// in index order before applying its row scale. The table (2^L bf16 or fp32
 // values) is staged in shared memory once per block; blocks loop over items
 // so the staging is paid ~once per SM, not once per tile.
 #include <torch/extension.h>
@@ -152,8 +152,10 @@ struct Params {
     int K;
     int max_cols;
     int rows;
-    const float* __restrict__ scale;     // [rows] fp32, null when items split K
-    float* __restrict__ out;             // [M, rows] fp32, pre-zeroed
+    const float* __restrict__ scale;
+    float* __restrict__ out;
+    double* __restrict__ partial;        // [splits, M, rows] for tile-major items
+    int splits;
     const void* __restrict__ table;      // [2^L] bf16 or fp32 values
 };
 
@@ -163,14 +165,6 @@ template <> __device__ __forceinline__ float table_value<uint16_t>(const uint16_
 }
 template <> __device__ __forceinline__ float table_value<float>(const float* tbl, uint32_t state) {
     return tbl[state];
-}
-
-// Which reduction slot row ``r`` of the tile lands in for this RPL.
-template <int RPL> __device__ __forceinline__ int red_index(int r) {
-    // RPL=16: r = lane*16 + t            -> slot t*33 + lane
-    // RPL=8 : r = half*256 + lane*8 + t  -> slot (half*8 + t)*33 + lane
-    if (RPL == 16) return (r & 15) * RED_STRIDE + (r >> 4);
-    return (((r >> 8) << 3) + (r & 7)) * RED_STRIDE + ((r & 255) >> 3);
 }
 
 // A hash standing in for a wire word under ABL_LOAD (keeps the arithmetic, drops the read).
@@ -222,7 +216,7 @@ template <int L, int RPL, int R, int MT, typename TBL, bool ABL_GATHER, bool ABL
 __device__ __forceinline__ void run_item(
     const Params& p, const Item& it, const TBL* __restrict__ tbl,
     float* __restrict__ red, const float* __restrict__ xs,
-    int warp, int nwarps, int lane)
+    int warp, int nwarps, int lane, int item)
 {
     constexpr int NB = RPL * R;
     constexpr int CHUNK_WORDS = 16 * R;                 // words per column chunk (512 rows)
@@ -299,12 +293,30 @@ __device__ __forceinline__ void run_item(
     }
     if (ABL_FMA) acc[0][0] = __uint_as_float(junk & 0x007fffffu);  // keep the gathers alive
 
-    // Reduce across the block's warps through shared memory (conflict-free slots).
+    // One stripe fits in the existing 16 padded rows. The two half tiles
+    // of an 8-row lane use even and odd warps respectively.
+    constexpr int halves = 16 / RPL;
 #pragma unroll
     for (int t = 0; t < RPL; ++t) {
-        const int slot = ((RPL == 16) ? t : (half * 8 + t)) * RED_STRIDE + lane;
 #pragma unroll
-        for (int m = 0; m < MT; ++m) atomicAdd(red + m * (16 * RED_STRIDE) + slot, acc[t][m]);
+        for (int m = 0; m < MT; ++m)
+            red[(m * 16 + warp) * RED_STRIDE + lane] = acc[t][m];
+        __syncthreads();
+        for (int group = warp; group < MT * halves; group += nwarps) {
+            const int m = group / halves, h = group % halves;
+            const int row = it.tile * TILE_ROWS + (h * WARP_LANES + lane) * RPL + t;
+            if (row < p.rows) {
+                double sum = 0;
+                for (int w = h; w < nwarps; w += halves)
+                    sum += red[(m * 16 + w) * RED_STRIDE + lane];
+                const int64_t offset = int64_t(m) * p.rows + row;
+                if (p.partial)
+                    p.partial[int64_t(item % p.splits) * MT * p.rows + offset] = sum;
+                else
+                    p.out[offset] = float(sum * p.scale[row]);
+            }
+        }
+        if (t + 1 < RPL) __syncthreads();
     }
 }
 
@@ -312,14 +324,14 @@ template <int L, int RPL, int MT, typename TBL, bool ABL_GATHER, bool ABL_LOAD, 
 __device__ __forceinline__ void dispatch_item(
     const Params& p, const Item& it, const TBL* __restrict__ tbl,
     float* __restrict__ red, const float* __restrict__ xs,
-    int warp, int nwarps, int lane)
+    int warp, int nwarps, int lane, int item)
 {
 #define TESSERA_GEMV_RUN_CASE(R)                                                   \
     case R:                                                                        \
         static_assert(chunk_width_supported(16 * R), "rate needs a 16-row lane");  \
         if constexpr (chunk_width_supported(RPL * R)) {                            \
             run_item<L, RPL, R, MT, TBL, ABL_GATHER, ABL_LOAD, ABL_FMA>(           \
-                p, it, tbl, red, xs, warp, nwarps, lane);                          \
+                p, it, tbl, red, xs, warp, nwarps, lane, item);                    \
             return;                                                                \
         }                                                                          \
         break;
@@ -345,77 +357,48 @@ __global__ void __launch_bounds__(512, (MT >= 8) ? 1 : 2) window_gemv_kernel(Par
     const int nthreads = blockDim.x;
     const int warp = tid >> 5, lane = tid & 31, nwarps = nthreads >> 5;
 
-    // Stage the table once per block (16-byte copies); zero the reduction slots.
+    // Stage the table once per block (16-byte copies).
     {
         const uint4* src = reinterpret_cast<const uint4*>(p.table);
         uint4* dst = reinterpret_cast<uint4*>(smem_raw);
         for (int i = tid; i < TABLE_BYTES / 16; i += nthreads) dst[i] = __ldg(src + i);
-        for (int i = tid; i < MT * 16 * RED_STRIDE; i += nthreads) red[i] = 0.f;
     }
     int item_idx = blockIdx.x;
     if (item_idx >= p.n_items) return;
     Item it = p.items[item_idx];
 
-    // x for an item: MT values per column, gathered through perm (or not).
-    auto fetch_x = [&](const Item& item, float (&xr)[X_PREFETCH]) {
-        // Check the descriptor before either shared buffer can use its width.
+    // Store the next tile in the idle buffer before the dot. Keeping eight
+    // prefetched values per lane across the reduction would spill registers.
+    auto stage_x = [&](const Item& item, float* xs) {
         if (static_cast<unsigned>(item.ncols) > static_cast<unsigned>(p.max_cols)) device_trap();
 #pragma unroll
         for (int q = 0; q < X_PREFETCH; ++q) {
             const int i = tid + q * nthreads;
-            float v = 0.f;
             if (i < item.ncols * MT) {
-                const int jj = i / MT, m = i - jj * MT;
-                const int col = p.perm ? p.perm[item.col0 + jj] : (item.col0 + jj);
-                v = __bfloat162float(p.x[(long)m * p.K + col]);
+                const int jj = i / MT, m = i % MT;
+                const int col = p.perm ? p.perm[item.col0 + jj] : item.col0 + jj;
+                xs[i] = __bfloat162float(p.x[int64_t(m) * p.K + col]);
             }
-            xr[q] = v;
         }
     };
-    auto store_x = [&](const Item& item, const float (&xr)[X_PREFETCH], float* xs) {
-#pragma unroll
-        for (int q = 0; q < X_PREFETCH; ++q) {
-            const int i = tid + q * nthreads;
-            if (i < item.ncols * MT) xs[i] = xr[q];
-        }
-    };
-    {
-        float xr[X_PREFETCH];
-        fetch_x(it, xr);
-        store_x(it, xr, xs0);
-    }
+    stage_x(it, xs0);
     __syncthreads();
     float* xs = xs0;
     float* xs_next = xs1;
 
     for (;;) {
-        // Prefetch the next item and its x into registers: their latency
-        // overlaps this item's column loop.
-        const int next_idx = item_idx + gridDim.x;
+        const int64_t next_idx = int64_t(item_idx) + gridDim.x;
         const bool has_next = next_idx < p.n_items;
         Item nit;
-        float xr[X_PREFETCH];
-        if (has_next) { nit = p.items[next_idx]; fetch_x(nit, xr); }
+        if (has_next) { nit = p.items[next_idx]; stage_x(nit, xs_next); }
 
+        if (it.tile != item_idx / p.splits) device_trap();
         dispatch_item<L, RPL, MT, TBL, ABL_GATHER, ABL_LOAD, ABL_FMA>(
-            p, it, tbl, red, xs, warp, nwarps, lane);
-        __syncthreads();   // every warp's partials are in red
-        // Only an item that covers all of K can apply the row scale here.
-        const int row0 = it.tile * TILE_ROWS;
-        for (int i = tid; i < MT * TILE_ROWS; i += nthreads) {
-            const int m = i / TILE_ROWS, r = i - m * TILE_ROWS;
-            const int row = row0 + r;
-            float* slot = red + m * (16 * RED_STRIDE) + red_index<RPL>(r);
-            const float v = *slot;
-            *slot = 0.f;
-            if (row < p.rows)
-                atomicAdd(p.out + (long)m * p.rows + row, p.scale ? v * p.scale[row] : v);
-        }
+            p, it, tbl, red, xs, warp, nwarps, lane, item_idx);
         if (!has_next) break;
-        store_x(nit, xr, xs_next);
         it = nit; item_idx = next_idx;
         float* t = xs; xs = xs_next; xs_next = t;
-        __syncthreads();   // red is zero and xs is staged before the next item
+        __syncthreads();   // Finish reading red and staging xs before reuse.
     }
 }
 
@@ -610,13 +593,14 @@ void launch_mt(const Params& p, int rpl, int mt, int blocks, int threads, size_t
     TORCH_CHECK(false, "no kernel for rpl=", rpl, " mt=", mt);
 }
 
-__global__ void scale_rows_inplace_kernel(
-    float* __restrict__ out, const float* __restrict__ scale, int rows)
-{
+__global__ void reduce_items(Params p) {
     const int r = blockIdx.x * blockDim.x + threadIdx.x;
-    if (r < rows) {
-        out[(long)blockIdx.y * rows + r] *= scale[r];
-    }
+    if (r >= p.rows) return;
+    const int64_t offset = int64_t(blockIdx.y) * p.rows + r;
+    double sum = 0;
+    for (int i = 0; i < p.splits; ++i)
+        sum += p.partial[int64_t(i) * gridDim.y * p.rows + offset];
+    p.out[offset] = float(sum * p.scale[r]);
 }
 
 void require_alignment(const torch::Tensor& t, size_t alignment, const char* name) {
@@ -670,14 +654,14 @@ const uint32_t* checked_words(const torch::Tensor& words) {
 
 }  // namespace
 
-// out [M, rows] fp32 must be zeroed by the caller.
+// Each item owns one output or one column split of that output.
 void window_gemv(
     torch::Tensor words, torch::Tensor items, long tile_words, torch::Tensor perm,
     torch::Tensor table, torch::Tensor scale, torch::Tensor x, torch::Tensor out,
     int window_bits, int rpl, int warps, int blocks, int max_cols, int ablation)
 {
     const auto* w = checked_words(words);
-    TORCH_CHECK(items.is_cuda() && items.dtype() == torch::kInt32 && items.is_contiguous() && items.size(1) == 8);
+    TORCH_CHECK(items.is_cuda() && items.dtype() == torch::kInt32 && items.is_contiguous() && items.dim() == 2 && items.size(1) == 8);
     TORCH_CHECK(perm.numel() == 0 || (perm.is_cuda() && perm.dtype() == torch::kInt32 && perm.is_contiguous()));
     TORCH_CHECK(x.is_cuda() && x.dtype() == torch::kBFloat16 && x.is_contiguous() && x.dim() == 2);
     TORCH_CHECK(out.is_cuda() && out.dtype() == torch::kFloat32 && out.is_contiguous() && out.dim() == 2);
@@ -701,6 +685,8 @@ void window_gemv(
                 (perm.numel() ? perm.device().str() : std::string("<empty>")));
     const c10::cuda::CUDAGuard guard(device);
     TESSERA_REQUIRE_WARP_LANES(device.index());
+    TORCH_CHECK(items.size(0) <= INT_MAX && out.size(1) <= INT_MAX &&
+                x.size(0) <= 8 && x.size(1) <= INT_MAX, "window_gemv dimensions must fit int32");
     const int M = (int)x.size(0), K = (int)x.size(1), rows = (int)out.size(1);
     TORCH_CHECK(out.size(0) == M && (perm.numel() == K || perm.numel() == 0) && scale.numel() == rows);
     TORCH_CHECK(M >= 1 && M <= 8);
@@ -718,9 +704,18 @@ void window_gemv(
     p.perm = perm.numel() ? perm.data_ptr<int>() : nullptr;
     p.x = reinterpret_cast<const __nv_bfloat16*>(x.data_ptr());
     p.K = K; p.max_cols = max_cols; p.rows = rows;
-    // Each row tile has one item per column segment.
-    const bool split_k = items.size(0) > (out.size(1) + TILE_ROWS - 1) / TILE_ROWS;
-    p.scale = split_k ? nullptr : scale.data_ptr<float>();
+    // plan_items emits the same column partition for every tile, in tile order.
+    if (!rows || !p.n_items) return;
+    const int tiles = 1 + (rows - 1) / TILE_ROWS;
+    TORCH_CHECK(p.n_items % tiles == 0, "items must have equal splits per row tile");
+    p.splits = p.n_items / tiles;
+    p.scale = scale.data_ptr<float>();
+    torch::Tensor partial;
+    p.partial = nullptr;
+    if (p.splits > 1) {
+        partial = torch::empty({p.splits, M, rows}, out.options().dtype(torch::kFloat64));
+        p.partial = partial.data_ptr<double>();
+    }
     p.out = out.data_ptr<float>();
     p.table = table.data_ptr();
 
@@ -735,9 +730,9 @@ void window_gemv(
         launch_mt<TESSERA_GEMV_WINDOW_BITS, float>(p, rpl, mt, grid, threads, smem, stream, ablation);
     else TORCH_CHECK(false, "table must be bf16 or fp32");
     C10_CUDA_KERNEL_LAUNCH_CHECK();
-    if (split_k && rows > 0) {
-        const dim3 sgrid((rows + 255) / 256, mt);
-        scale_rows_inplace_kernel<<<sgrid, 256, 0, stream>>>(p.out, scale.data_ptr<float>(), rows);
+    if (p.partial) {
+        const dim3 sgrid(1 + (rows - 1) / 256, mt);
+        reduce_items<<<sgrid, 256, 0, stream>>>(p);
         C10_CUDA_KERNEL_LAUNCH_CHECK();
     }
 }
@@ -786,6 +781,6 @@ void window_decode(
 }
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
-    m.def("window_gemv", &window_gemv, "Tessera window-body GEMV (fp32 out, atomics)");
+    m.def("window_gemv", &window_gemv, "Tessera window-body GEMV (fp32 out)");
     m.def("window_decode", &window_decode, "Tessera window-body decode to grid codes (u8) or raw bf16 values");
 }
