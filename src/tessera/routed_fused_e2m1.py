@@ -497,6 +497,17 @@ class _E2M1ClassKernel:
                       globals_=parameters["globals"], counters=parameters["executed"])
 
 
+def _require_writes(planes, out, counters, **inputs):
+    from .kernel_window_gemv import require_kernel_buffers
+
+    if out is None and counters is None:
+        return
+    # The quantizer resolves negative views. Check their original byte ranges.
+    fields = dict(planes)
+    fields.update((name, t._neg_view() if t.is_neg() else t) for name, t in inputs.items())
+    require_kernel_buffers(fields, out=out, counters=counters)
+
+
 def _launch_class(mode, c: _E2M1Class, rows: int, xq, sfa, offsets, prefix, counter, routing, *, two_term_act,
                   a_row_mode, mul_weight, limit, out, globals_, counters, pdl=False) -> None:
     """One native launch over class ``c``'s experts on the caller's stream; ``rows`` is the projection's N.
@@ -690,6 +701,17 @@ class FusedRoutedE2M1MoE:
 
         return resident_storage_bytes(self.named_tensors())
 
+    def _check_counters(self, x, expert_ids, routing_weights, counters):
+        if counters is None:
+            return
+        if not self.two_term_act:
+            raise GrammarError("executed-term counters require two_term_act")
+        planes = ((f"class.{i}.{part}.{name}", tensor) for i, c in enumerate(self.classes)
+                  for part in ("gate", "up", "down") for name, tensor in vars(getattr(c, part)).items())
+        xs = x if isinstance(x, tuple) else (x,)
+        _require_writes(planes, None, counters, expert_ids=expert_ids, routing_weights=routing_weights,
+                        **{f"x.{i}": t for i, t in enumerate(xs)})
+
     def _routing(self, expert_ids: torch.Tensor, routing_weights: torch.Tensor) -> _Routing:
         if self.two_term_act:
             if routing_weights.dtype != torch.float32 or not routing_weights.is_contiguous():
@@ -733,8 +755,6 @@ class FusedRoutedE2M1MoE:
 
         No route projects nothing: a quantizer given zero rows may leave a
         sticky CUDA error on its empty grid (tessera#2639)."""
-        if counters is not None and not self.two_term_act:
-            raise GrammarError("executed-term counters require two_term_act")
         if not routing.routes:
             return
         if self.two_term_act:
@@ -755,6 +775,7 @@ class FusedRoutedE2M1MoE:
         from .native_window_moe import checked_swiglu_limit
 
         limit = checked_swiglu_limit(limit)
+        self._check_counters(x, expert_ids, routing_weights, counters)
         routing = self._routing(expert_ids, routing_weights)
         return self._swiglu(self._check_x(x, routing.tokens, self.gate.cols), routing,
                             float("inf") if limit is None else limit, counters)
@@ -777,6 +798,7 @@ class FusedRoutedE2M1MoE:
             raise GrammarError(f"activation {self.activation!r} has no exact implementation here")
         if expert_ids.dim() != 2:
             raise GrammarError("expert_ids must be [T, top_k]")
+        self._check_counters(x, expert_ids, routing_weights, counters)
         tokens = int(expert_ids.shape[0])
         x = self._check_x(x, tokens, self.gate.cols)
         if apply_router_weight_on_input:
@@ -799,6 +821,7 @@ class FusedRoutedE2M1MoE:
     def gate_up(self, x: torch.Tensor, expert_ids: torch.Tensor, routing_weights: torch.Tensor,
                 *, counters=None) -> torch.Tensor:
         """Both projections, route-preserved: bf16 ``[T, top_k, 2I]`` (gate | up)."""
+        self._check_counters(x, expert_ids, routing_weights, counters)
         routing = self._routing(expert_ids, routing_weights)
         x = self._check_x(x, routing.tokens, self.gate.cols)
         inter = self.down.cols
@@ -814,6 +837,7 @@ class FusedRoutedE2M1MoE:
         T2 accepts BF16 rows or the (codes, scales, row multipliers) from quantize_t2.
         For a TP column shard, slice the full-K codes and group scales and retain both row multipliers.
         """
+        self._check_counters(x, expert_ids, routing_weights, counters)
         routing = self._routing(expert_ids, routing_weights)
         hidden, inter = self.down.rows, self.down.cols
         if isinstance(x, tuple):
@@ -1002,6 +1026,7 @@ def dense_forward_quantized(role: DenseE2M1Role, packed: torch.Tensor, scales: t
             or tuple(scales.shape) != (m, role.cols // 16)):
         raise GrammarError(
             f"scales must be UE4M3 [{m}, {role.cols // 16}], got {scales.dtype} {tuple(scales.shape)}")
+    _require_writes(role.named_tensors(), out, None, packed=packed, scales=scales)
     device = packed.device
     if device != role.gs.device or scales.device != device:
         raise GrammarError("packed activations, scales and the dense role must share one device")
@@ -1031,6 +1056,7 @@ def dense_forward(role: DenseE2M1Role, x: torch.Tensor, *, k_split: int = 1,
     if x.device != role.gs.device:
         raise GrammarError("x and the dense role must share one device")
     split = _checked_dense_split(role, k_split)
+    _require_writes(role.named_tensors(), out, None, x=x)
     if int(x.shape[0]) == 0:
         return _dense_output(role, 0, x.device, split, out)
     codes, scales = a4_quantize_activation(x.contiguous(), role.gs)
@@ -1062,6 +1088,7 @@ def dense_forward_quantized_t2(role, packed, scales, globals_, *, k_split=1, out
     if not isinstance(role, DenseE2M1RoleT2):
         raise GrammarError("dense_forward_t2 requires a T2 role with its weight_global")
     device = role.words.device
+    _require_writes(role.named_tensors(), out, counters, packed=packed, scales=scales, globals_=globals_)
     packed, scales, globals_ = _t2_operands(packed, scales, globals_, role.cols, device)
     if type(k_split) is not int:
         raise GrammarError("k_split must be an integer")
@@ -1083,4 +1110,5 @@ def dense_forward_t2(role, x, *, k_split=1, out=None, counters=None):
     if (x.ndim != 2 or x.shape[1] != role.cols or x.dtype != torch.bfloat16 or not x.is_contiguous()
             or x.device != role.words.device):
         raise GrammarError(f"x must be contiguous bf16 [M, {role.cols}] on {role.words.device}")
+    _require_writes(role.named_tensors(), out, counters, x=x)
     return dense_forward_quantized_t2(role, *quantize_t2(x), k_split=k_split, out=out, counters=counters)

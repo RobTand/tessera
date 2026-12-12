@@ -1689,10 +1689,8 @@ class FusedDenseWindowRole:
                  out: "torch.Tensor | None" = None) -> torch.Tensor:
         m = int(x.shape[0])
         y = torch.empty((m, self.rows), dtype=torch.bfloat16, device=x.device) if out is None else out
-        if m == 0:
-            return y
-        counter = torch.zeros(1, dtype=torch.int32, device=x.device)
-        dense_forward(self, x, a_scale, y, counter, zeroed=True)
+        counter = torch.empty(1, dtype=torch.int32, device=x.device)
+        dense_forward(self, x, a_scale, y, counter)
         return y
 
     def named_tables(self):
@@ -1859,6 +1857,13 @@ def dense_k_split_makespan(m: int, rows: int, cols: int, sms: int, *, tile_words
     return best_s
 
 
+def _require_dense_buffers(roles, x, a_scale, out, counter, executed=None):
+    from .kernel_window_gemv import require_kernel_buffers
+
+    planes = {f"role.{i}.{name}": v for i, role in enumerate(roles) for name, v in vars(role).items()}
+    require_kernel_buffers(dict(planes, x=x, a_scale=a_scale), out=out, counter=counter, executed=executed)
+
+
 def dense_forward(role: FusedDenseWindowRole, x: torch.Tensor, a_scale: "torch.Tensor | None",
                   out: torch.Tensor, counter: torch.Tensor, *, zeroed: bool = False) -> None:
     """One role's launch into ``out`` (a ``[M, rows]`` view, unit column stride).
@@ -1870,10 +1875,12 @@ def dense_forward(role: FusedDenseWindowRole, x: torch.Tensor, a_scale: "torch.T
     all its roles' slots with one fill).  No host synchronisation, so a
     captured forward replays.
     """
-    lib = _ext(role.library)
+    slot = counter if counter.numel() == 1 else counter[:1]
+    _require_dense_buffers((role,), x, a_scale, out, slot)
     m = int(x.shape[0])
     if m == 0:
         return
+    lib = _ext(role.library)
     index = x.device.index if x.device.index is not None else torch.cuda.current_device()
     sms = _sm_count(index)
     s = dense_k_split(m, role.rows, role.cols, sms, fixup=False, tile_words=role.tile_words, library=role.library)
@@ -1887,7 +1894,6 @@ def dense_forward(role: FusedDenseWindowRole, x: torch.Tensor, a_scale: "torch.T
     # reads no workspace, the value family no ``a_scale``).
     empty = x.new_empty(0, dtype=torch.float32) if (s == 1 or a_scale is None) else None
     partial = torch.empty((s, m, role.rows), dtype=torch.float32, device=x.device) if s > 1 else empty
-    slot = counter if counter.numel() == 1 else counter[:1]
     if not zeroed:
         slot.zero_()
     # The wide superblock only where K is not split: the library takes a split
@@ -1941,6 +1947,7 @@ def _dense_roles(roles, x, a_scale, out, *, fixup, two_term, counter_slot=None, 
             raise ValueError("dense_forward_roles takes roles of one E4M3 library")
         if (role.cols, role.tile_words, role.slot_words) != (first.cols, first.tile_words, first.slot_words):
             raise ValueError("the roles of one launch share cols, tile_words and slot_words (one rung)")
+    _require_dense_buffers(roles, x, a_scale, out, counter_slot, executed)
     lib = _ext(first.library)
     if two_term:
         if x.ndim != 3 or x.shape[0] != 2 or x.shape[2] != first.cols:
