@@ -59,13 +59,14 @@ import sys
 declared = json.loads(DECLARED)
 assert "torch" not in sys.modules
 from importlib import resources
-eps = [ep for ep in md.entry_points(group="vllm.general_plugins") if ep.name == "tessera"]
-assert len(eps) == 1, f"expected one vllm.general_plugins entry point named tessera, found {eps}"
-assert eps[0].value == declared["entry_point"], (eps[0].value, declared["entry_point"])
-assert callable(eps[0].load())
-assert md.version(declared["name"]) == declared["version"], (
-    f'installed {declared["name"]} is {md.version(declared["name"])}, '
-    f'pyproject declares {declared["version"]}')
+dist = md.distribution(declared["name"])
+assert dist.version == declared["version"], (dist.version, declared["version"])
+for group, entries in declared["entry_points"].items():
+    eps = dist.entry_points.select(group=group)
+    assert len(eps) == 1, (group, eps)
+    ep, = eps
+    assert {ep.name: ep.value} == entries, (ep, entries)
+    assert callable(ep.load()), ep
 from tessera.serving import contract
 assert contract.load_serving_contract()["schema"] == contract.CONTRACT_SCHEMA
 from tessera.serving import ext
@@ -100,13 +101,15 @@ def required_data() -> set[str]:
             for path in src.joinpath(*package.split(".")).glob(pattern) if path.is_file()}
 
 
-def declared() -> dict[str, str]:
-    """The distribution's identity, from its one declaration."""
+def declared() -> dict:
+    """The distribution and the two vLLM plugin groups from pyproject.toml."""
     project = _pyproject()["project"]
-    entry_points = project["entry-points"]["vllm.general_plugins"]
-    assert list(entry_points) == ["tessera"], entry_points
+    plugins = project["entry-points"]
+    required = {"vllm.general_plugins": "tessera", "vllm.endpoint_plugins": "tessera_endpoint_witness"}
+    for group, name in required.items():
+        assert list(plugins[group]) == [name], (group, plugins[group])
     return {"name": project["name"], "version": project["version"],
-            "entry_point": entry_points["tessera"]}
+            "entry_points": {group: plugins[group] for group in required}}
 
 
 def excluded_packages() -> list[str]:
