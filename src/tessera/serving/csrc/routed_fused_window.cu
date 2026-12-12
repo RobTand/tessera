@@ -2923,13 +2923,13 @@ __device__ __forceinline__ int input_row(int pos, int flat, const Params& p) {
     return p.a_row_mode == 1 ? pos : (p.a_row_mode == 0 ? flat / p.top_k : flat);
 }
 
-__device__ __forceinline__ double scaled_term(float dot, float weight, double inverse,
+__device__ __forceinline__ double scaled_term(double dot, float weight, double inverse,
                                               unsigned long long* executed, int term, bool witness) {
     if (witness && executed) atomicAdd(executed + term, 1ULL);
     return __dmul_rn(__dmul_rn(double(dot), double(weight)), inverse);
 }
 
-__device__ __forceinline__ uint16_t paired_bits(float hi, float lo, float weight, double inv0, double inv1,
+__device__ __forceinline__ uint16_t paired_bits(double hi, double lo, float weight, double inv0, double inv1,
                                                 double route, unsigned long long* executed, bool witness) {
     const double d0 = scaled_term(hi, weight, inv0, executed, 0, witness);
     const double d1 = scaled_term(lo, weight, inv1, executed, 1, witness);
@@ -3605,7 +3605,7 @@ __global__ void dense_reduce_t2(Params p) {
     auto out = static_cast<uint16_t*>(p.out);
     #pragma unroll
     for (int c = 0; c < 4; ++c) {
-        float2 acc = make_float2(0, 0);
+        double2 acc{};
         for (int s = 0; s < p.k_split; ++s) {
             float2 v = partial[((long)s * p.rows_x + m) * p.N + n + c];
             acc.x += v.x;
