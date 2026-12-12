@@ -3761,13 +3761,10 @@ def _encode_unit_steps(
     completion_bits = (torch.zeros((steps, cols), dtype=torch.long, device=device) if tcq
                        else torch.zeros((), dtype=torch.long, device=device).expand(steps, cols))
     codes = torch.empty(steps, cols, dtype=torch.long, device=device) if tcq else None
-    if _shared_tables is not None:
-        vkey = ("vectors", id(grid), device)
-        vectors = _shared_tables.get(vkey)
-        if vectors is None:
-            vectors = _shared_tables[vkey] = grid_vector_table(grid, device)
-    else:
-        vectors = grid_vector_table(grid, device)
+    vkey = ("vectors", id(grid), device)
+    vectors = _shared_tables.get(vkey)
+    if vectors is None:
+        vectors = _shared_tables[vkey] = grid_vector_table(grid, device)
     vectors_1d = vectors.squeeze(1) if arity == 1 else None
     window_codes = window_table_key = None
     if body is BodyKind.WINDOW:
@@ -3781,22 +3778,15 @@ def _encode_unit_steps(
         # built (and cached) this exact table.
         table_half = group if scale_plane is ScalePlaneKind.MX else half
         window_table_key = (grid, window_bits, table_sigma, window_seed, table_half)
-        if _shared_tables is not None:
-            wkey = ("window_codes", id(grid), window_bits, table_sigma, window_seed, table_half, device)
-            window_codes = _shared_tables.get(wkey)
-            if window_codes is None:
-                window_codes = _shared_tables[wkey] = (
-                    channel_window_codes.to(device=device)
-                    if channel_window_codes is not None
-                    else window_table(
-                        grid, window_bits, sigma=table_sigma, seed=window_seed, half=table_half, device=device,
-                    )
+        wkey = ("window_codes", id(grid), window_bits, table_sigma, window_seed, table_half, device)
+        window_codes = _shared_tables.get(wkey)
+        if window_codes is None:
+            window_codes = _shared_tables[wkey] = (
+                channel_window_codes.to(device=device)
+                if channel_window_codes is not None
+                else window_table(
+                    grid, window_bits, sigma=table_sigma, seed=window_seed, half=table_half, device=device,
                 )
-        elif channel_window_codes is not None:
-            window_codes = channel_window_codes.to(device=device)
-        else:
-            window_codes = window_table(
-                grid, window_bits, sigma=table_sigma, seed=window_seed, half=table_half, device=device,
             )
         # Under a block plane the CHANNEL branch above never ran, so this is
         # where the table's delivered spread is first known.  Recorded on
@@ -4065,9 +4055,9 @@ def _encode_unit_steps(
             weights = ((scale / scale.amax(dim=0, keepdim=True)) ** 2
                        if trellis_weighting == "scale" else None)
         elif trellis_weighting == "scale":
-            combined = row_weight32[:, None] * scale.double().square()
-            weights = (combined / combined.amax(dim=0)).float()
-            weights.clamp_min_(torch.finfo(torch.float32).tiny)
+            combined = scale.double().square().mul_(row_weight32[:, None])
+            weights = combined.div_(combined.amax(dim=0)).float().clamp_min_(torch.finfo(torch.float32).tiny)
+            del combined
         else:
             weights = row_weight32[:, None].expand_as(scale)
         # The pass writes ``planes`` on the final pass only; earlier passes
@@ -4255,8 +4245,7 @@ def _encode_unit_steps(
         scale_global=global_scale,
         body=body,
         window_bits=window_bits,
-        window_codes=(None if window_codes is None
-                      else window_codes.clone() if _shared_tables is not None else window_codes),
+        window_codes=None if window_codes is None else window_codes.clone(),
         scale_rows=channel_rows,
         window_seed=reach_seed,
         window_sigma=reach_window_sigma,
