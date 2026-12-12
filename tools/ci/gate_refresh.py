@@ -8,8 +8,8 @@ invocation, the Bazel test label and the [index, total] shard that wrote it:
                "shard": [1, 2], "junit": "<path to test.xml>"}]}
 
 A refreshed file's lane time is the largest summed JUnit time over its runs;
-its node times, kept for sharded runs, are the largest per node. Each refreshed
-file replaces its old entries. A run that is missing a shard, failed, timed out
+its node times are the largest per node. Each refreshed file replaces its old
+entries. A run that is missing a shard, failed, timed out
 or crashed, holds another file's cases or a time that is not finite
 nonnegative seconds is refused: it is not a timing.
 """
@@ -27,7 +27,7 @@ from gate_junit import test_name
 DURATIONS = 'tools/ci/gate_durations.json'
 QUARANTINE = 'tools/ci/gate_quarantine.json'
 ESTIMATOR = ('Bazel test.xml: the largest summed JUnit time of a file over its runs, every shard included; '
-             'node_seconds holds the largest time of each node, for sharded runs')
+             'node_seconds holds the largest time of each node')
 
 
 def target(label):
@@ -115,9 +115,8 @@ def refresh(durations, quarantine, manifest):
         measured.get(lane, {}).pop(path, None)
         own = defaultdict(float)
         for key in keys:
-            if next(iter(shards[key]))[1] > 1:
-                for name, value in nodes[key].items():
-                    own[name] = max(own[name], round(value, 3))
+            for name, value in nodes[key].items():
+                own[name] = max(own[name], round(value, 3))
         if own:
             measured.setdefault(lane, {})[path] = dict(sorted(own.items()))
         durations.setdefault('bazel_source', {}).setdefault(lane, {})[path] = sources[lane, path]

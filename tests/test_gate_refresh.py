@@ -59,7 +59,9 @@ def test_refresh_reads_every_bazel_shard_into_lane_and_node_times(tmp_path):
     # Invocation one sums 3.25 + 1.5 and invocation two 1 + 4: the file keeps the larger sum.
     assert durations['lanes'] == {'torch': {'tests/test_a.py': 5.0, 'tests/test_keep.py': 5.0},
                                   'bytes': {'tests/test_b.py': 2.0}}
-    assert durations['node_seconds'] == {'torch': {'tests/test_a.py': {'test_x[1]': 3.25, 'test_y': 4.0}}}
+    # The one-shard file keeps its node times: a larger file time can give it more shards.
+    assert durations['node_seconds'] == {'torch': {'tests/test_a.py': {'test_x[1]': 3.25, 'test_y': 4.0}},
+                                         'bytes': {'tests/test_b.py': {'test_z': 2.0}}}
     source = durations['bazel_source']['torch']['tests/test_a.py']
     assert [(run['commit'], run['invocation'], run['shard']) for run in source] == [
         (COMMIT, 'one', [1, 2]), (COMMIT, 'one', [2, 2]), (LATER, 'two', [2, 2]), (LATER, 'two', [1, 2])]
