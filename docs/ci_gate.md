@@ -123,6 +123,7 @@ A file's lane time is its largest summed JUnit time over the runs, with every sh
 The tool refuses a run that is missing a shard, that failed, timed out or crashed, that holds another file's cases, or that has a time that is not finite nonnegative seconds. It records the commit, invocations, shards and `test.xml` digests under `bazel_source`.
 Files that no manifest names keep their earlier hosted estimates and the provenance of those estimates.
 The tool does not change budgets: `tools/ci/gate_policy.py` refuses budget growth.
+The loaded runs of 2026-12-12 showed a node time move by a factor of 1.7 between two runs, so a refresh takes more than one loaded run.
 
 ## Per-test budgets and quarantine
 
@@ -134,6 +135,22 @@ The retained observations name each consumer, architecture, run, and attempt.
 Exceptions for cases above the default use twice the largest
 observed case duration, rounded up. The default and exception list cannot
 grow against the event's base commit. Enforcement uses the runner's 1.5 tolerance.
+The gate now runs on the self-hosted amd64 pool, where a loaded run is slower
+than the hosted runners that gave the first exceptions. One recalibration
+(Rob, 2026-12-12, [the loaded pool budget issue](https://github.com/RobTand/tessera/issues/3017))
+applied the exception rule to the loaded fallback runs 48951981390,
+48958800444 and 48965488194, and for one case to the earlier loaded run
+48943480693: nine cases above the default got an exception, and four
+exceptions below twice their largest loaded time grew to it.
+`slow_source` in the table names the run, tested commit, BuildBuddy
+invocation, shard, `test.xml` digest and seconds of each largest time. With
+the 1.5 tolerance, the node timeout of each of these cases is at least three
+times its largest loaded time. The default stays at 80 seconds: its named consumers
+took at most 20.982 seconds in those runs.
+`tools/ci/gate_policy.py` admits that growth as the SHA-256 of one base table
+and one head table. A table that differs from that head by one byte is under
+the growth rule, and after the merge no base has the pinned digest, so the
+pin admits no later table.
 An unavailable base commit gives no verdict. These are hang limits, not a
 fine-grained cost ratchet. The tolerance is a runner constant. The default pytest timeout is 300 seconds;
 when a measured slow-node budget times 1.5 exceeds that cap, the collector

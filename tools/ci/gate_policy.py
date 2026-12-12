@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
 """The merge gate's base-relative policies, kept from the hosted gate (#1589).
 
-Per-test budgets and the shrink-only slow list may not grow against the base,
-and quarantine grows only in a change of its own, with an open owner issue for
-every entry (tools/ci/gate_select.py). Exit 0 pass, 1 policy failure, 75 no
-verdict.
+Per-test budgets and the shrink-only slow list may not grow against the base;
+the one pinned recalibration is the only exception. Quarantine grows only in a
+change of its own, with an open owner issue for every entry
+(tools/ci/gate_select.py). Exit 0 pass, 1 policy failure, 75 no verdict.
 """
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 from pathlib import Path
 import subprocess
@@ -20,21 +21,27 @@ import gate_budget  # noqa: E402
 import gate_select  # noqa: E402
 
 BUDGET = 'tools/ci/gate_budget.json'
+# The one growth (Rob, 2026-12-12, #3017): the slow list recalibrated to the self-hosted pool,
+# as the SHA-256 of the base table and of the head table. No later base has the first digest.
+RECALIBRATION = ('22fca679390fdd8f513cca25bb21699e24ac1ad01be01026197fe137f8dfef92',
+                 'abca38e8c5df9a7652e0821fdc47cb4d7c06f33c37ba1962cefa3f36ec258f44')
 
 
 def budget_policy(root, base):
     """Refuse a budget table that grows, or stops enforcing, against `base`."""
-    current = baseline = gate_budget._budget_limits(json.loads((root / BUDGET).read_text()))
+    tables = [(root / BUDGET).read_bytes()] * 2
     # Check the commit separately: an unavailable target is not a bootstrap.
     if subprocess.run(['git', 'cat-file', '-e', f'{base}^{{commit}}'], cwd=root, capture_output=True).returncode:
         raise RuntimeError('budget target commit is unavailable: ' + base)
     if subprocess.run(['git', 'ls-tree', base, '--', BUDGET], cwd=root, text=True,
                       capture_output=True, check=True).stdout.strip():
-        baseline = gate_budget._budget_limits(json.loads(subprocess.run(
-            ['git', 'show', f'{base}:{BUDGET}'], cwd=root, text=True, capture_output=True, check=True).stdout))
+        tables[0] = subprocess.run(['git', 'show', f'{base}:{BUDGET}'], cwd=root,
+                                   capture_output=True, check=True).stdout
+    baseline, current = (gate_budget._budget_limits(json.loads(table)) for table in tables)
     if baseline.get('enforce', False) and not current.get('enforce', False):
         raise gate_budget.BudgetFailure('Enforced test budgets may not be disabled')
-    if (current['seconds'] > baseline['seconds'] or
+    if tuple(hashlib.sha256(table).hexdigest() for table in tables) != RECALIBRATION and (
+            current['seconds'] > baseline['seconds'] or
             not current['slow'].keys() <= baseline['slow'].keys() or
             any(limit > baseline['slow'][name] for name, limit in current['slow'].items())):
         raise gate_budget.BudgetFailure('Test budgets and the explicit slow list may not grow versus the target')
