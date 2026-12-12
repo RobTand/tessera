@@ -353,3 +353,19 @@ def test_live_shared_tables_serve_the_per_expert_tables_bit_for_bit(config, patt
         rw = torch.tensor([[0.6, 0.4]], dtype=torch.float32, device=device)
         got, want = owner(x, ids, rw, swiglu_limit=7.0), reference(x, ids, rw, swiglu_limit=7.0)
         assert torch.equal(got.view(torch.int16), want.view(torch.int16)), sign_zero
+
+
+@pytest.mark.parametrize("family", ["value", "e4m3", "e2m1"])
+def test_cpu_staging_ignores_default_device(family):
+    units = [[replace(u, initial_state=None) for u in row] for row in _units(family, "all_same")]
+
+    def planes():
+        for stack in _per_expert_stacks(family, units, torch.device("cpu")):
+            wire = getattr(stack, "wire", stack)
+            yield from wire.planes()
+
+    expected = list(planes())
+    with torch.device("meta"):
+        actual = list(planes())
+    for got, want in zip(actual, expected, strict=True):
+        assert got.device.type == "cpu" and torch.equal(got, want)
