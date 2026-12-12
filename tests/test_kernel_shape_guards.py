@@ -564,3 +564,18 @@ def test_legacy_gemv_scale_pointer_products_use_int64(name, fn, types, const):
     """Legacy GEMV kernels widen g * rows scale-plane offsets to int64."""
     text, names = _lower_kernel_ttir(fn, types, const)
     _check_direct_pointer_products(text, names, ("scale_ptr",))
+
+
+def test_nvfp4_passes_the_logical_bytes_to_triton(monkeypatch):
+    packed = torch.tensor([0x22, 0] * 16, dtype=torch.uint8)[::2]
+    scales = torch.tensor([0x38, 0, 0x40, 0], dtype=torch.uint8)[::2]
+
+    class Launch:
+        def __getitem__(self, grid):
+            def read(x, codes, scale, *args, **kwargs):
+                assert codes.is_contiguous() and scale.is_contiguous()
+                assert torch.equal(codes, packed) and torch.equal(scale, scales)
+            return read
+
+    monkeypatch.setattr(kernel, "_nvfp4_gemv_kernel", Launch())
+    kernel.nvfp4_gemv(torch.ones(16), packed, scales, 1.0, 2, 16, split_k=1)
