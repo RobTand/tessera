@@ -36,6 +36,9 @@ Unmeasured nodes use the median of the available times for that file.
 If only slow-node budgets are available, the collector uses the node limits and the default limit as cost estimates.
 Without node estimates, it assigns components in turn. The runner checks each node against its original budget.
 
+The generator sets the Bazel timeout class of a target from three times the largest of these values: the file time for each shard, the default budget, each slow-node budget of the file, and each measured node time of the file in that lane.
+A node stays in one shard, so more shards do not decrease the largest node time.
+
 ## Running tests
 
 Run Bazel through the approved shared `bbrun.py` client. It keeps credentials in request headers and routes amd64 actions to `selfhosted-amd64` and arm64 actions to BuildBuddy hosted executors, with no fallback. Use a pushed commit on an approved scratch ref that triggers no workflow; delete the ref after the run is terminal.

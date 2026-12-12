@@ -180,6 +180,19 @@ def test_shard_costs_use_only_the_measured_lane(tmp_path):
         assert config.get('node_seconds', {}) == expected
 
 
+def test_a_measured_node_holds_the_timeout_of_its_lane(tmp_path):
+    build = _load('build_files', 'tools/bazel/build_files.py')
+    path = 'test_example.py'
+    (tmp_path / path).write_text('def test_a(): pass\ndef test_b(): pass\n')
+    budget = {'seconds': 80, 'slow': {}}
+    for file_seconds in (30, 2 * build.SHARD_SECONDS):
+        durations = {lane: {path: file_seconds} for lane in build.LANES}
+        timeouts = [build.test_attributes(path, lane, durations, {}, budget, tmp_path,
+                                          {'torch': {path: {'test_b': seconds}}})['timeout']
+                    for lane, seconds in [('torch', 100), ('torch', 100.5), ('torch', 300.5), ('bytes', 300.5)]]
+        assert timeouts == ['moderate', 'long', 'eternal', 'moderate']
+
+
 @pytest.fixture
 def evidence(monkeypatch):
     monkeypatch.syspath_prepend(str((ROOT / 'tools/bazel/build_files.py').parent))
@@ -341,17 +354,18 @@ def test_the_bazel_runner_gives_pytest_no_secret(tmp_path):
 
 def test_no_target_timeout_cuts_off_its_slowest_recorded_node():
     build_files = _load('build_files', 'tools/bazel/build_files.py')
-    durations, quarantine, _ = build_files.gate_tables(ROOT)
+    durations, quarantine, measured = build_files.gate_tables(ROOT)
     budget = json.loads((ROOT / build_files.BUDGET).read_text())
     classes = {'moderate': 300, 'long': 900, 'eternal': 3600}
     mismatches = []
     for relative in build_files.repository_files(ROOT):
         if not build_files.is_test(relative):
             continue
-        slowest = max([budget['seconds']] + [seconds for node, seconds in budget['slow'].items()
+        allowed = max([budget['seconds']] + [seconds for node, seconds in budget['slow'].items()
                                             if node.split('::', 1)[0] == relative])
         for lane in build_files.LANES:
-            attributes = build_files.test_attributes(relative, lane, durations, quarantine, budget)
+            slowest = max([allowed, *measured.get(lane, {}).get(relative, {}).values()])
+            attributes = build_files.test_attributes(relative, lane, durations, quarantine, budget, ROOT, measured)
             if classes[attributes['timeout']] < slowest * 3:
                 mismatches.append(f"{relative} ({lane}): {attributes['timeout']} < {slowest}s x 3")
     assert mismatches == []
