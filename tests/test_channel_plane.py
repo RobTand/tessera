@@ -862,3 +862,8 @@ def test_row_weight_and_scale_cancel_before_rounding(monkeypatch):
                 trellis_weighting="scale", scale_refit=0, completion=0,
                 row_weight=torch.tensor([1., 2.0**-160], dtype=torch.float64))
     assert torch.equal(observed[0], torch.ones_like(work))
+
+
+def test_median_overflow_keeps_the_smallest_tie_breaker():
+    mass = torch.tensor([2.0**1023] * 4 + [2.0**-1000], dtype=torch.float64)
+    assert channel_global(torch.tensor([1., 2., 4., 8., 16.]), mass) == 4.

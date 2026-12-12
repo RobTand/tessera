@@ -271,7 +271,9 @@ def _weighted_lower_median(mass: "list[float]") -> int:
         try:
             diff = math.fsum(terms)
         except OverflowError:
-            diff = math.fsum(math.ldexp(m, -100) for m in terms)
+            ratios = [m.as_integer_ratio() for m in terms]
+            common = max(d for _, d in ratios)
+            diff = sum(n * (common // d) for n, d in ratios)
         if diff >= 0:
             hi = mid
         else:
