@@ -1799,10 +1799,14 @@ def _rtn_sse(groups: torch.Tensor, scale: torch.Tensor, emit: torch.Tensor) -> t
     value are one candidate.
     """
     target = groups / scale[:, None]
-    hi = torch.searchsorted(emit, target.reshape(-1)).clamp(0, emit.numel() - 1)
-    lo = (hi - 1).clamp_min(0)
-    pick_lo = (target.reshape(-1) - emit[lo]).abs() <= (emit[hi] - target.reshape(-1)).abs()
-    nearest = torch.where(pick_lo, emit[lo], emit[hi]).reshape_as(groups)
+    # Mixed rates carry a sorted alphabet per column.
+    values = (target.flatten() if emit.ndim == 1 else
+              target.reshape(-1, emit.shape[0]).t().contiguous())
+    hi = torch.searchsorted(emit, values).clamp_max_(emit.shape[-1] - 1)
+    lower = emit.gather(-1, (hi - 1).clamp_min_(0))
+    upper = emit.gather(-1, hi)
+    nearest = torch.where((values - lower).abs() <= (upper - values).abs(), lower, upper)
+    nearest = nearest.t().reshape_as(groups)
     return ((groups - nearest * scale[:, None]) ** 2).sum(dim=1)
 
 
@@ -1818,37 +1822,49 @@ def _run_finite_checks(reqs):
     return [None] * len(reqs)
 
 
-def _mx_alphabet(grid, forests, body, window_bits, window_sigma, window_seed, group, device):
+def _tcq_codes(forest, completion, device):
+    depth = forest.cap - forest.rate
+    level = depth if completion is None else min(completion, depth)
+    blocks = _anchor_block_table(forest, device)
+    return level, blocks[:, :: 1 << (depth - level)]
+
+
+def _tcq_alphabet(grid, forests, rates, completion, device, *, mx):
+    """Use the same completion stride as traceback, with each column's own rate."""
     vectors = grid_vector_table(grid, "cpu")
-    if body is BodyKind.WINDOW:
-        # The table is built at the plane's own block: ``sigma=None``
-        # models a Gaussian normalised by its block's amax, and under
-        # this plane the block is 32 weights, not the S6b half.  A
-        # power-of-two scale lands the block's amax somewhere in
-        # [reach/2, reach] rather than on it, which no stored source
-        # models; the trellis fits what the table gives it, and the
-        # better model is a measurement #443's bullet 5 owes.
-        mx_codes = window_table(
-            grid, window_bits, sigma=window_sigma, seed=window_seed,
-            half=group, device="cpu",
-        )
-        emit = vectors[mx_codes.long()].reshape(-1)
-        table_reach = window_table_reach(
-            grid, window_bits, sigma=window_sigma, seed=window_seed, half=group,
-        )
-    else:
-        table_reach = None
-        emit = torch.cat([
-            vectors[torch.as_tensor(f.blocks, device="cpu", dtype=torch.long)].reshape(-1)
-            for f in forests.values()
-        ])
-    emit = emit.float().unique()
-    body_reach = float(emit.abs().max())
-    return emit.to(device, non_blocking=True), body_reach, table_reach
+    values = {}
+    peaks = {}
+    for rate in sorted(set(rates)):
+        _, codes = _tcq_codes(forests[rate], completion, "cpu")
+        points = vectors[codes].float()
+        peaks[rate] = float(points.abs().max())
+        if peaks[rate] <= 0:
+            raise GrammarError(f"TCQ rate {rate} has no positive reach")
+        if mx:
+            values[rate] = points.unique()
+    if len(peaks) == 1:
+        emit = values[rates[0]].to(device) if mx else None
+        return emit, peaks[rates[0]]
+    reach = torch.tensor([peaks[r] for r in rates], dtype=torch.float32, device=device)
+    if not mx:
+        return None, reach
+    # Extend short search rows with copies of their last value.
+    width = max(map(len, values.values()))
+    padded = {r: torch.cat((v, v[-1:].expand(width - len(v)))) for r, v in values.items()}
+    return torch.stack([padded[r] for r in rates]).to(device), reach
+
+
+def _mx_alphabet(grid, window_bits, window_sigma, window_seed, group, device):
+    # The MX window models the whole 32-weight group.
+    opts = dict(sigma=window_sigma, seed=window_seed, half=group)
+    codes = window_table(grid, window_bits, device="cpu", **opts)
+    emit = grid_vector_table(grid, "cpu")[codes.long()].float().unique()
+    return emit.to(device, non_blocking=True), float(emit.abs().max()), window_table_reach(
+        grid, window_bits, **opts)
 
 
 def _pack_scales_mx(
-    weights: torch.Tensor, group: int, emit: torch.Tensor, reach: float | None = None,
+    weights: torch.Tensor, group: int, emit: torch.Tensor, reach: float | torch.Tensor | None = None,
 ) -> "tuple[torch.Tensor, torch.Tensor]":
     """The MX plane's initial words: one E8M0 per 32-weight block (tessera#443).
 
@@ -1888,13 +1904,14 @@ def _pack_scales_mx(
     rows, cols = weights.shape
     require_scale_groups(cols, group)
     groups = weights.float().reshape(rows, -1, group).reshape(-1, group)
-    amax = groups.abs().amax(dim=1)
     if reach is None:
         reach = float(emit.abs().max())
-    nonzero = amax > 0
-    # ``clamp_min`` keeps log2 finite on an all-zero block; its exponent is
-    # overwritten below, so the value never reaches the wire.
-    e_hi = torch.ceil(torch.log2(amax.clamp_min(1e-30) / reach)).clamp(-127.0, 127.0)
+    if isinstance(reach, torch.Tensor):
+        required = (weights.float().abs() / reach).reshape(-1, group).amax(dim=1)
+    else:
+        required = groups.abs().amax(dim=1) / reach
+    nonzero = required > 0
+    e_hi = torch.ceil(torch.log2(required)).clamp(-127.0, 127.0)
     e_lo = (e_hi - 1.0).clamp(-127.0, 127.0)
     cost_hi = _rtn_sse(groups, _mx_po2_field(e_hi), emit)
     cost_lo = _rtn_sse(groups, _mx_po2_field(e_lo), emit)
@@ -3559,6 +3576,14 @@ def _encode_unit_steps(
     body_reach = None
     table_reach = None
     channel_window_codes = None
+
+    def tcq_alphabet():
+        key = ("tcq_alphabet", rates, completion)
+        if key not in _shared_tables:
+            _shared_tables[key] = _tcq_alphabet(
+                grid, forests, rates, completion, device, mx=scale_plane is ScalePlaneKind.MX)
+        return _shared_tables[key]
+
     if scale_plane is ScalePlaneKind.CHANNEL:
         from .scale_channel import default_channel_sigma, initial_channel_scale
 
@@ -3604,15 +3629,8 @@ def _encode_unit_steps(
                     peak,
                 )
             reach = table_reach.realised
-        elif _shared_tables is not None and "forest_reach" in _shared_tables:
-            reach = _shared_tables["forest_reach"]
         else:
-            vectors = grid_vector_table(grid, device)
-            peaks = [vectors[torch.as_tensor(f.blocks, device=device, dtype=torch.long)].abs().max()
-                     for f in forests.values()]
-            reach = max(torch.stack(peaks).tolist())
-            if _shared_tables is not None:
-                _shared_tables["forest_reach"] = reach
+            _, reach = tcq_alphabet()
         body_reach = reach
         if _batched:
             channel_rows, effective_rows, global_scale = yield _ChannelInit(work, channel_sigma, reach, row_weight)
@@ -3652,13 +3670,13 @@ def _encode_unit_steps(
         require_scale_groups(cols, group)
         # What the body can reconstruct, in grid units: the plane is fit
         # against these values, never against the grid's nominal peak.
-        if _shared_tables is None or "mx_alphabet" not in _shared_tables:
-            alphabet = _mx_alphabet(grid, forests, body, window_bits, window_sigma, window_seed, group, device)
-            if _shared_tables is not None:
-                _shared_tables["mx_alphabet"] = alphabet
+        if body is BodyKind.TCQ:
+            emit, body_reach = tcq_alphabet()
         else:
-            alphabet = _shared_tables["mx_alphabet"]
-        emit, body_reach, table_reach = alphabet
+            if "mx_alphabet" not in _shared_tables:
+                _shared_tables["mx_alphabet"] = _mx_alphabet(
+                    grid, window_bits, window_sigma, window_seed, group, device)
+            emit, body_reach, table_reach = _shared_tables["mx_alphabet"]
         base_byte, effective = _pack_scales_mx(work, group, emit, body_reach)
         refine = torch.zeros(0, dtype=torch.uint8, device=device)
     else:
@@ -4013,7 +4031,8 @@ def _encode_unit_steps(
                 # LDLQ, the compensated target with it, which is the one that
                 # can walk out past the table's last entry.
                 seen = work.float() if ldlq_target is None else ldlq_target
-                floor = seen.abs().amax(dim=1) / float(body_reach)
+                floor = ((seen.abs() / body_reach).amax(dim=1) if isinstance(body_reach, torch.Tensor)
+                         else seen.abs().amax(dim=1) / body_reach)
             if _batched or metric_now is not None:
                 request = _ChannelRefit(work, units, channel_rows, global_scale, metric_now, floor)
                 channel_rows, effective_rows = ((yield request) if _batched
@@ -4312,11 +4331,8 @@ class _Schedule:
         found = self._tcq.get(present)
         if found is None:
             picked = self.forests[present]
-            depth = picked.cap - present
-            level = depth if self.completion is None else min(self.completion, depth)
-            blocks = _anchor_block_table(picked, self.vectors.device)
-            reachable = (blocks[:, 0].contiguous() if level == 0
-                         else blocks[:, :: 1 << (depth - level)])
+            level, codes = _tcq_codes(picked, self.completion, self.vectors.device)
+            reachable = codes[:, 0].contiguous() if level == 0 else codes
             found = self._tcq[present] = (picked, level, reachable)
         return found
 
