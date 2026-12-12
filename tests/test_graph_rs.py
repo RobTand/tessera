@@ -257,7 +257,9 @@ def test_a_refusal_is_the_generation_error(tools, tmp_path, monkeypatch):
 def rust(tools):
     selected = tools.graph_rs.configured()
     if selected is None:
-        pytest.skip('the Rust engine is not selected: set TESSERA_GRAPH_RS and TESSERA_GRAPH_RS_SHA256')
+        # The Bazel lane (tools/bazel/runtime.py) requires the engine: there its absence fails.
+        (pytest.fail if os.environ.get('TESSERA_RUST_ENGINES') else pytest.skip)(
+            'the Rust engine is not selected: set TESSERA_GRAPH_RS and TESSERA_GRAPH_RS_SHA256')
     return selected
 
 
@@ -343,7 +345,6 @@ class C(Base, metaclass=Meta):
         import tessera.deferred_target
         return ...
 '''
-
 
 # The oracle is this interpreter's ast, and a template string needs CPython 3.14.
 T_STRINGS = sys.version_info >= (3, 14)

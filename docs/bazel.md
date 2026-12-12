@@ -99,6 +99,14 @@ Each `Cargo.lock` has its own `crate_universe` hub (`@crates_<name>`), which kee
 `tessera-graph-rs` and `tessera-srcdeps-rs` lock the same Ruff revision, but one hub for the two would build `tessera-srcdeps-rs` with the `serde_json` features of `tessera-graph-rs` (`float_roundtrip`, `preserve_order`).
 `MODULE.bazel.lock` records the digest of each `Cargo.toml` and `Cargo.lock`, and CI uses `--lockfile_mode=error`. Thus, after a change to one of them or to `MODULE.bazel`, regenerate `MODULE.bazel.lock` with `bazel mod deps --lockfile_mode=update` in a Flux job. A changed lock runs every test.
 
+`//tools/bazel:rust_bins` holds the four artifacts and a manifest of their runfiles paths and SHA-256 digests.
+A test with a `rust` list in `tools/bazel/test_inputs.bzl` gets them as data.
+For each crate in that list, `tools/bazel/runtime.py` sets the variable that names the artifact and the `_SHA256` variable that pins it: `TESSERA_ALPHABET_RS`, `TESSERA_GRAPH_RS`, `TESSERA_SRCDEPS_RS` and `TESSERA_WIRE_RS_BUILT`.
+A test gets only the engines that it compares, so the Python reference of one engine does not run through a different engine.
+`native_wire` loads only its pinned library and has no variable for a second build. Thus `tests/_wire_rs_fixtures.py` loads the library that `TESSERA_WIRE_RS_BUILT` names with `native_wire.load`, as the engine of the test process. `PINNED` stays the published pin, so the serving contract validates.
+
+The runner sets `TESSERA_RUST_ENGINES=required` for every test. With it, a parity test that has no engine fails. Without it, as in a local run, the test skips.
+
 ## Full shard plans
 
 For fallback and post-merge runs, `tools/ci/full_shard_plan.py` reads the live

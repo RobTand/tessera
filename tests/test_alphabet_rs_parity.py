@@ -26,7 +26,10 @@ from tessera.alphabet import (
 )
 from tessera.errors import GrammarError
 
-ENGINE = _alphabet_rs.load() if os.environ.get(_alphabet_rs.PATH_ENV) else None
+#: The Bazel lane (TESSERA_RUST_ENGINES, tools/bazel/runtime.py) requires the engine: there a load
+#: with no library raises, by variable, and nothing skips.
+ENGINE = (_alphabet_rs.load() if os.environ.get(_alphabet_rs.PATH_ENV) or os.environ.get("TESSERA_RUST_ENGINES")
+          else None)
 
 pytestmark = pytest.mark.skipif(
     ENGINE is None,
