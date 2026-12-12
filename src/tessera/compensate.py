@@ -194,7 +194,7 @@ def _penalties(C: torch.Tensor, floor: int, limit: int) -> dict[int, float]:
             # A doubling adds only the lower-left rectangle of each tile.
             half = width // 2
             new = tiles.tril(-1) if width % 2 else tiles[:, half:, :half]
-            bins[width] = new.double().square_().sum()
+            bins[width] = new.to(torch.float64, copy=True).square_().sum()
         width *= 2
     # Transfer one short vector. CPU cumsum keeps every prefix identical
     # whether the caller asks for one price or the whole search.

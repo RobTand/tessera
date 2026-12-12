@@ -1,24 +1,7 @@
-"""The derived LDLQ block, wired where an export can reach it (tessera#12).
+"""Check LDLQ block selection during export (tessera#12, #60, #95).
 
-``compensate.choose_ldl_block`` and ``block_penalty`` have existed and been
-validated since tessera#60, and tessera#95 fixed whose floor the chooser is
-told.  Neither was reachable from an export: ``ActivationSource.ldlq_block``
-was a bare ``int``, so every unit in a checkpoint got one constant, and the
-chooser was called by nothing but its own tests.  That constant costs the two
-measured populations amounts that differ by a factor of seventy at ``b=32``
-(dense Qwen attention 1.098 of full feedback, GLM experts 1.0014), so one
-global number cannot be right for both, and flipping it to another global
-number moves the problem rather than solving it.
-
-Two properties are pinned here, and they pull in opposite directions:
-
-* a **stated** block behaves exactly as it did -- same ``ldl``, same
-  ``ldl_block``, no Cholesky, same config bytes -- because every artifact in
-  the repo was built that way and a refactor that moved one of them would
-  invalidate the served A/Bs those artifacts carry;
-* a **budget** derives the block per unit, at ``floor=1``, which is the
-  ``encode_unit`` path's real floor and the only one under which the blocks
-  the win lives in are reachable at all.
+A fixed block skips the search and preserves the factor and config bytes.
+A budget selects the block per unit with the ``encode_unit`` floor of 1.
 """
 import inspect
 import json
@@ -27,7 +10,7 @@ import math
 import pytest
 import torch
 
-from tessera.compensate import (block_ldl, block_penalty, choose_ldl_block,
+from tessera.compensate import (_penalties, block_ldl, block_penalty, choose_ldl_block,
                                 regularize_hessian)
 from tessera.errors import GrammarError
 from tessera.export import DEFAULT_LDLQ_BLOCK, ActivationSource
@@ -53,12 +36,6 @@ def _correlated(n: int, rho: float, seed: int = 0) -> torch.Tensor:
 
 def _source(hessians, **over):
     return ActivationSource(hessians=hessians, provenance=_provenance(), **over)
-
-
-# --------------------------------------------------------------------------
-# A stated block is untouched.  These are the tests that would catch the
-# refactor rather than the feature.
-# --------------------------------------------------------------------------
 
 
 def test_a_stated_block_is_returned_without_reading_the_hessian():
@@ -390,11 +367,10 @@ def test_the_segment_count_a_budget_implies_is_what_the_encode_time_tracks():
     assert math.isfinite(derived)
 
 
-# --- the LDLQ block size is priced from the Hessian, not chosen by a sweep ---
-# tessera#60.  ``block_penalty`` is a closed form, so these are identities and
-# limits, not tolerances against a fitted curve.  The one measured anchor is the
-# Qwen/GLM validation recorded in ``block_penalty``'s docstring; it is not
-# re-run here (it needs the capture), and nothing below stands on it.
+def test_prices_preserve_the_double_factor_for_the_solve():
+    C = torch.tensor([[1., 0.], [2., 1.]], dtype=torch.float64)
+    assert _penalties(C, 1, 2) == {1: 1., 2: 3.}
+    assert C[1, 0] == 2.
 
 
 def test_block_one_skips_nothing_so_the_penalty_is_exactly_one():
