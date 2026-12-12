@@ -139,9 +139,11 @@ The gate now runs on the self-hosted amd64 pool, where a loaded run is slower
 than the hosted runners that gave the first exceptions. One recalibration
 (Rob, 2026-12-12, [the loaded pool budget issue](https://github.com/RobTand/tessera/issues/3017))
 applied the exception rule to the loaded fallback runs 48951981390,
-48958800444 and 48965488194, and for one case to the earlier loaded run
-48943480693: nine cases above the default got an exception, and four
-exceptions below twice their largest loaded time grew to it.
+48958800444 and 48965488194: nine cases above the default got an exception,
+and four exceptions below twice their largest loaded time grew to it.
+One of the four, the 216-second exception, uses 107.664 seconds from run
+48943480693, an impacted selection of 15 tests and not a loaded fallback
+run; the three fallback runs alone give 206 seconds.
 `slow_source` in the table names the run, tested commit, BuildBuddy
 invocation, shard, `test.xml` digest and seconds of each largest time. With
 the 1.5 tolerance, the node timeout of each of these cases is at least three
