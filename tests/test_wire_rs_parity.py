@@ -654,6 +654,9 @@ def test_the_published_glob_matches_the_mapping_a_load_makes(fresh, libm, monkey
     ``/proc/self/maps``; a real memfd load must produce a mapping it matches, while the
     library is still mapped (``tests/test_serving_native_extensions.py`` holds the glob)."""
     real_cdll, seen = native_wire.ctypes.CDLL, []
+    # Unload the copy for real: left mapped under a closed descriptor's name, it answers the
+    # next load whose memfd gets that number.
+    monkeypatch.setattr(native_wire, "_dlclose", _ctypes.dlclose)
 
     def cdll(path):
         lib = real_cdll(path)
