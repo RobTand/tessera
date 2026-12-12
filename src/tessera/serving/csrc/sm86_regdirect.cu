@@ -399,6 +399,14 @@ __device__ __forceinline__ float scaled_fp8(float hi, float a, float w, float lo
     return __fmul_rn(y, route);
 }
 
+// -89 is the first BF16 gate for which expf(-g) overflows.
+__device__ __forceinline__ __nv_bfloat16 swiglu_bf16(float g, float u) {
+    if (g <= -89.f && isfinite(g)) {
+        const double e = exp(double(g));
+        return __double2bfloat16((double(g) * u) * e / (1.0 + e));
+    }
+    return __float2bfloat16_rn(__fmul_rn(g / (1.f + expf(-g)), u));
+}
 
 DEVICE void store_down(const Params& p, int pos, int flat, int n, float y) {
     if (p.rw) y = __fmul_rn(y, p.rw[pos]);
@@ -418,8 +426,7 @@ __device__ void output(const Params& p, Item item, bool residual, int pos, int n
         float u = __bfloat162float(__float2bfloat16_rn(scaled_fp8(up, as, ws[p.rows], residual ? up_lo : 0.f, ls)));
         g = g > p.limit ? p.limit : g;
         u = u > p.limit ? p.limit : (u < -p.limit ? -p.limit : u);
-        y = __fmul_rn(g / (1.f + expf(-g)), u);
-        p.out[int64_t(pos) * p.rows + n] = __float2bfloat16_rn(y);
+        p.out[int64_t(pos) * p.rows + n] = swiglu_bf16(g, u);
     } else p.out[int64_t(flat) * p.rows + n] = __float2bfloat16_rn(y);
 }
 

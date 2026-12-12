@@ -121,18 +121,22 @@ __device__ __forceinline__ __nv_bfloat16 epilogue_t2(double d0, double d1, float
     return __double2bfloat16(d0 * w * inv0 + d1 * w * inv1);
 }
 
-// Bit-exact SiLU(g)*u -> BF16 (built with --fmad=false):
-// For BF16 g >= 18.0, exp(-g) <= 1.523e-8 < 2^-25 so 1.0f + expf(-g) == 1.0f identically in FP32.
-// For BF16 g <= -89.0, exp(-g) overflows to +inf in FP32 so g / (1.0f + expf(-g)) == -0.0f identically.
+// -89 is the first BF16 gate for which expf(-g) overflows.
+__device__ __forceinline__ __nv_bfloat16 swiglu_bf16(float g, float u) {
+    // exp(-18) < 2^-25, so the FP32 denominator rounds to one.
+    if (g >= 18.f) return __float2bfloat16_rn(__fmul_rn(g, u));
+    if (g <= -89.f && isfinite(g)) {
+        const double e = exp(double(g));
+        return __double2bfloat16((double(g) * u) * e / (1.0 + e));
+    }
+    return __float2bfloat16_rn(__fmul_rn(__fdiv_rn(g, 1.f + expf(-g)), u));
+}
+
 __device__ __forceinline__ __nv_bfloat16 silu_mul_bf16_exact(__nv_bfloat16 gb, __nv_bfloat16 ub) {
     float g = __bfloat162float(gb);
     float u = __bfloat162float(ub);
     CUDA_KERNEL_ASSERT(isfinite(g) && isfinite(u) && "x must be finite");
-    float prod;
-    if (g >= 18.f) prod = __fmul_rn(g, u);
-    else if (g <= -89.f) prod = __fmul_rn(-0.f, u);
-    else prod = __fmul_rn(__fdiv_rn(g, 1.f + expf(-g)), u);
-    __nv_bfloat16 out_bf = __float2bfloat16(prod);
+    __nv_bfloat16 out_bf = swiglu_bf16(g, u);
     CUDA_KERNEL_ASSERT(isfinite(__bfloat162float(out_bf)) && "x must be finite");
     return out_bf;
 }
@@ -170,8 +174,8 @@ __global__ void quantize_pairs(const __nv_bfloat16 *x, uint8_t *q, uint8_t *sf,
             int64_t u_idx = g_idx + K;
             float2 gf = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(x + g_idx));
             float2 uf = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(x + u_idx));
-            lo[j] = __bfloat162float(__float2bfloat16(__fmul_rn(__fdiv_rn(gf.x, 1.f + expf(-gf.x)), uf.x)));
-            hi[j] = __bfloat162float(__float2bfloat16(__fmul_rn(__fdiv_rn(gf.y, 1.f + expf(-gf.y)), uf.y)));
+            lo[j] = __bfloat162float(swiglu_bf16(gf.x, uf.x));
+            hi[j] = __bfloat162float(swiglu_bf16(gf.y, uf.y));
         } else if constexpr (Vec2) {
             int64_t i = int64_t(r) * K + 2 * (j * Lanes + lane);
             float2 xf = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(x + i));
@@ -247,7 +251,7 @@ __global__ void quantize_row(const __nv_bfloat16 *x, uint8_t *q, uint8_t *sf,
             int64_t g_idx = int64_t(row) * 2 * k + i;
             float g = __bfloat162float(x[g_idx]);
             float u = __bfloat162float(x[g_idx + k]);
-            v = __bfloat162float(__float2bfloat16(__fmul_rn(__fdiv_rn(g, 1.f + expf(-g)), u)));
+            v = __bfloat162float(swiglu_bf16(g, u));
         } else {
             v = __bfloat162float(x[int64_t(row) * k + i]);
         }
