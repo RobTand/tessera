@@ -1094,3 +1094,21 @@ def test_piece_major_refused_before_extension(monkeypatch):
     monkeypatch.setattr(rdna_window, "_extension", lambda *_: pytest.fail("looked up extension"))
     with pytest.raises(GrammarError, match="rdna_window.*piece_major"):
         rdna_window.prepare_window(unit)
+
+
+@pytest.mark.parametrize("wave,extra,reason", [
+    (32, "", None), (64, "", "wave=64"), (32, "v_wmma_f32_16x16x16_bf16 v[0:7], v[8:15], v[16:23], v[0:7]", "WMMA"),
+])
+def test_token_sum_isa_audit_requires_wave32_and_no_wmma(wave, extra, reason):
+    from _rdna_sum_routes_isa import sum_routes_failures
+
+    access = {1: "b16", 4: "b64", 8: "b128"}
+    names = {v: f"_ZN7tessera4rdna17sum_routes_kernelILi{v}EEEvPKtS3_Ptiiij" for v in access}
+    text = "".join(f"{n}:\n\tglobal_load_{access[v]} v0, v[0:1], off\n\tglobal_store_{access[v]} v[0:1], v0, off\n"
+                   f"\t{extra}\n.amdhsa_kernel {n}\n\t.amdhsa_private_segment_fixed_size 0\n"
+                   "\t.amdhsa_group_segment_fixed_size 0\n.end_amdhsa_kernel\n" for v, n in names.items())
+    text += ".amdgpu_metadata\n" + "".join(
+        f"  - .args: []\n    .name: {n}\n    .sgpr_count: 20\n    .sgpr_spill_count: 0\n    .vgpr_count: 9\n"
+        f"    .vgpr_spill_count: 0\n    .wavefront_size: {wave}\n" for n in names.values())
+    # The positive control has no failure. Each fault is refused once for each of the three kernels.
+    assert [reason in failure for failure in sum_routes_failures(text, "gfx1201")] == ([True] * 3 if reason else [])

@@ -8,6 +8,18 @@ package(default_visibility = ["//visibility:public"])
 exports_files(glob(["**"], exclude = ["**/BUILD.bazel", "bazel-*/**", "*bazel-remote-grpc.log", "*execution_log.binpb.zst", ".pytest_cache/**", "**/__pycache__/**", "**/*.pyc"]))
 
 ts_py_library(
+    name = "_column_precision",
+    srcs = [
+        "_column_precision.py",
+    ],
+    deps = [
+        "//src/tessera:__init__",
+        "//src/tessera:encoder_identity",
+        "//src/tessera:linear_encoding",
+    ],
+)
+
+ts_py_library(
     name = "_endpoint_fixture",
     srcs = [
         "_endpoint_fixture.py",
@@ -39,6 +51,27 @@ ts_py_library(
         "//src/tessera:__init__",
         "//src/tessera:serving/__init__",
         "//src/tessera:serving/tier_store",
+    ],
+)
+
+ts_py_library(
+    name = "_glm53_nope",
+    srcs = [
+        "_glm53_nope.py",
+    ],
+    deps = [
+        "//src/tessera:__init__",
+        "//src/tessera:serving/__init__",
+        "//src/tessera:serving/config",
+        "//src/tessera:serving/endpoint_runtime",
+        "//src/tessera:serving/flags",
+        "//src/tessera:serving/glm53_graphs",
+        "//src/tessera:serving/glm53_nope",
+        "//src/tessera:serving/mla_sparse_sm120",
+        "//src/tessera:serving/pinned_embedding",
+        "//src/tessera:serving/projection_routes",
+        "//src/tessera:serving/stock_nvfp4_t2",
+        ":test_serving_glm53_nope_lib",
     ],
 )
 
@@ -3025,9 +3058,11 @@ ts_py_library(
         ":files/csrc",
         ":files/data",
         ":files/fixtures",
+        "_column_precision.py",
         "_endpoint_fixture.py",
         "_endpoint_runtime_fixture.py",
         "_gated_transport.py",
+        "_glm53_nope.py",
         "_jit_output_check.py",
         "_metal_fixtures.py",
         "_metal_synth.py",
@@ -3268,6 +3303,7 @@ ts_py_library(
         "test_gate_refresh.py",
         "test_gfx1201_v82_census.py",
         "test_glm53_allocate_l1_warning.py",
+        "test_glm53_dflash_graph_receipts.py",
         "test_glm53_empty_rope.py",
         "test_glm53_graphs.py",
         "test_glm53_prefill.py",
@@ -6445,6 +6481,7 @@ ts_py_library(
         "//src/tessera:serving/scheme",
         "//src/tessera:serving_parts",
         "//src/tessera:unit_artifact",
+        ":cpu_trellis_memo",
         ":serving_dispatch_support",
     ],
 )
@@ -6561,6 +6598,7 @@ ts_py_library(
         "//src/tessera:scale_channel",
         "//src/tessera:slicing",
         "//src/tessera:unit_artifact",
+        ":_column_precision",
     ],
 )
 
@@ -9537,6 +9575,47 @@ ts_py_library(
 )
 
 ts_py_test(
+    name = "test_glm53_dflash_graph_receipts",
+    path = "tests/test_glm53_dflash_graph_receipts.py",
+    library = ":test_glm53_dflash_graph_receipts_lib",
+    deps = [
+        "//experiments:glm53_508_graph_qual/eq-member-508",
+    ],
+    lane = "torch",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_test(
+    name = "test_glm53_dflash_graph_receipts.bytes",
+    path = "tests/test_glm53_dflash_graph_receipts.py",
+    library = ":test_glm53_dflash_graph_receipts_lib",
+    deps = [
+        "//experiments:glm53_508_graph_qual/eq-member-508",
+    ],
+    lane = "bytes",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_library(
+    name = "test_glm53_dflash_graph_receipts_lib",
+    srcs = [
+        "test_glm53_dflash_graph_receipts.py",
+    ],
+    deps = [
+        "//src/tessera:__init__",
+        "//src/tessera:graph_receipt",
+        ":_glm53_nope",
+        ":graph_receipt_population_support",
+    ],
+)
+
+ts_py_test(
     name = "test_glm53_empty_rope",
     path = "tests/test_glm53_empty_rope.py",
     library = ":test_glm53_empty_rope_lib",
@@ -11531,9 +11610,11 @@ ts_py_library(
         "test_issue1253_mla_collection.py",
     ],
     data = [
+        "_column_precision.py",
         "_endpoint_fixture.py",
         "_endpoint_runtime_fixture.py",
         "_gated_transport.py",
+        "_glm53_nope.py",
         "_jit_output_check.py",
         "_metal_fixtures.py",
         "_metal_synth.py",
@@ -11774,6 +11855,7 @@ ts_py_library(
         "test_gate_refresh.py",
         "test_gfx1201_v82_census.py",
         "test_glm53_allocate_l1_warning.py",
+        "test_glm53_dflash_graph_receipts.py",
         "test_glm53_empty_rope.py",
         "test_glm53_graphs.py",
         "test_glm53_prefill.py",
@@ -14090,6 +14172,7 @@ ts_py_library(
         "//src/tessera:errors",
         "//src/tessera:export",
         "//src/tessera:serving_parts",
+        ":_column_precision",
     ],
 )
 
@@ -16548,6 +16631,7 @@ ts_py_library(
     ],
     deps = [
         "//src/tessera:__init__",
+        "//src/tessera:errors",
         "//src/tessera:lane_planes",
     ],
 )
@@ -19555,6 +19639,7 @@ ts_py_library(
         "//src/tessera:serving/__init__",
         "//src/tessera:serving/ext",
         "//src/tessera:unit_artifact",
+        ":_rdna_sum_routes_isa",
         ":_rdna_wmma_bounds",
         ":window_pack_reference",
     ],
@@ -26545,9 +26630,7 @@ ts_py_library(
     deps = [
         "//src/tessera:__init__",
         "//src/tessera:checkpoint_identity",
-        "//src/tessera:encode",
         "//src/tessera:export_serving",
-        "//src/tessera:fixture_build",
         "//src/tessera:kernel_roster",
         "//src/tessera:metadata",
         "//src/tessera:resident_pricing",
@@ -26557,6 +26640,7 @@ ts_py_library(
         "//src/tessera:serving_parts",
         "//src/tessera:window_geometry",
         "//src/tessera:window_layout",
+        ":cpu_trellis_memo",
         ":reuse_authority_fixture",
         ":serving_parts_support",
     ],
@@ -27305,6 +27389,7 @@ ts_py_library(
         "//src/tessera:decode",
         "//src/tessera:diagonals",
         "//src/tessera:encode",
+        "//src/tessera:encoder_identity",
         "//src/tessera:errors",
         "//src/tessera:export",
         "//src/tessera:fused",

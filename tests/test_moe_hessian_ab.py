@@ -5,10 +5,12 @@ wiring and the arms' bookkeeping, not refit quality (AGENTS.md).
 """
 import builtins
 import dataclasses
+import hashlib
 import io
 import json
 import os
 import threading
+from types import SimpleNamespace
 import weakref
 
 import pytest
@@ -16,7 +18,7 @@ import torch
 
 import tessera.moe_hessian_ab as ab
 
-from tessera.errors import GrammarError
+from tessera.errors import GrammarError, SchemaError
 from tessera.moe_hessian_ab import (disk_write_guard, main, run_ab, run_layer, synthetic_layer)
 
 SHAPE = dict(experts=4, width=256, inter=32, rank=32, calib_tokens=1024, heldout_tokens=1024)
@@ -145,6 +147,110 @@ def test_a_malformed_heldout_batch_is_refused_by_field(name, mutate, field):
         run_layer(layer, **RUN)
 
 
+def test_last_arm_cannot_change_heldout_routing():
+    layer = synthetic_layer("s", seed=0, **TINY)
+    passes = iter((1, 1, 2))
+
+    def heldout():
+        for x, p in layer.heldout():
+            yield x, p * next(passes)
+
+    with pytest.raises(GrammarError, match="not replayable"):
+        run_layer(dataclasses.replace(layer, heldout=heldout), **RUN)
+
+
+def test_compensating_gate_and_up_byte_changes_fail(monkeypatch):
+    layer = synthetic_layer("s", seed=0, **TINY)
+    encode = ab.encode_linears_planes
+    sizes = []
+
+    def mixed(weights, **kwargs):
+        pair = encode(weights, **kwargs)
+        # Swap the larger payload between gate and up. Both totals stay equal.
+        projection = int(len(sizes) >= layer.gate.shape[0])
+        pair[projection] = encode(weights, **dict(kwargs, q256=448))[projection]
+        sizes.append([unit.exact_bytes for unit, _, _ in pair])
+        return pair
+
+    monkeypatch.setattr(ab, "encode_linears_planes", mixed)
+    with pytest.raises(GrammarError, match="expert 0 gate") as error:
+        run_layer(layer, **RUN)
+    a, b = sizes[0], sizes[layer.gate.shape[0]]
+    assert sum(a) == sum(b) and a[0] != b[0]
+    assert f"{a[0]} vs {b[0]}" in str(error.value)
+
+
+def test_scoring_refuses_a_corrupt_up_blob(monkeypatch):
+    encode = ab.encode_linears_planes
+
+    def corrupt(*args, **kwargs):
+        pair = encode(*args, **kwargs)
+        up, unit, forests = pair[1]
+        blob = up.blob[:-1] + bytes([up.blob[-1] ^ 1])
+        pair[1] = dataclasses.replace(up, blob=blob), unit, forests
+        return pair
+
+    monkeypatch.setattr(ab, "encode_linears_planes", corrupt)
+    with pytest.raises(SchemaError, match="payload digest"):
+        run_layer(synthetic_layer("s", seed=0, **TINY), **RUN)
+
+
+def test_streamed_scale_and_layer_receipts(monkeypatch):
+    layer = synthetic_layer("s", seed=0, **TINY, batch=97, vocab=5)
+    x, p = (torch.cat(t).double() for t in zip(*layer.heldout()))
+    gate, up = (x @ w.double().mT for w in (layer.gate, layer.up))
+    outputs = (torch.nn.functional.silu(gate) * up) @ layer.down.double().mT
+    logits = (p.T.unsqueeze(-1) * outputs).sum(0) @ layer.readout.double().T
+    expected = logits.std().item()
+    cat = torch.cat
+
+    def no_logit_cat(tensors, *args, **kwargs):
+        assert tensors[0].shape != (97, 5), "held-out logits were concatenated"
+        return cat(tensors, *args, **kwargs)
+
+    def digest(source):
+        return hashlib.sha256(b"".join(
+            f"{t.dtype} {tuple(t.shape)}\n".encode() + t.numpy().tobytes()
+            for pair in source() for t in pair)).hexdigest()
+
+    monkeypatch.setattr(torch, "cat", no_logit_cat)
+    report = run_layer(layer, **RUN)
+    scale = report["kl_scale"]
+    assert scale["target_std"] == 2.0
+    assert scale["ref_logit_std"] == pytest.approx(expected, abs=1e-12)
+    assert scale["temperature"] == 2.0 / scale["ref_logit_std"]
+    assert report["heldout_sha256"] == digest(layer.heldout)
+    for arm, stream in report["stream"].items():
+        assert stream["calibration_sha256"] == digest(layer.calibration)
+        row = report["rungs"][0][arm]
+        assert len(row["unit_bytes"]) == layer.gate.shape[0]
+        assert sum(u["gate"] + u["up"] for u in row["unit_bytes"]) == row["bytes"]
+
+
+def test_rss_includes_both_heldout_scores(monkeypatch):
+    layer = synthetic_layer("s", seed=0, **TINY)
+    completed = []
+
+    def heldout():
+        yield from layer.heldout()
+        completed.append(1)
+
+    monkeypatch.setattr(ab.resource, "getrusage",
+                        lambda _: SimpleNamespace(ru_maxrss=len(completed), ru_oublock=0))
+    report = run_layer(dataclasses.replace(layer, heldout=heldout), **RUN)
+    assert report["ru_maxrss"] == 3
+    assert report["ru_maxrss_after_encode"] == 1
+
+
+@pytest.mark.parametrize("vocab", [1, 2])
+def test_undefined_logit_scale_is_refused(vocab):
+    layer = synthetic_layer("s", seed=0, vocab=vocab, **dict(TINY, heldout_tokens=1))
+    if vocab == 2:
+        layer.readout.fill_(float("inf"))
+    with pytest.raises(GrammarError, match="logit"):
+        run_layer(layer, **RUN)
+
+
 # --- factors live one at a time ------------------------------------------------
 
 def test_a_run_holds_one_ldl_factor_at_a_time_and_factors_the_shared_hessian_once(monkeypatch):
@@ -229,3 +335,30 @@ def test_a_guard_restores_the_originals_when_its_body_raises():
     with disk_write_guard() as attempts:                # and the next one starts clean
         pass
     assert attempts == []
+
+
+@pytest.mark.parametrize("field", ["calibration", "heldout"])
+def test_arms_refuse_resampled_tokens(field):
+    layer = synthetic_layer("s", seed=0, **TINY)
+    source = getattr(layer, field)
+    calls = 0
+
+    def resampled():
+        nonlocal calls
+        calls += 1
+        for x, p in source():
+            yield (x if calls == 1 else x.flip(0)), p
+
+    with pytest.raises(GrammarError, match="not replayable"):
+        run_layer(dataclasses.replace(layer, **{field: resampled}), **RUN)
+
+
+def test_zero_kl_tie_has_no_ratio_or_win():
+    layer = synthetic_layer("s", seed=0, **TINY)
+    tied = dataclasses.replace(layer, readout=layer.readout[:1].repeat(2, 1))
+    report = run_ab([tied], **RUN)
+    row, = report["layers"][0]["rungs"]
+    assert row["A"]["kl"] == row["B"]["kl"] == 0
+    assert row["B_over_A"]["kl"] is None and not report["B_wins"]
+    with pytest.raises(GrammarError, match="temperature"):
+        run_layer(dataclasses.replace(tied, readout=torch.zeros_like(tied.readout)), **RUN)

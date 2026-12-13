@@ -3139,6 +3139,12 @@ def _main(resources):
                          "requires whole source tensors for dense roles, with no re-encode fallback")
     cache_options.add_argument("--encode-dense-only", action="store_true",
                     help="write a dense role cache to a fresh output directory, then exit")
+    trust = ap.add_mutually_exclusive_group()
+    trust.add_argument("--cached-units-sha256", metavar="SHA256",
+                       help="verify the exact cache manifest bytes against this trusted SHA-256 "
+                            "before loading any producer packages it names")
+    trust.add_argument("--allow-manifest-producers", action="store_true",
+                       help="temporarily allow an unpinned cache manifest to select Python packages to run")
     ap.add_argument("--dense-cache", type=Path,
                     help="pack a completed dense role cache on CPU, with --cached-expert-units "
                          "for any planned experts")
@@ -3262,7 +3268,13 @@ def _main(resources):
         # and pricing requires them for every NVFP4 module: refuse before any output exists.
         raise SystemExit("--shared-candidate-pricing is unsupported: no export lane emits replay groups")
     dense_phase = args.encode_dense_only or args.dense_cache is not None
-    cached_export = dense_phase or args.cached_units is not None or args.cached_expert_units is not None
+    cache_path = args.cached_units or args.cached_expert_units
+    cached_export = dense_phase or cache_path is not None
+    if args.cached_units_sha256 is not None and not re.fullmatch(r"[0-9a-f]{64}", args.cached_units_sha256):
+        ap.error("--cached-units-sha256 requires 64 lowercase hexadecimal digits")
+    if cache_path is None and (args.cached_units_sha256 or args.allow_manifest_producers):
+        flag = "--cached-units-sha256" if args.cached_units_sha256 else "--allow-manifest-producers"
+        ap.error(f"{flag} requires --cached-units or --cached-expert-units")
     if args.stock_twin is not None:
         output, twin = args.out.resolve(), args.stock_twin.resolve()
         if output == twin:
@@ -3277,11 +3289,11 @@ def _main(resources):
         ap.error("--dense-cache requires --device cpu and excludes --cached-units")
     if bool(args.cached_producer_package) != bool(args.cached_producer_source_sha256):
         ap.error("historical cached producer package and source SHA256 must be paired")
-    if args.cached_producer_package is not None and not (args.cached_units or args.cached_expert_units):
+    if args.cached_producer_package is not None and cache_path is None:
         ap.error("historical cached producer requires cached unit intake")
     if args.encode_batch < 1:
         ap.error(f"--encode-batch is at least one unit, got {args.encode_batch}")
-    if args.encode_batch > 1 and (args.cached_units or args.cached_expert_units):
+    if args.encode_batch > 1 and cache_path is not None:
         ap.error("--encode-batch joins fresh expert encodes; cached unit intake encodes nothing")
     # The selected producer is authenticated BEFORE any source or output
     # operation: a refusal must cost nothing, and the receipt below seals
@@ -3388,7 +3400,7 @@ def _main(resources):
     )
     source_argument = args.src
     source_snapshot = None
-    if not args.partition and (dense_phase or args.cached_units or args.cached_expert_units):
+    if not args.partition and cached_export:
         from tessera.serving_parts import SourceSnapshot
         from tessera.source_digest_cache import SourceDigestCache
         args.src = args.src.resolve(strict=True)
@@ -3572,7 +3584,7 @@ def _main(resources):
                 f"stops before {'the MTP draft' if layer is None else f'its layer {layer}'}. "
                 "One of the two is wrong and guessing which "
                 "would either skip a stack the plan asked for or encode past the smoke bound.")
-        placement_may_vary = bool(args.hessian or args.cached_units or args.cached_expert_units)
+        placement_may_vary = bool(args.hessian or cache_path)
         if stack in packed_stacks:
             record = plan_packed_expert_stack(
                 stack, packed_stacks[stack], grid, q256,
@@ -4007,7 +4019,6 @@ def _main(resources):
                 optional_units.add(embedding.owner)
             else:
                 cache_unit_names.add(embedding.owner)
-    cache_path = args.cached_units or args.cached_expert_units
     cache_scope = "cached_units" if args.cached_units is not None else "cached_expert_units"
     if cache_path is not None and not cache_unit_names:
         raise SystemExit("cached export requires a nonempty planned unit roster")
@@ -4053,12 +4064,16 @@ def _main(resources):
     cached_manifest = cached_manifest_sha256 = None
     if cache_path is not None:
         from tessera.cached_unit import read_manifest_snapshot
-        cached_manifest, cached_manifest_sha256 = read_manifest_snapshot(cache_path)
+        cached_manifest, cached_manifest_sha256 = read_manifest_snapshot(
+            cache_path, expected_sha256=args.cached_units_sha256)
+        manifest_trust = ("pinned" if args.cached_units_sha256 else
+                          "allow_manifest_producers" if args.allow_manifest_producers else "unpinned")
     if args.partition:
         options = {key: value for key, value in vars(args).items()
                    if key not in {"src", "out", "partition", "partition_runtime_image",
                                   "device", "stock_twin", "plan_json", "hessian", "hout_diags", "input_scales",
                                   "cached_expert_units", "cached_units", "priced_inputs", "priced_inputs_sha256",
+                                  "cached_units_sha256", "allow_manifest_producers",
                                   "encode_dense_only", "dense_cache",
                                   "research_selected_moe_json", "cached_producer_package",
                                   # How fast the intake ran and where H identity came
@@ -4094,6 +4109,7 @@ def _main(resources):
         options["input_scales_sha256"] = input_scales_sha256
         if cache_path is not None:
             options[cache_scope + "_sha256"] = cached_manifest_sha256
+            options[cache_scope + "_trust"] = manifest_trust
         # The manifest write at the end of the run serializes these; check
         # them now, before the source shards hash or one unit encodes.
         try:
@@ -4227,33 +4243,27 @@ def _main(resources):
                                         cache_path.parent, cache_unit_names, source, optional_units=optional_units,
                                         encoder_source_proof_mode=args.cached_encoder_source_proof_mode,
                                         authority=producer_authority)
-        if cached_units.producer_packages and args.cached_producer_package is not None:
-            raise SystemExit("rooted cached units bind their exact producers; omit global cached-producer flags")
-        if args.cached_producer_package is not None:
-            from tessera.historical_producer import load_historical_producer
-            historical_producer = load_historical_producer(
-                args.cached_producer_package, args.cached_producer_source_sha256)
-        # ONE deriver for every cached unit, dense or expert: the producer's
-        # own identity factory, with the calibration H identity established
-        # the way ``--cached-hessian-identity`` says and recorded below.
-        cached_identity = CachedUnitIdentity(
-            lambda weight, unit_name, unit, grid, q256, *, activation, row_slice=None, parent_rows=None:
-                cached_input_identity(historical_producer, weight, unit_name, unit, grid, q256,
-                                      activation=activation, row_slice=row_slice, parent_rows=parent_rows),
-            activation, mode=args.cached_hessian_identity)
         if cached_units.producer_packages:
+            if not (args.cached_units_sha256 or args.allow_manifest_producers):
+                raise SystemExit("To run producers from the cache manifest, supply --cached-units-sha256 "
+                                 "or explicitly trust the manifest with --allow-manifest-producers")
+            if args.cached_producer_package is not None:
+                raise SystemExit("rooted cached units bind their exact producers; omit global cached-producer flags")
             from tessera.cached_unit import ProducerCachedUnitIdentities
             from tessera.historical_producer import load_historical_producer
-            # Hash and load each exact historical producer; never relabel a
-            # receipt.  Loading a package by path lives here, with the
-            # exporter's other dynamic load, and not in ``tessera.cached_unit``:
-            # a src module that imports the path loader puts an unresolvable
-            # read in ``tests/conftest.py``'s import closure, which every test
-            # loads.
+            # Keep dynamic package reads out of cached_unit and the conftest import graph.
             producers = {seal: load_historical_producer(Path(bound["path"]), bound["sha256"])
                          for seal, bound in cached_units.producer_packages.items()}
             cached_identity = ProducerCachedUnitIdentities(
                 cached_units, producers, cached_input_identity,
+                activation, mode=args.cached_hessian_identity)
+        else:
+            if args.cached_producer_package is not None:
+                from tessera.historical_producer import load_historical_producer
+                historical_producer = load_historical_producer(
+                    args.cached_producer_package, args.cached_producer_source_sha256)
+            cached_identity = CachedUnitIdentity(
+                functools.partial(cached_input_identity, historical_producer),
                 activation, mode=args.cached_hessian_identity)
 
     # Check the donor values from the same snapshot as the partition digest.
@@ -4997,6 +5007,8 @@ def _main(resources):
            if research_execution is not None else {}),
         **({cache_scope: {"manifest_sha256": cached_units.manifest_sha256,
                                     "manifest_encoding": "canonical_json.sorted_compact.v1",
+                                    "manifest_raw_sha256": cached_manifest_sha256,
+                                    "manifest_trust": manifest_trust,
                                     "planned_units": len(cached_units.units),
                                     "encoder_source_proof_mode": cached_units.encoder_source_proof_mode,
                                     "warnings": cached_units.warnings,

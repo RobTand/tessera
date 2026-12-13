@@ -136,9 +136,14 @@ def test_actual_mixed_producers_export_complete_dense_and_expert_roster(
     records, owners, packages = (template[k] for k in ('units', 'unit_roots', 'producer_packages'))
     roots = {key: tmp_path / key for key in ('old', 'added')}
     for root in roots.values(): root.mkdir()
-    for key, record in records.items(): (roots[owners[key]] / record['file']).write_bytes(originals[key])
+    files = []
+    for key, record in records.items():
+        path = roots[owners[key]] / record['file']
+        path.write_bytes(originals[key])
+        files.append(path)
     def bound(name, value, root=tmp_path):
         path = root / (name + '.json'); path.write_text(json.dumps(value))
+        files.append(path)
         return {'path': str(path), 'sha256': hashlib.sha256(path.read_bytes()).hexdigest()}
     proof = bound('proof', {'schema': fixture.PROOF_SCHEMA, 'ok': True, 'encoder_fixture_id_equal': True,
         'pins': {'old': {'encoder_source_sha256': old}, 'new': {'encoder_source_sha256': new}},
@@ -165,8 +170,9 @@ def test_actual_mixed_producers_export_complete_dense_and_expert_roster(
                                  {'manifest': bound('mtp-child', mtp, roots['added']),
                                   'producer_package': packages[new]}]}
     manifest_path = tmp_path / 'manifest.json'; manifest_path.write_text(json.dumps(manifest))
+    digest = hashlib.sha256(manifest_path.read_bytes()).hexdigest()
     plan_path = tmp_path / 'plan.json'; plan_path.write_text(json.dumps(choices))
-    before = {p: (p.stat().st_ino, p.stat().st_ctime_ns) for root in roots.values() for p in root.iterdir()}
+    before = {p: (p.stat().st_ino, p.stat().st_ctime_ns) for p in files}
     def forbidden(*args, **kwargs): raise AssertionError('mixed cached export encoded a wire')
     exporter = _exporter()
     monkeypatch.setattr(exporter, 'encode_linear_planes', forbidden)
@@ -176,7 +182,7 @@ def test_actual_mixed_producers_export_complete_dense_and_expert_roster(
     monkeypatch.setattr('sys.argv', ['export', str(source), str(out), '--plan-json', str(plan_path),
         '--cached-units', str(manifest_path), '--device', 'cpu', '--allow-unrouted', '--allow-unserveable',
         '--source-digest-cache', str(digest_cache), '--cached-encoder-source-proof-mode', proof_mode,
-        '--producer-authority', str(fixture.PATH)])
+        '--producer-authority', str(fixture.PATH), '--cached-units-sha256', digest])
     exporter.main()
     with safe_open(str(out / 'model.safetensors'), framework='pt') as handle:
         actual = [member.blob for name in handle.keys() if name.endswith(('.wire', '.wire_bytes'))
@@ -185,6 +191,8 @@ def test_actual_mixed_producers_export_complete_dense_and_expert_roster(
     assert sorted(actual) == sorted(originals.values())
     assert all((p.stat().st_ino, p.stat().st_ctime_ns) == fence for p, fence in before.items())
     receipt = json.loads((out / 'tessera_serving_manifest.json').read_text())
+    assert receipt['cached_units']['manifest_raw_sha256'] == digest
+    assert receipt['cached_units']['manifest_trust'] == 'pinned'
     assert receipt['cached_units']['source_digest_receipt']['hashed_shards'] == 1
     assert receipt['cached_units']['source_digest_receipt']['cached_shards'] == 0
     assert receipt['cached_units']['planned_units'] == 6

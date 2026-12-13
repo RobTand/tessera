@@ -1192,6 +1192,7 @@ ts_py_library(
         ":errors",
         ":export",
         ":moe_hessian_streaming",
+        ":unit_codec",
     ],
 )
 
@@ -2279,6 +2280,7 @@ ts_py_library(
     ],
     deps = [
         ":__init__",
+        ":graph_receipt",
         ":serving/__init__",
         ":serving/backend",
         ":serving/graph_equivalence",

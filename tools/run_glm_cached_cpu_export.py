@@ -114,6 +114,7 @@ def main(argv=None):
     from tessera._dev.durable_progress import emit
     progress=DurableExportProgress(doc['progress_directory'],output,expected_source,emit)
     sys.argv=['export',str(source),str(output),'--device','cpu','--cached-units',inputs['selected_manifest']['path'],
+        '--cached-units-sha256',inputs['selected_manifest']['sha256'],
         '--plan-json',inputs['plan']['path'],'--hessian',inputs['hessian']['path'],
         '--input-scales',inputs['input_scales']['path'],'--priced-inputs',inputs['priced_inputs']['path'],
         '--priced-inputs-sha256',inputs['priced_inputs']['sha256'],
