@@ -502,7 +502,7 @@ QWEN4_ROW_OWNERS = ("self_attn.o_proj", "linear_attn.out_proj", "mlp.shared_expe
 
 
 def test_qwen4_tp2_export_with_stated_axes_writes_the_bytes_of_an_unstated_plan(tmp_path, monkeypatch):
-    """#2406 Option (c): stated axes that every rank can serve change no byte."""
+    """#2406 Option (c): stated axes on which every rank keeps its module's lane change no byte."""
     def bf16(axis):
         return lambda owner, member: {"grid": "BF16", "q256": 1024, **(
             {} if axis is None else {"tp_axis": "row" if owner in QWEN4_ROW_OWNERS else "column"})}

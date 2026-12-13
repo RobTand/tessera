@@ -8945,9 +8945,10 @@ or cached role wire on the loader's axis (`AXIS_ROWS` for `column`, `AXIS_COLUMN
 for `row`). Thus an E4M3 `[128, 256]` role at `q256=1025` on `row` is refused at
 TP2: its rate schedule has a 256-column period, and a rank holds 128 columns.
 These are structural refusals, so `--allow-unserveable` does not override them. An
-omitted axis or `--fit-tp-size 1` leaves the export unchanged. When every rank can
-serve the stated axes, the `model.safetensors` and `config.json` bytes are those of
-the unstated plan. `tessera_serving_manifest.json` keeps each `tp_axis` in its
+omitted axis or `--fit-tp-size 1` leaves the export unchanged. When every rank tile
+keeps the lane of the whole module (every Qwen4 TP2 dense module does), the
+`model.safetensors` and `config.json` bytes are those of the unstated plan. A rank
+tile that falls back to Triton drops `native_library` from the `config.json` scheme. `tessera_serving_manifest.json` keeps each `tp_axis` in its
 `plan`, so its `plan_sha256` moves. The rule assumes no KV-head replication
 (`sharding.layer_replicas`). Qwen4 at TP2 has none.
 NVFP4 returns packed low-nibble-first

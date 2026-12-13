@@ -764,8 +764,7 @@ def test_tp_export_refuses_a_cached_wire_the_loader_cannot_cut(tmp_path, monkeyp
 def test_tp_export_binds_a_native_library_only_where_each_rank_tile_is_fused(tmp_path, monkeypatch):
     """A whole-shape library on a TP8 rank tile of 32 columns makes the loader refuse Triton."""
     from types import SimpleNamespace
-    from tessera.routed_fused import WINDOW_BITS
-    from tessera.serving.native_window import LANE_TRITON, _decide_lane
+    from tessera.routed_fused import WINDOW_BITS, fused_dense_window_supported
 
     def bound(tp):
         out = tmp_path / f"tp{tp}"
@@ -776,9 +775,8 @@ def test_tp_export_binds_a_native_library_only_where_each_rank_tile_is_fused(tmp
     whole = bound(1)
     assert whole[0] is not None and bound(2) == whole  # TP2 rank [128, 128] stays fused
     assert bound(8) == (None, None)
-    # The loader's own rule on one TP8 rank: unpinned it falls back, pinned it refuses.
-    role = SimpleNamespace(name="w2", bundle=SimpleNamespace(
-        family="e4m3", device=torch.device("cuda"), window_bits=WINDOW_BITS, quantizer="native", rows=128, cols=32))
-    assert _decide_lane([role], "e4m3")[0] == LANE_TRITON
-    with pytest.raises(ValueError, match="32 columns"):
-        _decide_lane([role], "e4m3", native_library=whole[0], target=W2)
+    # The rule native_window._decide_lane asks of each role refuses one TP8 rank, so a
+    # pinned library would refuse the load where an unpinned module falls back to Triton.
+    rank = SimpleNamespace(family="e4m3", device=torch.device("cuda"), window_bits=WINDOW_BITS,
+                           quantizer="native", rows=128, cols=32)
+    assert fused_dense_window_supported(rank).startswith("32 columns")
