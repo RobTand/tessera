@@ -442,7 +442,13 @@ def test_a_mixed_rate_stack_is_priced_with_the_fused_lane_tables(monkeypatch):
         family, EXPERTS, layouts, expert_classes=metadata["expert_classes"], native_library=library) == priced
 
 
-def _export(tmp_path_factory, request, target, library):
+@pytest.fixture(scope="module")
+def trellis_solves():
+    """``exported`` and ``exported_rdna`` request this memo, so one fixture component and one shard hold both."""
+    return _identical_trellis_solves()
+
+
+def _export(tmp_path_factory, request, solves, target, library):
     """Export real E4M3 wires for two experts with native-valid TP2 cuts."""
     base = tmp_path_factory.getbasetemp()
     out = (base.parent if hasattr(request.config, "workerinput") else base) / f"routed-pricing-{target}"
@@ -452,7 +458,7 @@ def _export(tmp_path_factory, request, target, library):
     with out.with_suffix(".lock").open("a") as lock, pytest.MonkeyPatch.context() as monkeypatch:
         fcntl.flock(lock, fcntl.LOCK_EX)
         if not out.exists():
-            monkeypatch.setattr(*_identical_trellis_solves())
+            monkeypatch.setattr(*solves)
             monkeypatch.delenv(routed_fused.ENV_E4M3_MMA, raising=False)
             monkeypatch.setattr(export, "encode_linear_planes", partial(export.encode_linear_planes, scale_refit=0))
             moe_write._export(tmp_path_factory.mktemp("routed-pricing"), monkeypatch,
@@ -473,13 +479,13 @@ def _export(tmp_path_factory, request, target, library):
 
 
 @pytest.fixture(scope="module", params=[("sm_86", "e4m3"), ("sm_121", "e4m3mma")])
-def exported(tmp_path_factory, request):
-    return _export(tmp_path_factory, request, *request.param)
+def exported(tmp_path_factory, request, trellis_solves):
+    return _export(tmp_path_factory, request, trellis_solves, *request.param)
 
 
 @pytest.fixture(scope="module")
-def exported_rdna(tmp_path_factory, request):
-    return _export(tmp_path_factory, request, "gfx1201", "e4m3mma")
+def exported_rdna(tmp_path_factory, request, trellis_solves):
+    return _export(tmp_path_factory, request, trellis_solves, "gfx1201", "e4m3mma")
 
 
 def _served_rows(wires: dict) -> dict:
@@ -1023,12 +1029,17 @@ def _export_two_experts(tmp_path, monkeypatch, grid, q256, target, hidden, inter
     return manifest, record, wires, parsed
 
 
-@pytest.mark.parametrize("grid,q256,target,library,element_bytes,hidden,inter", [
+def _one_shard(*rows):
+    """Rows with the same grid, q256, hidden and inter export the same weights: one shard group shares their solves."""
+    return [pytest.param(*r, marks=pytest.mark.xdist_group(name="two-experts-{}-{}-{}x{}".format(*r[:2], *r[-2:]))) for r in rows]
+
+
+@pytest.mark.parametrize("grid,q256,target,library,element_bytes,hidden,inter", _one_shard(
     ("BF16", 1024, "sm_121", "value", 2, 128, 128),
     ("E4M3", 1024, "sm_86", "e4m3", 2, 128, 128),
     ("E4M3", 1024, "sm_121", "e4m3mma", 1, 128, 128),
     ("E2M1x2", 896, "sm_121", "e2m1", 1, 256, 256),
-])
+))
 @pytest.mark.parametrize("tables", ["shared", "distinct"])
 def test_written_wires_match_native_owner_across_all_libraries_shared_and_distinct(
         tmp_path, monkeypatch, native_cpu_control, grid, q256, target, library, element_bytes, hidden, inter, tables):
@@ -1082,11 +1093,11 @@ def test_written_wires_match_native_owner_across_all_libraries_shared_and_distin
     assert export.reprice_routed_tables(manifest, wires.__getitem__) == manifest
 
 
-@pytest.mark.parametrize("grid,q256,family,hidden,inter", [
+@pytest.mark.parametrize("grid,q256,family,hidden,inter", _one_shard(
     ("BF16", 1024, "value", 128, 128),
     ("E4M3", 1024, "e4m3", 128, 128),
     ("E2M1x2", 896, "e2m1", 256, 256),
-])
+))
 @pytest.mark.parametrize("tables", ["shared", "distinct"])
 def test_written_wires_match_the_rdna_owner_shared_and_distinct(tmp_path, monkeypatch, grid, q256, family, hidden,
                                                                 inter, tables):
