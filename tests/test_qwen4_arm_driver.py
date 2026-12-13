@@ -81,6 +81,8 @@ PROBE = r'''
 import json, os, pathlib, sys
 port, out, name = sys.argv[1], pathlib.Path(sys.argv[2]), sys.argv[3]
 state = pathlib.Path(os.environ["FAKE_STATE"])
+(state / ("probe.%s.json" % name)).write_text(json.dumps(
+    {k: os.environ.get(k) for k in ("T508_HOST", "NO_PROXY", "no_proxy")}))
 serve = json.loads((state / ("serve.%s.json" % port)).read_text())
 assert os.environ["T508_MODEL"] == serve["served"]
 kind = "long" if os.environ["T702_LONG"] == "1" else "short"
@@ -115,8 +117,9 @@ def _rig(root, monkeypatch):
     monkeypatch.setenv("FAKE_OWNERS", json.dumps(_dispatch()["owner_evidence"]))
     monkeypatch.setenv("TESSERA_SERVE_MODE", "resident")
     monkeypatch.delenv("FAKE_MODE", raising=False)
-    ready = [sys.executable, "-c", "import os, sys; sys.exit(not os.path.exists(sys.argv[1]))",
-             str(state / "serve.8141.json")]
+    ready = [sys.executable, "-c", "import os, pathlib, sys; pathlib.Path(sys.argv[2]).write_text("
+             "os.environ.get('NO_PROXY', '')); sys.exit(not os.path.exists(sys.argv[1]))",
+             str(state / "serve.8141.json"), str(state / "ready.no_proxy")]
     options = {"--eager": "rE1,rE2", "--graph": "rG1", "--image": IMAGE, "--image-id": "sha256:" + "d" * 64,
                "--interface": INTERFACE, "--model": str(model), "--equal-script": str(tools / "probe.py"),
                "--max-model-len": "8448", "--max-num-seqs": "8", "--compilation-config": json.dumps(CC),
@@ -156,6 +159,9 @@ def completed(tmp_path_factory):
     """One whole invocation: two eager arms, one graph arm and the receipt build."""
     with pytest.MonkeyPatch.context() as patch:
         rig = _rig(tmp_path_factory.mktemp("qwen4-arms"), patch)
+        # Inherited settings that name another server (TEST-NET-1, RFC 5737).
+        patch.setenv("T508_HOST", "192.0.2.1")
+        patch.setenv("http_proxy", "http://192.0.2.1:9")
         rig.out = rig.root / "receipt.json"
         rig.returncode = driver.main(_argv(rig, build_receipt=str(rig.out), commit="f" * 40))
     return rig
@@ -207,6 +213,10 @@ def test_the_recorded_launch_is_the_launch_that_ran(completed):
         snapshot = json.loads((completed.receipts / arm / f"{arm}.dispatch.{launch['pid']}.json").read_text())
         assert (snapshot["final"], snapshot["attempt"]) == (True, attempt)
         assert not alive(launch["pid"])
+        for name in (arm, f"{arm}-r2", f"{arm}-long"):
+            probe = json.loads((completed.state / f"probe.{name}.json").read_text())
+            assert probe == {"T508_HOST": "127.0.0.1", "NO_PROXY": "*", "no_proxy": "*"}
+    assert (completed.state / "ready.no_proxy").read_text() == "*"
     graph, eager = _launch(completed, "rG1")["argv"], _launch(completed, "rE1")["argv"]
     assert graph[-3:] == ["--no-enforce-eager", "--compilation-config", gr.canonical(CC)]
     assert eager[-1] == "--enforce-eager" and "--compilation-config" not in eager

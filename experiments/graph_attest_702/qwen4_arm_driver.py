@@ -16,7 +16,8 @@ driver:
 2. writes ``RECEIPTS/ARM/engine-args-ARM.txt`` and adds the arm to ``RECEIPTS/manifest.json``;
 3. starts the serve with the tessera#702 observer and a new ``GA_DISPATCH_ATTEMPT``;
 4. polls the readiness command until it exits 0;
-5. runs the equality set twice (ARM, ARM-r2) and the long-context screen once (ARM-long);
+5. runs the equality set twice (ARM, ARM-r2) and the long-context screen once (ARM-long),
+   each against 127.0.0.1 with no proxy;
 6. sends SIGTERM to the serve, so that the worker publishes its final dispatch snapshot;
 7. refuses the arm if its dispatch history does not satisfy the receipt's own rule.
 
@@ -72,6 +73,8 @@ THRESHOLD_KEY = "indexer_budget"
 OWNED_FLAGS = receipt._LAUNCH_SCOPE_FLAGS | {"--port", "--served-model-name"}
 NOT_MEASURED = ("tensor_parallel_size above 1", "served KL against a BF16 teacher under graphs",
                 "graph-versus-eager speed")
+#: A TP 1 serve listens here; the readiness check and the probes go nowhere else.
+LOCALHOST = "127.0.0.1"
 _IMAGE_ID = re.compile(r"(?:sha256:)?[0-9a-f]{64}")
 _ARM = re.compile(r"\w[\w.-]*")
 
@@ -235,14 +238,17 @@ def run_arm(a: argparse.Namespace, envelope, arm: str, eager: bool, argv: list[s
     # through graphs that tessera.serving.glm53_graphs.eager_gaps did not inspect.
     serve_env = {**os.environ, "PYTHONPATH": python_path, "GA_DISPATCH_LOG": str(arm_dir / f"{arm}.dispatch"),
                  "GA_DISPATCH_ATTEMPT": attempt, "VLLM_SERVER_DEV_MODE": "1", "VLLM_USE_BREAKABLE_CUDAGRAPH": "0"}
-    probe_env = {**os.environ, "T508_MODEL": a.served_model_name, "T702_MAX_MODEL_LEN": str(a.max_model_len)}
+    # An inherited T508_HOST or proxy must not send a probe or the readiness check to another server.
+    local = {**os.environ, "NO_PROXY": "*", "no_proxy": "*"}
+    probe_env = {**local, "T508_HOST": LOCALHOST, "T508_MODEL": a.served_model_name,
+                 "T702_MAX_MODEL_LEN": str(a.max_model_len)}
     ready = shlex.split(a.ready_command) if a.ready_command else [
         sys.executable, "-c", "import sys, urllib.request; urllib.request.urlopen(sys.argv[1], timeout=5)",
-        f"http://127.0.0.1:{a.port}/v1/models"]
+        f"http://{LOCALHOST}:{a.port}/v1/models"]
     state = {}
 
     def tick():
-        if "stopped" in state or envelope.run(ready, check=False, limit=math.inf).returncode:
+        if "stopped" in state or envelope.run(ready, check=False, env=local, limit=math.inf).returncode:
             return
         for name, long in ((arm, "0"), (f"{arm}-r2", "0"), (f"{arm}-long", "1")):
             with (arm_dir / f"{name}.eq.txt").open("w") as out:
