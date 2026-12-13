@@ -197,7 +197,7 @@ class _TCQPlan:
                  "targets", "weights", "tuples", "wrows", "dvals", "subsets",
                  "prev", "subset_of", "roll", "column", "cost_a", "cost_b",
                  "taken", "cost", "end", "choice", "picked", "fold",
-                 "anchors", "bits", "graph")
+                 "anchors", "bits", "graph", "done")
 
     def __init__(self, *, device, rows, cols, dtype, weight_dtype, forest,
                  code, completion, span, owns_input):
@@ -252,6 +252,9 @@ class _TCQPlan:
         self.anchors = torch.empty(steps, cols, dtype=torch.long, device=device)
         self.bits = torch.empty(steps, cols, dtype=torch.long, device=device)
         self.graph = None
+        # The fence a cache hit waits on before it writes this plan's buffers:
+        # recorded after the last call copied ``anchors`` and ``bits`` out.
+        self.done = None
 
     def bind(self, targets, weights):
         """Point the plan at this call's targets, copying only if it owns them.
@@ -396,6 +399,43 @@ class _TCQPlan:
 
         self.graph = _capture_graph(self, self.run)
 
+    def record_on(self, stream):
+        """Record each CUDA buffer of this plan on ``stream``.
+
+        The caching allocator orders the reuse of a freed block after the
+        stream that allocated it only.  A call can run this plan on another
+        stream, and a plan can be freed with no drain: a failed capture's
+        eager run, or a worker that exits with its plans cached.  Recording
+        makes the free wait for ``stream`` too.
+        """
+        for name in self.__slots__:
+            buffer = getattr(self, name, None)
+            if getattr(buffer, "is_cuda", False):
+                buffer.record_stream(stream)
+
+    def wait_previous(self):
+        """Order this call's writes after the previous call's last reader.
+
+        Per-thread plans stop two threads from sharing a plan, not one thread
+        from replaying it on a second stream while the first stream still
+        reads ``anchors`` (the TCQ twin of issue #244).  A stream-level wait,
+        free when the two streams are one.
+        """
+        if self.done is not None:
+            torch.cuda.current_stream(self.device).wait_event(self.done)
+
+    def record_done(self):
+        """Record the fence ``wait_previous`` waits on, after the output copies."""
+        if self.done is None:
+            self.done = torch.cuda.Event()
+        self.done.record(torch.cuda.current_stream(self.device))
+
+    def drain(self):
+        """Host-wait for this plan's last reader, so its buffers can be freed."""
+        if self.done is not None:
+            with torch.cuda.device(self.device):
+                self.done.synchronize()
+
     def replay(self):
         """Run the plan on its device, where its graph was captured."""
         with torch.cuda.device(self.device):
@@ -416,6 +456,9 @@ def _tcq_plan(key, *, device, rows, cols, dtype, weight_dtype, forest, code,
     if plan is not None:
         plans.move_to_end(key)
         return plan
+    # Release before allocate: a drain that raises leaves no new plan cached.
+    while len(plans) >= _TCQ_PLAN_CACHE:
+        plans.popitem(last=False)[1].drain()
     # Persistent buffers outlive the call that allocates them and are updated
     # in place on cache hits; keep them normal tensors even when first
     # allocated inside ``torch.inference_mode()`` (#2509).
@@ -424,8 +467,6 @@ def _tcq_plan(key, *, device, rows, cols, dtype, weight_dtype, forest, code,
                         weight_dtype=weight_dtype, forest=forest, code=code,
                         completion=completion, span=span, owns_input=True)
     plans[key] = plan
-    while len(plans) > _TCQ_PLAN_CACHE:
-        plans.popitem(last=False)
     return plan
 
 
@@ -434,10 +475,21 @@ def tcq_plan_cache_clear() -> None:
 
     For tests, and for a caller that wants the residency back.  It clears the
     calling thread's maps only, which is the same scope they are built in.
+    Each dropped plan is drained: a stream may still read its buffers.  A
+    drain that raises skips no other drain; the first error is raised last.
     """
     plans, seen = _tcq_maps()
+    dropped = list(plans.values())
     plans.clear()
     seen.clear()
+    first = None
+    for plan in dropped:
+        try:
+            plan.drain()
+        except BaseException as error:
+            first = first or error
+    if first is not None:
+        raise first
 
 
 def viterbi_columns(
@@ -567,23 +619,49 @@ def viterbi_columns(
     plan = _tcq_plan(key, device=device, rows=rows, cols=cols,
                      dtype=targets.dtype, weight_dtype=weight_dtype,
                      forest=forest, code=code, completion=completion, span=span)
-    plan.bind(targets, weights)
-    if plan.graph is None:
+    # The fence, the records and the copies run on the plan's device and its
+    # current stream, as the replay and the capture do (tessera#2965).
+    with torch.cuda.device(plan.device):
+        plan.wait_previous()      # a cache hit on another stream must not overwrite
+        plan.record_on(torch.cuda.current_stream(plan.device))
+        fence, returned = True, False
         try:
-            plan.capture()
-        except BaseException as error:
-            from .window_viterbi import _CaptureUnsyncedError
+            plan.bind(targets, weights)
+            if plan.graph is None:
+                try:
+                    plan.capture()
+                except BaseException as error:
+                    from .window_viterbi import _CaptureUnsyncedError
 
-            # A capture that will not take is a performance loss, never a
-            # wrong answer: the eager replay below is the same ops on the same
-            # tensors.  The plan is dropped so the next call does not retry,
-            # and a plan whose warm stream can still write is never run.  An
-            # interrupt drops the plan and propagates.
-            _tcq_maps()[0].pop(key, None)
-            if not isinstance(error, Exception) or isinstance(error, _CaptureUnsyncedError):
-                raise
-    plan.replay()
-    return plan.anchors.clone(), plan.bits.clone(), plan.sse() if want_sse else None
+                    # A capture that will not take is a performance loss, never a
+                    # wrong answer: the eager replay below is the same ops on the
+                    # same tensors.  The plan is dropped so the next call does not
+                    # retry, and a plan whose warm stream can still write is never
+                    # run.  An interrupt drops the plan and propagates.  No cache
+                    # hit can find the plan, so it records no fence.
+                    fence = False
+                    _tcq_maps()[0].pop(key, None)
+                    if not isinstance(error, Exception) or isinstance(error, _CaptureUnsyncedError):
+                        raise
+            plan.replay()
+            result = plan.anchors.clone(), plan.bits.clone(), plan.sse() if want_sse else None
+            returned = True
+            return result
+        finally:
+            if fence:
+                # Nothing above waited on the device, so the copies out may still
+                # read the plan; the next cache hit waits for them, and for any
+                # write a raising call queued before it raised.  A plan with no
+                # fence leaves the cache, and a fence error never replaces the
+                # error or interrupt that is already raised.
+                try:
+                    plan.record_done()
+                except BaseException:
+                    plans = _tcq_maps()[0]
+                    if plans.get(key) is plan:
+                        del plans[key]
+                    if returned:
+                        raise
 
 
 def _build_window_points_cpu(
