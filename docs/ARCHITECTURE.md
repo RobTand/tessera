@@ -822,9 +822,9 @@ The v2 and v3 tables accept decoder kind `register_direct`, owned by `tessera.re
 Its execution scope is `register_direct_fragment` and its word ring is `register`.
 A cell states fragment-order units from `tessera.fragment_wire` at the 14-bit window (`tessera.fragment_rates.FRAGMENT_WINDOW`): 32 lanes, per-rate `history_lanes` derived from `tessera.fragment_rates.history_lanes` (12 for R2, 8 for R3 through R5, matching `unit_words`), and 32 R words per unit across `FRAGMENT_RATES` (`(2, 3, 4, 5)`). `tessera.fragment_rates` is the pure-Python leaf owner shared by `fragment_layout`, `fragment_wire`, and `rung_allowability`.
 It states one rate or two adjacent rates, the k-step width, prefetch depth, superblock routes, K parts and compiler resources.
+A two-rate cell is a kernel measurement only: export and serve admit whole-bit register-direct T2 rungs (`fragment_geometry.require_routed_stack`).
 The decoder is routed only.
 A table scope may give a shape its own rung step in `grid_steps_q256`, as a multiple of the table step.
-k-step rungs step 2 q256 at K=4096 and 16 q256 per TP2 rank of a K=1024 down projection.
 A rung owes exactly the cells whose shape grid it lies on. Version one tables cannot carry per-shape grids.
 An unscoped `admit_rung` waits at a rung where a declared shape has no measurement (`declared_shape_not_measured_at_rung`).
 A dominance proof needs a measured higher-rung counterpart for every lower cell; otherwise the table is refused.
@@ -1089,7 +1089,7 @@ The [GB10 promotion receipt](measurements/2026-12-02-stock-nvfp4-t2-promotion.md
 `tessera.regdirect_routed` owns the register-direct routed T-8 kernel (`serving/csrc/regdirect_routed.cu`).
 `tessera.fragment_layout` packs decoded tensor codes. `tessera.fragment_wire` unpacks disk BODY planes before calling the same packer.
 Each warp decodes its own MMA A fragment from the fragment wire and never stages decoded weights in shared memory.
-The E4M3 kernel uses a 14-bit window and row scales. It supports R2 through R5 and any two-rate k-step mix. `tessera.fragment_rates` owns `FRAGMENT_RATES`, `FRAGMENT_WINDOW` and `history_lanes`. R2 uses 12 history lanes. R3 through R5 use eight.
+The E4M3 kernel uses a 14-bit window and row scales. It supports R2 through R5 and any two-rate k-step mix, but export and serve admit whole-bit rungs only. `tessera.fragment_rates` owns `FRAGMENT_RATES`, `FRAGMENT_WINDOW` and `history_lanes`. R2 uses 12 history lanes. R3 through R5 use eight.
 The resident FP8 routed loader selects this kernel when the checkpoint declares
 `e4m3_per_row_unfloored_t2` on NVIDIA SM121 at TP1. Legacy FP8 and BF16 use their LUT adapters.
 The loader validates the fragment geometry and refuses shared-add folding.
