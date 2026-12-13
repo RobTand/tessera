@@ -62,7 +62,11 @@ TESSERA_HEAD_HISTORICAL=414e5a257a76887aea754041a9fe019707da9e1a
 
 refuse() { echo "[submit_gb_d1_producer] refuse: $*" >&2; exit 2; }
 
-case "$SUBMIT" in 0|1|render) ;; *) refuse "SUBMIT=$SUBMIT must be 0, 1, or render";; esac
+# One exact decision. [ = ] ignores an inherited nocasematch; case and [[ == ]] obey it.
+if [ "$SUBMIT" = 1 ]; then SUBMIT_ARGS=(--submit)
+elif [ "$SUBMIT" = 0 ] || [ "$SUBMIT" = render ]; then SUBMIT_ARGS=()
+else refuse "SUBMIT=$SUBMIT must be 0, 1, or render"
+fi
 [ -n "$PY" ] || refuse "TESSERA_PRODUCER_PYTHON is not set: name the producer interpreter that will run the exporter"
 case "$PY" in
   /*) ;;
@@ -117,8 +121,6 @@ PY
   exit 0
 fi
 
-SUBMIT_ARGS=(--submit)
-[ "$SUBMIT" != render ] || SUBMIT_ARGS=()
 # The launcher owns the limits and decides if the approval reference is valid.
 [ -z "${FLEET_MASTER_APPROVED:-}" ] || SUBMIT_ARGS+=(--fleet-master-approved "$FLEET_MASTER_APPROVED")
 [ -f "$SCALES" ] || refuse "INPUT_SCALES=$SCALES is not a file"

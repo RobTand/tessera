@@ -34,6 +34,8 @@ CHECKOUT = Path(__file__).resolve().parents[1]
 CALLER = CHECKOUT / "experiments" / "submit_gb_d1_producer.sh"
 CHAIN = CHECKOUT / "experiments" / "ts91_chain.sh"
 APPROVAL = "fleet-master fixture decision"
+# Two routes by which a caller inherits nocasematch: (bash options, environment).
+NOCASEMATCH = {None: ([], {}), "option": (["-O", "nocasematch"], {}), "environment": ([], {"BASHOPTS": "nocasematch"})}
 IMAGE = "localhost/prismaquant/spark-vllm-nccl230@sha256:" + "ab" * 32
 
 
@@ -60,10 +62,11 @@ def caller_mode(request, monkeypatch):
     monkeypatch.setenv("PRISMAQUANT_DEV_MODE", request.param)
 
 
-def _run_caller(tmp_path, env, caller=CALLER):
+def _run_caller(tmp_path, env, caller=CALLER, route=None):
+    options, inherited = NOCASEMATCH[route]
     return subprocess.run(
-        ["bash", str(caller)],
-        env=env, cwd=CHECKOUT, capture_output=True, text=True, timeout=300)
+        ["bash", *options, str(caller)],
+        env={**env, **inherited}, cwd=CHECKOUT, capture_output=True, text=True, timeout=300)
 
 
 def test_caller_refuses_missing_producer_before_any_work(tmp_path):
@@ -191,11 +194,12 @@ def _launches(calls):
     return result
 
 
-def _run_chain(tmp_path, caller=CHAIN, **over):
+def _run_chain(tmp_path, caller=CHAIN, route=None, **over):
+    options, inherited = NOCASEMATCH[route]
     env = {"PATH": os.environ["PATH"], "IMG": "inert-image", "RUNS": str(tmp_path / "runs"),
-           "FLUX_OUT": str(FLUX_RENDER_ROOT / "chain-render-fixture"),
+           "FLUX_OUT": str(FLUX_RENDER_ROOT / "chain-render-fixture"), **inherited,
            **{key: value for key, value in over.items() if value is not None}}
-    return subprocess.run(["bash", str(caller), "before"], env=env,
+    return subprocess.run(["bash", *options, str(caller), "before"], env=env,
                           cwd=CHECKOUT, capture_output=True, text=True, timeout=120)
 
 
@@ -261,6 +265,28 @@ def test_caller_refuses_unnamed_submit_mode_before_any_work(tmp_path, mode):
     assert _launches(calls) == []
 
 
+@pytest.mark.parametrize("route", ["option", "environment"])
+@pytest.mark.parametrize("mode,submits", [("RENDER", None), ("Render", None), ("render", False), ("1", True)])
+def test_caller_compares_the_mode_exactly_under_an_inherited_nocasematch(tmp_path, route, mode, submits):
+    """`case` obeys nocasematch: SUBMIT=RENDER passed as render, and then it submitted."""
+    options, inherited = NOCASEMATCH[route]
+    probe = subprocess.run(["bash", *options, "-c", "case A in a) exit 7;; esac"],
+                           env={"PATH": os.environ["PATH"], **inherited})
+    assert probe.returncode == 7, "this route does not enable nocasematch"
+    caller, calls = _recording_launcher(tmp_path, CALLER)
+    env, capture, _, _ = _selected_producer(tmp_path, SUBMIT=mode, FLEET_MASTER_APPROVED=APPROVAL,
+                                            LAUNCHER_CALLS=calls)
+    done = _run_caller(tmp_path, env, caller, route)
+    if submits is not None:
+        assert done.returncode == 0, done.stdout + done.stderr
+        assert _launches(calls) == [(command, submits, APPROVAL) for command in PRODUCER_COMMANDS]
+        return
+    assert done.returncode == 2, done.stdout + done.stderr
+    assert f"SUBMIT={mode} must be 0, 1, or render" in done.stderr
+    assert not capture.exists(), "authentication ran before the mode refusal"
+    assert _launches(calls) == []
+
+
 def test_ts91_chain_renders_a_stock_shape_flux_gpu_line_and_runs_nothing(tmp_path):
     """The chain's former pbrun --gpu exec is a rendered, never-run flux submit line."""
     done = _run_chain(tmp_path, FLUX_SUBMIT="0", FLEET_MASTER_APPROVED=APPROVAL)
@@ -302,11 +328,13 @@ def test_ts91_forwards_mode_and_approval_to_the_launch(tmp_path, mode, approval)
     assert (submits, forwarded) == (mode != "0", approval or None)
 
 
+@pytest.mark.parametrize("route", [None, "option", "environment"])
 @pytest.mark.parametrize("mode", ["render", "dryrun", "2", "", "yes", "0 "])
-def test_ts91_refuses_unnamed_submit_mode_before_the_launcher(tmp_path, mode):
-    """A typo must not submit, even with an approval: the launcher never starts."""
+def test_ts91_refuses_unnamed_submit_mode_before_the_launcher(tmp_path, mode, route):
+    """A typo must not submit, even with an approval or an inherited nocasematch: the launcher never starts."""
     caller, calls = _recording_launcher(tmp_path, CHAIN)
-    done = _run_chain(tmp_path, caller, FLUX_SUBMIT=mode, FLEET_MASTER_APPROVED=APPROVAL, LAUNCHER_CALLS=str(calls))
+    done = _run_chain(tmp_path, caller, route, FLUX_SUBMIT=mode, FLEET_MASTER_APPROVED=APPROVAL,
+                      LAUNCHER_CALLS=str(calls))
     assert done.returncode == 2, done.stdout + done.stderr
     assert f"FLUX_SUBMIT={mode} must be 0 or 1" in done.stderr
     assert _launches(calls) == []
