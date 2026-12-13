@@ -11,6 +11,7 @@ if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from _rdna_gather_isa import gather_failures
+from _rdna_hipcc_version import require_serve_hipcc
 from _rdna_sum_routes_isa import sum_routes_failures
 
 
@@ -28,6 +29,7 @@ def main():
     parser.add_argument("--compile-only", action="store_true")
     parser.add_argument("--save-isa", type=Path, help="write the assembly used for the checks")
     args = parser.parse_args()
+    require_serve_hipcc(args.arch)
     here = Path(__file__).resolve().parent
     sys.path.insert(0, str(here.parents[1] / "src"))
     from tessera import rdna_regdirect
