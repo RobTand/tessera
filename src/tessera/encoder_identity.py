@@ -475,6 +475,16 @@ class Fixture:
     #: Select the same recipe as the serving exporter for this grid and rung.
     served: bool = False
 
+    def inputs(self):
+        """Return fresh CPU weights and the optional calibration Hessian."""
+        if self.unraised_boundary:
+            weight = _unraised_boundary_fixture()[0]
+        elif self.refit_cancellation:
+            weight = _refit_cancellation_weight()
+        else:
+            weight = _fixture_weight()
+        return weight, _fixture_hessian() if self.activation else None
+
     @property
     def grid(self):
         from .alphabet import SERIALISABLE_GRIDS
@@ -669,12 +679,7 @@ def _fixture_blob(case: Fixture) -> bytes:
         return _shard_blob(case)
     if case.released_positions is not None:
         return _release_blob(case)
-    if case.unraised_boundary:
-        weight = _unraised_boundary_fixture()[0]
-    elif case.refit_cancellation:
-        weight = _refit_cancellation_weight()
-    else:
-        weight = _fixture_weight()
+    weight, hessian = case.inputs()
     kwargs: dict = {}
     if case.scale_refit is not None:
         kwargs["scale_refit"] = case.scale_refit
@@ -696,7 +701,7 @@ def _fixture_blob(case: Fixture) -> bytes:
         if case.scale_refit == 0:
             source_kwargs["refit_objective"] = "plain"
         source = ActivationSource(
-            {"fixture": _fixture_hessian()},
+            {"fixture": hessian},
             {"text_sha256": "fixture", "fit_tokens": 0, "fit_ids_sha256": "fixture"},
             **source_kwargs,
         )
