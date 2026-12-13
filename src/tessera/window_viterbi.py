@@ -1524,20 +1524,22 @@ def _plan_cols(cols: int, chunk: int) -> int:
     return min(1 << (cols - 1).bit_length(), -(-cols // chunk) * chunk)
 
 
-def _widest_chunk(chunk: int, fits) -> int:
-    """The widest chunk in ``[1, chunk]`` whose plan ``fits``, by bisection; ``1`` when none does.
+def _fit_chunk(chunk: int, plan_bytes, allowance: int) -> int:
+    """The widest chunk in ``[1, chunk]`` whose plan fits ``allowance``, else the smallest plan's.
 
-    A plan's bytes grow with its chunk except where ``_plan_cols`` rounds its
-    columns up to whole chunks, so the answer is the widest fit wherever the
-    bytes are monotone, and always a chunk that fits or the one-column plan.
+    A plan's bytes are not monotone in its chunk: ``_plan_cols`` rounds its
+    columns up to whole chunks, and a narrower chunk adds descriptors.  So each
+    of the at most ``WINDOW_CHUNK`` candidates is priced, widest first; a tie
+    for the smallest plan goes to the wider chunk.
     """
-    if fits(chunk):
-        return chunk
-    lo, hi = 1, chunk            # ``hi`` does not fit; ``lo`` fits or is 1
-    while hi - lo > 1:
-        mid = (lo + hi) // 2
-        lo, hi = (mid, hi) if fits(mid) else (lo, mid)
-    return lo
+    smallest = None
+    for candidate in range(chunk, 0, -1):
+        size = plan_bytes(candidate)
+        if size <= allowance:
+            return candidate
+        if smallest is None or size < smallest[0]:
+            smallest = (size, candidate)
+    return smallest[1]
 
 
 def _plan_for_call(*, device, rows, cols, arity, size, rate, chunk, has_weights,
@@ -1608,8 +1610,8 @@ def _plan_for_call(*, device, rows, cols, arity, size, rate, chunk, has_weights,
     # Atomically size default chunks against live retained + in-flight bytes,
     # evict LRU plans if needed, and reserve this plan's bytes BEFORE any
     # allocation so concurrent first-time workers cannot double-spend budget.
-    # When this thread holds no plan, a default chunk narrows until the whole
-    # plan, owned inputs included, fits beside what other threads retain.
+    # When this thread holds no plan, a default chunk narrows to the widest whose
+    # whole plan, owned inputs included, fits beside what other threads retain.
     dev_key = _device_key(device)
     steps = rows // arity
     back_row = _back_row_bytes(cuda_kind, 1 << rate, size >> rate)
@@ -1631,7 +1633,7 @@ def _plan_for_call(*, device, rows, cols, arity, size, rate, chunk, has_weights,
                                      budget_bytes=max(0, budget - other))
                 if not plans:
                     # ``window_chunk`` prices scratch, not the inputs this plan owns.
-                    chunk = _widest_chunk(chunk, lambda c: retained + plan_bytes(c) <= budget)
+                    chunk = _fit_chunk(chunk, plan_bytes, budget - retained)
             plan_cols = _plan_cols(cols, chunk)
             incoming = plan_bytes(chunk)
             if not plans or (len(plans) < _WINDOW_PLAN_CACHE

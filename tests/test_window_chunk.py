@@ -384,6 +384,27 @@ def test_r2_codex_regressions_warm_join_worker_exit_and_concurrent_first_plan(mo
     assert wv._retained_bytes(dev) == 0
 
 
+def _a1_meta_plans(monkeypatch, budget):
+    """``_plan_for_call`` for persistent a1 plans on ``meta`` under ``budget``: real admission, no kernel."""
+    from types import SimpleNamespace
+
+    monkeypatch.setenv(wv._GRAPH_ENV, "1")
+    monkeypatch.delenv(wv._BEST_TILE_ENV, raising=False)
+    monkeypatch.delenv(wv._SCAN_UNROLL_ENV, raising=False)
+    monkeypatch.setattr(wv, "_cuda_ext", lambda device: None)
+    monkeypatch.setattr(wv, "_L2_BUDGET", 4 << 20)
+    monkeypatch.setattr(torch.cuda, "get_device_properties",
+                        lambda device: SimpleNamespace(multi_processor_count=48))
+    monkeypatch.setattr(wv._WindowPlan, "drain", lambda plan: None)
+    monkeypatch.setattr(window_cost, "WINDOW_CHUNK_BYTES", budget)
+
+    def call(cols, chunk, has_weights, default_chunk, rows=1024, rate=2):
+        return wv._plan_for_call(device=torch.device("meta"), rows=rows, cols=cols, arity=1,
+                                 size=1 << L, rate=rate, chunk=chunk, has_weights=has_weights,
+                                 cuda_kind="a1", default_chunk=default_chunk)[0]
+    return call
+
+
 @pytest.mark.parametrize("holder,expected", [("another thread", (3, 450)), ("this thread", (4, 448))])
 def test_a_wide_default_plan_keeps_its_owned_inputs_in_the_shared_budget(monkeypatch, holder, expected):
     """``window_chunk`` prices a column's traceback, state and front. A persistent plan
@@ -401,25 +422,11 @@ def test_a_wide_default_plan_keeps_its_owned_inputs_in_the_shared_budget(monkeyp
     alone the call fits 4. Beside the held plan the call has 7,852,004 bytes, which fits a
     chunk of 3 (6,924,064 bytes) and not 4. Before, the chunk was 8 alone and 6 beside it.
     """
-    from types import SimpleNamespace
     import threading
 
     meta = torch.device("meta")
-    steps, budget = 1024, 8 * _column_bytes(1024, L, 2, native=True)
-    monkeypatch.setenv(wv._GRAPH_ENV, "1")
-    monkeypatch.delenv(wv._BEST_TILE_ENV, raising=False)
-    monkeypatch.delenv(wv._SCAN_UNROLL_ENV, raising=False)
-    monkeypatch.setattr(wv, "_cuda_ext", lambda device: None)
-    monkeypatch.setattr(wv, "_L2_BUDGET", 4 << 20)
-    monkeypatch.setattr(torch.cuda, "get_device_properties",
-                        lambda device: SimpleNamespace(multi_processor_count=48))
-    monkeypatch.setattr(wv._WindowPlan, "drain", lambda plan: None)
-    monkeypatch.setattr(window_cost, "WINDOW_CHUNK_BYTES", budget)
-
-    def call(cols, chunk, has_weights, default_chunk):
-        return wv._plan_for_call(device=meta, rows=steps, cols=cols, arity=1, size=1 << L,
-                                 rate=2, chunk=chunk, has_weights=has_weights,
-                                 cuda_kind="a1", default_chunk=default_chunk)[0]
+    budget = 8 * _column_bytes(1024, L, 2, native=True)
+    call = _a1_meta_plans(monkeypatch, budget)
 
     def wide():
         plan = call(448, 8, True, True)
@@ -458,6 +465,36 @@ def test_a_wide_default_plan_keeps_its_owned_inputs_in_the_shared_budget(monkeyp
         assert seen[0][1:3] == (1, 448) and seen[0][0] == seen[0][3] > budget // 32
     finally:
         done.set()
+        wv.window_plan_cache_clear()
+
+
+@pytest.mark.parametrize("cols,rows,rate,weights,allowance,chunk,nbytes", [
+    (32768, 16, 2, False, 2_324_000, 5, 2_323_928),
+    (448, 80, 14, True, 357_000, 4, 356_828),
+    (32768, 16, 2, False, 2_300_000, 5, 2_323_928),
+])
+def test_a_default_plan_takes_the_widest_chunk_that_fits(monkeypatch, cols, rows, rate, weights,
+                                                        allowance, chunk, nbytes):
+    """A plan's bytes are not monotone in its chunk: ``_plan_cols`` rounds its columns up to
+    whole chunks, and a narrower chunk adds descriptors (tessera#2957). So every chunk from
+    ``window_chunk``'s down is priced: the call takes the widest that fits, and when none
+    fits, the smallest plan.
+
+    Plan bytes by chunk, counted from ``_plan_buffers`` (a1, L = 14, 4 MiB L2). 32,768
+    columns of 16 rows at R = 2, no weights: 1 is 2,572,432, 2 is 2,392,340, 3 is 2,343,324,
+    4 is 2,327,068, 5 is 2,323,928, 6 is 2,327,340, 7 is 2,334,496 and 8 is 2,343,980, and
+    ``window_chunk`` starts at 2,324,000 // (16 * (1024 + 8) + 65536) = 28. A bisection
+    went 28, 14, 7, 4, 2, 1 and admitted 1, 248,432 bytes over; 5 fits. Under 2,300,000
+    bytes nothing fits and 5 is the smallest plan. 448 weighted columns of 80 rows at
+    R = 14: 1 is 358,448, 2 is 356,564, 3 is 357,760, 4 is 356,828 and 5 is 358,648, so a
+    bisection from 5 settled on 2 and 4 fits.
+    """
+    call = _a1_meta_plans(monkeypatch, allowance)
+    wv.window_plan_cache_clear()
+    try:
+        plan = call(cols, 1, weights, True, rows=rows, rate=rate)
+        assert (plan.chunk, plan.buffer_bytes) == (chunk, nbytes)
+    finally:
         wv.window_plan_cache_clear()
 
 

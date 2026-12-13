@@ -8179,9 +8179,11 @@ and `_plan_for_call` tracks retained plan bytes across threads per device so
 concurrent encoder workers share that device allowance rather than multiplying
 it. A persistent plan also owns copies of its targets and weight rows, which
 `window_chunk` does not price, so a default-chunk plan built when the thread
-holds no plan narrows its chunk until the whole plan fits beside the other
-threads' retained bytes; a one-column plan that still does not fit runs alone,
-as before. Default-chunk persistent plan keys omit the transient chunk count so
+holds no plan takes the widest chunk, from `window_chunk`'s down, whose whole
+plan fits beside the other threads' retained bytes. A plan's bytes are not
+monotone in its chunk (`_plan_cols` rounds its columns up to whole chunks, and
+a narrower chunk adds descriptors), so every candidate is priced; when none
+fits, the plan takes the chunk of the smallest plan. Default-chunk persistent plan keys omit the transient chunk count so
 steady-state hits replay without cache thrashing while misses and plan growths
 recheck live free memory (shrinking the physical chunk under later VRAM
 pressure instead of OOMing). The budget reads memory,
