@@ -7,7 +7,7 @@ def test_zero_tessera_environment(monkeypatch, tmp_path):
     import os
     import sys
     from importlib import reload
-    from types import ModuleType
+    from types import ModuleType, SimpleNamespace
 
     import tessera
     from tessera import serving
