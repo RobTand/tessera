@@ -4,6 +4,7 @@ import importlib.metadata
 import importlib.util
 import json
 import stat
+import struct
 import sys
 from collections import UserString
 from functools import partial
@@ -639,6 +640,26 @@ def test_a_part_with_a_whole_source_identity_from_before_495_refuses_by_name(tmp
         parts.merge_serving_parts(paths, tmp_path / "merged", source)
 
 
+def _routed_wire(role, rows, blob=None):
+    """A fused routed wire of one member: ``blob``, or a torch-free container (``artifact_fixtures``)."""
+    from artifact_fixtures import make_artifact
+    from tessera.fused_frame import pack_fused
+
+    return pack_fused([(role, rows, make_artifact()[2] if blob is None else blob)])
+
+
+def _wire_file(path, names, wires):
+    """A safetensors file: each of ``wires`` (name -> bytes) a 1-D uint8 tensor, any other name a BF16 scalar."""
+    header, payload = {}, b""
+    for name in names:
+        data = wires.get(name, b"\0\0")
+        header[name] = {"dtype": "U8" if name in wires else "BF16", "shape": [len(data)] if name in wires else [1],
+                        "data_offsets": [len(payload), len(payload) + len(data)]}
+        payload += data
+    raw = json.dumps(header).encode()
+    path.write_bytes(struct.pack("<Q", len(raw)) + raw + payload)
+
+
 def _moe_plan_parts(tmp_path, encoded=None, count=2, input_scales=False):
     """Two source stacks; an omitted encode is internally consistent BF16.
 
@@ -691,7 +712,8 @@ def _moe_plan_parts(tmp_path, encoded=None, count=2, input_scales=False):
                            "roles": [["down_proj", dimension]]}}}}
         else:
             names, ignore = owned, [stack]
-        _tensor_file(path / "model.safetensors", names)
+        _wire_file(path / "model.safetensors", names, {
+            role["wire"]: _routed_wire(role["role"], dimension) for role in modules.get(stack, {}).get("roles", ())})
         (path / "model.safetensors.index.json").write_text(json.dumps({
             "weight_map": {name: "model.safetensors" for name in names}}))
         (path / "tessera_part_config.json").write_text(json.dumps({"architectures": ["Example"],
