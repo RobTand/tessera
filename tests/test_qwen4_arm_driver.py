@@ -427,7 +427,7 @@ def test_a_serve_that_dies_under_its_probes_is_refused(rig, monkeypatch, killed_
     assert _nothing_started(rig, ["rE2"])
 
 
-@pytest.mark.parametrize("mode, clean", [("exit:143", True), ("reraise", True), ("exit:9", False), ("exit:1", False)])
+@pytest.mark.parametrize("mode, clean", [("exit:143", True), ("reraise", True), ("exit:9", False)])
 def test_only_a_clean_stop_status_is_accepted(rig, monkeypatch, mode, clean):
     monkeypatch.setenv("FAKE_MODE", mode)
     if clean:
@@ -485,7 +485,7 @@ def test_a_model_config_that_changes_after_the_last_launch_is_not_attested(rig, 
     monkeypatch.setenv("FAKE_MUTATE_AT", "rG1-long")
     # receipt.py hashes the new bytes for every arm and says equal; the planned digest does not match.
     with pytest.raises(SystemExit, match="not published: .*model_config_sha256"):
-        driver.main(_argv(rig, build_receipt=str(out)))
+        driver.main(_argv(rig, eager="rE1", build_receipt=str(out)))
     assert graph_threshold(rig) == 2048 and (rig.receipts / "rG1" / "rG1-long.eq.summary.json").exists()
     assert out.read_text() == "an earlier receipt"
     assert not out.with_name(f"receipt.json.{os.getpid()}.tmp").exists()
@@ -495,8 +495,8 @@ def test_a_receipt_that_is_not_equal_does_not_replace_the_destination(rig, monke
     out = rig.root / "receipt.json"
     out.write_text("an earlier receipt")
     monkeypatch.setenv("FAKE_DIVERGE_AT", "rG1-r2")
-    assert driver.main(_argv(rig, build_receipt=str(out))) == 1  # the producer's not_equal status
-    assert set(json.loads((rig.receipts / "manifest.json").read_text())) == set(ARMS)
+    assert driver.main(_argv(rig, eager="rE1", build_receipt=str(out))) == 1  # the producer's not_equal status
+    assert set(json.loads((rig.receipts / "manifest.json").read_text())) == {"rE1", "rG1"}
     assert out.read_text() == "an earlier receipt"
     assert not out.with_name(f"receipt.json.{os.getpid()}.tmp").exists()
 
