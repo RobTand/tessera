@@ -14,6 +14,7 @@ from tessera.serving import mhc_fusion, mla_prefill, tied_vocab
 
 CSRC = Path(__file__).resolve().parents[1] / "src/tessera/serving/csrc"
 NV = (CSRC / "multi_term_nvfp4.cu").read_text()
+QUANT = (CSRC / "nvfp4_quant.cuh").read_text()
 FUSED = (CSRC / "routed_fused_window.cu").read_text()
 GEMV = (CSRC / "window_gemv.cu").read_text()
 DIRECT = ((CSRC / "regdirect_routed.cu").read_text(), (CSRC / "sm86_regdirect.cu").read_text())
@@ -182,13 +183,13 @@ def test_quantizer_capacity(live):
     width = 2**32 + 64
     if not live:
         assert width % 2**32 == 64
-        assert "checked_width(int64_t" in NV
-        assert NV.index("checked_width<false>(x.size(1)") < NV.index("auto q = at::empty")
+        assert "checked_width(int64_t" in QUANT and "k <= INT_MAX" in QUANT
+        assert NV.index("checked_width(x.size(1)") < NV.index("auto q = at::empty")
         assert NV.index("2 * n <= INT_MAX") < NV.index("auto qx = at::empty")
         return
     x = torch.empty(1, width, device="cuda", dtype=torch.bfloat16)
     x[:, :64], x[:, -1] = 0, 1
-    with pytest.raises(RuntimeError, match="on-chip residual capacity"):
+    with pytest.raises(RuntimeError, match="K must fit positive int32"):
         nv.quantize_nvfp4_multi_term_cuda(x, 1)
 
 
@@ -244,7 +245,7 @@ def test_swiglu_tail(live):
     else:
         assert torch.tensor(-90 * 2**120 / (1 + math.exp(90)), dtype=torch.bfloat16) == expected
         assert torch.all(_moe(1, 1, 1, tail=True, device="cpu") == expected)
-        for source in (NV, FUSED, *DIRECT):
+        for source in (QUANT, FUSED, *DIRECT):
             assert "exp(double(g))" in source
 
 

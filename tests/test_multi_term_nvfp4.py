@@ -422,7 +422,7 @@ def test_launch_quantize_register_widths_hold_their_static_asserts():
     specialised (K, Lanes) in ``launch_quantize`` meets the kernel static_asserts."""
     from pathlib import Path
 
-    src = (Path(nvfp4_quant.__file__).resolve().parent / "csrc" / "multi_term_nvfp4.cu").read_text()
+    src = (Path(nvfp4_quant.__file__).resolve().parent / "csrc" / "nvfp4_quant.cuh").read_text()
     body = src[src.index("void launch_quantize("):]
     body = body[:body.index("C10_CUDA_KERNEL_LAUNCH_CHECK();")]
     branches = re.findall(r"if \(k == (\d+)\) \{(.*?)\}", body, re.S)

@@ -1540,3 +1540,43 @@ def test_e2m1_builds_for_the_activation_device(monkeypatch, tmp_path):
         flags = fe.quantize_t2(SimpleNamespace(device=torch.device("cuda", index)))
         assert f"arch=compute_12{index}a,code=sm_12{index}a" in flags
     assert len(builds) == 2
+
+
+def _call_args(text, name):
+    """The balanced argument text of each ``name(`` call in ``text``."""
+    found, start = [], 0
+    while (start := text.find(name + "(", start)) >= 0:
+        end, depth = start + len(name), 0
+        while True:
+            depth += (text[end] == "(") - (text[end] == ")")
+            end += 1
+            if not depth:
+                break
+        found.append(text[start + len(name) + 1:end - 1])
+        start = end
+    return found
+
+
+def test_t2_quantizer_is_the_shared_single_pass_launch():
+    """tessera#3092: the E2M1 T2 quantizer is one launch of the shared register-resident quantizer.
+
+    The E2M1 library builds without ``--fmad=false``, so no product in the shared header may feed a
+    division or a subtraction except through an explicit round-to-nearest intrinsic."""
+    csrc = Path(fe.__file__).parent / "serving/csrc"
+    fused = (csrc / "routed_fused_window.cu").read_text()
+    assert "quantize_term" not in fused and "residual" not in fused[fused.index("namespace fp4"):]
+    body = fused[fused.index("quantize_t2(torch::Tensor x) {"):]
+    body = body[:body.index("\n}\n")]
+    assert "<<<" not in body and "k % BK == 0" in body and "resolve_neg().contiguous()" in body
+    assert "if (m)" in body and "launch_quantize<false>(" in body and ", 2, x.get_device()," in body
+    header = (csrc / "nvfp4_quant.cuh").read_text()
+    for owner in (fused, (csrc / "multi_term_nvfp4.cu").read_text()):
+        assert owner.count('#include "nvfp4_quant.cuh"') == 1
+        assert "__global__ void quantize_" not in owner
+    divisions = _call_args(header, "__fdiv_rn")
+    for arg in divisions:
+        for product in _call_args(arg, "__fmul_rn"):
+            arg = arg.replace(f"__fmul_rn({product})", "")
+        assert " * " not in arg, arg
+    assert divisions
+    assert "-=" not in header and "- decode(" not in header and "6.f) *" not in header

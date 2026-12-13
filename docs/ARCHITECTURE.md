@@ -9174,6 +9174,15 @@ The loader refuses those cuts. Contract v74 has no qualification cell for either
 
 The WINDOW library implements the T2 projections for dense and routed weights.
 Dense T2 serving quantizes BF16 rows with `tessera_multi_term_nvfp4` through `src/tessera/serving/nvfp4_quant.py`. Routed T2 serving uses the WINDOW quantizer in `routed_fused_e2m1.py`. Both use the FP32 residual for the second term.
+The two quantizers are one code: `serving/csrc/nvfp4_quant.cuh` holds the register-resident row quantizer
+(`quantize_pairs`, `quantize_vec8`, `quantize_row`, `launch_quantize`), and `multi_term_nvfp4.cu` and the E2M1
+library of `routed_fused_window.cu` include it. `fp4::quantize_t2` is one launch with `terms = 2`. It has no FP32
+`[M, K]` residual buffer and no second launch. A width with no register-resident case keeps the residual row in
+shared memory, so `quantize_t2` refuses K above the device's opt-in shared-memory capacity, by name. The E2M1
+library builds without `--fmad=false`, so the header writes each product that feeds a division or a subtraction
+as `__fmul_rn`, and each residual as `__fsub_rn`. Only the `--fmad=false` library instantiates the SwiGLU cases.
+GB10 qualification is pending (Phase-2 v89): `torch.equal` on `q`, `sf` and `a` at each dispatch arm, 0 spills,
+no FFMA in the quantizer SASS, and decode tokens per joule. No compiler has built this header yet.
 Each term has one FP32 multiplier per input row and one UE4M3 scale per 16 columns.
 The BF16 dense and routed wrappers compute the multipliers over the columns on their rank.
 A caller that quantizes over full logical K passes the same row multipliers to each rank with its slice of codes and group scales.
