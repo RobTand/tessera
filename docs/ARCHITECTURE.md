@@ -10109,7 +10109,12 @@ that holds each distinct table once (`tests/test_serving_parts.py`).
 
 **At load.** `moe_route.checkpoint_shared_tables` reads the sidecar of the
 local model folder once per file (`shared_alphabet.checkpoint_tables`, which
-caches by path, inode, size and mtime). The routed intakes of `moe_route` and
+caches by the open file's device, inode, size and mtime). Every sidecar read
+(`shared_alphabet.sidecar_bytes`, also in `serving_parts`) opens the file with
+`O_NOFOLLOW | O_NONBLOCK` and requires the descriptor's `fstat` to be a
+regular file, the policy of `checkpoint_identity.checkpoint_sidecar_bytes`. A
+symlink, FIFO or directory is refused with `SchemaError`, and the digest and
+the tables come from the same bytes. The routed intakes of `moe_route` and
 `nvfp4_moe_route` pass the tables to the compact reader, so a minor-9 wire
 decodes into the VRAM tensors that its minor-7 twin decodes into. The intake
 checks `wire_stride` against the written (stripped) lengths. A model path

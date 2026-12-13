@@ -155,3 +155,23 @@ def test_the_sidecar_round_trips_and_refuses_a_table_its_key_does_not_name(tmp_p
             read_shared_tables(path)
     with pytest.raises(SchemaError, match="shared_alphabet_sha256"):
         write_shared_tables(tmp_path / "bad.safetensors", {key: b"other bytes"})
+
+
+@pytest.mark.parametrize("kind", ["symlink", "directory"])
+def test_a_sidecar_that_is_not_a_regular_file_is_refused(tmp_path, kind):
+    """Codex R1 P1-4 on #3086: the sidecar is opened without following a final symlink,
+    and the open file must be a regular file, at load and wherever it is read."""
+    folder = tmp_path / "model"
+    folder.mkdir()
+    if kind == "symlink":
+        pytest.importorskip("safetensors.numpy", reason="the sidecar is a numpy-written safetensors file")
+        write_shared_tables(tmp_path / "elsewhere.safetensors",
+                            {hashlib.sha256(ALPHABET_BLOB).hexdigest(): ALPHABET_BLOB})
+        (folder / SIDECAR_NAME).symlink_to(tmp_path / "elsewhere.safetensors")
+    else:
+        (folder / SIDECAR_NAME).mkdir()
+    message = "is a symlink" if kind == "symlink" else "is not a regular file"
+    with pytest.raises(SchemaError, match=message):
+        checkpoint_tables(folder)
+    with pytest.raises(SchemaError, match=message):
+        read_shared_tables(folder / SIDECAR_NAME)

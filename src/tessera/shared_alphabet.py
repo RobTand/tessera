@@ -21,10 +21,11 @@ only ``unit_codec`` resolves a grid from a profile id, so each caller passes
 """
 from __future__ import annotations
 
-import functools
+import errno
 import hashlib
 import os
 import re
+import stat
 from collections.abc import Mapping
 from dataclasses import replace
 from fractions import Fraction
@@ -35,12 +36,17 @@ from .errors import SchemaError
 from .manifest import BodyKind, Manifest
 from .planes import PlaneKind
 
-__all__ = ["SIDECAR_NAME", "checkpoint_tables", "hydrate_shared_alphabet", "read_shared_tables",
-           "shared_chunks", "strip_shared_alphabet", "verify_table", "write_shared_tables"]
+__all__ = ["SIDECAR_NAME", "checkpoint_tables", "hydrate_shared_alphabet", "parse_shared_tables",
+           "read_shared_tables", "shared_chunks", "sidecar_bytes", "strip_shared_alphabet",
+           "verify_table", "write_shared_tables"]
 
 #: The checkpoint file that holds each shared table once.
 SIDECAR_NAME = "tessera_shared_alphabets.safetensors"
 _KEY = re.compile(r"[0-9a-f]{64}")
+#: ``checkpoint_identity.checkpoint_sidecar_bytes``'s open: no final symlink, no FIFO wait.
+_READ_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+#: Parsed sidecars, keyed by the open file's device, inode, size and mtime.
+_TABLES: "dict[tuple, Mapping[str, bytes]]" = {}
 
 
 def verify_table(digest: bytes, tables: "Mapping[str, bytes] | None", nbytes: int) -> bytes:
@@ -155,34 +161,71 @@ def write_shared_tables(path, tables: "Mapping[str, bytes]") -> None:
               str(path))
 
 
+def _open_sidecar(path):
+    """The sidecar at ``path`` opened as a regular file, or ``None`` when there is none.
+
+    A symlink, a FIFO, a directory or a device is refused by name: the open
+    does not follow a final symlink, and the descriptor's own ``fstat`` must be
+    a regular file, so the bytes read are the file that was checked.
+    """
+    try:
+        fd = os.open(path, _READ_FLAGS)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        if exc.errno != errno.ELOOP:
+            raise
+        raise SchemaError(f"{path}: {SIDECAR_NAME} is a symlink; a checkpoint keeps its "
+                          "shared tables in a regular file") from exc
+    if not stat.S_ISREG(os.fstat(fd).st_mode):
+        os.close(fd)
+        raise SchemaError(f"{path}: {SIDECAR_NAME} is not a regular file")
+    return os.fdopen(fd, "rb")
+
+
+def sidecar_bytes(path) -> "bytes | None":
+    """The bytes of the sidecar at ``path``, or ``None`` when there is none (``_open_sidecar``)."""
+    handle = _open_sidecar(path)
+    if handle is None:
+        return None
+    with handle:
+        return handle.read()
+
+
 def checkpoint_tables(folder) -> "Mapping[str, bytes]":
     """The verified tables of the checkpoint in ``folder``, read once per sidecar file.
 
     Empty when the checkpoint keeps none: its units then hold their own tables,
     and a minor-9 unit among them is refused by ``verify_table``.
     """
-    path = os.path.join(folder, SIDECAR_NAME)
-    try:
-        stat = os.stat(path)
-    except FileNotFoundError:
+    handle = _open_sidecar(os.path.join(folder, SIDECAR_NAME))
+    if handle is None:
         return MappingProxyType({})
-    return _sidecar(os.path.realpath(path), stat.st_ino, stat.st_size, stat.st_mtime_ns)
-
-
-@functools.lru_cache(maxsize=None)
-def _sidecar(path: str, *_file_identity) -> "Mapping[str, bytes]":
-    return MappingProxyType(read_shared_tables(path))
+    with handle:
+        info = os.fstat(handle.fileno())
+        key = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
+        if key not in _TABLES:
+            _TABLES[key] = MappingProxyType(parse_shared_tables(handle.read(), folder))
+        return _TABLES[key]
 
 
 def read_shared_tables(path) -> "dict[str, bytes]":
-    """Every table of a sidecar, each verified against the digest it is keyed by."""
+    """Every table of the sidecar at ``path``, each verified against the digest it is keyed by."""
+    data = sidecar_bytes(path)
+    if data is None:
+        raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), str(path))
+    return parse_shared_tables(data, path)
+
+
+def parse_shared_tables(data: bytes, where) -> "dict[str, bytes]":
+    """Every table of the sidecar bytes ``data`` (read from ``where``), each held to its key."""
     import numpy as np
-    from safetensors.numpy import load_file
+    from safetensors.numpy import load
 
     tables = {}
-    for key, value in load_file(str(path)).items():
+    for key, value in load(bytes(data)).items():
         if not _KEY.fullmatch(key) or value.dtype != np.uint8 or value.ndim != 1:
-            raise SchemaError(f"{path}: {key!r} is not a 1-D uint8 table keyed by a sha256 hex")
+            raise SchemaError(f"{where}: {key!r} is not a 1-D uint8 table keyed by a sha256 hex")
         tables[key] = _keyed(key, value.tobytes())
     return tables
 

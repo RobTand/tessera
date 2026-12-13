@@ -805,6 +805,24 @@ def test_a_part_sidecar_its_manifest_does_not_name_refuses(tmp_path, damage, mes
     assert not (tmp_path / "merged").exists()
 
 
+def test_a_part_sidecar_that_is_a_symlink_refuses(tmp_path):
+    """Codex R1 P1-4 on #3086: a part's sidecar is read as a regular file, never through a
+    symlink, by the part's validation and by the merge."""
+    pytest.importorskip("safetensors.numpy", reason="the sidecar is a numpy-written safetensors file")
+    from tessera.shared_alphabet import SIDECAR_NAME
+
+    source, paths, _plan = _moe_plan_parts(tmp_path)
+    _with_tables(paths[0], {hashlib.sha256(b"a").hexdigest(): b"a"})
+    elsewhere = tmp_path / "elsewhere.safetensors"
+    (paths[0] / SIDECAR_NAME).rename(elsewhere)
+    (paths[0] / SIDECAR_NAME).symlink_to(elsewhere)
+    with pytest.raises(ValueError, match="partition 0: .* is a symlink"):
+        parts.validate_serving_part(paths[0], source, partition=(0, 2))
+    with pytest.raises(ValueError, match="partition 0: .* is a symlink"):
+        parts.merge_serving_parts(paths, tmp_path / "merged", source)
+    assert not (tmp_path / "merged").exists()
+
+
 def test_routed_part_requires_roles(tmp_path):
     source, (path,), plan = _moe_plan_parts(tmp_path, count=1)
     parts.validate_serving_part(path, source, partition=(0, 1))

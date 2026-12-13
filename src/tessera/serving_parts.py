@@ -1365,20 +1365,33 @@ def _merged_batch_widths(loaded) -> dict | None:
 
 
 def _part_tables(rank, path: Path, manifest) -> dict:
-    """A part's shared WINDOW tables, proved against its manifest's record (tessera#2934)."""
-    from .shared_alphabet import SIDECAR_NAME, read_shared_tables
+    """A part's shared WINDOW tables, proved against its manifest's record (tessera#2934).
 
-    record, sidecar = manifest.get("shared_alphabets"), path / SIDECAR_NAME
+    The sidecar is read once, as a regular file and never through a symlink
+    (``shared_alphabet.sidecar_bytes``), and its digest and tables are taken
+    from those same bytes.
+    """
+    from .errors import TesseraError
+    from .shared_alphabet import SIDECAR_NAME, parse_shared_tables, sidecar_bytes
+
+    record = manifest.get("shared_alphabets")
+    try:
+        data = sidecar_bytes(path / SIDECAR_NAME)
+    except TesseraError as exc:
+        raise ValueError(f"partition {rank}: {exc}") from exc
     if record is None:
-        if sidecar.exists():
+        if data is not None:
             raise ValueError(f"partition {rank}: {SIDECAR_NAME} is present and the part's "
                              "manifest declares no shared_alphabets")
         return {}
-    if (record.get("file") != SIDECAR_NAME or not sidecar.is_file()
-            or sha256_file(sidecar) != record.get("sha256")):
+    if (record.get("file") != SIDECAR_NAME or data is None
+            or hashlib.sha256(data).hexdigest() != record.get("sha256")):
         raise ValueError(f"partition {rank}: {SIDECAR_NAME} is not the file its manifest's "
                          "shared_alphabets record names")
-    tables = read_shared_tables(sidecar)
+    try:
+        tables = parse_shared_tables(data, path / SIDECAR_NAME)
+    except TesseraError as exc:
+        raise ValueError(f"partition {rank}: {exc}") from exc
     if {key: len(table) for key, table in tables.items()} != record.get("tables"):
         raise ValueError(f"partition {rank}: {SIDECAR_NAME} holds other tables than its "
                          "manifest's shared_alphabets record lists")
