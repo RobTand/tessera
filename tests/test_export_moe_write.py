@@ -28,6 +28,7 @@ from __future__ import annotations
 import dataclasses
 import hashlib
 import json
+import struct
 from functools import partial
 from pathlib import Path
 
@@ -864,6 +865,105 @@ def test_an_nvfp4_stack_pairs_logical_input_scales_with_storage_wires(
             expected_scale = scales[f"{STACK}.{logical}.{projection}.input_global_scale"]
             assert record["input_global_scale"] == expected_scale
             assert handle.get_tensor(f"{STACK}.{storage}.{projection}.input_global_scale").tolist() == [expected_scale]
+
+
+def _manifest_bytes(blob: bytes) -> int:
+    """The manifest length a Tessera artifact's header declares."""
+    return struct.unpack_from("<I", blob, 16)[0]
+
+
+def test_dedup_window_tables_writes_each_table_once_and_serves_the_same_units(
+        tmp_path, monkeypatch, cpu_trellis_patch):
+    """tessera#2934: ``--dedup-window-tables`` against the default export of one source.
+
+    The default writes self-contained minor-7 wires and no sidecar.  The flag
+    writes minor-9 wires and each distinct table once in the sidecar, and saves
+    exactly each blob's table less the 32-byte digest and varints its manifest
+    grows by.  Every stripped wire hydrates to the default wire byte for byte
+    and decodes bit-exact, and both plugin readers take it with the sidecar's
+    tables and refuse it without them.  The weight index never names the
+    sidecar, and is written even for this single-shard source, so vLLM never
+    loads the sidecar as weights.  A one-part partitioned export merges to
+    the whole export's tensors, config and sidecar.
+    """
+    from tessera import serving_parts
+    from tessera.container import SCHEMA_MINOR, SHARED_ALPHABET_SCHEMA_MINOR, parse
+    from tessera.errors import SchemaError
+    from tessera.serving.scheme import parse_compact_tessera_expert_blob
+    from tessera.shared_alphabet import SIDECAR_NAME, hydrate_shared_alphabet, read_shared_tables
+    from tessera.unit_artifact import read_unit_artifact
+
+    monkeypatch.setattr(*cpu_trellis_patch)
+    monkeypatch.setattr(export, "encode_linear_planes", partial(export.encode_linear_planes, scale_refit=0))
+    scales, plan = _nvfp4_scales(experts=2), {STACK: {"grid": "E2M1x2", "q256": 896}}
+    outs = {}
+    part = ("--partition", "0/1", "--partition-runtime-image", "test/image@sha256:" + "b" * 64)
+    for name, extra in (("default", ()), ("dedup", ("--dedup-window-tables",)),
+                        ("part", ("--dedup-window-tables", *part))):
+        root = tmp_path / name
+        root.mkdir()
+        outs[name] = _export(root, monkeypatch, _nvfp4_stack_tensors(experts=2), plan, "--device", "cpu",
+                             "--input-scales", str(_input_scales_file(root, scales)), *extra,
+                             config=_nvfp4_config(experts=2))
+    default, dedup = outs.pop("default"), outs.pop("dedup")
+    merged = tmp_path / "merged"
+    serving_parts.merge_serving_parts([outs.pop("part")], merged, tmp_path / "part" / "src")
+    outs = {"default": default, "dedup": dedup}
+    assert not (default / SIDECAR_NAME).exists() and not (default / "model.safetensors.index.json").exists()
+    for out in (dedup, merged):
+        index = json.loads((out / "model.safetensors.index.json").read_text())["weight_map"]
+        assert SIDECAR_NAME not in set(index.values()), out
+    tables = read_shared_tables(dedup / SIDECAR_NAME)
+    assert (merged / SIDECAR_NAME).read_bytes() == (dedup / SIDECAR_NAME).read_bytes()
+    assert json.loads((merged / "config.json").read_text()) == json.loads((dedup / "config.json").read_text())
+    whole = safetensors_torch.load_file(str(dedup / "model.safetensors"))
+    pieces = {}
+    for shard in set(index.values()):
+        pieces.update(safetensors_torch.load_file(str(merged / shard)))
+    assert pieces.keys() == whole.keys() and all(torch.equal(pieces[n], whole[n]) for n in whole)
+    old, new = (safetensors_torch.load_file(str(out / "model.safetensors")) for out in (default, dedup))
+    wires = sorted(n for n in old if n.startswith(f"{STACK}.") and n.endswith(".wire"))
+    assert len(wires) == 2 * 3 and old.keys() == new.keys()
+    assert all(torch.equal(old[n], new[n]) for n in old if n not in wires)
+    saved = growth = 0
+    named = set()
+    for name in wires:
+        (one,), (two,) = (parse_fused(t[name].numpy().tobytes()) for t in (old, new))
+        assert (one.blob[10], two.blob[10]) == (SCHEMA_MINOR, SHARED_ALPHABET_SCHEMA_MINOR), name
+        assert hydrate_shared_alphabet(two.blob, tables) == one.blob, name
+        assert torch.equal(read_unit_artifact(two.blob, shared_tables=tables), read_unit_artifact(one.blob))
+        named.add(parse(two.blob).manifest.shared_alphabet_sha256.hex())
+        saved += old[name].numel() - new[name].numel()
+        growth += _manifest_bytes(two.blob) - _manifest_bytes(one.blob)
+    (each,) = {len(table) for table in tables.values()}
+    assert named == tables.keys() and len(tables) < len(wires)
+    assert saved == len(wires) * each - growth
+
+    records = {name: json.loads((out / "tessera_serving_manifest.json").read_text())
+               for name, out in outs.items()}
+    assert "shared_alphabets" not in records["default"]
+    assert records["dedup"]["shared_alphabets"] == {
+        "file": SIDECAR_NAME, "sha256": hashlib.sha256((dedup / SIDECAR_NAME).read_bytes()).hexdigest(),
+        "tables": {key: len(table) for key, table in sorted(tables.items())}}
+    merged_record = json.loads((merged / "tessera_serving_manifest.json").read_text())
+    assert merged_record["shared_alphabets"] == records["dedup"]["shared_alphabets"]
+    totals = {name: record["totals"] for name, record in records.items()}
+    assert totals["dedup"]["shared_alphabet_bytes"] == len(tables) * each
+    assert totals["default"]["on_disk_bytes"] - totals["dedup"]["on_disk_bytes"] == saved
+    configs = {name: json.loads((out / "config.json").read_text())["quantization_config"]
+               for name, out in outs.items()}
+    assert [configs[name]["schema_minor"] for name in outs] == [SCHEMA_MINOR, SHARED_ALPHABET_SCHEMA_MINOR]
+    assert configs["dedup"]["tp_agnostic"] is True
+
+    (group,) = [g for g in configs["dedup"]["config_groups"].values() if STACK in g["targets"]]
+    declared = validate_tessera_moe_scheme(group["scheme"], STACK)
+    for group_name in MOE_GROUPS:
+        for role in expert_role_declarations(declared["groups"][group_name]):
+            blob = new[f"{STACK}.0.{role['roles'][0][0]}.wire"].numpy().tobytes()
+            for read in (parse_tessera_expert_blob, partial(parse_compact_tessera_expert_blob, device="cpu")):
+                assert len(read(blob, role, STACK, shared_tables=tables)) == 1
+                with pytest.raises(SchemaError, match="shared_alphabet_sha256"):
+                    read(blob, role, STACK)
 
 
 def test_validate_nvfp4_routed_input_scales_uses_logical_expert_and_source_projection():

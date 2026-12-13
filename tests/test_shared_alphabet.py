@@ -1,0 +1,135 @@
+"""Schema minor 9: a WINDOW unit whose table is kept once per checkpoint (tessera#2934).
+
+Torch-free: the units are container artifacts built from fixed bytes
+(``artifact_fixtures``) with a WINDOW body, so every check here is a check of
+the container and the manifest, not of a decode.  The decode, the rank spans
+and the export are in ``test_tp_byte_slices``, ``test_audit_byte_baseline``
+and ``test_export_moe_write``.
+"""
+from __future__ import annotations
+
+import dataclasses
+import hashlib
+import struct
+
+import pytest
+
+from artifact_fixtures import ALPHABET_BLOB, make_artifact
+from tessera.container import (SCHEMA_MINOR, SCHEMA_MINORS_READ, SHARED_ALPHABET_SCHEMA_MINOR,
+                               parse, serialize)
+from tessera.errors import CanonicalEncodingError, ManifestError, SchemaError
+from tessera.manifest import BodyKind, Manifest
+from tessera.planes import PlaneKind, PlaneLayout
+from tessera.shared_alphabet import (SIDECAR_NAME, checkpoint_tables, hydrate_shared_alphabet,
+                                     read_shared_tables, strip_shared_alphabet, verify_table,
+                                     write_shared_tables)
+
+
+def _window(layout=PlaneLayout.LADDER) -> bytes:
+    """A three-terminal WINDOW artifact whose ALPHABET plane is ``ALPHABET_BLOB``."""
+    manifest, region, _ = make_artifact(layout=layout)
+    return serialize(dataclasses.replace(manifest, body=BodyKind.WINDOW, window_bits=4), region)
+
+
+def _manifest_bytes(blob: bytes) -> int:
+    return struct.unpack_from("<I", blob, 16)[0]
+
+
+def test_strip_then_hydrate_is_the_identity_and_moves_exactly_the_table():
+    v1 = _window()
+    v2, key, table = strip_shared_alphabet(v1)
+    assert (v1[10], v2[10]) == (SCHEMA_MINOR, SHARED_ALPHABET_SCHEMA_MINOR)
+    assert table == ALPHABET_BLOB and key == hashlib.sha256(table).hexdigest()
+    assert hydrate_shared_alphabet(v2, {key: table}) == v1
+    # The region loses the table and nothing else; the manifest gains its digest.
+    assert len(v1) - len(v2) == len(table) - (_manifest_bytes(v2) - _manifest_bytes(v1))
+    one, two = parse(v1).manifest, parse(v2).manifest
+    assert two.shared_alphabet_sha256.hex() == key and one.shared_alphabet_sha256 is None
+    assert [t.exact_bytes for t in one.terminals] == [t.exact_bytes + len(table) for t in two.terminals]
+    assert two.plane(PlaneKind.ALPHABET).element_count == 0
+    assert SCHEMA_MINORS_READ == tuple(range(SHARED_ALPHABET_SCHEMA_MINOR + 1))
+
+
+def test_a_minor_9_blob_verifies_its_own_bytes_without_its_table():
+    v2, _key, _table = strip_shared_alphabet(_window())
+    assert parse(v2).manifest.shared_alphabet_sha256 is not None
+    flipped = bytearray(v2)
+    flipped[-1] ^= 1
+    with pytest.raises(SchemaError):
+        parse(bytes(flipped))
+
+
+@pytest.mark.parametrize("case", ["none", "empty", "flip", "short", "other"])
+def test_a_missing_or_corrupt_table_is_refused_by_its_digest(case):
+    v2, key, table = strip_shared_alphabet(_window())
+    tables = {"none": None, "empty": {}, "flip": {key: bytes([table[0] ^ 1]) + table[1:]},
+              "short": {key: table[:-1]}, "other": {hashlib.sha256(b"x").hexdigest(): table}}[case]
+    with pytest.raises(SchemaError, match="shared_alphabet_sha256"):
+        hydrate_shared_alphabet(v2, tables)
+
+
+def test_only_a_self_contained_window_unit_is_stripped():
+    _manifest, _region, tcq = make_artifact()
+    with pytest.raises(SchemaError, match="TCQ"):
+        strip_shared_alphabet(tcq)
+    v2, _key, _table = strip_shared_alphabet(_window())
+    with pytest.raises(SchemaError, match="already shared"):
+        strip_shared_alphabet(v2)
+    with pytest.raises(ManifestError, match="LADDER"):
+        strip_shared_alphabet(_window(PlaneLayout.LEGACY))
+
+
+def test_the_manifest_refuses_a_digest_it_cannot_mean():
+    manifest = parse(strip_shared_alphabet(_window())[0]).manifest
+    digest = manifest.shared_alphabet_sha256
+    with pytest.raises(ManifestError, match="malformed shared_alphabet_sha256"):
+        dataclasses.replace(manifest, shared_alphabet_sha256=digest[:31])
+    with pytest.raises(ManifestError, match="WINDOW"):
+        dataclasses.replace(manifest, body=BodyKind.TCQ, window_bits=0)
+    inline = parse(_window()).manifest
+    with pytest.raises(ManifestError, match="empty ALPHABET"):
+        dataclasses.replace(inline, shared_alphabet_sha256=digest)
+    with pytest.raises(ManifestError, match="carries a shared_alphabet_sha256"):
+        inline.encode(SHARED_ALPHABET_SCHEMA_MINOR)
+    with pytest.raises(ManifestError, match="needs minor 9"):
+        manifest.encode(SHARED_ALPHABET_SCHEMA_MINOR - 1)
+
+
+def test_a_header_minor_and_the_digest_must_agree():
+    v1 = _window()
+    v2, _key, _table = strip_shared_alphabet(v1)
+    start, end = 24, 24 + _manifest_bytes(v2)
+    with pytest.raises(CanonicalEncodingError, match="trailing"):
+        Manifest.decode(v2[start:end], schema_minor=SHARED_ALPHABET_SCHEMA_MINOR - 1)
+    with pytest.raises(CanonicalEncodingError):
+        Manifest.decode(v1[24:24 + _manifest_bytes(v1)], schema_minor=SHARED_ALPHABET_SCHEMA_MINOR)
+
+
+def test_verify_table_returns_the_bytes_it_checked():
+    key = hashlib.sha256(ALPHABET_BLOB).digest()
+    assert verify_table(key, {key.hex(): bytearray(ALPHABET_BLOB)}) == ALPHABET_BLOB
+
+
+def test_the_sidecar_round_trips_and_refuses_a_table_its_key_does_not_name(tmp_path):
+    np = pytest.importorskip("numpy")
+    load_file = pytest.importorskip("safetensors.numpy").load_file
+    save_file = pytest.importorskip("safetensors.numpy").save_file
+    tables = {hashlib.sha256(t).hexdigest(): t for t in (ALPHABET_BLOB, bytes(range(32)))}
+    assert checkpoint_tables(tmp_path) == {}
+    write_shared_tables(tmp_path / SIDECAR_NAME, tables)
+    assert read_shared_tables(tmp_path / SIDECAR_NAME) == tables
+    held = checkpoint_tables(tmp_path)
+    assert held == tables and checkpoint_tables(tmp_path) is held
+    with pytest.raises(TypeError):
+        held["x"] = b""
+    raw = load_file(str(tmp_path / SIDECAR_NAME))
+    key = next(iter(raw))
+    for name, bad in (("flip", {**raw, key: raw[key] ^ np.uint8(1)}),
+                      ("name", {**{k: v for k, v in raw.items() if k != key}, "not-a-digest": raw[key]}),
+                      ("rank", {**raw, key: raw[key].reshape(1, -1)})):
+        path = tmp_path / f"{name}.safetensors"
+        save_file(bad, str(path))
+        with pytest.raises(SchemaError):
+            read_shared_tables(path)
+    with pytest.raises(SchemaError, match="shared_alphabet_sha256"):
+        write_shared_tables(tmp_path / "bad.safetensors", {key: b"other bytes"})

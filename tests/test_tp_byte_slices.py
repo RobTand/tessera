@@ -25,8 +25,9 @@ import pytest
 from artifact_fixtures import make_artifact
 from tessera.alphabet import E2M1_GRID, E4M3_GRID, tuple_grid
 from tessera.container import parse_head
-from tessera.errors import GrammarError
+from tessera.errors import GrammarError, SchemaError
 from tessera.manifest import BodyKind, RotationState, ScalePlaneKind
+from tessera.shared_alphabet import strip_shared_alphabet
 from tessera.trellis import ConvCode
 from tessera.tp_byte_slices import (HALO_PLANE, SHARED_PLANES, halo_steps, plan_segments,
                                     plan_tp_byte_slices, rank_window)
@@ -43,7 +44,8 @@ if HAS_TORCH:
                                           shard_parsed_roles, shard_role_from_spans)
     from tessera.slicing import can_shard, slice_unit
     from tessera.tp_assemble import assemble_rank_unit_from_spans
-    from tessera.unit_artifact import build_unit_artifact, parse_unit_artifact
+    from tessera.unit_artifact import build_unit_artifact, parse_unit_artifact, read_unit_artifact
+    from tessera.unit_codec import parse_compact_wire
 
 TPS = (2, 4, 8)
 AXES = ("row", "column")
@@ -782,3 +784,89 @@ def test_planned_spans_carry_manifest_digest_and_assembler_refuses_unversioned_k
     wrong_gen = {dataclasses.replace(s, generation=stale_gen): b for s, b in fetched.items()}
     with pytest.raises(GrammarError, match="was not fetched whole: absent"):
         assemble_rank_unit_from_spans(fresh_head, wrong_gen, axis="column", tp_rank=0, tp_size=2)
+
+
+def _shared(blob: bytes):
+    """``blob`` at schema minor 9 and the one table it no longer holds (tessera#2934)."""
+    stripped, key, table = strip_shared_alphabet(blob)
+    return stripped, {key: table}
+
+
+@needs_torch
+def test_a_shared_table_unit_reads_no_table_span_and_builds_every_cut(blobs):
+    """tessera#2934, priced == written == served across ranks.
+
+    A minor-9 unit plans no ``alphabet`` span.  Each rank builds, from its own
+    spans and the one shared table, the cut the self-contained unit builds:
+    only ``parent_digest`` moves, because it is the parent manifest's digest.
+    Every byte outside the rank's spans is poisoned, and the cutter agrees.
+    """
+    count = 0
+    for label, blob, parsed, axis, tp in _cuts(blobs):
+        if parsed.manifest.body is not BodyKind.WINDOW:
+            continue
+        v2, tables = _shared(blob)
+        (table,) = tables.values()
+        shared = parse_unit_artifact(v2, shared_tables=tables)
+        extent = parsed.manifest.geometry.rows if axis == "row" else parsed.manifest.geometry.columns
+        for rank in range(tp):
+            args = dict(axis=axis, tp_rank=rank, tp_size=tp)
+            spans, own = plan_tp_byte_slices(blob, **args), plan_tp_byte_slices(v2, **args)
+            assert "alphabet" not in {span.plane for span in own}
+            assert sum(span.length_bytes for span in spans if span.plane == "alphabet") == len(table)
+            got = assemble_rank_unit_from_spans(v2, _fetch(_poisoned(v2, own, seed=rank), own),
+                                                shared_tables=tables, **args)
+            want = assemble_rank_unit_from_spans(blob, _fetch(blob, spans), **args)
+            where = f"{label} {axis} tp={tp} rank={rank}"
+            assert _same(got.unit, want.unit) == ["parent_digest"], where
+            lo, hi = rank_window(extent, rank, tp)
+            assert not _same(got.unit, slice_unit(shared, **({"rows": (lo, hi)} if axis == "row"
+                                                             else {"cols": (lo, hi)}))), where
+            count += 1
+    assert count
+
+
+@needs_torch
+@pytest.mark.parametrize("axis", AXES)
+def test_a_shared_table_unit_cuts_an_odd_world(axis):
+    weights = torch.randn(48, 96, generator=torch.Generator().manual_seed(3))
+    blob = encode_linear(weights, grid=E4M3_GRID, q256=1024, scale_refit=0,
+                         trellis_weighting="scale").blob
+    v2, tables = _shared(blob)
+    parsed = parse_unit_artifact(v2, shared_tables=tables)
+    assert parsed.manifest.body is BodyKind.WINDOW
+    whole = reconstruct_unit(parsed.unit, parsed.forests, parsed.code)
+    assert torch.equal(whole, read_unit_artifact(blob))
+    for rank in range(3):
+        args = dict(axis=axis, tp_rank=rank, tp_size=3)
+        spans = plan_tp_byte_slices(v2, **args)
+        got = assemble_rank_unit_from_spans(v2, _fetch(v2, spans), shared_tables=tables, **args)
+        lo, hi = rank_window(whole.shape[0 if axis == "row" else 1], rank, 3)
+        window = whole[lo:hi] if axis == "row" else whole[:, lo:hi]
+        assert torch.equal(reconstruct_unit(got.unit, got.forests, got.code), window), rank
+
+
+@needs_torch
+def test_a_shared_table_unit_is_refused_without_its_table_on_every_reader(blobs):
+    blob = blobs["e4m3-1088/window-channel"]
+    v2, tables = _shared(blob)
+    ((key, table),) = tables.items()
+    spans = plan_tp_byte_slices(v2, axis="row", tp_rank=1, tp_size=2)
+    (whole,) = plan_tp_byte_slices(v2, axis="row", tp_rank=0, tp_size=1)
+    readers = {
+        "parse": lambda t: parse_unit_artifact(v2, shared_tables=t),
+        "read": lambda t: read_unit_artifact(v2, shared_tables=t),
+        "compact": lambda t: parse_compact_wire(v2, device="cpu", shared_tables=t),
+        "rank": lambda t: assemble_rank_unit_from_spans(
+            v2, _fetch(v2, spans), axis="row", tp_rank=1, tp_size=2, shared_tables=t),
+        "whole": lambda t: assemble_rank_unit_from_spans(
+            v2, {whole: v2}, axis="row", tp_rank=0, tp_size=1, shared_tables=t),
+    }
+    for name, read in readers.items():
+        for bad in (None, {}, {key: bytes([table[0] ^ 1]) + table[1:]}):
+            with pytest.raises(SchemaError, match="shared_alphabet_sha256"):
+                read(bad)
+    got = readers["whole"](tables)
+    assert torch.equal(reconstruct_unit(got.unit, got.forests, got.code), read_unit_artifact(blob))
+    # A self-contained unit reads its own table and ignores the ones it does not name.
+    assert torch.equal(read_unit_artifact(blob, shared_tables={key: b""}), read_unit_artifact(blob))

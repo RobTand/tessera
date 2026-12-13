@@ -724,6 +724,65 @@ def test_complete_explicit_stack_plan_still_merges_partial_matrix(tmp_path):
     assert manifest["totals"]["units"] == 6
 
 
+def _with_tables(path, tables):
+    """Give one synthetic part a shared-table sidecar and its manifest record (tessera#2934)."""
+    pytest.importorskip("safetensors.numpy", reason="the sidecar is a numpy-written safetensors file")
+    from tessera.shared_alphabet import SIDECAR_NAME, write_shared_tables
+
+    write_shared_tables(path / SIDECAR_NAME, tables)
+    manifest = json.loads((path / "tessera_serving_manifest.json").read_text())
+    manifest["shared_alphabets"] = {
+        "file": SIDECAR_NAME, "sha256": parts.sha256_file(path / SIDECAR_NAME),
+        "tables": {key: len(table) for key, table in sorted(tables.items())}}
+    (path / "tessera_serving_manifest.json").write_text(json.dumps(manifest))
+
+
+def test_the_merge_publishes_the_union_of_the_parts_shared_tables(tmp_path):
+    """tessera#2934: each part keeps its own sidecar; the merge proves each against its
+    manifest's record and publishes one sidecar with every distinct table once."""
+    from tessera.shared_alphabet import SIDECAR_NAME, read_shared_tables
+
+    table = {name: hashlib.sha256(name).hexdigest() for name in (b"a", b"b", b"c")}
+    source, paths, _plan = _moe_plan_parts(tmp_path)
+    _with_tables(paths[0], {table[b"a"]: b"a", table[b"b"]: b"b"})
+    _with_tables(paths[1], {table[b"b"]: b"b", table[b"c"]: b"c"})
+    manifest = parts.merge_serving_parts(paths, tmp_path / "merged", source)
+    merged = tmp_path / "merged" / SIDECAR_NAME
+    assert read_shared_tables(merged) == {digest: name for name, digest in table.items()}
+    assert manifest["shared_alphabets"] == {
+        "file": SIDECAR_NAME, "sha256": parts.sha256_file(merged),
+        "tables": {digest: 1 for digest in sorted(table.values())}}
+    assert manifest["totals"]["shared_alphabet_bytes"] == 3
+    on_disk = json.loads((tmp_path / "merged" / "tessera_serving_manifest.json").read_text())
+    assert on_disk["shared_alphabets"] == manifest["shared_alphabets"]
+    assert SIDECAR_NAME not in json.dumps(json.loads(
+        (tmp_path / "merged" / "model.safetensors.index.json").read_text()))
+
+
+@pytest.mark.parametrize("damage, message", [
+    ("unrecorded", "declares no shared_alphabets"),
+    ("rewritten", "is not the file"),
+    ("missing", "is not the file"),
+])
+def test_a_part_sidecar_its_manifest_does_not_name_refuses(tmp_path, damage, message):
+    pytest.importorskip("safetensors.numpy", reason="the sidecar is a numpy-written safetensors file")
+    from tessera.shared_alphabet import SIDECAR_NAME, write_shared_tables
+
+    source, paths, _plan = _moe_plan_parts(tmp_path)
+    key = hashlib.sha256(b"a").hexdigest()
+    if damage == "unrecorded":
+        write_shared_tables(paths[0] / SIDECAR_NAME, {key: b"a"})
+    else:
+        _with_tables(paths[0], {key: b"a"})
+        if damage == "missing":
+            (paths[0] / SIDECAR_NAME).unlink()
+        else:
+            write_shared_tables(paths[0] / SIDECAR_NAME, {hashlib.sha256(b"z").hexdigest(): b"z"})
+    with pytest.raises(ValueError, match=message):
+        parts.merge_serving_parts(paths, tmp_path / "merged", source)
+    assert not (tmp_path / "merged").exists()
+
+
 def test_routed_part_requires_roles(tmp_path):
     source, (path,), plan = _moe_plan_parts(tmp_path, count=1)
     parts.validate_serving_part(path, source, partition=(0, 1))

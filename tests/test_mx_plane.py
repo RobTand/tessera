@@ -540,7 +540,7 @@ def test_the_reader_fails_closed_on_a_header_too_old_to_name_the_plane():
     older[10] = 7
     with pytest.raises(TesseraError, match="minor 8"):
         parse(bytes(older))
-    assert tuple(SCHEMA_MINORS_READ) == tuple(range(MX_SCHEMA_MINOR + 1))
+    assert MX_SCHEMA_MINOR in SCHEMA_MINORS_READ == tuple(range(SCHEMA_MINORS_READ[-1] + 1))
 
 
 def test_no_consumer_falls_through_to_another_plane_s_layout():

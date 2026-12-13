@@ -545,6 +545,83 @@ def rank_span_hashes() -> dict:
     return out
 
 
+class SharedAlphabetCase(NamedTuple):
+    """One routed WINDOW unit at its served recipe, whole and with its table shared.
+
+    Schema minor 9 (tessera#2934) moves a WINDOW unit's ``2^L`` table out of
+    the unit into the checkpoint's one copy.  A row pins the self-contained
+    unit (``v1``), the minor-9 unit (``v2``), the table, and per axis, world
+    and rank the bytes the rank reads of ``v2`` and the shard it builds from
+    them and the shared table.  The tests hold ``v2`` to ``v1``: the table
+    less the manifest's growth saved, ``v1`` restored byte for byte, the
+    weights and every rank's window bit-exact.
+    """
+
+    label: str
+    grid: PayloadGrid
+    q256: int
+    rows: int
+    cols: int
+
+
+#: An even and an odd world: a rank cut is on both, and on both axes.
+SHARED_ALPHABET_WORLDS = (2, 3)
+
+
+def _shared_alphabet_cases():
+    """One unit per routed family (``dispatch_spec.MOE_BUILDERS``): BF16, FP8, NVFP4."""
+    return [SharedAlphabetCase(f"shared-{grid.name.lower()}-{q256}", grid, q256, 48, 768)
+            for grid, q256 in ((BF16_GRID, 1024), (E4M3_GRID, 1024), (tuple_grid(E2M1_GRID, 2), 896))]
+
+
+def encode_shared_alphabet_case(case: SharedAlphabetCase) -> "dict[str, bytes | str]":
+    """``v1``, ``v2`` and ``table``, then ``<axis>/tp<n>/rank<r>/read`` and ``.../shard``."""
+    from tessera.export import served_recipe
+    from tessera.shared_alphabet import strip_shared_alphabet
+    from tessera.structure import STRUCTURE_ROUTED_MOE
+    from tessera.tp_assemble import assemble_rank_unit_from_spans
+    from tessera.tp_byte_slices import plan_tp_byte_slices
+    from tessera.trellis import ConvCode
+    from tessera.unit_artifact import build_unit_artifact
+
+    recipe = served_recipe(case.grid, case.q256, STRUCTURE_ROUTED_MOE)
+    torch.manual_seed(zlib.crc32(case.label.encode()) & 0xFFFF)
+    v1 = encode_linear(torch.randn(case.rows, case.cols) * 0.02, grid=case.grid, q256=case.q256,
+                       name=case.label, body=recipe.body, span=recipe.span,
+                       scale_plane=recipe.scale_plane, window_bits=recipe.window_bits,
+                       window_seed=recipe.window_seed, window_sigma=recipe.window_sigma,
+                       channel_sigma=recipe.channel_sigma).blob
+    v2, key, table = strip_shared_alphabet(v1)
+    out = {"v1": v1, "v2": v2, "table": table}
+    for axis in ("row", "column"):
+        for tp in SHARED_ALPHABET_WORLDS:
+            for rank in range(tp):
+                row = f"{axis}/tp{tp}/rank{rank}"
+                try:
+                    spans = plan_tp_byte_slices(v2, axis=axis, tp_rank=rank, tp_size=tp)
+                except Exception as exc:        # a refusal is part of the baseline
+                    out[f"{row}/read"] = out[f"{row}/shard"] = f"REFUSED {type(exc).__name__}: {exc}"
+                    continue
+                fetched = {span: v2[span.offset_bytes:span.offset_bytes + span.length_bytes]
+                           for span in spans}
+                built = assemble_rank_unit_from_spans(v2, fetched, axis=axis, tp_rank=rank, tp_size=tp,
+                                                      shared_tables={key: table})
+                out[f"{row}/read"] = b"".join(fetched[span] for span in spans)
+                out[f"{row}/shard"] = build_unit_artifact(
+                    built.unit, f"{case.label}.{row}", built.forests, case.q256 * case.grid.arity,
+                    built.code or ConvCode(), fixture_id=None)[2]
+    return out
+
+
+def shared_alphabet_hashes() -> dict:
+    out = {}
+    for case in _shared_alphabet_cases():
+        for key, payload in encode_shared_alphabet_case(case).items():
+            out[f"{case.label}/{key}"] = (
+                payload if isinstance(payload, str) else hashlib.sha256(payload).hexdigest())
+    return out
+
+
 #: ``(label, grid factory, q256, rows, cols, released, cut)`` for the RELEASE
 #: plane.  512 columns is a whole number of superblocks and 640 and 320 are not,
 #: which is the only distinction the release quota draws.  ``cut`` is the shard
@@ -1274,6 +1351,7 @@ def main() -> int:
         "layout": layout_hashes(),
         "release": release_hashes(),
         "rank_span": rank_span_hashes(),
+        "shared_alphabet": shared_alphabet_hashes(),
         "resident": resident_hashes(),
         "fragment": fragment_hashes(),
         "batch": batch_hashes(),

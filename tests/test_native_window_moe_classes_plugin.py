@@ -80,6 +80,55 @@ def test_cpu_same_entry_reads_actual_window_files_and_all_tp_cuts(family, layout
     print(f"CPU fixture only: {family}/{layout}, 24 storage wires, TP1 and both TP2 cuts; no vLLM or CUDA execution")
 
 
+def test_cpu_routed_intake_reads_a_checkpoint_whose_tables_are_shared(tmp_path, monkeypatch):
+    """tessera#2934: the routed intake's two seams, on CPU.
+
+    ``checkpoint_shared_tables`` reads the sidecar of the model folder vLLM is
+    loading, and nothing for a folder without one, a missing folder or a repo
+    id.  ``_compact_role_units`` reads a minor-9 storage wire with those tables
+    to the planes of its minor-7 twin, and refuses it without them.
+    """
+    import sys
+    import types
+
+    from tessera.errors import SchemaError
+    from tessera.fused_frame import pack_fused
+    from tessera.shared_alphabet import SIDECAR_NAME, strip_shared_alphabet, write_shared_tables
+
+    scheme, wires = wire_fixture("e4m3", "uniform")
+    declared = validate_tessera_moe_scheme(scheme, "fixture")
+    tables, stripped = {}, {}
+    for key, blob in wires.items():
+        (member,) = parse_fused(blob)
+        v2, digest, table = strip_shared_alphabet(member.blob)
+        tables[digest] = table
+        stripped[key] = pack_fused([(member.name, member.rows, v2)])
+    model = tmp_path / "model"
+    (tmp_path / "bare").mkdir()
+    model.mkdir()
+    write_shared_tables(model / SIDECAR_NAME, tables)
+
+    current = types.SimpleNamespace(model_config=types.SimpleNamespace(model=str(model)))
+    config = types.ModuleType("vllm.config")
+    config.get_current_vllm_config_or_none = lambda: current
+    monkeypatch.setitem(sys.modules, "vllm", sys.modules.get("vllm") or types.ModuleType("vllm"))
+    monkeypatch.setitem(sys.modules, "vllm.config", config)
+    assert moe_route.checkpoint_shared_tables() == tables
+    for other in (tmp_path / "bare", tmp_path / "absent", "org/repo-id"):
+        current.model_config.model = str(other)
+        assert moe_route.checkpoint_shared_tables() == {}, other
+
+    for group, index, shard, name, _rows, _columns in ROLES:
+        role = expert_role_declarations(declared["groups"][group], expert=0)[index]
+        (want_name, want), = moe_route._compact_role_units(wires[(0, shard)], role, "fixture", "cpu")
+        (got_name, got), = moe_route._compact_role_units(stripped[(0, shard)], role, "fixture", "cpu",
+                                                         tables)
+        assert got_name == want_name == name
+        assert got.metadata.chunks == want.metadata.chunks
+        with pytest.raises(SchemaError, match="shared_alphabet_sha256"):
+            moe_route._compact_role_units(stripped[(0, shard)], role, "fixture", "cpu")
+
+
 @pytest.mark.parametrize("field", ["expert_ids", "expert_classes"])
 def test_cpu_missing_storage_metadata_is_a_load_time_error(field):
     # The old consumer silently accepted this complete uniform declaration.

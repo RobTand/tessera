@@ -184,6 +184,7 @@ ts_py_library(
         "//src/tessera:serving/residency",
         "//src/tessera:serving/scheme",
         "//src/tessera:serving_parts",
+        "//src/tessera:shared_alphabet",
         "//src/tessera:slicing",
         "//src/tessera:sm86_regdirect",
         "//src/tessera:stock",

@@ -16,6 +16,10 @@ buffer. A rank therefore fetches only its ``1/TP`` share of a unit.
 NVMe is not a decode weight tier, so no backend reads from it. The bandwidth
 of a tier is an input: measure it, or read the HCA port rate from
 ``rdma_numa``. No figure is assumed.
+
+A shared WINDOW table (schema minor 9, tessera#2934) is one store unit,
+``alphabet.<sha256 hex>``, read whole by ``fetch_shared_tables`` once per
+distinct table rather than once per expert that names it.
 """
 from __future__ import annotations
 
@@ -29,7 +33,7 @@ from .host_topology import HostMemoryTopology, require_discrete_mapped_host
 
 __all__ = [
     "ByteSlice", "ByteSliceDescriptor", "LoopbackRdmaTransport", "PinnedHostTier", "RdmaRemoteRamdiskTier",
-    "RdmaTransport", "TierBackend", "TierStore", "rank_slice",
+    "RdmaTransport", "TierBackend", "TierStore", "fetch_shared_tables", "rank_slice",
 ]
 
 
@@ -336,3 +340,14 @@ class TierStore:
                            f"for generation {want.hex()[:16]} ({', '.join(self.tiers) or 'no tiers'})")
         raise KeyError(f"{desc.unit_id}: no tier holds bytes [{desc.offset_bytes}, {end}) "
                        f"({', '.join(self.tiers) or 'no tiers'})")
+
+
+def fetch_shared_tables(store: TierStore, sizes: Mapping[str, int]) -> dict[str, bytes]:
+    """Each shared table in ``sizes`` (sha256 hex -> bytes) read once from the store unit
+    ``alphabet.<hex>``.  The reader verifies each one against the unit that names it."""
+    tables = {}
+    for key, nbytes in sizes.items():
+        out = torch.empty(int(nbytes), dtype=torch.uint8)
+        store.read_into(ByteSlice(f"alphabet.{key}", "whole", 0, 1, 0, int(nbytes)), out)
+        tables[key] = out.numpy().tobytes()
+    return tables

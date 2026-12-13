@@ -14,6 +14,7 @@ the actual class operation; it does not qualify an artifact or promote a cell.
 """
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass, replace
 from typing import Mapping, Sequence
 
@@ -24,6 +25,7 @@ from ..errors import GrammarError
 from ..expert_classes import storage_expert_ids
 from ..moe_execution import ResearchSelectedMoeConfig
 from ..moe_layout import W13_PROJECTIONS, validate_moe_wire_lengths
+from ..shared_alphabet import checkpoint_tables
 from .glm53_shared_fold import native_call
 from .padding_mask import local_routed_inputs, require_routing_shape
 from .rdna_routing import RdnaRoutingMethod, ResidentRdnaMoE, routing_model_config
@@ -357,15 +359,31 @@ def prepare_tessera_packed_bf16_moe_experts(blobs, declared, target, device=None
     return PreparedTesseraPackedBf16MoeExperts(prepared['w13'], prepared['w2'])
 
 
-def _compact_role_units(blob, declared_role, target, device):
+def checkpoint_shared_tables() -> Mapping[str, bytes]:
+    """The shared WINDOW tables of the checkpoint vLLM is loading (tessera#2934).
+
+    Read once per sidecar file from the local model folder.  Empty when there
+    is none: a self-contained wire needs none, and a minor-9 wire is then
+    refused by its digest (``shared_alphabet.verify_table``).
+    """
+    try:
+        from vllm.config import get_current_vllm_config_or_none
+    except ImportError:  # vLLM is optional off the serve path; no checkpoint is loading
+        return {}
+    model = getattr(getattr(get_current_vllm_config_or_none(), "model_config", None), "model", None)
+    return checkpoint_tables(model) if isinstance(model, str) and os.path.isdir(model) else {}
+
+
+def _compact_role_units(blob, declared_role, target, device, shared_tables=None):
     """Read one projection through the grammar-owned compressed reader."""
     from .scheme import parse_compact_tessera_expert_blob
 
-    return parse_compact_tessera_expert_blob(blob, declared_role, target, device=device)
+    return parse_compact_tessera_expert_blob(blob, declared_role, target, device=device,
+                                             shared_tables=shared_tables)
 
 
 def _compact_expert_units(blob, declared_role, plan, target, *, device, family,
-                          scratch=None):
+                          scratch=None, shared_tables=None):
     """ONE projection container -> this rank's ``(role, WindowGemvUnit)``.
 
     Each load callback carries one projection, so the boundary must return
@@ -377,7 +395,7 @@ def _compact_expert_units(blob, declared_role, plan, target, *, device, family,
     from ..compact_prep import prepare_window_compact
     from .native_window import _role_cut
 
-    roles = _compact_role_units(blob, declared_role, target, device)
+    roles = _compact_role_units(blob, declared_role, target, device, shared_tables)
     declared = declared_role["roles"][0][0]
     if len(roles) != 1 or roles[0][0] != declared:
         raise ValueError(
@@ -544,7 +562,8 @@ class _RankLocalPackedIntake:
                                            logical=self.declared['expert_ids'][expert],
                                            stack=self.declared['source_target'])[index],
             self.plans[group], target, device=device,
-            family=self.routed_family, scratch=self._scratch)
+            family=self.routed_family, scratch=self._scratch,
+            shared_tables=checkpoint_shared_tables())
         from ..kernel_window_gemv import WORD_LAYOUT_PIECE_MAJOR, piece_major_eligible
         if self._piece_major and piece_major_eligible(unit.rep):
             unit = replace(unit, rep=unit.rep.with_word_layout(WORD_LAYOUT_PIECE_MAJOR))

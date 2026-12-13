@@ -495,6 +495,65 @@ def test_rank_span_rows_build_the_shard_the_cutter_writes():
     assert bodies == set(BodyKind)
 
 
+def test_shared_alphabet_rows_save_the_table_and_serve_the_same_weights_at_every_cut():
+    """Priced == written == served for schema minor 9 (tessera#2934).
+
+    One row per routed family (``dispatch_spec.MOE_BUILDERS``), each a WINDOW
+    unit at its served recipe, written whole (``v1``) and with its table
+    shared (``v2``).  ``v2`` saves exactly the table less the bytes its
+    manifest grows by, restores ``v1`` byte for byte, and decodes bit-exact;
+    at every rank of both axes, on an even and an odd world, the shard a rank
+    builds from ``v2``'s spans and the one table is the shard ``slice_unit``
+    cuts from ``v2`` and decodes to that rank's window of ``v1``'s weights.
+    """
+    import hashlib
+    import struct
+
+    from tessera.manifest import BodyKind
+    from tessera.serving.dispatch_spec import MOE_BUILDERS
+    from tessera.serving_plan import family_for
+    from tessera.shared_alphabet import hydrate_shared_alphabet
+    from tessera.slicing import slice_unit
+    from tessera.trellis import ConvCode
+    from tessera.unit_artifact import build_unit_artifact, parse_unit_artifact, read_unit_artifact
+
+    module = _load()
+    cases = module._shared_alphabet_cases()
+    assert {family_for(case.grid) for case in cases} == set(MOE_BUILDERS)
+    assert {tp % 2 for tp in module.SHARED_ALPHABET_WORLDS} == {0, 1}
+    for case in cases:
+        parts = module.encode_shared_alphabet_case(case)
+        v1, v2, table = parts["v1"], parts["v2"], parts["table"]
+        tables = {hashlib.sha256(table).hexdigest(): table}
+        growth = struct.unpack_from("<I", v2, 16)[0] - struct.unpack_from("<I", v1, 16)[0]
+        assert len(v1) - len(v2) == len(table) - growth and 0 < growth < len(table), case.label
+        assert hydrate_shared_alphabet(v2, tables) == v1, case.label
+        whole = read_unit_artifact(v1)
+        assert torch.equal(read_unit_artifact(v2, shared_tables=tables), whole), case.label
+        shared = parse_unit_artifact(v2, shared_tables=tables)
+        assert shared.manifest.body is BodyKind.WINDOW
+        rows, cols = shared.manifest.geometry.rows, shared.manifest.geometry.columns
+        reached = set()
+        for key, payload in parts.items():
+            if not key.endswith("/shard"):
+                continue
+            assert not isinstance(payload, str), f"{case.label} {key}: {payload}"
+            axis, world, rank = key.split("/")[:3]
+            tp, rank = int(world[2:]), int(rank[4:])
+            extent = (rows if axis == "row" else cols) // tp
+            cut = (rank * extent, (rank + 1) * extent)
+            want = build_unit_artifact(
+                slice_unit(shared, **({"rows": cut} if axis == "row" else {"cols": cut})),
+                f"{case.label}.{key[:-len('/shard')]}", shared.forests,
+                case.q256 * case.grid.arity, shared.code or ConvCode(), fixture_id=None)[2]
+            assert payload == want, f"{case.label} {key}: the rank built a different shard"
+            window = whole[cut[0]:cut[1]] if axis == "row" else whole[:, cut[0]:cut[1]]
+            assert torch.equal(read_unit_artifact(payload), window), f"{case.label} {key}"
+            reached.add((axis, tp))
+        assert reached == {(axis, tp) for axis in ("row", "column")
+                           for tp in module.SHARED_ALPHABET_WORLDS}, case.label
+
+
 def _pack_scales_at(real, rule: str):
     """``real`` (``encode._pack_scales``) recompiled from its own text with the rule rewritten."""
     source = inspect.getsource(real)

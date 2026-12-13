@@ -1229,7 +1229,10 @@ def _prove_part_contents(rank, count, path, part, manifest, index, whole, source
                 raise ValueError(f"tensor appears in two files: {name}")
             actual[name] = filename
         payloads.append((payload, filename))
-    if files != {p.name for p in path.glob("*.safetensors")} or (owned and not files):
+    from .shared_alphabet import SIDECAR_NAME
+
+    tables = _part_tables(rank, path, manifest)
+    if files != {p.name for p in path.glob("*.safetensors")} - {SIDECAR_NAME} or (owned and not files):
         raise ValueError(f"partition {rank}: output shard coverage disagrees with directory")
     if actual != local_map:
         raise ValueError(f"partition {rank}: index disagrees with actual tensor headers")
@@ -1255,7 +1258,7 @@ def _prove_part_contents(rank, count, path, part, manifest, index, whole, source
         if (execution is None or not _same_json(qconfig.get(field), execution.config.as_checkpoint())
                 or not _same_json(manifest.get(field), execution.record())):
             raise ValueError(f"partition {rank}: {field} disagrees with sealed export identity")
-    return owned, local_map, payloads, execution
+    return owned, local_map, payloads, execution, tables
 
 
 
@@ -1377,6 +1380,27 @@ def _merged_batch_widths(loaded) -> dict | None:
     return dict(sorted(widths.items(), key=lambda item: int(item[0])))
 
 
+def _part_tables(rank, path: Path, manifest) -> dict:
+    """A part's shared WINDOW tables, proved against its manifest's record (tessera#2934)."""
+    from .shared_alphabet import SIDECAR_NAME, read_shared_tables
+
+    record, sidecar = manifest.get("shared_alphabets"), path / SIDECAR_NAME
+    if record is None:
+        if sidecar.exists():
+            raise ValueError(f"partition {rank}: {SIDECAR_NAME} is present and the part's "
+                             "manifest declares no shared_alphabets")
+        return {}
+    if (record.get("file") != SIDECAR_NAME or not sidecar.is_file()
+            or sha256_file(sidecar) != record.get("sha256")):
+        raise ValueError(f"partition {rank}: {SIDECAR_NAME} is not the file its manifest's "
+                         "shared_alphabets record names")
+    tables = read_shared_tables(sidecar)
+    if {key: len(table) for key, table in tables.items()} != record.get("tables"):
+        raise ValueError(f"partition {rank}: {SIDECAR_NAME} holds other tables than its "
+                         "manifest's shared_alphabets record lists")
+    return tables
+
+
 def merge_serving_parts(paths, out: Path, source: Path, *, move=False,
                         source_digest_cache=None) -> dict:
     """Prove identities, ownership and written tensor coverage before publishing.
@@ -1431,7 +1455,7 @@ def merge_serving_parts(paths, out: Path, source: Path, *, move=False,
     # above one rank rather than reading as permission (tessera#328).
     base_format = base_slicing = research_execution = None
     plan_schema = loaded[0][3].get("plan_schema")
-    modules, groups, weight_map, copies = {}, {}, {}, []
+    modules, groups, weight_map, copies, tables = {}, {}, {}, [], {}
     ignore, covered = set(), set()
     passthrough_bytes = 0
     # Every part's output shards hash ahead on a bounded pool (tessera#499);
@@ -1439,8 +1463,10 @@ def merge_serving_parts(paths, out: Path, source: Path, *, move=False,
     # loop hashed that file, so a refusal names the file it named before.
     with _HashAhead(_output_payloads(loaded)) as hashed:
         for rank, path, part, manifest, config, index in loaded:
-            owned, local_map, payloads, research_execution = _prove_part_contents(
+            owned, local_map, payloads, research_execution, part_tables = _prove_part_contents(
                 rank, count, path, part, manifest, index, whole, source, source_config, hashed.sha256, config=config)
+            # A digest key names its bytes, so two parts that share a table agree on it.
+            tables.update(part_tables)
             if not _same_json(manifest.get("plan_schema"), plan_schema):
                 raise ValueError(f"partition {rank}: the parts disagree on plan_schema")
             if covered & owned:
@@ -1515,6 +1541,9 @@ def merge_serving_parts(paths, out: Path, source: Path, *, move=False,
                           else "mixed" if moe["quantized_stacks"] else "passed_through_bf16")
     size = sum(payload.stat().st_size for payload, _ in copies)
     manifest["totals"] = summarize_modules(modules, passthrough_bytes, size)
+    manifest.pop("shared_alphabets", None)
+    if tables:
+        manifest["totals"]["shared_alphabet_bytes"] = sum(map(len, tables.values()))
     # Each part proved its own embedding module and claims; the merge holds them to one module.
     embedded = [name for name, module in modules.items() if module.get("structure") == "embedding_gather"]
     if len(embedded) > 1:
@@ -1549,6 +1578,14 @@ def merge_serving_parts(paths, out: Path, source: Path, *, move=False,
         # including root-squashed containers on NFS. Copy-mode source parts
         # keep their private modes; only the destination gains read bits.
         make_artifact_readable(destination)
+    if tables:
+        from .shared_alphabet import SIDECAR_NAME, write_shared_tables
+
+        write_shared_tables(out / SIDECAR_NAME, tables)
+        make_artifact_readable(out / SIDECAR_NAME)
+        manifest["shared_alphabets"] = {
+            "file": SIDECAR_NAME, "sha256": sha256_file(out / SIDECAR_NAME),
+            "tables": {key: len(table) for key, table in sorted(tables.items())}}
     for pattern in ("*.json", "*.txt", "*.jinja", "*.model"):
         for aux in source.glob(pattern):
             if aux.name not in ("config.json", "model.safetensors.index.json", "tessera_serving_manifest.json", "tessera_part_config.json"):
