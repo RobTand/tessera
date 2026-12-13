@@ -73,8 +73,11 @@ def test_split_terms(live):
         partial = torch.tensor([2**20, 2**-10, -(2**20)])
         assert sum(partial) == 0
         assert sum(partial.double()) == 2**-10
-        assert "double2 acc" in FUSED.split("void dense_reduce_t2(Params p)")[1].split("paired_bits")[0]
-        assert "paired_bits(double hi, double lo" in FUSED and "scaled_term(double dot" in FUSED
+        # GB10 sums the two FP32 partials in split order before scaling (#3107).
+        reduce = FUSED.split("void dense_reduce_t2(Params p)")[1].split("paired_bits")[0]
+        assert "float2 acc = make_float2(0, 0)" in reduce and "s = 0; s < p.k_split; ++s" in reduce
+        assert "acc.x += v.x" in reduce and "acc.y += v.y" in reduce
+        assert "paired_bits(float hi, float lo" in FUSED and "scaled_term(float dot" in FUSED
         return
     _window_dot(3, 2, 8)
 
@@ -100,14 +103,16 @@ def _window_dot(split, terms, step):
     plane[:, step] = 0x11
     lut = codes.new_full((1, 16), 0x78)  # 256
     lut[:, 1] = 0x08  # 2^-6
-    rows = 1 if split == 3 else 65
+    rows = 65
     x = codes.new_zeros((2, rows, 192))
     x[0, :, :24 * step:8 * step] = codes.new_tensor([6, 2, 14])
     x[0, 1::2, 8 * step] = 10
     sf = codes.new_full((2, rows, 24), 0x78)
-    sf[0, :, step] = 0x08
-    if rows > 1:
-        sf[0, -1, step] = 0x78  # The last row keeps a nonzero middle product.
+    sf[:, :, step] = 0x08
+    sf[:, -1, step] = 0x78  # The last row keeps a nonzero middle product.
+    if split == 3:
+        x[1, 1::2] = x[0, 1::2]  # Exercise the second accumulator on odd rows.
+        x[0, 1::2] = 0
     y = torch.empty(rows, 32, device="cuda", dtype=torch.bfloat16)
     args = (words, codes, init, has, plane.flatten(1), lut, torch.ones(1, device="cuda"), runs,
             words.new_zeros((1, 6, 4)), 32, words.numel(), 8, words.new_zeros(1), split,
@@ -116,15 +121,18 @@ def _window_dot(split, terms, step):
         fp4._ext().dense_forward_fp4(x[0], sf[0], *args)
     else:
         fp4._ext().dense_forward_fp4_t2(x, sf, *args, torch.ones(2, rows, device="cuda"), None)
+    peak = torch.tensor(2.**20, dtype=torch.float32)
     if split == 3:
-        assert torch.all(y == 2**-10)
+        # FP32 split additions round to nearest, unlike the K64 MMA.
+        middle = torch.full((rows,), 2**-10, dtype=torch.float32)
+        middle[1::2] *= -1
+        expected = (peak + middle) - peak
     else:
         # The K64 MMA rounds toward zero. Subtracting 2^-10 selects the predecessor of 2^20.
-        peak = torch.tensor(2.**20, dtype=torch.float32)
-        expected = torch.zeros(rows, dtype=torch.bfloat16)
+        expected = torch.zeros(rows, dtype=torch.float32)
         expected[1::2] = torch.nextafter(peak, torch.zeros_like(peak)) - peak
-        expected[-1] = 16
-        assert torch.equal(y.cpu(), expected[:, None].expand_as(y))
+    expected[-1] = 16
+    assert torch.equal(y.cpu(), expected.bfloat16()[:, None].expand_as(y))
 
 
 @pytest.mark.parametrize("values,table,scale,width", [

@@ -9215,7 +9215,7 @@ The rate-8 gate/up launch still requests 93,648 bytes of dynamic shared memory.
 The consumer multiplies each FP32 dot by its role's weight global and the reciprocal of its term's row multiplier in FP64.
 It processes one accumulator fragment at a time to keep the FP64 epilogue in registers.
 It adds the terms before direct BF16 rounding. Weighted down applies the route weight before rounding the route.
-Split-K stores an FP32 pair per output and adds both partners in split order in FP64 before scaling.
+Split-K adds both partials in split order in FP32 before the FP64 epilogue ([issue 3107](https://github.com/RobTand/tessera/issues/3107)).
 Routed T2 quantizes the BF16 SwiGLU output again before down. Token reduction keeps its fixed route order.
 Optional INT64 counters record the high and low terms consumed by the epilogue in `scaled_term`.
 Dense counts each logical row. Routed counts each route once at the gate write and once at down.
