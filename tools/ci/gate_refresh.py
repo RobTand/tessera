@@ -89,6 +89,7 @@ def refresh(durations, quarantine, manifest):
         raise ValueError('the manifest names no run')
     shards = defaultdict(set)
     seconds = defaultdict(float)
+    shard_seconds = defaultdict(lambda: defaultdict(float))
     nodes = defaultdict(lambda: defaultdict(float))
     sources = defaultdict(list)
     commits, counts = {}, {}
@@ -109,6 +110,7 @@ def refresh(durations, quarantine, manifest):
         for name, elapsed in timings(run['junit'], path):
             if name is None or path + '::' + name not in quarantine[lane]:
                 seconds[key] += elapsed
+                shard_seconds[key][tuple(shard)] += elapsed
                 if name is not None:
                     nodes[key][name] += elapsed
         source = {'commit': run['commit'], 'invocation': run['invocation'], 'shard': shard,
@@ -117,7 +119,8 @@ def refresh(durations, quarantine, manifest):
             content = Path(run['inventory']).read_bytes()
             inventory = json.loads(content)
             count = inventory.get('component_count')
-            if (inventory.get('file'), inventory.get('lane')) != (path, lane) or type(count) is not int or count < 1:
+            if ((inventory.get('file'), inventory.get('lane')) != (path, lane) or type(count) is not int
+                    or not 0 < count < 1 << 64):
                 raise ValueError(f'{run["inventory"]} gives no positive component_count of {lane} {path}')
             if counts.setdefault(key, count) != count:
                 raise ValueError(f'{run["label"]}: invocation {run["invocation"]} counts {counts[key]} and {count} '
@@ -133,6 +136,11 @@ def refresh(durations, quarantine, manifest):
     for lane, path in refreshed:
         keys = sorted(key for key in shards if key[1:] == (lane, path))
         lanes[lane][path] = max(round(seconds[key], 3) for key in keys)
+        durations.get('worst_shard_seconds', {}).get(lane, {}).pop(path, None)
+        if any(len(shards[key]) > 1 for key in keys):
+            durations.setdefault('worst_shard_seconds', {}).setdefault(lane, {})[path] = {
+                'seconds': max(round(max(shard_seconds[key].values(), default=0.0), 3) for key in keys),
+                'shards': max(len(shards[key]) for key in keys)}
         measured.get(lane, {}).pop(path, None)
         own = defaultdict(float)
         for key in keys:

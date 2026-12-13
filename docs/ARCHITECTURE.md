@@ -13599,6 +13599,7 @@ Bazel assigns whole components by decreasing estimated node time when the file h
 The generator sends the target's per-lane JUnit times from `gate_durations.json` in its budget argument.
 The Bazel timeout class of a target is at least three times each of these values: its file time, its largest measured node time, the default budget and each of its slow-node budgets.
 The shard count does not divide the file time, because one shard can hold the component that takes most of it.
+A measured worst shard sum (`worst_shard_seconds`) never lowers a class. Only where the file time is beyond the maximum class, it can give `eternal` to a sharded target with no quarantined node, a measured `component_count` of at least its shard count, and a measurement of at most its shards ([docs/bazel.md](bazel.md)).
 Both runners disable pytest plugin autoload. Bazel loads the collector and timeout plugins. The hosted runner also loads xdist.
 When Bazel requests test outputs, a pytest plugin records the selected nodes for TL3b.
 The runner publishes `test.outputs/tl3b_outcomes.json` before it applies the JUnit and budget rules.

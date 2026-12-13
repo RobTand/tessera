@@ -123,7 +123,9 @@ def test_refresh_keeps_the_largest_component_count_of_the_inventories(tmp_path):
 
 
 @pytest.mark.parametrize(('inventories', 'message'), [
-    *[([{'component_count': count}], 'no positive component_count') for count in (0, -1, True, 1.0, '1', None)],
+    # A count is an unsigned 64-bit integer, as the Rust BUILD generator parses it.
+    *[([{'component_count': count}], 'no positive component_count')
+      for count in (0, -1, True, 1.0, '1', None, 2 ** 64)],
     ([{'collected': False}], 'no positive component_count'),
     ([{'component_count': 2, 'file': 'tests/test_b.py'}], 'no positive component_count of torch tests/test_a.py'),
     ([{'component_count': 2, 'lane': 'bytes'}], 'no positive component_count of torch tests/test_a.py'),
@@ -220,3 +222,24 @@ def test_refresh_writes_strict_json_in_a_fixed_order(tmp_path):
                                        {'runs': runs})
     assert list(durations['lanes']['torch']) == ['tests/test_alpha.py', 'tests/test_mid.py', 'tests/test_zeta.py']
 
+
+
+def test_refresh_keeps_the_largest_shard_sum_of_a_sharded_file(tmp_path):
+    """A shard holds whole components: its sum, not the file's, is what its Bazel timeout stops (#3072)."""
+    tables = {'lanes': {'torch': {}, 'bytes': {}},
+              'worst_shard_seconds': {'torch': {'tests/test_a.py': {'seconds': 999.0, 'shards': 2}}}}
+
+    def run(invocation, shard, *cases):
+        return {'commit': COMMIT, 'invocation': invocation, 'label': '//tests:test_a', 'shard': shard,
+                'junit': junit(tmp_path, f'{invocation}-{shard[0]}.xml', *cases)}
+    runs = [run('one', [1, 3], ('test_x', 2, ''), ('test_y', 3.5, '')), run('one', [2, 3], ('test_z', 4, '')),
+            run('one', [3, 3], ('test_hidden', 50, '')), run('two', [1, 2], ('test_x', 6, '')),
+            run('two', [2, 2], ('test_y', 1, ''), ('test_z', 1, ''))]
+    quarantine = {'torch': ['tests/test_a.py::test_hidden'], 'bytes': []}
+    durations, _ = refresher().refresh(tables, quarantine, {'runs': runs})
+    # Invocation one sums 5.5 + 4 + 0 and invocation two 6 + 2: the worst shards are 5.5 and 6.
+    assert durations['lanes']['torch'] == {'tests/test_a.py': 9.5}
+    assert durations['worst_shard_seconds'] == {'torch': {'tests/test_a.py': {'seconds': 6.0, 'shards': 3}}}
+    # A refresh replaces a file's entries: a file that ran in one shard has no shard sum.
+    durations, _ = refresher().refresh(durations, quarantine, {'runs': [run('three', [1, 1], ('test_x', 1, ''))]})
+    assert durations['worst_shard_seconds'] == {'torch': {}}
