@@ -2066,13 +2066,15 @@ def require_vocab_parallel_axis(name, axis):
                          f"is 'column', not {axis!r}")
 
 
-def require_dense_rank_fit(module, parts, plan, operator, axis, tp_size):
+def require_dense_rank_fit(module, parts, plan, operator, axis, tp_size, *, target_platform=None,
+                           required_lanes=()):
     """Refuse a dense module that one of ``tp_size`` ranks cannot serve on its ``tp_axis`` (#2406).
 
-    Each role's rank tile is held to the rule a dense launch asks of a rank
-    (``dense_rank_shape_reason``, as for the LM head), and a K-sharded (``row``)
-    module to the loader's full-logical-K activation rule. The encoded wire's
-    cut is ``require_wire_rank_cut``.
+    Each role's rank tile is held to the native launch geometry of its operator
+    (``dense_rank_shape_reason``, as for the LM head) and to each required lane
+    on that tile, and a K-sharded (``row``) module to the loader's
+    full-logical-K activation rule. The encoded wire's cut is
+    ``require_wire_rank_cut``.
     """
     from tessera.serving.dispatch_spec import dense_rank_shape_reason
     from tessera.serving.scheme import require_full_activation_k
@@ -2083,14 +2085,25 @@ def require_dense_rank_fit(module, parts, plan, operator, axis, tp_size):
     except ValueError as exc:
         raise SystemExit(str(exc)) from exc
     for part in parts:
-        grid, cols = plan[part.tensor][0], plan[part.tensor][3]
+        grid, q256, _rows, cols = plan[part.tensor]
         try:
             rows, cols = dense_rank_shape(part.rows, cols, axis, tp_size)
         except ValueError as exc:
             raise SystemExit(f"{where} role {part.role}: {exc}") from exc
-        reason = dense_rank_shape_reason(family_for(grid), rows, cols)
+        tile = f"{where} role {part.role}: rank tile [{rows}, {cols}]"
+        reason = dense_rank_shape_reason(family_for(grid), rows, cols, activation_contract=operator,
+                                         platform=target_platform)
         if reason is not None:
-            raise SystemExit(f"{where} role {part.role}: rank tile [{rows}, {cols}]: {reason}")
+            raise SystemExit(f"{tile}: {reason}")
+        recipe = served_recipe(grid, q256)
+        for lane in required_lanes:
+            try:
+                require_lane_compatibility(
+                    lane, grid, q256, family=family_for(grid), structure=STRUCTURE_DENSE, body=recipe.body,
+                    plane=recipe.scale_plane, window_bits=recipe.window_bits, target=tile,
+                    target_platform=target_platform, activation_contract=operator, dense_shape=(rows, cols))
+            except ValueError as exc:
+                raise SystemExit(f"--require-lane {lane}: {exc}") from exc
 
 
 def require_wire_rank_cut(target, manifest, axis, tp_size):
@@ -3969,7 +3982,8 @@ def _main(resources):
                 if reason is not None:
                     raise SystemExit(f"{module} role {part.role}: {reason}")
         if axis is not None and args.fit_tp_size > 1:
-            require_dense_rank_fit(module, parts, plan, operators[members[0]], axis, args.fit_tp_size)
+            require_dense_rank_fit(module, parts, plan, operators[members[0]], axis, args.fit_tp_size,
+                                   target_platform=args.target_platform, required_lanes=required_lanes)
             if axis != "none":
                 cut_axes[module] = axis
         unfit = [part for part in parts

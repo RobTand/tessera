@@ -551,3 +551,20 @@ def test_qwen4_tp_export_refuses_what_a_rank_cannot_serve(tmp_path, monkeypatch,
     with pytest.raises(SystemExit, match=refusal):
         _qwen4_export(tmp_path, monkeypatch, groups, entry_for, "--fit-tp-size", str(tp))
     assert not (tmp_path / "out").exists()
+
+
+@pytest.mark.parametrize("lanes, refusal", [
+    ((), None),
+    (("--require-lane", "tessera_routed_fused_e4m3"),
+     r"--require-lane tessera_routed_fused_e4m3: .*in_proj_ba \(tp_axis 'column', --fit-tp-size 16\) role in_proj_b: "
+     r"rank tile \[2, 2048\]: lane 'tessera_routed_fused_e4m3': 2 rows"),
+], ids=["triton-serves-two-rows", "required-fused-lane"])
+def test_qwen4_tp_export_holds_a_required_lane_to_the_rank_tile(tmp_path, monkeypatch, lanes, refusal):
+    entry = lambda owner, member: {"grid": "E4M3", "q256": 1024, "tp_axis": "column"}
+    run = partial(_qwen4_export, tmp_path, monkeypatch, GDN_BA, entry, "--fit-tp-size", "16", *lanes)
+    if refusal is None:
+        run()
+        return
+    with pytest.raises(SystemExit, match=refusal):
+        run()
+    assert not (tmp_path / "out").exists()

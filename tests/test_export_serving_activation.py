@@ -674,17 +674,29 @@ def test_dense_rank_fit_admits_what_one_rank_serves_and_refuses_what_it_cannot()
         export.require_dense_rank_fit("in_proj_ba", ba, ba_plan, static, "column", 2)
     with pytest.raises(SystemExit, match=f"{FP8_T2} requires a full-logical-K"):
         export.require_dense_rank_fit("o_proj", o_proj, o_plan, FP8_T2, "row", 2)
-    # BF16 and FP8 ask the mainloop's K multiple of the rank, not the encoder's
-    # whole-unit row tuples: a 16-row BF16 tile is a WINDOW cut the loader serves.
+    # The Triton WINDOW GEMM serves a plain BF16 or FP8 rank and masks a partial K
+    # block, so neither a 16-row BF16 tile nor a 24-column FP8 tile is refused.
     bf16_plan = {part.tensor: (export.grid_for("BF16"), 1024, 32, 2048) for part in ba}
     export.require_dense_rank_fit("in_proj_ba", ba, bf16_plan, BF16_ACTIVATION_CONTRACT, "column", 2)
     narrow = {"o_proj.weight": (e4m3, 1024, 2048, 48)}
-    with pytest.raises(SystemExit, match=r"rank tile \[2048, 24\]: the TESSERA_FP8 mainloop needs K % 16 == 0"):
-        export.require_dense_rank_fit("o_proj", o_proj, narrow, "fp8_per_token_dynamic", "row", 2)
+    export.require_dense_rank_fit("o_proj", o_proj, narrow, "fp8_per_token_dynamic", "row", 2)
     export.require_vocab_parallel_axis("lm_head.weight", "column")
     for axis in ("row", "none"):
         with pytest.raises(SystemExit, match=f"its tp_axis is 'column', not '{axis}'"):
             export.require_vocab_parallel_axis("lm_head.weight", axis)
+
+def test_dense_rank_fit_holds_a_t2_rank_to_the_fused_launch():
+    """A two-term FP8 rank has no Triton fallback (``native_window._decide_lane``)."""
+    from types import SimpleNamespace
+
+    ba = [SimpleNamespace(tensor=f"{m}.weight", role=m, rows=32) for m in ("in_proj_b", "in_proj_a")]
+    plan = {part.tensor: (export.grid_for("E4M3"), 1024, 32, 2048) for part in ba}
+    # Controls: four T2 rows per rank fill the fused tile; two plain rows fall back to Triton.
+    export.require_dense_rank_fit("in_proj_ba", ba, plan, FP8_T2, "column", 8)
+    export.require_dense_rank_fit("in_proj_ba", ba, plan, "fp8_per_token_dynamic", "column", 16)
+    with pytest.raises(SystemExit, match=r"role in_proj_b: rank tile \[2, 2048\]: 2 rows; the dense identity"):
+        export.require_dense_rank_fit("in_proj_ba", ba, plan, FP8_T2, "column", 16)
+
 
 
 W2 = "model.layers.2.feed_forward.w2"

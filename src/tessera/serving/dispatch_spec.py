@@ -156,9 +156,20 @@ def mainloop_column_reason(family: str, columns: int) -> str | None:
     return None
 
 
-def dense_rank_shape_reason(family: str, rows: int, columns: int) -> str | None:
-    """The dense tile rule on one rank: E2M1 launch geometry, else the mainloop's K multiple."""
-    return e2m1_shape_reason(rows, columns) if family == TESSERA_NVFP4 else mainloop_column_reason(family, columns)
+def dense_rank_shape_reason(family: str, rows: int, columns: int, *, activation_contract: str | None = None,
+                            platform: str | None = None) -> str | None:
+    """The native launch geometry one rank's dense tile must meet.
+
+    A route with a lane-free launch (the Triton WINDOW GEMM) serves any tile its
+    lanes refuse, so it asks nothing. A native-only route (E2M1, two-term FP8)
+    asks every launch it has on ``platform``; with no platform the CUDA fused
+    rule is one of them, as at load (``native_window._decide_lane``).
+    """
+    launches = route_launches(family, platform=platform, activation_contract=activation_contract,
+                              include_experimental=True)
+    if any(launch["lane"] is None for launch in launches):
+        return None
+    return next(filter(None, (dense_lane_shape_reason(launch["symbol"], rows, columns) for launch in launches)), None)
 
 
 def e2m1_expert_rate_reason(rungs) -> "str | None":

@@ -8922,21 +8922,30 @@ cannot set it. All members of one fused module must state the same axis, or none
 of them. A vocabulary owner (the LM head and the embedding) can state only `column`.
 When an export with `--fit-tp-size` above 1 has a stated axis, the exporter cuts
 each role with `serving_plan.dense_rank_shape`. It refuses an axis that does not
-divide. It holds each rank tile to `dispatch_spec.dense_rank_shape_reason`, the rule
-that `require_head_admission` asks of a head rank: `e2m1_shape_reason` for E2M1, and
-the mainloop's K multiple (`mainloop_column_reason`) for FP8 and BF16. Thus a Qwen4 GDN `in_proj_b`/`in_proj_a` with 32 rows on `column` is refused
-at TP2: the 16-row tile has no native E2M1 launch. The same 32-row owner on
-`none` is admitted. A `row` module is K-sharded. The exporter calls
-`require_full_activation_k` for it, which refuses a T2 operator and admits a plain
-operator. These are structural refusals, so `--allow-unserveable` does not
-override them. An omitted axis or `--fit-tp-size 1` leaves the export unchanged.
-A stated axis that every rank can serve changes no written byte. The rule assumes
-no KV-head replication (`sharding.layer_replicas`). Qwen4 at TP2 has none. In the
-encode loop, before the shard write, the exporter asks `slicing.can_shard` of each
-fresh or cached role wire on the loader's axis (`AXIS_ROWS` for `column`,
-`AXIS_COLUMNS` for `row`). Thus an E4M3 `[128, 256]` role at `q256=1025` on `row`
-is refused at TP2: its rate schedule has a 256-column period, and a rank holds 128
-columns. The export does not ask a required lane's rank shape for a body module.
+divide. It holds each rank tile to `dispatch_spec.dense_rank_shape_reason`, which
+`require_head_admission` also asks of a head rank. A route with a lane-free launch
+(the Triton WINDOW GEMM for plain FP8 and BF16) serves any tile, because that GEMM
+masks a partial K block, so the rule asks nothing of it. A native-only route (E2M1,
+and two-term FP8, which `native_window._decide_lane` does not let fall back to
+Triton) asks `dense_lane_shape_reason` of every launch it has on
+`--target-platform`. With no platform, the CUDA fused rule is one of them. Thus a
+Qwen4 GDN `in_proj_b`/`in_proj_a` with 32 rows on `column` is refused at TP2: the
+16-row tile has no native E2M1 launch. The same 32-row owner on `none` is admitted.
+A two-term FP8 module with 32 rows on `column` is refused at TP16: 2 rows are not
+a multiple of the fused kernel's 4. Each `--require-lane` is asked of the rank tile
+through `require_lane_compatibility`, as for a head. A head also keeps the
+mainloop's K multiple (`mainloop_column_reason`) on its columns, because a head is
+never K-sharded and `validate_tessera_scheme` asks it of the scheme's columns at
+load. A `row` module is K-sharded. The exporter calls `require_full_activation_k`
+for it, which refuses a T2 operator and admits a plain operator. In the encode
+loop, before the shard write, the exporter asks `slicing.can_shard` of each fresh
+or cached role wire on the loader's axis (`AXIS_ROWS` for `column`, `AXIS_COLUMNS`
+for `row`). Thus an E4M3 `[128, 256]` role at `q256=1025` on `row` is refused at
+TP2: its rate schedule has a 256-column period, and a rank holds 128 columns.
+These are structural refusals, so `--allow-unserveable` does not override them. An
+omitted axis or `--fit-tp-size 1` leaves the export unchanged. A stated axis that
+every rank can serve changes no written byte. The rule assumes no KV-head
+replication (`sharding.layer_replicas`). Qwen4 at TP2 has none.
 NVFP4 returns packed low-nibble-first
 codes, linear group-16 UE4M3 scales and one FP32 quantization multiplier per term and row.
 FP8 returns E4M3FN codes and unfloored FP32 dequantization scales.

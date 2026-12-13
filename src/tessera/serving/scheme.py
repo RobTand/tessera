@@ -961,10 +961,12 @@ def require_head_admission(scheme, prefix, grid, source_shape, *, body, plane, s
         raise ValueError(f"{prefix}: wire source_rows and columns must match the source shape {source_shape}, "
                          f"got {(scheme['source_rows'], scheme['columns'])}")
     family = scheme["family"]
-    reason = dense_rank_shape_reason(family, local_rows, columns)
+    q256, operator = scheme["q256"], scheme["activation_contract"]
+    # A head is never K-sharded, so its K is the scheme's and the mainloop asks it as at load.
+    reason = (dense_rank_shape_reason(family, local_rows, columns, activation_contract=operator,
+                                      platform=target_platform) or mainloop_column_reason(family, columns))
     if reason is not None:
         raise ValueError(f"{prefix}: {reason}")
-    q256, operator = scheme["q256"], scheme["activation_contract"]
     contract = cached_serving_contract()
     refuse_unserveable_wire(grid.name, q256, body.name, plane.name,
                             family=family, span=span, target=prefix, contract=contract)
