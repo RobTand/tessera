@@ -1753,6 +1753,20 @@ ts_py_library(
 )
 
 ts_py_library(
+    name = "graph_attest_702/qwen4_arm_driver",
+    srcs = [
+        "graph_attest_702/qwen4_arm_driver.py",
+    ],
+    deps = [
+        "//src/tessera:__init__",
+        "//src/tessera:graph_equality",
+        "//src/tessera:graph_receipt",
+        "//src/tessera:serving/__init__",
+        "//src/tessera:serving/source_identity",
+    ],
+)
+
+ts_py_library(
     name = "graph_attest_702/receipt",
     srcs = [
         "graph_attest_702/receipt.py",

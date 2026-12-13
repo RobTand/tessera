@@ -6,8 +6,8 @@ RECEIPTS holds one directory per arm. MANIFEST maps each arm to a flux_job_id.
 Each graph arm also names the launch's dispatch_attempt in the manifest and
 engine arguments. The launcher passes it to every worker as GA_DISPATCH_ATTEMPT.
 The historical arm and submission drivers are archived under
-archive/flux-migration/R-CONTESTED/experiments/graph_attest_702; there is no
-live manifest producer here. Every graph arm is judged against
+archive/flux-migration/R-CONTESTED/experiments/graph_attest_702; the live
+manifest producer is qwen4_arm_driver.py (Qwen4-35B-A3B, TP 1). Every graph arm is judged against
 the eager pool named by --eager with the tessera#508 membership predicate
 (``eq-member-508.py``'s ``members``); the long-context passes (<ARM>-long)
 are judged the same way and recorded as a screen. The rule, the schema and
