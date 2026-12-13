@@ -27,7 +27,9 @@ record each Triton launch, and put the tensors on ``meta``, which stands in for
 ``cuda:1``: a device that is not the current one.  The captured TCQ trellis
 (``encode._TCQPlan``) makes its streams and graph on the current device too,
 so its capture and replay tests log each CUDA call with the device that was
-current when it was made (tessera#2965).
+current when it was made (tessera#2965).  They also make each step of a capture
+raise, and check what the caller gets back: its own stream, and a plan that it
+can run eagerly, or no plan.
 """
 import contextlib
 import sys
@@ -295,93 +297,156 @@ def test_every_tcq_launch_runs_on_the_targets_device(launches):
 
 
 @pytest.fixture
-def tcq_plan(monkeypatch, cuda0):
-    """A ``_TCQPlan`` on ``cuda:1`` with ``cuda:0`` current, the stream current then, and a log of its calls.
+def tcq(monkeypatch, cuda0):
+    """A ``_TCQPlan`` on ``cuda:1`` with ``cuda:0`` current, and a log of the CUDA calls it makes.
 
-    Each entry is ``(call, current device, argument)``.  The stubs take each
-    call with or without a device, so a call that does not bind the plan's
+    Each entry is ``(call, current device, argument)``, and a stream is logged
+    by name: ``main`` is the caller's, ``warm`` each one made.  The stubs take
+    each call with or without a device, so a call that does not bind the plan's
     device is logged under ``cuda:0`` instead of raising.  ``run`` stands for
-    the plan's ATen work, which runs on its tensors' device whatever is current.
+    the plan's ATen work and logs the stream it is queued on.  The graph stub
+    keeps the order of PyTorch 2.11's ``torch.cuda.graph``: it selects the
+    capture stream before ``capture_begin``, and the previous stream again only
+    after ``capture_end`` returns.  A logged call that is a key of ``faults``
+    then raises its value.
     """
-    calls = []
+    calls, faults = [], {}
 
     def log(name, detail=None):
         calls.append((name, current[-1], detail))
+        if (name, detail) in faults:
+            raise faults[name, detail]
 
     class Stream:
+        name = "warm"
+
         def __init__(self, device=None):
-            log("Stream", self)
+            log("Stream", self.name)
 
         def wait_stream(self, other):
-            log("wait", (self, other))
+            log("wait", (self.name, other.name))
+
+        def synchronize(self):
+            log("synchronize", self.name)
 
     class Graph:
         def __init__(self):
-            log("CUDAGraph", self)
+            log("CUDAGraph")
 
         def replay(self):
-            log("replay", self)
+            log("replay", now[0].name)
+
+    class graph:
+        def __init__(self, cuda_graph, stream=None, capture_error_mode="global"):
+            log("graph", (stream.name, capture_error_mode))
+            self.stream = stream
+
+        def __enter__(self):
+            self.previous, now[0] = now[0], self.stream
+            log("capture_begin")
+
+        def __exit__(self, *exc):
+            log("capture_end")
+            now[0] = self.previous
 
     @contextlib.contextmanager
-    def stream(s):
-        log("stream", s)
-        yield
-
-    @contextlib.contextmanager
-    def graph(g, **kwargs):
-        log("graph", (g, kwargs))
-        yield
+    def stream(selected):
+        log("stream", selected.name)
+        previous, now[0] = now[0], selected
+        try:
+            yield
+        finally:
+            now[0] = previous
 
     main = object.__new__(Stream)
-    for name, value in (("current_stream", lambda device=None: log("current_stream") or main), ("Stream", Stream),
+    main.name = "main"
+    now = [main]
+    for name, value in (("current_stream", lambda device=None: log("current_stream") or now[0]), ("Stream", Stream),
                         ("stream", stream), ("CUDAGraph", Graph), ("graph", graph)):
         monkeypatch.setattr(torch.cuda, name, value)
-    monkeypatch.setattr(enc._TCQPlan, "run", lambda plan: log("run"))
+    monkeypatch.setattr(enc._TCQPlan, "run", lambda plan: log("run", now[0].name))
     plan = object.__new__(enc._TCQPlan)
     plan.device, plan.graph = torch.device("cuda", 1), None
-    return plan, main, calls
+    yield types.SimpleNamespace(plan=plan, calls=calls, faults=faults, stream=lambda: now[0].name)
+    enc.tcq_plan_cache_clear()
 
 
-def warm_stream(calls):
-    return next(detail for name, _, detail in calls if name == "Stream")
+def graph_call(monkeypatch, plan):
+    """``viterbi_columns(impl="graph")`` with ``plan`` as the cached plan of the call's shape."""
+    plans = enc._tcq_maps()[0]
+    monkeypatch.setattr(enc, "_tcq_plan", lambda key, **kwargs: plans.setdefault(key, plan))
+    monkeypatch.setattr(enc._TCQPlan, "bind", lambda plan, targets, weights: None)
+    forest = enc.build_forest(7, grid=[g for g in SERIALISABLE_GRIDS.values() if g.name == "E2M1x2"][0])
+    targets = types.SimpleNamespace(device=plan.device, shape=(4 * forest.grid.arity, 3), dtype=torch.float32)
+    plan.anchors = plan.bits = torch.zeros(4, 3, dtype=torch.long)
+    return enc.viterbi_columns(targets, forest, ConvCode(), 0, span=2, impl="graph", want_sse=False)
 
 
-def test_a_tcq_capture_makes_its_streams_and_graph_on_the_plans_device(tcq_plan):
+def test_a_tcq_capture_makes_its_streams_and_graph_on_the_plans_device(tcq):
     """With another device current the capture records nothing: ATen runs ``run``
     on its tensors' device and that device's stream, not on the stream the
     capture opened, and a later replay returns the captured call's codes."""
-    plan, main, calls = tcq_plan
-    plan.capture()
-    assert {now for _, now, _ in calls} == {plan.device}, calls
-    warm = warm_stream(calls)
-    assert calls == [(name, plan.device, detail) for name, detail in (
-        ("current_stream", None), ("Stream", warm), ("wait", (warm, main)), ("stream", warm), ("run", None),
-        ("wait", (main, warm)), ("CUDAGraph", plan.graph),
-        ("graph", (plan.graph, {"stream": warm, "capture_error_mode": "thread_local"})), ("run", None))]
+    tcq.plan.capture()
+    assert {now for _, now, _ in tcq.calls} == {tcq.plan.device}, tcq.calls
+    assert [(name, detail) for name, _, detail in tcq.calls] == [
+        ("current_stream", None), ("Stream", "warm"), ("wait", ("warm", "main")), ("stream", "warm"),
+        ("run", "warm"), ("wait", ("main", "warm")), ("CUDAGraph", None), ("stream", "warm"),
+        ("graph", ("warm", "thread_local")), ("capture_begin", None), ("run", "warm"), ("capture_end", None)]
+    assert tcq.stream() == "main" and tcq.plan.graph is not None
 
 
 @pytest.mark.parametrize("captured", [False, True])
-def test_a_tcq_replay_runs_on_the_plans_device(tcq_plan, captured):
-    plan, _, calls = tcq_plan
-    plan.graph = torch.cuda.CUDAGraph() if captured else None
-    calls.clear()
-    plan.replay()
-    assert calls == [("replay", plan.device, plan.graph) if captured else ("run", plan.device, None)]
+def test_a_tcq_replay_runs_on_the_plans_device(tcq, captured):
+    tcq.plan.graph = torch.cuda.CUDAGraph() if captured else None
+    tcq.calls.clear()
+    tcq.plan.replay()
+    assert tcq.calls == [("replay" if captured else "run", tcq.plan.device, "main")]
     assert current == [torch.device("cuda", 0)]
 
 
-def test_a_failed_tcq_warm_up_still_orders_the_callers_stream(tcq_plan, monkeypatch):
+def test_a_failed_tcq_warm_up_still_orders_the_callers_stream(tcq, monkeypatch):
     """The caller of a failed capture runs the plan eagerly on its own stream,
     over buffers the warm stream may still be writing, so its stream must wait
     for the warm one even when the warm-up raises."""
-    plan, main, calls = tcq_plan
+    tcq.faults["run", "warm"] = RuntimeError("warm-up")
+    graph_call(monkeypatch, tcq.plan)
+    cuda1 = tcq.plan.device
+    assert tcq.calls[-3:] == [("run", cuda1, "warm"), ("wait", cuda1, ("main", "warm")), ("run", cuda1, "main")]
+    assert tcq.plan.graph is None and not enc._tcq_maps()[0]
 
-    def fail(plan):
-        calls.append(("run", current[-1], None))
-        raise RuntimeError("warm-up")
 
-    monkeypatch.setattr(enc._TCQPlan, "run", fail)
-    with pytest.raises(RuntimeError, match="warm-up"):
-        plan.capture()
-    assert calls[-2:] == [("run", plan.device, None), ("wait", plan.device, (main, warm_stream(calls)))]
-    assert plan.graph is None and current == [torch.device("cuda", 0)]
+@pytest.mark.parametrize("fault", ["capture_begin", "capture_end"])
+def test_a_failed_tcq_capture_gives_the_caller_its_stream_back(tcq, monkeypatch, fault):
+    """``torch.cuda.graph`` selects the caller's stream again only after
+    ``capture_end`` returns.  When ``capture_begin`` or ``capture_end`` raises,
+    ``warm`` stays current unless an outer context restores it, and the eager
+    fallback and every later call of the caller then run on ``warm``."""
+    tcq.faults[fault, None] = RuntimeError(fault)
+    graph_call(monkeypatch, tcq.plan)
+    assert tcq.calls[-1] == ("run", tcq.plan.device, "main") and tcq.stream() == "main"
+    assert tcq.plan.graph is None and not enc._tcq_maps()[0]
+
+
+def test_a_tcq_capture_that_cannot_order_the_caller_drains_the_warm_stream(tcq, monkeypatch):
+    """When ``current.wait_stream(warm)`` raises, the warm-up may still be
+    writing the plan's buffers.  The eager fallback is safe only after ``warm``
+    is drained."""
+    tcq.faults["wait", ("main", "warm")] = RuntimeError("join")
+    graph_call(monkeypatch, tcq.plan)
+    cuda1 = tcq.plan.device
+    assert tcq.calls[-3:] == [("wait", cuda1, ("main", "warm")), ("synchronize", cuda1, "warm"),
+                              ("run", cuda1, "main")]
+    assert tcq.plan.graph is None and not enc._tcq_maps()[0]
+
+
+def test_a_tcq_plan_that_cannot_be_ordered_or_drained_is_dropped_unrun(tcq, monkeypatch):
+    """When neither the wait nor the drain works, the warm stream may still
+    write the plan's buffers.  The call fails closed: the plan leaves the cache
+    and nothing runs it again."""
+    tcq.faults["wait", ("main", "warm")] = RuntimeError("join")
+    tcq.faults["synchronize", "warm"] = drain = RuntimeError("drain")
+    with pytest.raises(RuntimeError, match="neither order") as raised:
+        graph_call(monkeypatch, tcq.plan)
+    assert type(raised.value) is enc._TCQCaptureUnsyncedError and raised.value.__cause__ is drain
+    names = [name for name, _, _ in tcq.calls]
+    assert names.count("run") == 1 and "replay" not in names and not enc._tcq_maps()[0]
