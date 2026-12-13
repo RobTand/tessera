@@ -530,6 +530,18 @@ def test_a_receipt_that_is_not_equal_does_not_replace_the_destination(rig, monke
     assert not out.with_name(f"receipt.json.{os.getpid()}.tmp").exists()
 
 
+def test_a_receipt_through_a_linked_manifest_entry_is_refused_before_any_launch(rig):
+    rig.receipts.mkdir()
+    (rig.root / "outside").mkdir()
+    target, link = rig.root / "outside" / "target.json", rig.receipts / "manifest.json"
+    target.write_text("{}")
+    link.symlink_to(target)
+    with pytest.raises(SystemExit, match="--build-receipt"):
+        driver.main(_argv(rig, build_receipt=str(link)))
+    assert link.is_symlink() and link.readlink() == target and target.read_text() == "{}"
+    assert _nothing_started(rig)
+
+
 def test_no_serve_starts_without_work_time_in_the_window(rig):
     # The cleanup reserve of the Envelope is longer than this window.
     with pytest.raises(TimeoutError, match="cleanup reserve"):

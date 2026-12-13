@@ -188,9 +188,12 @@ def plan(a: argparse.Namespace) -> list[tuple[str, bool, list[str], dict[str, st
         raise SystemExit(f"serve flags: the driver writes {owned} itself")
     if a.build_receipt:
         # No directory is listed here, so the one rule that keeps the receipt off every arm's
-        # evidence, of this run or another, is a destination outside RECEIPTS.
+        # evidence, of this run or another, is a destination outside RECEIPTS. os.replace replaces
+        # the literal entry, so the entry is no link and both it and its target are outside.
         out, root = a.build_receipt.resolve(), a.receipts.resolve()
-        if out == root or root in out.parents or out.is_dir() or not out.parent.is_dir():
+        entry = a.build_receipt.parent.resolve() / a.build_receipt.name
+        if (a.build_receipt.is_symlink() or any(p == root or root in p.parents for p in (out, entry))
+                or out.is_dir() or not entry.parent.is_dir()):
             raise SystemExit(f"--build-receipt: {a.build_receipt} must be a file outside {a.receipts}, "
                              "in a directory that exists")
     launched = manifest(a.receipts)
