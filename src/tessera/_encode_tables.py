@@ -142,13 +142,37 @@ def grid_vector_table(
     return _grid_vector_table_cpu(grid, dtype).to(device=target, copy=True)
 
 
+class _Codes:
+    """``EncodedUnit.codes``: the stored plane, or a window body's ``window_codes[anchors]``.
+
+    The encoder stores no code plane for a window body (``None``): its codes
+    are a function of its states, and an int64 copy of them held 8 bytes a
+    position into the first Viterbi call, 4.07 GB at lm_head [248320, 2048]
+    (tessera#2964).  A read computes them where the states are and keeps
+    nothing.  Every unit that stores codes -- TCQ, a window body whose release
+    moved some, a parsed unit's zero view -- reads them as stored.  The value lives
+    in the instance ``__dict__`` under the field's own name, so ``copy.copy``
+    and pickle carry what is stored and compute nothing.  Class access raises,
+    which is how a dataclass field learns it has no default.
+    """
+
+    def __get__(self, unit, owner=None):
+        if unit is None:
+            raise AttributeError("codes")
+        codes = unit.__dict__["codes"]
+        return unit.window_codes.to(unit.anchors.device, torch.long)[unit.anchors] if codes is None else codes
+
+    def __set__(self, unit, codes):
+        unit.__dict__["codes"] = codes
+
+
 @dataclass
 class EncodedUnit:
     """One encoded Linear: every plane, plus what the accountant needs."""
 
     rates: "tuple[int, ...]"
-    anchors: torch.Tensor        # [rows, cols] int64, index into forest anchors
-    codes: torch.Tensor          # [rows, cols] int64, E2M1 nibble after Stage C
+    anchors: torch.Tensor        # [rows, cols] int64 forest anchor; int32 state under WINDOW
+    codes: "torch.Tensor | None" = _Codes()   # [rows, cols] int64 grid code (``_Codes``)
     body_bits: torch.Tensor      # [rows, cols] uint8, the R input bits per position
     completion_bits: torch.Tensor  # [rows, cols] int64, the c completion bits
     scale_base: torch.Tensor     # [groups] uint8, E8M0 exponent byte
@@ -202,7 +226,8 @@ class EncodedUnit:
     # The BODY plane's *kind* (schema minor 2).  Under ``WINDOW`` the trellis
     # is the bitshift trellis: ``anchors`` holds the per-position STATE (the
     # last ``window_bits`` bits of the column's stream), ``body_bits`` the R
-    # new bits per position, ``codes`` is ``window_codes[state]``, and the
+    # new bits per position, ``codes`` is ``window_codes[state]`` read on
+    # demand (``_Codes``), and the
     # completion plane is empty.  ``window_codes`` is the table -- one grid
     # code per state -- and it travels on the ALPHABET plane.  Wire, all
     # three: bound into the encoder profile id and read off the manifest.

@@ -24,7 +24,7 @@ from tessera.compensate import block_ldl, regularize_hessian
 from tessera.encode import _Pass, _encode_unit_steps, _run_pass, encode_unit, encode_units
 from tessera.errors import GrammarError
 from tessera.export import encode_linear, encode_linears
-from tessera.linear_encoding import DEFAULT_CODE
+from tessera.linear_encoding import DEFAULT_CODE, _stage_framing_planes
 from tessera.manifest import BodyKind, ScalePlaneKind
 
 cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
@@ -411,6 +411,24 @@ def test_compact_scale_and_need_planes_bit_exact_across_modes(monkeypatch):
         encode_units(ws_k2, build_forest(7, grid=K2), (7,) * 64, DEFAULT_CODE,
                      span=2, completion=0, scale_plane=ScalePlaneKind.LUT,
                      scale_refit=1, ldl=[ldl64, bad_ldl], ldl_block=32)
+
+
+def test_staging_a_window_batch_for_the_wire_computes_no_codes():
+    """tessera#2964: ``_stage_framing_planes`` copies each unit; it does not ``replace`` it.
+
+    ``dataclasses.replace`` reads every field, so it computed each window
+    unit's int64 codes and kept them on the copy that packing reads.  Called
+    directly here: the encoder stages only a CUDA batch.
+    Pre-fix: ``assert [False, False] == [True, True]``.
+    """
+    weights = [_weights(64, 512, s, dtype=torch.float32) for s in (0, 1)]
+    units = encode_units(weights, E4M3_GRID, (4,) * 512, DEFAULT_CODE, body=BodyKind.WINDOW,
+                         window_bits=8, scale_plane=ScalePlaneKind.CHANNEL, scale_refit=1)
+    framed = _stage_framing_planes(units)
+    assert [vars(unit)["codes"] is None for unit in framed] == [True, True]
+    for unit, staged in zip(units, framed):
+        for plane in ("anchors", "body_bits", "codes", "window_codes", "scale_rows"):
+            assert torch.equal(getattr(staged, plane), getattr(unit, plane)), plane
 
 
 @cuda

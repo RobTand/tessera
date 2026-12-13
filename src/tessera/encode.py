@@ -3609,11 +3609,16 @@ def _encode_unit_steps(
     # 1024-code k-tuple grid runs at R=9 and wrapped silently here, decoding
     # to weights worse than zero (rel_err 1.55) with nothing raising.
     body_dtype = torch.uint8 if max(rates) + (1 if span > 1 else 0) <= 8 else torch.int32
-    anchors = torch.empty(steps, cols, dtype=torch.long, device=device)
+    # A window state is below ``2^WINDOW_BITS_MAX``, so int32 holds it, and its
+    # codes are ``window_codes[state]``, which the unit computes on read: the
+    # encoder holds 5 bytes per position into its first Viterbi, not 17
+    # (tessera#2964).
+    tcq = body is BodyKind.TCQ
+    anchors = torch.empty(steps, cols, dtype=torch.long if tcq else torch.int32, device=device)
     body_bits = torch.empty(steps, cols, dtype=body_dtype, device=device)
-    completion_bits = (torch.zeros((steps, cols), dtype=torch.long, device=device) if body is BodyKind.TCQ
+    completion_bits = (torch.zeros((steps, cols), dtype=torch.long, device=device) if tcq
                        else torch.zeros((), dtype=torch.long, device=device).expand(steps, cols))
-    codes = torch.empty(steps, cols, dtype=torch.long, device=device)
+    codes = torch.empty(steps, cols, dtype=torch.long, device=device) if tcq else None
     if _shared_tables is not None:
         vkey = ("vectors", id(grid), device)
         vectors = _shared_tables.get(vkey)
@@ -4021,6 +4026,8 @@ def _encode_unit_steps(
     release_index = torch.zeros(0, dtype=torch.long, device=device)
     release_code = torch.zeros(0, dtype=torch.long, device=device)
     if released_positions:
+        # Release overrides codes, so a window body that releases stores them.
+        codes = schedule.window_index[anchors] if codes is None else codes
         scale = current_scale()
         values = grid_value_table(grid, device)
         decoded = values[codes] * scale
@@ -4205,6 +4212,12 @@ class _Schedule:
         return self.window_codes.long()
 
     @functools.cached_property
+    def window_decoded(self) -> torch.Tensor:
+        # Each state's reconstruction, ``[2^L, arity]``: a pass decodes its
+        # states through it with one gather and never builds int64 codes.
+        return self.vectors[self.window_index]
+
+    @functools.cached_property
     def window_vectors(self) -> object:
         vectors = self.vectors
         if (vectors.device.type == "cuda" and self.arity == 2
@@ -4212,7 +4225,7 @@ class _Schedule:
             from .window_viterbi import IndexedWindowTable
 
             return IndexedWindowTable.from_codes(self.window_codes, vectors)
-        return vectors[self.window_index]                       # [2^L, arity]
+        return self.window_decoded
 
     def columns_of(
         self, lo: int, hi: int, present: int
@@ -4294,7 +4307,7 @@ class _Pass:
     trellis weighting, or ``None``) has its shape.  ``ldl`` is the fp32 LDL
     factor or ``None``.  ``planes`` are the unit's own ``(anchors, body_bits,
     completion_bits, codes)``, which the pass rewrites when ``need_planes`` is
-    True.
+    True; a window body's ``codes`` is ``None`` (``EncodedUnit.codes``).
     """
 
     schedule: _Schedule
@@ -4322,6 +4335,15 @@ class _Pass:
 #: The CUDA caching allocator's block granule in bytes: a fresh tensor starts
 #: on one.  It is a multiple of the CPU allocator's 64-byte alignment.
 _ALLOC_GRANULE = 512
+
+#: The bytes one temporary of ``_run_pass``'s window epilogue may hold.  It
+#: bounds scratch and nothing else: every slab size writes the same values
+#: (``tests/test_window_body.py`` pins it), so it trades launches for memory.
+#: A slab holds at most two temporaries at once (a gather and its arity-2
+#: reshape), so the epilogue's scratch is at most 2 x 64 MiB = 128 MiB: half
+#: of the 256 MB that tessera#2964 allows it.  An lm_head [248320, 2048]
+#: takes 61 slabs; a unit of 4096 x 2048 positions takes one.
+_WINDOW_EPILOGUE_BYTES = 1 << 26
 
 
 def _pitched(count: int, rows: int, cols: int, device) -> torch.Tensor:
@@ -4394,7 +4416,8 @@ def _run_pass(passes: "list[_Pass]", nonfinite, *, _cache: "dict | None" = None)
             scale = scales[0].unsqueeze(0)
             weights = None if weights_list is None else weights_list[0].unsqueeze(0)
             if need_planes:
-                anchors, body_bits, completion_bits, codes = (pl.unsqueeze(0) for pl in passes[0].planes)
+                anchors, body_bits, completion_bits, codes = (
+                    None if pl is None else pl.unsqueeze(0) for pl in passes[0].planes)
             else:
                 anchors = body_bits = completion_bits = codes = None
         else:
@@ -4418,7 +4441,8 @@ def _run_pass(passes: "list[_Pass]", nonfinite, *, _cache: "dict | None" = None)
                 anchors = torch.empty((count, steps, cols), dtype=per_unit[0][0].dtype, device=device)
                 body_bits = torch.empty((count, steps, cols), dtype=per_unit[1][0].dtype, device=device)
                 completion_bits = torch.stack(per_unit[2]) if writes_completion else None
-                codes = torch.empty((count, steps, cols), dtype=per_unit[3][0].dtype, device=device)
+                codes = (None if per_unit[3][0] is None
+                         else torch.empty((count, steps, cols), dtype=per_unit[3][0].dtype, device=device))
             else:
                 anchors = body_bits = completion_bits = codes = None
         if sr > 1 and ldls is not None and s.ldl_block % sr != 0:
@@ -4498,7 +4522,29 @@ def _run_pass(passes: "list[_Pass]", nonfinite, *, _cache: "dict | None" = None)
                 return av[a].reshape(steps, count, width).permute(1, 0, 2)
             return av[a].reshape(steps, count, width, arity).permute(1, 0, 3, 2).reshape(count, rows, width)
 
-        def trellis_per_unit(targets, lo, hi, unit_targets=None):
+        def window_out(lo, hi, into):
+            return torch.empty((count, rows, hi - lo), dtype=s.window_decoded.dtype,
+                               device=device) if into is None else into
+
+        def window_states(state, rate, unit, which, local, out):
+            # ``state`` is ``[b, steps, n]``, units ``unit`` of the batch at
+            # columns ``which``.  Its planes (when the pass writes them) and
+            # its decoded grid units (into ``out[unit, :, local]``) are written
+            # a slab of steps at a time, so no temporary is a whole-state
+            # int64: one was 4 GB at lm_head [248320, 2048] (tessera#2964).
+            # Every element is computed as it was unsliced.
+            b, n = state.shape[0], state.shape[2]
+            dst = slice(None) if local is None else local
+            chunk = max(1, _WINDOW_EPILOGUE_BYTES // (b * n * max(8, 4 * arity)))
+            for r0 in range(0, steps, chunk):
+                part = state[:, r0 : r0 + chunk]
+                if need_planes:
+                    anchors[unit, r0 : r0 + chunk, which] = part.to(anchors.dtype)
+                    body_bits[unit, r0 : r0 + chunk, which] = (part & ((1 << rate) - 1)).to(s.body_dtype)
+                out[unit, r0 * arity : (r0 + chunk) * arity, dst] = (
+                    s.window_decoded[part].permute(0, 1, 3, 2).reshape(b, -1, n))
+
+        def trellis_per_unit(targets, lo, hi, unit_targets=None, into=None):
             block_rates = sorted(set().union(*(sc.rates[lo:hi] for sc in schedules)))
             rate_groups = []
             for rate in block_rates:
@@ -4525,25 +4571,14 @@ def _run_pass(passes: "list[_Pass]", nonfinite, *, _cache: "dict | None" = None)
                     [(rate, sub, sub_w) for rate, _, sub, sub_w in rate_groups],
                     s, nonfinite,
                 )
-                if need_planes:
-                    for (rate, active, _, _), state in zip(rate_groups, states):
-                        mask = (1 << rate) - 1
-                        offset = 0
-                        for i, which_i, _, width_i in active:
-                            part = state[:, offset : offset + width_i]
-                            anchors[i, :, which_i] = part
-                            body_bits[i, :, which_i] = (part & mask).to(s.body_dtype)
-                            codes[i, :, which_i] = s.window_index[part]
-                            offset += width_i
-                    return decode(codes[:, :, lo:hi])
-                block_codes = torch.empty((count, steps, hi - lo), dtype=torch.long, device=device)
-                for (_, active, _, _), state in zip(rate_groups, states):
+                out = window_out(lo, hi, into)
+                for (rate, active, _, _), state in zip(rate_groups, states):
                     offset = 0
-                    for i, _, local_i, width_i in active:
-                        dst = slice(None) if local_i is None else local_i
-                        block_codes[i, :, dst] = s.window_index[state[:, offset : offset + width_i]]
+                    for i, which_i, local_i, width_i in active:
+                        window_states(state[:, offset : offset + width_i].unsqueeze(0), rate,
+                                      slice(i, i + 1), which_i, local_i, out)
                         offset += width_i
-                return decode(block_codes)
+                return out
 
             block_codes = (
                 None if need_planes
@@ -4599,15 +4634,16 @@ def _run_pass(passes: "list[_Pass]", nonfinite, *, _cache: "dict | None" = None)
                     offset += width_i
             return decode(codes[:, :, lo:hi] if need_planes else block_codes)
 
-        def trellis(targets, lo, hi, unit_targets=None):
+        def trellis(targets, lo, hi, unit_targets=None, into=None):
             if not uniform_rates:
-                return trellis_per_unit(targets, lo, hi, unit_targets=unit_targets)
+                return trellis_per_unit(targets, lo, hi, unit_targets=unit_targets, into=into)
             # One Viterbi per rate on ``targets``, the ``[B, rows, hi - lo]``
             # columns ``[lo, hi)``: a mixed-rate schedule is a partition of
             # columns and not a harder problem.  Encoding a range is
             # bit-identical to the same columns of a full pass, which is all
             # LDLQ needs from the trellis.  Returns the decoded ``[B, rows,
-            # hi - lo]`` grid units for this range.
+            # hi - lo]`` grid units for this range; a window body writes them
+            # into ``into`` when the caller passes one.
             present_cols = [(rate, *s.columns_of(lo, hi, rate)) for rate in sorted(set(s.rates[lo:hi]))]
 
             def joined(local):
@@ -4619,20 +4655,10 @@ def _run_pass(passes: "list[_Pass]", nonfinite, *, _cache: "dict | None" = None)
                      for rate, which, local, width in present_cols],
                     s, nonfinite,
                 )
-                if need_planes:
-                    for (rate, which, _, _), state in zip(present_cols, states):
-                        state = split(state)
-                        anchors[:, :, which] = state
-                        body_bits[:, :, which] = (state & ((1 << rate) - 1)).to(s.body_dtype)
-                        codes[:, :, which] = s.window_index[state]
-                    return decode(codes[:, :, lo:hi])
-                if len(present_cols) == 1 and present_cols[0][2] is None:
-                    return decode(split(s.window_index[states[0]]))
-                block_codes = torch.empty((count, steps, hi - lo), dtype=torch.long, device=device)
-                for (_, _, local, _), state in zip(present_cols, states):
-                    dst = slice(None) if local is None else local
-                    block_codes[:, :, dst] = split(s.window_index[state])
-                return decode(block_codes)
+                out = window_out(lo, hi, into)
+                for (rate, which, local, _), state in zip(present_cols, states):
+                    window_states(split(state), rate, slice(None), which, local, out)
+                return out
 
             if not need_planes and len(present_cols) == 1 and present_cols[0][2] is None:
                 rate, which, local, width = present_cols[0]
@@ -4718,7 +4744,9 @@ def _run_pass(passes: "list[_Pass]", nonfinite, *, _cache: "dict | None" = None)
             else:
                 unit_targets = None
                 targets = base / scale
-            units.copy_(trellis(targets, 0, cols, unit_targets=unit_targets))
+            decoded = trellis(targets, 0, cols, unit_targets=unit_targets, into=units)
+            if decoded is not units:        # TCQ decodes into its own tensor
+                units.copy_(decoded)
         else:
             block = s.ldl_block
             contiguous_base = all(b.is_contiguous() for b in bases)
@@ -4801,15 +4829,10 @@ def _run_pass(passes: "list[_Pass]", nonfinite, *, _cache: "dict | None" = None)
                             else:
                                 residual[i][:, start:stop] = r_val
         if count > 1 and need_planes:
-            plane_pairs = [
-                (per_unit[0], anchors),
-                (per_unit[1], body_bits),
-                (per_unit[3], codes),
-            ]
-            if writes_completion:
-                plane_pairs.append((per_unit[2], completion_bits))
-            for planes, stacked in plane_pairs:
-                for plane, value in zip(planes, stacked):
+            # A plane the pass did not stack -- completion it does not write, a
+            # window body's codes -- has nothing to copy back.
+            for planes, stacked in zip(per_unit, (anchors, body_bits, completion_bits, codes)):
+                for plane, value in zip(planes, () if stacked is None else stacked):
                     plane.copy_(value)
         return [(units[i], None if ldlq_target is None else ldlq_target[i]) for i in range(count)]
 
