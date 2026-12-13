@@ -215,7 +215,7 @@ def test_fp8_scale(live, split):
     lib.dense_forward_roles_t2(
         torch.stack((x, -x)).to(torch.float8_e4m3fn), torch.tensor([[2.**126], [2.**125]], device="cuda"),
         *([plane] for plane in planes), words.numel(), 8, words.new_zeros(1), split,
-        torch.empty(split, 1, 128, 2, device="cuda"), y, 1, 64, False, None, True)
+        torch.empty(split, 1, 128, 2, device="cuda"), y, 1, 64, None, True)
     assert torch.all(y == 2.**125)
 
 

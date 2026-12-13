@@ -3317,8 +3317,11 @@ tessera#805). That is the path that already ran by default on both families,
 so no default launch, split or served bit moves. The setting was off by
 default, and no completed decode measurement on the served artifact is
 recorded.
-`routed_fused_window.cu` still holds the in-kernel reduction, which no Python
-caller reaches; Python passes a constant false for it.
+The library code is gone too: `routed_fused_window.cu` no longer has the
+one-term `dense_forward_roles` entry, the in-kernel split reduction (the
+`fixup` flag, the `tile_sem` arrival counts and the `BAR_CONS` barrier) or the
+`fixup` parameter of `dense_forward_roles_t2`. A split launch takes one role
+and `dense_reduce_kernel` or `dense_reduce_t2_kernel` reduces it.
 
 `routed_fused.dense_k_split` is the dispatcher every launch asks, so a forced
 split still binds. No route, rung, cell, served byte or contract field
