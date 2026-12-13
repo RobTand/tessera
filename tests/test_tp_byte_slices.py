@@ -14,29 +14,36 @@ row 0 and a halo at full depth.
 from __future__ import annotations
 
 import dataclasses
+from importlib.util import find_spec
 import os
 import random
 import subprocess
 import sys
 
 import pytest
-import torch
 
+from artifact_fixtures import make_artifact
 from tessera.alphabet import E2M1_GRID, E4M3_GRID, tuple_grid
 from tessera.container import parse_head
-from tessera.decode import reconstruct_unit
 from tessera.errors import GrammarError
-from tessera.export import encode_linear
-from tessera.manifest import BodyKind, ScalePlaneKind
-from tessera.serving.sharding import (AXIS_COLUMNS, AXIS_ROWS, ShardPlan, RoleShard,
-                                      _shard_unit_for_rank, plan_shard, role_byte_spans,
-                                      shard_parsed_roles, shard_role_from_spans)
-from tessera.slicing import can_shard, slice_unit
+from tessera.manifest import BodyKind, RotationState, ScalePlaneKind
 from tessera.trellis import ConvCode
-from tessera.tp_assemble import assemble_rank_unit_from_spans
 from tessera.tp_byte_slices import (HALO_PLANE, SHARED_PLANES, halo_steps, plan_segments,
                                     plan_tp_byte_slices, rank_window)
-from tessera.unit_artifact import build_unit_artifact, parse_unit_artifact
+
+HAS_TORCH = find_spec("torch") is not None
+needs_torch = pytest.mark.skipif(not HAS_TORCH, reason="encoding and assembly need torch")
+if HAS_TORCH:
+    import torch
+
+    from tessera.decode import reconstruct_unit
+    from tessera.export import encode_linear, tcq_cap_q256
+    from tessera.serving.sharding import (AXIS_COLUMNS, AXIS_ROWS, ShardPlan, RoleShard,
+                                          _shard_unit_for_rank, plan_shard, role_byte_spans,
+                                          shard_parsed_roles, shard_role_from_spans)
+    from tessera.slicing import can_shard, slice_unit
+    from tessera.tp_assemble import assemble_rank_unit_from_spans
+    from tessera.unit_artifact import build_unit_artifact, parse_unit_artifact
 
 TPS = (2, 4, 8)
 AXES = ("row", "column")
@@ -55,6 +62,7 @@ CASES = {
 
 @pytest.fixture(scope="module")
 def blobs():
+    pytest.importorskip("torch")
     out = {}
     for label, (grid, q256, rows, cols, extra) in CASES.items():
         torch.manual_seed(sum(map(ord, label)))
@@ -255,6 +263,73 @@ def test_an_impossible_request_is_refused_by_name(blobs, request_, message):
         plan_tp_byte_slices(blobs["e4m3-1088/window-channel"], **request_)
 
 
+@pytest.mark.parametrize("field,value", [
+    *(("tp_rank", v) for v in (False, 0.9, "0", -1, 1)),
+    *(("tp_size", v) for v in (True, 1.9, "1", -1, 0)),
+    *(("base_offset", v) for v in (True, 1.9, "1", -1)),
+])
+def test_span_bounds_are_exact_integers(field, value):
+    blob = make_artifact()[2]
+    args = dict(axis="row", tp_rank=0, tp_size=1)
+    args[field] = value
+    with pytest.raises(GrammarError, match=field):
+        plan_tp_byte_slices(blob, **args)
+    if HAS_TORCH:
+        with pytest.raises(GrammarError, match=field):
+            assemble_rank_unit_from_spans(blob, {}, **args)
+
+
+def test_rotated_unit_is_refused_without_torch():
+    head = parse_head(make_artifact()[2])
+    branch = dataclasses.replace(head.manifest.branch, rotation=RotationState.R_IN_ONLY)
+    rotated = dataclasses.replace(head, manifest=dataclasses.replace(head.manifest, branch=branch))
+    with pytest.raises(GrammarError, match="R_IN_ONLY rotation is a 32-column block"):
+        plan_tp_byte_slices(rotated, axis="row", tp_rank=0, tp_size=2)
+
+
+@pytest.mark.parametrize("case", ["extra", "nonmapping", "nonbuffer", "short"])
+def test_fetched_is_exactly_the_planned_buffers(blobs, case):
+    blob = blobs["e2m1-320/tcq-lut"]
+    args = dict(axis="column", tp_rank=0, tp_size=2)
+    spans = plan_tp_byte_slices(blob, **args)
+    fetched = _fetch(blob, spans)
+    span = spans[-1]
+    if case == "extra":
+        fetched[dataclasses.replace(span, unit_id="foreign")] = fetched[span]
+        message = "unexpected.*foreign"
+    elif case == "nonmapping":
+        fetched = list(fetched.items())
+        message = "fetched"
+    elif case == "nonbuffer":
+        fetched[span] = list(fetched[span])
+        message = "bytes-like"
+    else:
+        fetched[span] = fetched[span][1:]
+        message = "not fetched whole"
+    with pytest.raises(GrammarError, match=message):
+        assemble_rank_unit_from_spans(blob, fetched, **args)
+
+
+@needs_torch
+@pytest.mark.parametrize("tp", [3, 5])
+@pytest.mark.parametrize("axis", AXES)
+def test_full_rate_tcq_odd_world_matches_every_cut(axis, tp):
+    weights = torch.randn(16 * tp, 32 * tp, generator=torch.Generator().manual_seed(tp))
+    blob = encode_linear(weights, grid=E2M1_GRID, q256=tcq_cap_q256(E2M1_GRID),
+                         scale_refit=0, trellis_weighting="scale").blob
+    parsed = parse_unit_artifact(blob)
+    assert parsed.manifest.body is BodyKind.TCQ and parsed.unit.completion_limit is None
+    width = 16 if axis == "row" else 32
+    for rank in range(tp):
+        args = dict(axis=axis, tp_rank=rank, tp_size=tp)
+        fetched = _fetch(memoryview(blob), plan_tp_byte_slices(blob, **args))
+        got = assemble_rank_unit_from_spans(blob, fetched, **args).unit
+        cut = (rank * width, (rank + 1) * width)
+        want = slice_unit(parsed, **({"rows": cut} if axis == "row" else {"cols": cut}))
+        assert got.completion_limit is want.completion_limit is None
+        assert not _same(got, want), (rank, _same(got, want))
+
+
 def test_a_shard_and_a_truncated_blob_and_a_missing_span_are_refused(blobs):
     blob = blobs["e2m1-256/tcq-s6b"]
     parsed = parse_unit_artifact(blob)
@@ -270,6 +345,7 @@ def test_a_shard_and_a_truncated_blob_and_a_missing_span_are_refused(blobs):
         assemble_rank_unit_from_spans(blob, fetched, axis="column", tp_rank=1, tp_size=2)
 
 
+@needs_torch
 def test_a_released_unit_is_refused_by_name():
     from tessera.encode import encode_unit
     from tessera.export import _plan_for, wire_recipe
@@ -334,7 +410,7 @@ def test_rank_matmuls_equal_the_tp1_decode_sliced(blobs):
                     label, axis, tp, rank)
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="the device arm needs a GPU")
+@pytest.mark.skipif(not HAS_TORCH or not torch.cuda.is_available(), reason="the device arm needs a GPU")
 def test_on_the_device_each_rank_builds_the_tp1_slice_and_its_matmul(blobs):
     """The same parity with the rank's unit built, decoded and multiplied on
     the device.  The reference slice is made contiguous so both products run
@@ -464,6 +540,7 @@ def test_the_planner_plans_in_a_process_without_torch(blobs, tmp_path):
     assert int(run.stdout) > 0
 
 
+@needs_torch
 def test_a_rate9_window_halo_keeps_its_ninth_bit():
     """R2 #1: a BF16 window symbol is ``rate`` bits wide.  At R=9, L=18 the
     halo symbol's ninth bit is part of the start state, so a halo held in

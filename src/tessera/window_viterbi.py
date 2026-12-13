@@ -1043,6 +1043,65 @@ def _layout(device, low: int, cols: int, chunk: int):
     return nmax, width, descs
 
 
+class _CaptureUnsyncedError(RuntimeError):
+    """A failed graph capture left work on its warm stream that the caller is not ordered after."""
+
+
+def _join(current, warm):
+    """Order ``current`` after ``warm``, or else drain ``warm``.
+
+    After a failed capture the caller's stream can run work over the
+    buffers that the warm-up writes on ``warm``: the TCQ plan's eager
+    fallback, or a later call that reuses their memory.  When neither step
+    works, those buffers can still be written, and the caller must drop the
+    plan without running it.
+    """
+    try:
+        current.wait_stream(warm)
+    except Exception:
+        try:
+            warm.synchronize()
+        except Exception as error:
+            raise _CaptureUnsyncedError(
+                "the capture could neither order the caller after its warm "
+                "stream nor drain it, so the plan's buffers can still be written"
+            ) from error
+        raise
+
+
+def _capture_graph(plan, work):
+    """Warm ``work`` on a side stream, then capture it as one graph on ``plan.device``.
+
+    The plan's device is current throughout (tessera#2965): ATen and Triton run
+    on the current device and its stream, so a capture opened on another
+    device records nothing.  Each CUDA tensor of the plan is recorded on the
+    warm stream before the warm-up writes it, so a plan dropped after a failed
+    capture does not free memory that ``warm`` can still write.  ``_join``
+    orders the caller after the warm-up even when the warm-up raises.
+    ``torch.cuda.graph`` selects the caller's stream again only after
+    ``capture_end`` returns, so the outer ``torch.cuda.stream`` does it when
+    the capture raises.
+    """
+    with _CAPTURE_LOCK, torch.cuda.device(plan.device):
+        current = torch.cuda.current_stream(plan.device)
+        warm = torch.cuda.Stream(device=plan.device)
+        warm.wait_stream(current)
+        for name in type(plan).__slots__:
+            buffer = getattr(plan, name, None)
+            if getattr(buffer, "is_cuda", False):
+                buffer.record_stream(warm)
+        try:
+            with torch.cuda.stream(warm):
+                work()             # compiles and warms; capture runs nothing
+        finally:
+            _join(current, warm)
+        graph = torch.cuda.CUDAGraph()
+        with (torch.cuda.stream(warm),
+              torch.cuda.graph(graph, stream=warm, capture_error_mode="thread_local")):
+            work()
+    return graph
+
+
 class _WindowPlan:
     """One window Viterbi's tensors, and the graph that replays its batch.
 
@@ -1284,20 +1343,11 @@ class _WindowPlan:
         a window capture and a TCQ capture cannot overlap either.  The one call
         no mode permits while a capture is open anywhere is a device-wide
         ``torch.cuda.synchronize()``: nothing in this package makes one, and a
-        threaded caller must not either.
+        threaded caller must not either.  ``_capture_graph`` holds the rest.
         """
-        with _CAPTURE_LOCK, torch.cuda.device(self.device):
+        with torch.cuda.device(self.device):
             self.ctl.copy_(self.desc[0])
-            current = torch.cuda.current_stream(self.device)
-            warm = torch.cuda.Stream(device=self.device)
-            warm.wait_stream(current)
-            with torch.cuda.stream(warm):
-                self.one_batch()             # compiles and warms; capture runs nothing
-            current.wait_stream(warm)
-            graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(graph, stream=warm, capture_error_mode="thread_local"):
-                self.one_batch()
-        self.graph = graph
+        self.graph = _capture_graph(self, self.one_batch)
 
     def replay(self):
         """Run the batch on the plan's device: Triton launches on the current device and its stream."""
@@ -1438,7 +1488,14 @@ def viterbi_window_fused(targets, vectors, window_bits: int, rate: int,
               window_codes=vectors._window_codes if cuda_kind == "a2_u8" else None,
               grid_vectors=vectors._grid_vectors if cuda_kind == "a2_u8" else None)
     if wants_graph and plan.graph is None:
-        plan.capture()
+        try:
+            plan.capture()
+        except BaseException:
+            # The warm stream may still write this plan's buffers, so no later
+            # call may bind them: the plan leaves the cache, on an interrupt too.
+            plans = _window_maps()[0]
+            plans.pop(next((key for key, cached in plans.items() if cached is plan), None), None)
+            raise
 
     if plan.cuda_kind is None:
         import triton

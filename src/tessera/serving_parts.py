@@ -580,7 +580,7 @@ def per_rank_fit_items(*, tp_size: int, routed_bytes_by_rank, mtp_duplicate_byte
         "mtp_draft_layers": int(mtp_layers),
         "note": ("routed_moe_resident_mode_bytes is each rank's cut of every routed stack "
                  "(native packed words, scales, init, selected composed tables, launch "
-                 "descriptors, the expert inverse and class counters); "
+                 "descriptors and the expert inverse); "
                  "mtp_draft_embed_head_duplicate_bytes is the MTP draft's own rank-local "
                  "embed_tokens + lm_head (0 when the config declares no draft layers, or when "
                  "its architecture's stock draft shares the target's vocabulary modules; that 0 "

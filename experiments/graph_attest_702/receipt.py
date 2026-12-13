@@ -6,8 +6,8 @@ RECEIPTS holds one directory per arm. MANIFEST maps each arm to a flux_job_id.
 Each graph arm also names the launch's dispatch_attempt in the manifest and
 engine arguments. The launcher passes it to every worker as GA_DISPATCH_ATTEMPT.
 The historical arm and submission drivers are archived under
-archive/flux-migration/R-CONTESTED/experiments/graph_attest_702; there is no
-live manifest producer here. Every graph arm is judged against
+archive/flux-migration/R-CONTESTED/experiments/graph_attest_702; the live
+manifest producer is qwen4_arm_driver.py (Qwen4-35B-A3B, TP 1). Every graph arm is judged against
 the eager pool named by --eager with the tessera#508 membership predicate
 (``eq-member-508.py``'s ``members``); the long-context passes (<ARM>-long)
 are judged the same way and recorded as a screen. The rule, the schema and
@@ -45,6 +45,11 @@ _LAUNCH_ARGV = re.compile(r"serve_(?:args|rank[0-9]+)")
 
 def sha256(path: pathlib.Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def named(value) -> bool:
+    """A provenance value names something: a string with a character that is not blank."""
+    return isinstance(value, str) and bool(value.strip())
 
 
 def engine_args(arm_dir: pathlib.Path, arm: str) -> dict[str, str]:
@@ -142,7 +147,15 @@ _SCOPE_FLAGS = {"tensor_parallel_size": "--tensor-parallel-size",
 _LAUNCH_VALUE_FLAGS = {*_SCOPE_FLAGS.values(), "--compilation-config", "--kernel-config",
                        "--speculative-config", "--model"}
 _LAUNCH_ALIASES = {"-tp": "--tensor-parallel-size", "-cc": "--compilation-config", "-sc": "--speculative-config"}
-_UNVERIFIED_SCOPE_FLAGS = {"--config", "--spec-method", "--spec-model", "--spec-tokens"}
+#: Options that move a scope value past the fields this producer reads: a launch file, the
+#: speculative shorthand, another model config than the hashed one (--hf-config-path,
+#: --hf-overrides), and compilation settings outside --compilation-config. vLLM dae9b505a
+#: has --cudagraph-capture-sizes, --max-cudagraph-capture-size and --optimization-level
+#: (-O); the last two names are not its options and are refused if a vLLM adds them.
+_UNVERIFIED_SCOPE_FLAGS = {"--config", "--spec-method", "--spec-model", "--spec-tokens",
+                           "--hf-config-path", "--hf-overrides", "--optimization-level",
+                           "--cudagraph-capture-sizes", "--max-cudagraph-capture-size",
+                           "--decode-cudagraph-capture-request-sizes", "--capture-sizes"}
 _LAUNCH_SCOPE_FLAGS = _LAUNCH_VALUE_FLAGS | _MODE_FLAGS.keys() | _UNVERIFIED_SCOPE_FLAGS
 _REFERENCE = re.compile(r"[a-z0-9./:_-]+@sha256:[0-9a-f]{64}")
 
@@ -164,7 +177,9 @@ def _launch_words(words: list[str], source: str) -> list[str]:
             argv.append(word)
             continue
         base, dot, suffix = name.partition(".")
-        base = base.replace("_", "-") if base.startswith("--") else _LAUNCH_ALIASES.get(base, base)
+        # vLLM reads -O, -O3 and -O=3 as --optimization-level.
+        base = (base.replace("_", "-") if base.startswith("--") else
+                "--optimization-level" if base.startswith("-O") else _LAUNCH_ALIASES.get(base, base))
         if (base in _UNVERIFIED_SCOPE_FLAGS or (dot and base in _LAUNCH_SCOPE_FLAGS)
                 or (separator and _MODE_FLAGS.get(base) == 0)
                 or (base.startswith("--") and base not in _LAUNCH_SCOPE_FLAGS
@@ -304,7 +319,12 @@ def arm_scope(args: dict[str, str], arm: str, legacy_scripts: dict | None = None
         raise SystemExit(f"{arm}: the arm did not record {missing}; its scope is unknown")
     kernel = json.loads(_flag(argv, "--kernel-config", arm) or args.get("kernel_json") or "{}")
     kernel.pop("ir_op_priority", None)
-    return {"image": image, "model_config_sha256": sha256(config),
+    digest = sha256(config)
+    # An arm that recorded the digest of the config.json it launched with attests those bytes only.
+    if args.get("model_config_sha256", digest) != digest:
+        raise SystemExit(f"{arm}: {config} is not the config.json that the arm launched with "
+                         "(model_config_sha256)")
+    return {"image": image, "model_config_sha256": digest,
             "tessera_src_sha256": args["src_sha256"],
             "speculative_tokens": spec["num_speculative_tokens"] if spec is not None else 0,
             **values,
@@ -358,6 +378,8 @@ def arm_record(receipts, manifest, runs, screens, arm, pool, legacy_scripts=None
                for key, launch in launches.items()}
     comp = configs.get("serve_rank0", configs.get("serve_args"))
     submission = manifest.get(arm, {})
+    if not named(submission.get("flux_job_id")):
+        raise SystemExit(f"{arm}: the manifest names no flux_job_id for this arm")
     attempt = None if eager else submission.get("dispatch_attempt")
     if not eager and (not graph_receipt.valid_dispatch_attempt(attempt) or args.get("dispatch_attempt") != attempt):
         raise SystemExit(f"{arm}: dispatch_attempt must match the current launch manifest")
@@ -402,6 +424,8 @@ def main() -> int:
     ap.add_argument("--image", default=None,
                     help="optional cross-check: refuse unless the arms measured this image")
     a = ap.parse_args()
+    if a.interface is not None and not named(a.interface):
+        raise SystemExit("--interface names no vLLM interface")
     manifest = graph_equality.load_json_object(a.manifest)
     eager, graph = a.eager.split(","), a.graph.split(",")
     why = graph_receipt.names_refusal(eager, graph)

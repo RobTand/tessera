@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from collections import deque
 from collections.abc import Callable
+import copy
 from dataclasses import dataclass, replace
 from fractions import Fraction
 from functools import lru_cache
@@ -338,7 +339,12 @@ def _stage_framing_planes(units):
         completion = host(u.completion_bits for u in units)
     if first.body_bits.is_cuda:
         torch.cuda.current_stream(first.body_bits.device).synchronize()
-    return [replace(unit, completion_bits=c, **out) for unit, c, out in zip(units, completion, staged)]
+    # ``copy``, not ``replace``: ``replace`` reads every field, and reading a
+    # window unit's ``codes`` builds the int64 plane the unit does not store.
+    framed = [copy.copy(unit) for unit in units]
+    for unit, c, out in zip(framed, completion, staged):
+        vars(unit).update(completion_bits=c, **out)
+    return framed
 
 
 def encode_linears_planes(

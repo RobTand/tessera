@@ -1265,7 +1265,6 @@ class FusedRoutedWindowMoE:
     table_gate: torch.Tensor
     table_up: torch.Tensor
     table_down: torch.Tensor
-    counters: torch.Tensor
     operands: dict
     class_issue_order: tuple
     dispatch_resources: _DispatchResources | None
@@ -1324,7 +1323,6 @@ class FusedRoutedWindowMoE:
             tile_words=[v for c in classes for v in (c.tile_words_gate_up, c.tile_words_down)],
             slot_words=[v for c in classes for v in (c.slot_words_gate_up, c.slot_words_down)],
             piece_major=down.word_layout != "legacy")
-        counters = torch.zeros((len(classes), 2), dtype=torch.int32, device=down.device)
         uniform = None
         resources = None
         resource_key = None
@@ -1343,7 +1341,7 @@ class FusedRoutedWindowMoE:
         return cls(*(_native_view(b, t) for b, t in zip((gate, up, down), tables)),
             family=down.family, library=library,
             expert_classes=descriptors, classes=tuple(classes), table_gate=tables[0],
-            table_up=tables[1], table_down=tables[2], counters=counters,
+            table_up=tables[1], table_down=tables[2],
             operands=operands, class_issue_order=tuple(range(len(classes))),
             dispatch_resources=resources, resource_key=resource_key, activation=activation, uniform=uniform)
 
@@ -1375,7 +1373,6 @@ class FusedRoutedWindowMoE:
                 value = getattr(c, field.name)
                 if isinstance(value, torch.Tensor):
                     yield f"routed_classes.class_{i}.{field.name}", value
-        yield "routed_classes.counters", self.counters
 
     def resident_bytes(self):
         from .serving.residency import resident_storage_bytes
@@ -1399,7 +1396,8 @@ class FusedRoutedWindowMoE:
         routed_class_dispatch.dispatch_class_projection(mode, x, a_scale, routing,
             parameters=self.operands,
             starts=self.operands["starts"], ends=self.operands["ends"],
-            issue_order=self.class_issue_order, counters=torch.empty_like(self.counters),
+            issue_order=self.class_issue_order,
+            counters=torch.empty((len(self.classes), 2), dtype=torch.int32, device=self.device),
             resources=self.dispatch_resources, mul_weight=mul_weight, limit=limit,
             a_row_mode=a_row_mode, out=out)
 
@@ -1439,7 +1437,8 @@ class FusedRoutedWindowMoE:
                 input_weight=apply_router_weight_on_input, limit=limit if limit is not None else float("inf"), shared=shared)
         from .routed_window_op import _routed_window_classes
         return _routed_window_classes(x, expert_ids, routing_weights, shared,
-            **self.operands, issue_order=list(self.class_issue_order), counters=torch.empty_like(self.counters),
+            **self.operands, issue_order=list(self.class_issue_order),
+            counters=torch.empty((len(self.classes), 2), dtype=torch.int32, device=self.device),
             library=self.library, resource_key=self.resource_key,
             input_weight=apply_router_weight_on_input, swiglu_limit=limit if limit is not None else float("inf"))
 

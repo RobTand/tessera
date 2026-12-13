@@ -46,9 +46,12 @@ class Envelope:
             raise TimeoutError("whole graph window expired" if cleanup else "graph work deadline; cleanup reserve begins")
         return left
 
-    def run(self, argv: list[str], *, check=True, cleanup=False, tick=None,
+    def run(self, argv: list[str], *, check=True, cleanup=False, tick=None, started=None,
             stdout=None, env=None, input_text=None, limit=30, text=True) -> subprocess.CompletedProcess:
-        """A subprocess and its process group share the same finite envelope."""
+        """A subprocess and its process group share the same finite envelope.
+
+        ``started`` receives the process once, so that ``tick`` can signal a serve to stop.
+        """
         cap = min(self.remaining(cleanup=cleanup), limit)
         process = subprocess.Popen(argv, start_new_session=True, text=text, env=env,
                                    stdin=subprocess.PIPE if input_text is not None else subprocess.DEVNULL,
@@ -56,6 +59,8 @@ class Envelope:
                                    stderr=subprocess.STDOUT)
         until = time.monotonic() + cap
         try:
+            if started:
+                started(process)
             first = True
             while True:
                 if tick:

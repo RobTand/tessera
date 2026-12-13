@@ -142,13 +142,37 @@ def grid_vector_table(
     return _grid_vector_table_cpu(grid, dtype).to(device=target, copy=True)
 
 
+class _Codes:
+    """``EncodedUnit.codes``: the stored plane, or a window body's ``window_codes[anchors]``.
+
+    The encoder stores no code plane for a window body (``None``): its codes
+    are a function of its states, and an int64 copy of them held 8 bytes a
+    position into the first Viterbi call, 4.07 GB at lm_head [248320, 2048]
+    (tessera#2964).  A read computes them where the states are and keeps
+    nothing.  Every unit that stores codes -- TCQ, a window body whose release
+    moved some, a parsed unit's zero view -- reads them as stored.  The value lives
+    in the instance ``__dict__`` under the field's own name, so ``copy.copy``
+    and pickle carry what is stored and compute nothing.  Class access raises,
+    which is how a dataclass field learns it has no default.
+    """
+
+    def __get__(self, unit, owner=None):
+        if unit is None:
+            raise AttributeError("codes")
+        codes = unit.__dict__["codes"]
+        return unit.window_codes.to(unit.anchors.device, torch.long)[unit.anchors] if codes is None else codes
+
+    def __set__(self, unit, codes):
+        unit.__dict__["codes"] = codes
+
+
 @dataclass
 class EncodedUnit:
     """One encoded Linear: every plane, plus what the accountant needs."""
 
     rates: "tuple[int, ...]"
-    anchors: torch.Tensor        # [rows, cols] int64, index into forest anchors
-    codes: torch.Tensor          # [rows, cols] int64, E2M1 nibble after Stage C
+    anchors: torch.Tensor        # [rows, cols] int64 forest anchor; int32 state under WINDOW
+    codes: "torch.Tensor | None" = _Codes()   # [rows, cols] int64 grid code (``_Codes``)
     body_bits: torch.Tensor      # [rows, cols] uint8, the R input bits per position
     completion_bits: torch.Tensor  # [rows, cols] int64, the c completion bits
     scale_base: torch.Tensor     # [groups] uint8, E8M0 exponent byte
@@ -202,7 +226,8 @@ class EncodedUnit:
     # The BODY plane's *kind* (schema minor 2).  Under ``WINDOW`` the trellis
     # is the bitshift trellis: ``anchors`` holds the per-position STATE (the
     # last ``window_bits`` bits of the column's stream), ``body_bits`` the R
-    # new bits per position, ``codes`` is ``window_codes[state]``, and the
+    # new bits per position, ``codes`` is ``window_codes[state]`` read on
+    # demand (``_Codes``), and the
     # completion plane is empty.  ``window_codes`` is the table -- one grid
     # code per state -- and it travels on the ALPHABET plane.  Wire, all
     # three: bound into the encoder profile id and read off the manifest.
@@ -292,10 +317,93 @@ def _canonical_release_order(
     return torch.cat(chosen)
 
 
+def _last_pow2(v: int) -> int:
+    return 1 << (v.bit_length() - 1)
+
+
+def _div_up(a: int, b: int) -> int:
+    return -(-a // b)
+
+
+@dataclass(frozen=True)
+class SumPlan:
+    """The vector loads and block layout for one LUT cost."""
+
+    n: int
+    lanes: int      # block width: the threads of one block, a power of two
+    blocks: int     # ctas_per_output: the blocks the input is split across (1: none)
+    step: int       # the vectors between one thread's successive loads
+    vectors: int    # the most loads any thread makes
+
+    @property
+    def tail(self) -> int:
+        """Elements past the last whole four-element load."""
+        return self.n % 4
+
+    @property
+    def rows(self) -> int:
+        """The most staged block values one lane sums when ``blocks > 1``."""
+        return _div_up(self.blocks, self.lanes)
+
+
+_MIN_VECTORISED = 128
+
+
+@functools.lru_cache(maxsize=512)
+def sum_plan(n: int) -> SumPlan:
+    """Fix the CUDA Reduce.cuh layout to GB10 for all devices.
+
+    One output needs one row of threads. A block splits only at 256
+    values per thread, where its width is already 512. GB10 has 48 SMs
+    with 1536 threads each. These constants define the arithmetic order.
+    """
+    if n < _MIN_VECTORISED:
+        raise ValueError(f"vector loads need at least {_MIN_VECTORISED} targets, got {n}")
+    lanes = min(512, _last_pow2(n // 4))
+    values = _div_up(n, lanes)
+    blocks = 1
+    if values >= 256:
+        grid = 48 * (1536 // lanes)
+        blocks = max(min(grid, _div_up(values, 16)), _div_up(values, 256))
+    step = lanes * blocks
+    return SumPlan(n, lanes, blocks, step, _div_up(n // 4, step))
+
+
+def _sum_rows(values: torch.Tensor, width: int) -> torch.Tensor:
+    """Add successive rows to the same lanes. The last row can be short."""
+    acc = values.new_zeros((width, *values.shape[1:]))
+    for row in values.split(width):
+        acc[:len(row)].add_(row)
+    return acc
+
+
+def _lane_tree(lanes: torch.Tensor) -> torch.Tensor:
+    """Combine the two halves of each row until only lane zero remains."""
+    while lanes.shape[-1] > 1:
+        low, high = lanes.chunk(2, dim=-1)
+        lanes = low + high
+    return lanes.squeeze(-1)
+
+
 def _lut_cost(targets: torch.Tensor, weights: torch.Tensor, table: torch.Tensor) -> torch.Tensor:
-    """``sum_h A_h (s_h - nearest(table, s_h))^2`` -- the plane's weighted error."""
+    """Weighted error in the same order as the native and Triton swap kernels."""
     gap = (targets[:, None] - table[None, :]).abs().amin(dim=1)
-    return (weights * gap * gap).sum()
+    terms = (weights * gap) * gap
+    n = terms.numel()
+    if n < _MIN_VECTORISED:
+        return _lane_tree(_sum_rows(terms, _last_pow2(max(n, 1))))
+
+    plan = sum_plan(n)
+    end = n - plan.tail
+    acc = _sum_rows(terms[:end].reshape(-1, 4), plan.step)
+    if plan.tail:
+        acc[:plan.tail, 0].add_(terms[end:])
+    a, b, c, d = acc.unbind(1)
+    lanes = a + b + c + d
+    blocks = _lane_tree(lanes.view(plan.blocks, plan.lanes))
+    if plan.blocks == 1:
+        return blocks[0]
+    return _lane_tree(_sum_rows(blocks, plan.lanes))
 
 
 @functools.lru_cache(maxsize=32)

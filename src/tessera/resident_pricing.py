@@ -571,9 +571,9 @@ def held_table_bytes(layouts, experts, *, element_bytes: int, table_plan, backen
     return table * sum(rows for p, (rows, owner) in enumerate(plan) if owner == p)
 
 
-def lut_stack_resident_bytes(family, experts, layouts, *, class_count, tile_rows, table_element_bytes, table_plan,
+def lut_stack_resident_bytes(family, experts, layouts, *, tile_rows, table_element_bytes, table_plan,
                              backend="cuda"):
-    """Price the rank-local projections, their held tables, inverse expert map and class counters.
+    """Price the rank-local projections, their held tables and inverse expert map.
 
     ``table_plan`` is the runtime's rule (``table_plan.routed_table_plan``,
     passed down so this module stays a leaf) applied to each layout's
@@ -592,4 +592,4 @@ def lut_stack_resident_bytes(family, experts, layouts, *, class_count, tile_rows
         return 0, 0
     tables = held_table_bytes(layouts, experts, element_bytes=table_element_bytes, table_plan=table_plan,
                               backend=backend)
-    return units, tables + launch + 4 * experts + 8 * class_count
+    return units, tables + launch + 4 * experts

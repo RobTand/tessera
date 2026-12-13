@@ -250,7 +250,7 @@ RDNA selects its own lane from the wire. The field remains optional through v88.
 Re-stamped 2026-12-08 for dense fused-window plane retirement and exact library-width pricing ([issue 2257](https://github.com/RobTand/tessera/issues/2257)).
 
 On CUDA `LANE_FUSED` (`PreparedDenseNativeModule` serving `TESSERA_FP8` T1/T2 and `TESSERA_BF16` via `tessera::fused_window_dense` / `tessera::fused_window_dense_t2`), `PreparedDenseNativeModule` retires the Triton-only `PreparedWindowGemm` planes (`table`, `codes`, `native`, `runs`, `perm`) once `FusedDenseWindowRole` is built and retains only the seven tensors the fused dense kernel consumes per role (`FusedDenseWindowRole.named_tensors()`: `words`, `init`, `wscale`, `fused_table16`, `fused_has_init`, `fused_runs`, `fused_bdesc`; also shared by `serving.tied_vocab.FusedVocabulary`). Load-time decoders (`serving.e4m3_prefill._decode_role` and `serving.projection_routes._window_weight`) decode through `FusedDenseWindowRole.__call__` / `with_unit_scale` on `LANE_FUSED` and through `PreparedWindowGemm` on `LANE_TRITON`.
-`resident_pricing` (`dense_fused_role_refusal`, `dense_fused_role_resident_bytes`, `dense_triton_role_resident_bytes`, `fused_table_element_bytes`) and `serving_parts.dense_resident_bytes_resident_mode` price exact retained dense bytes per lane and library: on `LANE_FUSED`, `rows * 4` (route `row_scale` / `scale_b`) plus per role `words + rows * 4 + cols * 4 + 4 (fused_has_init) + 32 (fused_runs) + 48 * (cols // 32) (fused_bdesc) + element_bytes * 2^14 (fused_table16)`, where `element_bytes` is `1` (`16,384 B`) for `native_library="e4m3mma"` and `2` (`32,768 B`) for `native_library="e4m3"` or `"value"`; missing or invalid `native_library` on a `LANE_FUSED` module fails closed rather than guessing a table width. Ineligible CUDA shapes/rates, explicit `lane="triton"` (`TESSERA_DENSE_FUSED=0`), and RDNA one-term fallback modules price `PreparedWindowGemm` on `LANE_TRITON`. `export_serving` supplies `library_for(..., token=args.target_platform)` for CUDA dense BF16/FP8 modules, `residency_plan` accepts optional `native_library` and `lane` on CUDA `dense_window` allocations (failing closed when `native_library` is omitted on fused-eligible rank-local shards), and `tests/test_audit_byte_baseline.py` proves `0 B` drift between `PreparedDenseNativeModule` residency and `dense_resident_bytes_resident_mode` across `e4m3mma` (T1/T2), `e4m3` (T1/T2), `value` (including rates > 8 and two-run schedules), and `LANE_TRITON` fallbacks.
+`resident_pricing` (`dense_fused_role_refusal`, `dense_fused_role_resident_bytes`, `dense_triton_role_resident_bytes`, `fused_table_element_bytes`) and `serving_parts.dense_resident_bytes_resident_mode` price exact retained dense bytes per lane and library: on `LANE_FUSED`, `rows * 4` (route `row_scale` / `scale_b`) plus per role `words + rows * 4 + cols * 4 + 4 (fused_has_init) + 32 (fused_runs) + 48 * (cols // 32) (fused_bdesc) + element_bytes * 2^14 (fused_table16)`, where `element_bytes` is `1` (`16,384 B`) for `native_library="e4m3mma"` and `2` (`32,768 B`) for `native_library="e4m3"` or `"value"`; missing or invalid `native_library` on a `LANE_FUSED` module fails closed rather than guessing a table width. Ineligible CUDA shapes/rates, explicit `lane="triton"`, and RDNA one-term fallback modules price `PreparedWindowGemm` on `LANE_TRITON`; `TESSERA_DENSE_FUSED=0` keeps that lane only for unpinned modules. `export_serving` supplies `library_for(..., token=args.target_platform)` for fused-eligible CUDA dense BF16/FP8 modules, `residency_plan` accepts optional `native_library` and `lane` on CUDA `dense_window` allocations (failing closed when `native_library` is omitted on fused-eligible rank-local shards), and `tests/test_audit_byte_baseline.py` proves `0 B` drift between `PreparedDenseNativeModule` residency and `dense_resident_bytes_resident_mode` across `e4m3mma` (T1/T2), `e4m3` (T1/T2), `value` (including rates > 8 and two-run schedules), and `LANE_TRITON` fallbacks.
 
 Re-stamped 2026-11-17T12:42:09Z for retained native library loading.
 `TESSERA_LOAD_BUILT` names a build.json directory. Unset preserves native JIT.
@@ -646,7 +646,7 @@ The 5400-second bound, caps, guards, image and numerical rules stay unchanged.
 
 Re-stamped 2026-10-08 for the explicit A8S graph MNBT matrix (issue #1057).
 
-**Archived driver.** The PrismaBuild-admitted graph-attest window driver (rank, window, queue-watcher, submit and recipe modules, their plans and gate tests) moved to [archive/flux-migration/R-CONTESTED/](https://github.com/RobTand/tessera/tree/62c88591a92516002cbcc0e3e81918be2c0b22a9/archive/flux-migration/R-CONTESTED); the passages below describe that archived driver as history. Only `experiments/graph_attest_702/managed_window.py` (the process-group `Envelope` with `TERM_GRACE_SECONDS = 10.0`) and `receipt.py` stay live. The D30 memory policy is archived with the driver; its TERM grace remains live. A Flux GPU window path belongs to the GPU-qualification work (4E).
+**Archived driver.** The PrismaBuild-admitted graph-attest window driver (rank, window, queue-watcher, submit and recipe modules, their plans and gate tests) moved to [archive/flux-migration/R-CONTESTED/](https://github.com/RobTand/tessera/tree/62c88591a92516002cbcc0e3e81918be2c0b22a9/archive/flux-migration/R-CONTESTED); the passages below describe that archived driver as history. Only `experiments/graph_attest_702/managed_window.py` (the process-group `Envelope` with `TERM_GRACE_SECONDS = 10.0`), `receipt.py` and `qwen4_arm_driver.py` stay live. The driver runs the Qwen4-35B-A3B TP1 eager and `full_replay` graph arms in one `Envelope`, and it writes each arm's launch record and the launch manifest that `receipt.py` reads. The D30 memory policy is archived with the driver; its TERM grace remains live. A Flux GPU window path belongs to the GPU-qualification work (4E).
 
 The opt-in mode `WINDOW_MODE=ship-graph-mnbt-matrix` selects [archive/flux-migration/R-CONTESTED/experiments/graph_attest_702/plan-graph-mnbt-matrix.txt](https://github.com/RobTand/tessera/blob/62c88591a92516002cbcc0e3e81918be2c0b22a9/archive/flux-migration/R-CONTESTED/experiments/graph_attest_702/plan-graph-mnbt-matrix.txt).
 The arms compare maximum batched tokens 2048 and 4096.
@@ -765,7 +765,7 @@ The byte accountant accepts exact `'cuda'` or a supported RDNA platform token fr
 A routed projection declares its native `table_dtype` and includes composed tables, run pairs and block descriptors.
 The planner charges one table per expert and projection. That is an upper bound: the exporter and the runtime hold equal tables once (tessera#2560).
 Raw grid, permutation and offset planes have no retained native charge.
-Stack inverse maps and class counters use separate inventory allocations, once per stack.
+Stack inverse maps use a separate inventory allocation, once per stack.
 The byte accountant reads scalar entry widths and needs no tensor runtime.
 Native layouts and the compact loader use `window_geometry.TILE_ROWS` for row padding.
 The CUDA E2M1 routed stacks and dense roles are the exception (tessera#2694, #2696). `nvfp4_moe_route` and `nvfp4_route` call `compact_prep.prepare_window_lut_compact` with `tail=routed_fused_e2m1.e2m1_tail(rdna)`: `routed_fused_e2m1.TAIL_TUPLES` (128 tuples, `fp4::TAIL_TUPLES`) on CUDA, whole tiles on RDNA.
@@ -878,17 +878,17 @@ block before it pins v84. The native-load scanner names a `/proc/self/fd/<fd>` l
 that descriptor, traced in the same function or through one call. It skips `CDLL(None)` and `ctypes.CDLL` calls with a proven `os.RTLD_NOLOAD` mode.
 Only `os.RTLD_LAZY`, `os.RTLD_LOCAL` and `ctypes.RTLD_LOCAL` can accompany that flag in a bitwise OR.
 
-**Routed library rows, contract v85 (tessera#1239).** The rows of `tessera_routed_fused_e4m3`,
-`tessera_routed_fused_mma_e4m3` and `tessera_routed_fused_value` publish what a routed stack does.
-`moe_route` calls `PackedWindowMoeBundles.adapter` with no catch, and `FusedRoutedWindowMoE.from_bundles` builds the
-library at load with no compact substitute, so `when_unavailable` is `refused` in both residencies. `lane.decoder` is
-the decoder the class launch stamps (`native_routed_window_classes`, `_e4m3mma`, `_bf16`), read from
-`tessera.routed_window_launch`, which `dispatch_spec.WINDOW_CLASS_LAUNCHES` and `telemetry` also read. v74-v84
-published `substituted` with the compact decoder and `native_routed_fused_window*` lane names, which no route stamps;
-`ext.native_extensions_for_version` keeps those rows for v74-v84 documents. `tests/test_serving_native_extensions.py`
-derives both fields from the loader with the build failing and succeeding. Limit: a dense module of the same library
-keeps the Triton GEMM when the build fails (`native_window._decide_lane`), and `when_unavailable` has no structure
-axis to say so (tessera#2754).
+**Routed library rows, contract v85 (#1239, #2754).** `when_unavailable` has one key per residency.
+`refused` means this row's lane has no substitute for the structure that `lane.decoder` serves.
+For `tessera_routed_fused_e4m3`, `tessera_routed_fused_mma_e4m3` and `tessera_routed_fused_value`,
+the decoder names the routed MoE class launch. `FusedRoutedWindowMoE.from_bundles` requires
+the library at load in both residencies. `tessera.routed_window_launch` supplies the class
+decoders to the extension rows, dispatch table and telemetry. `ext.native_extensions_for_version`
+keeps the earlier compact substitute rows for v74–v84 documents.
+
+If the library build fails, `native_window._decide_lane` keeps the dense module on the
+lane-free Triton GEMM. The routes table (`dispatch_spec.ROUTE_LAUNCHES`) publishes
+`lane: None` and `when_lane_absent: False` because this launch also runs when the library loads.
 
 The engine serves four ops:
 - the census: the class of all 65,536 S6b words behind `scale_codec.classification_census` and
@@ -2110,7 +2110,7 @@ Each expert supplies its own permutation.
 
 Class projection views alias retained words, scales and initial-state planes.
 Composed tables, run pairs and descriptors are prepared once.
-The adapter retains two int32 zero seeds per class. Each mixed-class invocation takes private counter storage.
+The adapter retains no class counters (tessera#2587). Each mixed-class invocation allocates private `[classes, 2]` int32 counters.
 For mixed layers, each replay sets its class counters from the live route prefix.
 No host route-count read occurs. `dispatch_class_projection` launches each class, in `issue_order`, on the caller's stream with fixed full-SM grids and a load-time empty scale tensor.
 It creates no stream or event, takes no host lock, adds no device sync and shares no host state between calls; CUDA graph capture records each class launch.
@@ -2191,7 +2191,7 @@ A later single-launch dispatcher can replace this dispatcher only after its spee
 Successful native-owner retirement drops preparation-only offset/rate/code
 metadata. Residency charges actual distinct backing storage: selected table
 dtype, retained rank-local planes, run pairs/descriptors, 4 bytes per expert
-for the inverse and 8 bytes per class for counters. Source approval and CPU
+for the inverse. Source approval and CPU
 export/read/accounting checks are not GPU serving or quality qualification.
 Uniform eager/captured bit parity, changed-routing replay and full-plugin
 loading are device proof obligations. No serving pin, allowable-rung/contract
@@ -2868,7 +2868,7 @@ unchanged.
 Re-stamped 2026-10-02 for successful native routed-owner retirement (#869).
 The selected fused owner retains immutable projection views of the words,
 scale and initial-state planes plus its composed native tables, run pairs,
-descriptors and counters. The resident route replaces its compact preparation
+descriptors. The resident route replaces its compact preparation
 owner only after native selection succeeds. Caller-held compact bundles and views remain intact.
 The required class route refuses an unsupported or unavailable native lane; it has no compact serving fallback.
 Retired projection views refuse compact execution and recomposition. Wire bytes, arithmetic and native dispatch do not change.
@@ -2876,8 +2876,7 @@ CPU lifetime controls establish ownership, not GPU allocator savings or
 served throughput; the fullserve admission bounds remain unchanged pending
 matched before/after device and host measurements.
 Runtime routed-owner accounting charges the backing storage of declared
-planes once, including aliased BF16/native lookup views and the launch
-counters. The selected native table's actual dtype determines its charge;
+planes once, including aliased BF16/native lookup views. The selected native table's actual dtype determines its charge;
 FP8 byte tables and 16-bit tables are not interchangeable byte estimates.
 An externally held slice still owns its whole allocation, so an owner's
 declaration does not establish process-wide reclamation. Export-time
@@ -4638,8 +4637,8 @@ cache's private `_record`/`_entry_path`/`_key`. No default moves.
 Re-stamped 2026-12-11 for the HIP producer (tessera#481, §3.1):
 `fused_available(device)` answers `True` for a wave32 gfx1201 device of a ROCm
 build, each device for itself, the native window, TCQ and LUT extensions build
-for the bare `gcnArchName` with `-ffp-contract=off`, and the LUT swap passes and the TCQ
-external event stay on their reference forms on a ROCm torch. The CUDA build
+for the bare `gcnArchName` with `-ffp-contract=off`. That revision kept LUT swaps
+on the reference path and used a plain TCQ event on ROCm. The CUDA build
 key, flags and module names do not move. On a gfx1201 device the default path
 moves from the reference to the fused one; the gfx1201 wires do not move. A
 gfx1151 device keeps the reference: it is compile-only.
@@ -4859,7 +4858,7 @@ cell in `runtime_contract.json` is `device_qualified` and
 `backed_with_serve_flag`, so no shipped rung is newly refused.
 
 Re-stamped 2026-12-04 for torch 2.14 on the fused LUT swap passes (tessera#2472).
-`lut_swap_refusal` now admits fits on torch 2.14 (`2.14.0+cu130` in
+That revision admitted fits on torch 2.14 (`2.14.0+cu130` in
 `spark-vllm-nccl230@sha256:f98fc1787...`) as well as 2.11 and 2.13. On GB10
 (Flux `ƒ6QU4DemjrF`), `experiments/tessera486_sum_order_probe.py` matches
 `torch.sum` bitwise in 906 of 906 cases (611 order-sensitive across 151 sizes
@@ -4867,7 +4866,7 @@ from 128 to 33,333,331), and `tests/test_lut_fused.py` passes 94/94 under
 `--strict-cuda` (Flux `ƒ6QUYifUy3u`, `cuda_surface.executed=82`).
 
 Re-stamped 2026-09-15 for torch 2.13 on the fused LUT swap passes
-(tessera#486, tessera#519). `lut_swap_refusal` now admits fits on torch 2.13,
+(tessera#486, tessera#519). That revision admitted fits on torch 2.13,
 the GLM census image's release, as well as on 2.11. 2.13's `Reduce.cuh` keeps
 2.11's CUDA float32 `sum` order, and in the census image the replica matches
 `torch.sum` bitwise in 906 of 906 cases. There the census wires re-encode byte
@@ -4902,19 +4901,15 @@ interleaved ABBA across Qwen4 LDLQ units (`ƒ6QUYifUy3u`, `ƒ6QrD5KK3Ww`) measur
 0/292 byte diffs against the reference with +3.3–3.5% throughput gain on
 `E2M1x2` at `B=16/32`.
 
-Re-stamped 2026-09-15 for the fused LUT swap passes (tessera#486, stage 2).
-`encode._fit_lut`'s swap refinement now takes `lut_fused.swap_passes_fused`
-on a CUDA device whenever `fused_available()` holds and `lut_swap_refusal`
-names nothing: float32 targets, weights, table and grid on one device, 128 to
-33,333,331 live halves, torch 2.11, 2.13 or 2.14 and the native caching allocator.
-The passes make one host sync a pass instead of one a trial.
-`TESSERA_LUT_FUSED=0` runs `_lut_swap_passes_reference`, the unchanged loop,
-on every fit. The contract is identity with that loop: the same bytes, the
-same table floats and the same accept/reject sequence, exact ties included,
-because every trial cost is the float torch's CUDA `sum` returns
-(`tests/test_lut_fused.py`). A tripwire holds the replica to torch on every
-fit and hands a fit it disagrees on back to the reference. On the same
-binary the encoder does 3.93x the work per second and 4.49x the work per
+Re-stamped 2026-12-13 for [LUT swap sum order](https://github.com/RobTand/tessera/issues/2960).
+The fused passes require `fused_available(device)`, 128 to 33,333,331 live
+halves and float32 targets, weights, table and grid on one device.
+The torch release and allocator do not affect admission.
+`TESSERA_LUT_FUSED=0` selects the reference loop. A cost mismatch sends
+the fit back to that loop with its original inputs.
+
+The original measurements (tessera#486, stage 2) used one host sync per
+pass. On the same binary the encoder does 3.93x the work per second and 4.49x the work per
 joule at `B=32`, and the GLM census wires re-encode byte for byte
 (`docs/measurements/tessera486-fused-lut-2026-09-15.md`).
 
@@ -4942,8 +4937,8 @@ demand via shared `window_viterbi._load_cuda_extension` with
 `-O3 -fmad=false -std=c++20` (no production feature flag). `_can_use_cuda`
 selects CUDA C++ when `TESSERA_LUT_FUSED_TILE` is unset, `1 <= entries <= 128`,
 `trials <= 65535 * 8`, the current stream is not capturing, and the extension
-loads (CUDA available, non-HIP, build succeeds); otherwise -- including
-`TESSERA_LUT_FUSED_TILE` set, HIP/ROCm, `build_failed` (emitting a
+loads for the CUDA or qualified HIP target. Otherwise, including
+`TESSERA_LUT_FUSED_TILE` set, `build_failed` (emitting a
 `RuntimeWarning`, including an unusable `TORCH_EXTENSIONS_DIR`), out-of-range
 `entries`/`trials`, or active stream capture -- `_can_use_cuda` returns `None`
 and callers fall back to the Triton path (`position_costs` completes under CUDA
@@ -5016,7 +5011,7 @@ and quadratic up to 128). On GB10 (Flux `ƒ6coGUzRheF` below), the direct
 `swap_passes_fused_batched` benchmark ran `1.055x` to `1.390x` faster at head
 `1299c4d7e` than at the overlap-only commit `70d654645`. The head arm also
 contains `6aff2d8db`, so this run does not separate the two commits.
-The host still sums torch's own `_lut_cost` of every unit's table at the start
+The host calls `_lut_cost` for each unit's table at the start
 of each pass, and hands those floats to `swap_pass_batched_cuda`.
 `validate_pass_batched_kernel` makes each one the pass's base and, after an
 improving pass, adds the tripwire bit when the replica's last running cost
@@ -7117,7 +7112,7 @@ The kernel loads a `[1, 16384]` table once per CTA, and gate and up that read on
 The E2M1 stack holds its code tables by the same rule: `FusedRoutedE2M1MoE.from_bundles` passes the bundles' `codes_all` through `shared_tables`.
 Its unit price (`routed_window_unit_resident_bytes`) no longer includes the 16 KiB code table;
 `resident_pricing.held_table_bytes` charges the held code tables once per stack, as it does the LUT tables.
-The inverse map costs 4 bytes per expert. Class counters cost 8 bytes per class.
+The inverse map costs 4 bytes per expert. A stack retains no class counters (tessera#2587).
 Raw runs, permutations, offsets and grid planes belong to preparation and have no retained native owner.
 The TP1 total and `totals.per_rank` use the same accountant on each actual rank cut.
 The legacy MTP draft embed/head duplicate remains a separate line item.
@@ -7630,11 +7625,17 @@ a fast path beside a reference (at `B=1`, `_run_pass` uses zero-copy views
 rather than stacking copies). Intermediate scale-refit passes yield
 `_Pass(need_planes=False)` so `_run_pass` skips allocating, scattering,
 casting, and copying back the full output planes (`anchors`, `body_bits`,
-`codes`, and `completion_bits`); mixed-rate ranges still allocate a temporary
+`codes`, and `completion_bits`); mixed-rate TCQ ranges still allocate a temporary
 `block_codes` tensor to gather codes before decoding, final level-0 passes also
 skip `completion_bits` and use `torch.empty` for overwritten planes, and
 uniform level-0 TCQ ranges decode directly via a single composed
-`s.tcq_anchor_vectors(rate)` gather. When the scale block divides `cols`
+`s.tcq_anchor_vectors(rate)` gather. A window body has no code plane: its
+states are int32, and `EncodedUnit.codes` computes `window_codes[anchors]` on
+each read (a release stores the codes it moves). Its epilogue writes states,
+body bits and decoded units a slab of steps at a time through the composed
+`s.window_decoded` table, at most `_WINDOW_EPILOGUE_BYTES` per temporary, and
+a non-LDLQ pass writes straight into `units`
+([issue 2964](https://github.com/RobTand/tessera/issues/2964)). When the scale block divides `cols`
 (`cols % scale_block == 0`), `_encode_unit_steps` passes compact
 `[rows, cols // sr]` block scales (`_Pass.scale_repeat = sr`); `_drive_in_step`
 refuses unequal `scale_repeat` across a batch via `_Pass.same_pass_as`
@@ -8356,24 +8357,36 @@ object, which Triton's AMD driver passes to `hipModuleLaunchKernel`. The gate
 stops when that file is missing, because Triton's LDS is one external array
 and the code object alone reads 0 bytes.
 
-On gfx1201 the fused paths are the reference bit for bit: the window,
-TCQ and LUT-elimination GPU suites pass under `--strict-cuda`, and
-weights-only wires encoded through the native and Triton paths are
-byte-identical to the gfx1201 reference path and to the CPU reference.
-Two parts stay on the reference on a ROCm torch, by name.
-`lut_fused.lut_swap_refusal` refuses the swap passes, because the replica is
-the float32 order of torch's CUDA `sum` (`Reduce.cuh` without `USE_ROCM`) and
-a ROCm `sum` reduces in another order. Because each device's reference sums
-in its own order, a LUT table can differ by box; the #472 unit's E4M3 and
-E2M1x2 wires did not ([issue 2960](https://github.com/RobTand/tessera/issues/2960)).
+On gfx1201 the window, TCQ and LUT-elimination GPU suites passed under
+`--strict-cuda`. The measured weights-only wires matched the CPU reference.
+Those runs used the old reference swap loop on ROCm.
+
+**LUT swap costs.** For the same inputs, `_encode_tables._lut_cost` uses
+one addition order on all devices
+([the LUT swap sum-order issue](https://github.com/RobTand/tessera/issues/2960)).
+It computes `(weight * gap) * gap` in the tensor dtype. Below 128 targets,
+scalar lanes add any second value before a halving tree combines them.
+From 128 targets, `sum_plan(n)` fixes the GB10 CUDA layout for the reference,
+native and Triton paths. Each lane accumulates four columns in load order.
+The first lanes of block zero add the tail to column zero. Lanes combine
+columns from left to right. A halving tree combines lanes within each block.
+Above 130,560 targets a second tree combines the block sums.
+
+A near tie can change LUT bytes where the old device sum used another order.
+This includes larger fits on GPUs with a different block count.
+Qualified gfx1201 devices now admit fused swaps. Live comparisons of the
+new reference with both kernels on GB10 and gfx1201 remain pending.
+
 `tcq_fused._make_ready_event` gives the
 TCQ tables a plain event, because a ROCm torch refuses
 `Event(external=True)`. Receipts, throughput and power:
 `docs/measurements/tessera-gfx1201-hip-producer-2026-12-11.md`. On the
 real Hessian path (a v88 wire-shard slice with `hout_diags`) the gfx1201 fused
-and reference wires are byte-identical. A whole lm_head-sized encode does not
-fit on a 16 GB board, because the encoder's int64 per-unit planes come first
-([issue 2964](https://github.com/RobTand/tessera/issues/2964)). A
+and reference wires are byte-identical. Before its first Viterbi call a whole
+lm_head-sized window encode now holds 5 bytes a position in its planes (int32
+states and the body byte: 2.54 GB at `[248320, 2048]`), not 17. The window
+Viterbi's own int64 state (4.07 GB there) is unchanged, and no 16 GB board has
+run the whole encode ([issue 2964](https://github.com/RobTand/tessera/issues/2964)). A
 Hessian-aware wire is **not** byte-identical across the two ISAs, for the
 reason upstream of the encoder in
 `docs/measurements/tessera-gfx1201-hessian-divergence-2026-09-13.md`. The
@@ -9180,8 +9193,8 @@ bundle prepared with the native quantizer, and a
 word-stage slot the device's shared memory holds); a refusal names its reason
 (`lane_reason`, logged). Only unpinned one-term CUDA modules keep the
 Triton lane after `TESSERA_DENSE_FUSED=0` or a build failure.
-The library's `when_unavailable` row (v85: `refused`) states the
-routed stack's answer and cannot state this one (tessera#2754). For 1 to 16 input rows, the
+The library row's `refused` status applies only to the routed
+stack (#2754). For 1 to 16 input rows, the
 Triton dense fallback uses BM 16 and caps BN at 32; larger batches use the
 prepared BM and BN, and both schedules keep the prepared BK (GB10 parity and
 ABBA timing/power receipt: `docs/measurements/tessera1447-window-gemm-small-m-2026-12-01.md`,
@@ -9749,23 +9762,31 @@ while `max_world_size` names only the world a receipt served, because "these byt
 served receipt covers this world" are the attempted/attested distinction this
 whole section is built on.
 
-**What the contract publishes about a world above one: the receipt that
-covers it, and the replication rule the loader applies there (v29, #330).**
-`runtime_contract.json`'s `tensor_parallel` block publishes `max_world_size`
--- an attestation, the largest world a served receipt covers -- beside
-`loader_axes`, what this build's loader does with each shard axis. Since v29
-every family is at 2, and a unit above 1 must name a
-`world_size_receipts` entry: `contract._validate_tensor_parallel` refuses it
-by name otherwise. The entry is machine-readable where a gate could read it:
-per serve the image, tree, hosts, flags (which must ask for the receipt's
-world) and one route trace per rank; the units those traces executed (the
-unit must be among them, and `tests/test_serving_contract.py` derives the list
-from the committed trace files through `PAYLOAD_FAMILY_BY_ROUTE`); the KL
-against a single-rank arm as three arms -- the Tessera checkpoint TP2 vs TP1,
-a no-Tessera control TP2 vs TP1, a single-rank floor -- with the quantized
-arm's excess over the control derived from the metrics, not typed; and the
-grade, which may only be `route_only`, because every arm compares a
-checkpoint with itself at another world size and never with its reference.
+**World-size receipts and the replication rule (v29, #330, #1194).**
+`tensor_parallel.units[].max_world_size` gives the largest world a serve attests.
+`loader_axes` gives the cuts the loader supports. Each unit above one rank must
+name a `world_size_receipts` entry at that world. Only E4M3 still claims two
+ranks in v88. The historical traces record all three families.
+
+`validate_serving_contract` checks the receipt grammar and the links between
+fields. Each serve names its image, tree, hosts, flags and one trace per rank.
+Each path must be unique across all ranks and serves in that receipt. The
+wheel omits the evidence files. Grammar validation alone cannot verify them.
+
+Call `contract.verify_world_size_receipt_evidence(contract, evidence_root)` to
+check the retained traces. The caller supplies the root. The receipt, KL table
+and traces must resolve to regular files inside it. Each rank needs a distinct
+file. The verifier checks each trace against its own Markdown bullet or the
+receipt's `route_trace_digests` map. That map binds every exact path to
+`sha256` and `size_bytes`. The historical bullets give only SHA-256.
+The verifier maps the `tessera.route_trace/1` policies through
+`PAYLOAD_FAMILY_BY_ROUTE`. The families common to every trace must equal
+`executed_units`.
+
+The KL table compares TP2 with TP1 for Tessera and a control without Tessera.
+Two TP1 serves give the floor. The validator derives the excess over control
+from the metrics. Each arm compares a checkpoint with itself, so the grade
+stays `route_only`.
 The receipt is `docs/measurements/tessera-glm53-a4-stub-tp2-world-size-2026-09-15.md`
 (the A4 excess over the BF16 control is 4.26x at the median shared-id
 |d logprob| and 1.11x at the p99, tessera#514). **Read that excess as a
@@ -9827,8 +9848,8 @@ declines to make about vLLM's replication rule, which is neither.)
 The artifact stays TP-agnostic and its bytes do not change. What is added is
 the byte map of a cut. `tp_byte_slices.plan_tp_byte_slices(head, *, unit_id,
 axis, tp_rank, tp_size, base_offset=0)` reads the header and the manifest
-alone (`container.parse_head`; planning loads no torch, tested in a process
-that blocks it) and returns a tuple of
+alone (`container.parse_head`). It can plan a cut or refuse a rotated unit
+without torch. It returns a tuple of
 `ShardByteSpan(unit_id, axis, tp_rank, tp_size, plane, offset_bytes,
 length_bytes, generation)`: the byte ranges of the shared blob that rank `tp_rank` of
 `tp_size` reads for an equal `row` or `column` cut, each bound to `generation =
@@ -9837,12 +9858,16 @@ require the complete full terminal matching the header's declared region length,
 the blob once with `container.parse` at staging time, and return its manifest digest for
 `TierStore` backends (refusing legal prefix terminals, tessera#2933). `offset_bytes` is
 absolute in the store's blob (`base_offset` is where the unit starts).
-`tp_assemble.assemble_rank_unit_from_spans(head, fetched, ...)` builds the
-rank's unit from those spans alone, and it is the unit `slicing.slice_unit`
-cuts from the whole blob, field for field and written byte for byte. The
-planes go through `unit_codec._unit_fields`, the whole-unit reader's own
-builder, and the start state through `slicing._initial_state`, the cutter's
-own replay. `serving.sharding.role_byte_spans` and `shard_role_from_spans`
+Both the planner and assembler require Python `int` values for `tp_size`,
+`tp_rank` and `base_offset`. They reject booleans. They require `tp_size >= 1`,
+`0 <= tp_rank < tp_size` and `base_offset >= 0`.
+
+`tp_assemble.assemble_rank_unit_from_spans(head, fetched, ...)` requires a
+mapping with exactly the planned spans as keys. Each value must be a buffer
+of the planned byte length. The rank's unit matches the fields and bytes of
+the cut from `slicing.slice_unit`. This includes the parent's `completion_limit`,
+which is `None` for full-rate TCQ. The assembler uses `unit_codec._unit_fields`
+to build the planes and `slicing._initial_state` to replay the start state. `serving.sharding.role_byte_spans` and `shard_role_from_spans`
 are the same pair for one role of a `ShardPlan`. They ask with the role's own
 shard index and count (`role.lo // width`, `role.shards`), never the process
 rank, so KV replication keeps its #32 rule.
@@ -9915,8 +9940,9 @@ outside a rank's spans and requires the built unit to equal `slice_unit`'s
 over every `dataclasses.fields` entry, its decode to equal the TP=1 decode
 sliced, and its written bytes to equal the cutter's shard bytes. It covers
 both bodies, all four scale planes, the segment-2a diagonals, arity 2, mixed
-schedules, a clipped halo and a full one, at TP=2, 4 and 8 on both axes. A
-control flips one bit inside a span and the result moves. Each rank's CPU
+schedules, a clipped halo and a full one, at TP=2, 4 and 8 on both axes.
+Full-rate TCQ also has field checks for every rank on both axes at TP=3 and 5.
+A control flips one bit inside a span and the result moves. Each rank's CPU
 `x @ W_r.T` equals the same product over the TP=1 decode's slice, bit for
 bit. `experiments/audit_byte_baseline.py`'s `rank_span` matrix pins the bytes
 each rank reads and the shard it builds, and
@@ -12000,6 +12026,10 @@ fail-closed behaviours, both deliberate, and neither one a silent pass.
 
 `tools/tessera_served_kl.py` scores eager RDNA or CUDA batch forwards against FP64
 log-probabilities from a BF16 teacher. Row j predicts prompt token j+1.
+A teacher manifest without a schema stores those FP64 log-probabilities.
+A `prismaquant.pact_teacher_logits.v2` manifest stores raw BF16, FP16 or FP32 head logits
+(BF16 as little-endian `uint16` bits). The reader refuses nonfinite logits and takes the FP64 `log_softmax`.
+It refuses every other schema and `stored_dtype` pair, and a window whose dtype differs from the manifest.
 The teacher manifest or its digest-bound capture receipt supplies the gate and model hashes.
 The scorer projects all scored rows together. Each target's FP32 logprob
 must agree with vLLM's prompt logprob. The scorer projects the final row
@@ -13566,18 +13596,10 @@ every NaN element (and every element of an all-NaN group) encodes to E2M1
 nibble `7` (`+6.0`, matching PTX `cvt.rn.satfinite.e2m1x2.f32`). Both engines
 are tested against the shared `VLLM_SM121_NAN_PROBES` table.
 
-When a build is unavailable the outcome is per extension
-and per residency, and it is a value the route record stamps, never a
-boolean:
-
-- `substituted` -- A named substitute decoder ran. Its arithmetic differs from the native owner.
-  The old resident NVFP4 route allowed a stock substitute; the native WINDOW route does not.
-- `refused` -- No serve exists. The native NVFP4 route requires its extension and fails closed without it.
-
-The decoder that actually ran is the `decoder` field on every route record
-(`telemetry.py`), which is how a fingerprint tells a native serve from a
-fallback one. A census (`tools/tessera_route_census.py`) that reads
-`substituted` on a module is reporting a serve the contract does not attest.
+Each extension row gives the outcome for its lane in each residency.
+`substituted` names the decoder that replaces the lane. `refused` means the
+lane has no substitute for its structure. A different structure can still run
+on a separate launch. The route record's `decoder` field identifies what ran.
 
 ### 5.4 Hosted checks and their populations
 
