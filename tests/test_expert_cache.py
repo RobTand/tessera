@@ -1,6 +1,8 @@
 """TP ranks keep one hot/cold expert cache state from the router IDs alone (tessera#2748)."""
 from __future__ import annotations
 
+from collections import UserList
+from collections.abc import Sequence
 from dataclasses import dataclass
 import inspect
 import struct
@@ -280,6 +282,36 @@ def test_a_python_sequence_with_a_bool_or_non_integer_is_refused_before_tensor_p
     with pytest.raises(TypeError, match="router expert IDs must be integers, got (bool|float)"):
         cache.step(ids)
     assert cache.policy.step_index == 0
+
+
+class _Ids(Sequence):
+    """A ``Sequence`` that is neither a list nor a tuple."""
+
+    def __init__(self, items):
+        self._items = items
+
+    def __getitem__(self, index):
+        return self._items[index]
+
+    def __len__(self):
+        return len(self._items)
+
+
+@pytest.mark.parametrize("ids, found", [
+    (UserList([[True, 0]]), "bool"), ([UserList([0, True])], "bool"), (_Ids([_Ids([1, False])]), "bool"),
+    ((UserList([_Ids([2, 1.0])]),), "float"), ("01", "str"), (b"\x01\x00", "bytes"), (bytearray(b"\x01"), "bytearray"),
+])
+def test_a_custom_sequence_with_a_bool_or_non_integer_is_refused_before_tensor_promotion(ids, found):
+    cache = _rank_cache(_units(), 0, 2)
+    with pytest.raises(TypeError, match=f"router expert IDs must be integers, got {found}$"):
+        cache.step(ids)
+    assert cache.policy.slot_of == {} and cache.policy.step_index == 0
+
+
+@pytest.mark.parametrize("ids", [UserList([[1, 0]]), _Ids([_Ids([1, 0])]), torch.tensor([[1, 0]]).numpy()])
+def test_a_custom_sequence_or_array_of_integers_maps_each_id_to_its_slot(ids):
+    cache = _rank_cache(_units(), 0, 2)
+    assert cache.step(ids).tolist() == [[1, 0]] and cache.policy.slot_of == {0: 0, 1: 1}
 
 
 def test_an_empty_step_admits_nothing_and_still_counts_the_step():
