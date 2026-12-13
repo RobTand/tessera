@@ -274,7 +274,7 @@
       "tests/test_audit_sec2.py": 1.720999999999999,
       "tests/test_b770_producer_review.py": 5.677,
       "tests/test_bench_kda_geometry.py": 0.005,
-      "tests/test_bench_routed_load_nvfp4.py": 207.435,
+      "tests/test_bench_routed_load_nvfp4.py": 0.254,
       "tests/test_bf16_route.py": 2.191999999999999,
       "tests/test_box_power_window.py": 0.07300000000000001,
       "tests/test_cached_producer.py": 349.946,
@@ -336,7 +336,7 @@
       "tests/test_graph_receipt_population.py": 67.625,
       "tests/test_grid_space_continuity.py": 0.784,
       "tests/test_hardware_byte_grid.py": 0.04300000000000001,
-      "tests/test_inductor_determinism_knob.py": 117.491,
+      "tests/test_inductor_determinism_knob.py": 0.002,
       "tests/test_issue56_column_groups.py": 0.5140000000000001,
       "tests/test_jit_build_lock_600.py": 0.29200000000000004,
       "tests/test_kda_probe_driver.py": 0.3520000000000001,
@@ -370,10 +370,10 @@
       "tests/test_native_fp8_quant.py": 0.009000000000000001,
       "tests/test_native_manifest_footprint.py": 0.046,
       "tests/test_native_moe_glm_owner.py": 0.027000000000000007,
-      "tests/test_native_moe_tp_owner_runtime.py": 7.801,
+      "tests/test_native_moe_tp_owner_runtime.py": 17.776,
       "tests/test_native_operator_resources.py": 0.03100000000000002,
       "tests/test_native_routed_owner.py": 0.527,
-      "tests/test_native_shape_time_application.py": 4.513999999999999,
+      "tests/test_native_shape_time_application.py": 19.913,
       "tests/test_native_window_moe_classes_plugin.py": 2.4629999999999996,
       "tests/test_no_gridbook_import.py": 1.3630000000000002,
       "tests/test_original_wire_generation_origins.py": 0.173,
@@ -381,13 +381,13 @@
       "tests/test_pair_report.py": 0.025,
       "tests/test_paired_k32_qualification.py": 0.268,
       "tests/test_parse_digest_once.py": 0.006,
-      "tests/test_per_unit_rung_loader.py": 17.656,
+      "tests/test_per_unit_rung_loader.py": 6.726,
       "tests/test_piece_major_pb_action.py": 0.202,
       "tests/test_plan_from_layer_config.py": 0.7420000000000001,
       "tests/test_plane_promotion.py": 0.03800000000000002,
       "tests/test_pq2459_fixture_export.py": 3.6669999999999994,
       "tests/test_priced_inputs_snapshot.py": 0.02600000000000001,
-      "tests/test_producer_plan_public.py": 119.173,
+      "tests/test_producer_plan_public.py": 68.2,
       "tests/test_projection_smoke.py": 2.941,
       "tests/test_r768_tp2_census.py": 1.554,
       "tests/test_recipe_table.py": 0.22599999999999998,
@@ -420,7 +420,7 @@
       "tests/test_serve_wrapper_topk.py": 0.015,
       "tests/test_served_generation_client.py": 0.523,
       "tests/test_serving_attested_wire.py": 0.43400000000000005,
-      "tests/test_serving_bf16_gemv.py": 5.121999999999999,
+      "tests/test_serving_bf16_gemv.py": 5.811,
       "tests/test_serving_cell_keys.py": 0.13,
       "tests/test_serving_construction.py": 0.511,
       "tests/test_serving_dispatch.py": 0.09600000000000006,
@@ -479,7 +479,7 @@
       "tests/test_activation_attestation.py": 0.18500000000000005,
       "tests/test_activation_attestation_runtime.py": 0.0,
       "tests/test_alphabet.py": 5.3500000000000005,
-      "tests/test_audit_byte_baseline.py": 317.853,
+      "tests/test_audit_byte_baseline.py": 555.992,
       "tests/test_audit_doc_claims.py": 13.831,
       "tests/test_audit_type_discipline.py": 0.026000000000000002,
       "tests/test_batched_encode_identity.py": 0.008,
@@ -515,8 +515,8 @@
       "tests/test_export_construction_gate.py": 0.841,
       "tests/test_export_input_scale_join.py": 23.678,
       "tests/test_export_moe_layouts.py": 0.2910000000000001,
-      "tests/test_export_plan_cache.py": 83.183,
-      "tests/test_export_serving.py": 324.53700000000003,
+      "tests/test_export_plan_cache.py": 12.963,
+      "tests/test_export_serving.py": 109.138,
       "tests/test_export_serving_activation.py": 285.723,
       "tests/test_export_serving_glm_head.py": 366.928,
       "tests/test_forest_grid_roster.py": 3.776,
@@ -580,7 +580,7 @@
       "tests/test_native_moe_shared_serving_config.py": 0.05600000000000001,
       "tests/test_native_operator_receipt.py": 0.3150000000000001,
       "tests/test_native_shape_gitless.py": 0.152,
-      "tests/test_native_shape_time_scopes.py": 130.24099999999999,
+      "tests/test_native_shape_time_scopes.py": 18.945,
       "tests/test_native_timing_panel_pure.py": 0.45999999999999996,
       "tests/test_native_window_moe.py": 0.005,
       "tests/test_native_window_moe_method.py": 0.004,
@@ -639,7 +639,7 @@
       "tests/test_serving_manifest_json.py": 5.324,
       "tests/test_serving_mla_mask_runtime_gpu.py": 0.0,
       "tests/test_serving_moe_dispatch.py": 0.12900000000000006,
-      "tests/test_serving_moe_route.py": 14.203999999999999,
+      "tests/test_serving_moe_route.py": 17.844,
       "tests/test_serving_moe_selected.py": 3.5609999999999937,
       "tests/test_serving_name_mapping.py": 0.0,
       "tests/test_serving_native_ops_presence.py": 1.505,
@@ -693,7 +693,9 @@
       "tests/test_graph_owner_lifecycle.py": 4.7989999999999995,
       "tests/test_f16_prefetch_probe.py": 0.04200000000000001,
       "tests/test_piece_major_preparation.py": 0.05099999999999999,
-      "tests/test_export_serving_phases.py": 175.901
+      "tests/test_export_serving_phases.py": 175.901,
+      "tests/test_embedding_gather.py": 36.11,
+      "tests/test_window_repack_cpu.py": 36.379
     }
   },
   "source": [
@@ -1207,9 +1209,6 @@
   },
   "node_seconds": {
     "torch": {
-      "tests/test_inductor_determinism_knob.py": {
-        "test_knob_summary_names_the_post_compile_reset": 0.006
-      },
       "tests/test_window_viterbi_cpu.py": {
         "test_cpu_inputs_keep_their_device_under_a_meta_default[auto-False-1]": 0.038,
         "test_cpu_inputs_keep_their_device_under_a_meta_default[auto-False-2]": 0.045,
@@ -2106,6 +2105,631 @@
         "test_overflowing_window_encode_refuses_bytes[2-2-cpu]": 31.907,
         "test_overflowing_window_encode_refuses_bytes[2-2-cuda]": 0.001,
         "test_rate_streams_write_the_serial_bytes": 0.0
+      },
+      "tests/test_audit_byte_baseline.py": {
+        "test_a_shard_row_decodes_to_its_parent_sliced": 0.004,
+        "test_an_s6b_layout_row_catches_the_all_zero_group_rule": 0.135,
+        "test_cpu_class_export_read_roundtrip_preserves_source_wire_bytes[False]": 128.316,
+        "test_cpu_class_export_read_roundtrip_preserves_source_wire_bytes[True]": 74.678,
+        "test_cpu_gather_reads_tile_history_and_the_cut_start_state[choice0-None]": 12.366,
+        "test_cpu_gather_reads_tile_history_and_the_cut_start_state[choice1-None]": 12.314,
+        "test_cpu_gather_reads_tile_history_and_the_cut_start_state[choice2-None]": 12.976,
+        "test_cpu_gather_reads_tile_history_and_the_cut_start_state[choice3-None]": 12.151,
+        "test_cpu_gather_reads_tile_history_and_the_cut_start_state[choice4-None]": 60.422,
+        "test_cpu_gather_reads_tile_history_and_the_cut_start_state[choice5-f16]": 0.142,
+        "test_cuda_gather_matches_the_stock_twin_and_the_reference_decode[choice0-None-1-0]": 0.0,
+        "test_cuda_gather_matches_the_stock_twin_and_the_reference_decode[choice0-None-2-1]": 0.0,
+        "test_cuda_gather_matches_the_stock_twin_and_the_reference_decode[choice1-None-1-0]": 0.0,
+        "test_cuda_gather_matches_the_stock_twin_and_the_reference_decode[choice1-None-2-1]": 0.0,
+        "test_cuda_gather_matches_the_stock_twin_and_the_reference_decode[choice2-None-1-0]": 0.0,
+        "test_cuda_gather_matches_the_stock_twin_and_the_reference_decode[choice2-None-2-1]": 0.0,
+        "test_cuda_gather_matches_the_stock_twin_and_the_reference_decode[choice3-None-1-0]": 0.0,
+        "test_cuda_gather_matches_the_stock_twin_and_the_reference_decode[choice3-None-2-1]": 0.0,
+        "test_cuda_gather_matches_the_stock_twin_and_the_reference_decode[choice4-None-1-0]": 0.0,
+        "test_cuda_gather_matches_the_stock_twin_and_the_reference_decode[choice4-None-2-1]": 0.0,
+        "test_cuda_gather_matches_the_stock_twin_and_the_reference_decode[choice5-None-1-0]": 0.0,
+        "test_cuda_gather_matches_the_stock_twin_and_the_reference_decode[choice5-None-2-1]": 0.0,
+        "test_cuda_gather_matches_the_stock_twin_and_the_reference_decode[choice6-None-1-0]": 0.0,
+        "test_cuda_gather_matches_the_stock_twin_and_the_reference_decode[choice6-None-2-1]": 0.0,
+        "test_cuda_gather_matches_the_stock_twin_and_the_reference_decode[choice7-f16-1-0]": 0.0,
+        "test_cuda_gather_matches_the_stock_twin_and_the_reference_decode[choice7-f16-2-1]": 0.0,
+        "test_cuda_gather_refuses_misplaced_operands[choice0]": 0.0,
+        "test_cuda_gather_refuses_misplaced_operands[choice1]": 0.0,
+        "test_cuda_gather_refuses_misplaced_operands[choice2]": 0.0,
+        "test_cuda_gather_refuses_misplaced_operands[choice3]": 0.0,
+        "test_cuda_gather_refuses_misplaced_operands[choice4]": 0.0,
+        "test_cuda_gather_replays_under_graph_capture[choice0]": 0.0,
+        "test_cuda_gather_replays_under_graph_capture[choice1]": 0.0,
+        "test_cuda_gather_replays_under_graph_capture[choice2]": 0.0,
+        "test_cuda_gather_replays_under_graph_capture[choice3]": 0.0,
+        "test_cuda_gather_replays_under_graph_capture[choice4]": 0.0,
+        "test_dense_fused_and_triton_written_and_resident_bytes[bf16-r4-value]": 0.863,
+        "test_dense_fused_and_triton_written_and_resident_bytes[bf16-r9-value]": 2.47,
+        "test_dense_fused_and_triton_written_and_resident_bytes[bf16-rdna-triton-fallback]": 0.827,
+        "test_dense_fused_and_triton_written_and_resident_bytes[bf16-triton-narrow]": 0.898,
+        "test_dense_fused_and_triton_written_and_resident_bytes[bf16-two-run-value]": 1.756,
+        "test_dense_fused_and_triton_written_and_resident_bytes[fp8-rdna-triton-fallback]": 0.816,
+        "test_dense_fused_and_triton_written_and_resident_bytes[fp8-t1-e4m3]": 0.745,
+        "test_dense_fused_and_triton_written_and_resident_bytes[fp8-t1-e4m3mma]": 0.754,
+        "test_dense_fused_and_triton_written_and_resident_bytes[fp8-t2-e4m3]": 0.887,
+        "test_dense_fused_and_triton_written_and_resident_bytes[fp8-t2-e4m3mma]": 1.931,
+        "test_dense_fused_and_triton_written_and_resident_bytes[fp8-triton-narrow]": 0.425,
+        "test_embedding_gather_reads_the_audited_paired_window": 0.491,
+        "test_every_case_names_a_grid_a_reader_would_accept": 7.858,
+        "test_gather_refuses_bad_metadata_by_name_in_eager_empty_and_fake[choice0]": 0.096,
+        "test_gather_refuses_bad_metadata_by_name_in_eager_empty_and_fake[choice1]": 0.092,
+        "test_gather_refuses_bad_metadata_by_name_in_eager_empty_and_fake[choice2]": 1.712,
+        "test_gather_refuses_bad_metadata_by_name_in_eager_empty_and_fake[choice3]": 2.322,
+        "test_gather_refuses_bad_metadata_by_name_in_eager_empty_and_fake[choice4]": 1.409,
+        "test_mixed_dense_partitions_preserve_source_wire_bytes": 2.577,
+        "test_one_term_e4m3_tied_role_needs_no_vllm_quantizer": 0.025,
+        "test_projection_matrix_reaches_padding_and_all_direct_buffer_dtypes": 29.692,
+        "test_rank_span_rows_build_the_shard_the_cutter_writes": 2.797,
+        "test_rdna_routed_stacks_hold_each_table_once_at_the_exporters_price": 5.729,
+        "test_resident_fragment_matrix_preserves_served_bytes": 40.748,
+        "test_resident_matrix_reaches_piece_major_and_pins_wire_and_bijection": 17.973,
+        "test_served_window_matrix_covers_both_structures_and_all_pure_classes": 0.0,
+        "test_served_window_matrix_records_actual_bytes_and_detects_table_changes": 0.296,
+        "test_the_batch_matrix_joins_the_exporter_shape": 18.298,
+        "test_the_encode_matrix_covers_every_serialisable_grid": 3.795,
+        "test_the_layout_matrix_writes_every_plane_the_others_cannot": 8.237,
+        "test_the_matrix_encodes_every_scale_plane_a_reader_accepts": 6.357,
+        "test_the_shape_matrix_alone_is_blind_to_that_mutation": 5.212,
+        "test_the_value_matrix_catches_the_channel_refit_mutation": 4.558,
+        "test_the_value_matrix_catches_the_initial_reach_floor": 8.468,
+        "test_the_value_matrix_reaches_every_condition_the_shape_matrix_cannot": 0.0,
+        "test_the_value_slice_refuses_rather_than_skipping": 0.003,
+        "test_tied_vocab_refuses_a_cached_library_without_its_gather[choice0-dense_gather]": 1.575,
+        "test_tied_vocab_refuses_a_cached_library_without_its_gather[choice1-dense_gather_fp4]": 0.042,
+        "test_tied_vocab_refuses_cuda_shapes_and_the_other_platform_price": 0.023,
+        "test_tied_vocab_written_and_resident_bytes[gfx1201-choice0]": 7.553,
+        "test_tied_vocab_written_and_resident_bytes[gfx1201-choice1]": 7.351,
+        "test_tied_vocab_written_and_resident_bytes[gfx1201-choice2]": 4.1,
+        "test_tied_vocab_written_and_resident_bytes[gfx1201-choice3]": 0.034,
+        "test_tied_vocab_written_and_resident_bytes[sm_121-choice10]": 8.55,
+        "test_tied_vocab_written_and_resident_bytes[sm_121-choice4]": 9.004,
+        "test_tied_vocab_written_and_resident_bytes[sm_121-choice5]": 8.824,
+        "test_tied_vocab_written_and_resident_bytes[sm_121-choice6]": 12.791,
+        "test_tied_vocab_written_and_resident_bytes[sm_121-choice7]": 0.058,
+        "test_tied_vocab_written_and_resident_bytes[sm_121-choice8]": 7.733,
+        "test_tied_vocab_written_and_resident_bytes[sm_121-choice9]": 8.137,
+        "test_window_completion_uses_one_zero_and_preserves_wire_bytes": 0.422
+      },
+      "tests/test_bench_routed_load_nvfp4.py": {
+        "test_a_layer_streams_with_a_bounded_read_ahead": 0.002,
+        "test_a_rank_holds_its_own_half_at_tp2": 0.0,
+        "test_the_helpers_read_a_parts_directory": 0.252,
+        "test_the_stubbed_seam_drives_the_real_loader_and_the_accounting": 0.0
+      },
+      "tests/test_embedding_gather.py": {
+        "test_dense_handoff_refuses_quantized_embedding[options0]": 0.184,
+        "test_dense_handoff_refuses_quantized_embedding[options1]": 0.178,
+        "test_embedding_wire_gather[BF16-1792]": 4.576,
+        "test_embedding_wire_gather[E2M1x2-896]": 2.712,
+        "test_embedding_wire_gather[E4M3-960]": 10.484,
+        "test_export_refuses_incompatible_vocab[options0-32-lm_head.weight]": 0.262,
+        "test_export_refuses_incompatible_vocab[options1-96---shared-candidate-pricing]": 0.003,
+        "test_export_refuses_incompatible_vocab[options2-96-embedding_gather does not support --require-lane]": 0.266,
+        "test_invalid_packed_vocabulary[2-1-False]": 0.626,
+        "test_invalid_packed_vocabulary[2-8-False]": 0.002,
+        "test_invalid_packed_vocabulary[7-0-True]": 0.002,
+        "test_invalid_packed_vocabulary[7-1-False]": 0.002,
+        "test_invalid_packed_vocabulary[7-2-False]": 0.002,
+        "test_live_tie_setting_precedes_allocation[False-True]": 0.001,
+        "test_live_tie_setting_precedes_allocation[None-None]": 0.001,
+        "test_live_tie_setting_precedes_allocation[True-False]": 0.001,
+        "test_projection_routes_selectively_injects_vocab_parallel_embedding[keyword]": 0.005,
+        "test_projection_routes_selectively_injects_vocab_parallel_embedding[positional]": 0.001,
+        "test_qwen4_embedding_gather_with_cached_units_and_partition": 8.895,
+        "test_qwen4_nested_embedding_export_mapper_and_shared_mtp_replay[E2M1x2-896]": 2.842,
+        "test_qwen4_nested_embedding_export_mapper_and_shared_mtp_replay[E4M3-960]": 3.363,
+        "test_qwen4_wrong_or_duplicate_embedding_keys_refused_before_write": 0.457,
+        "test_rank_receipt_and_method_replay[1-32-64]": 0.006,
+        "test_rank_receipt_and_method_replay[3-96-96]": 0.003,
+        "test_refuse_different_padding": 0.001,
+        "test_refuse_embedding_before_write[fields0-tie_word_embeddings]": 0.706,
+        "test_refuse_embedding_before_write[fields1-vocab_size]": 0.265,
+        "test_refuse_embedding_before_write[fields2-VocabParallelEmbedding]": 0.264,
+        "test_sidecar_geometry[95-64-tuple]": 0.0,
+        "test_sidecar_geometry[96-63-group]": 0.0
+      },
+      "tests/test_export_plan_cache.py": {
+        "test_a_second_pass_over_many_shapes_recomputes_nothing": 0.1,
+        "test_a_second_pass_over_the_whole_key_space_recomputes_nothing": 12.824,
+        "test_an_empty_grid_space_is_refused_rather_than_sized_zero": 0.001,
+        "test_the_body_is_normalised_before_the_key": 0.0,
+        "test_the_bound_moves_with_the_grid_space": 0.041,
+        "test_the_counted_space_is_far_larger_than_the_literal_it_replaced": 0.002
+      },
+      "tests/test_export_serving.py": {
+        "test_a_differing_per_unit_block_schedule_splits_and_keeps_order": 0.0,
+        "test_a_dirty_source_reference_refuses_by_variable_name": 0.291,
+        "test_a_foreign_loaded_submodule_refuses_with_installed_init": 0.072,
+        "test_a_joined_batch_reads_each_tensor_once_and_hands_it_back_to_the_loop": 0.0,
+        "test_a_part_without_a_producer_receipt_refuses_to_join_one_with": 0.003,
+        "test_a_relative_selection_refuses_by_variable_name": 0.0,
+        "test_a_selected_producer_seals_its_receipt_and_commit": 6.793,
+        "test_a_selection_this_process_is_not_refuses_by_variable_name": 0.001,
+        "test_a_selection_without_a_source_reference_refuses": 0.0,
+        "test_a_source_reference_outside_the_lineage_refuses": 0.139,
+        "test_an_encode_batch_the_exporter_cannot_honour_is_refused[extra0]": 0.009,
+        "test_an_encode_batch_the_exporter_cannot_honour_is_refused[extra1]": 0.009,
+        "test_an_installed_payload_that_drifts_from_the_source_refuses": 2.891,
+        "test_an_installed_payload_with_an_extra_file_refuses_by_roster": 1.542,
+        "test_cached_dense_slice_export[composed]": 0.491,
+        "test_cached_dense_slice_export[elsewhere/direct]": 0.441,
+        "test_cached_dense_slice_export[flat]": 16.711,
+        "test_cached_dense_slice_export[rooted]": 7.5,
+        "test_cached_dense_slice_refuses_wrong_scale[composed-bound served policy]": 0.472,
+        "test_cached_dense_slice_refuses_wrong_scale[flat-input_global_scale]": 0.435,
+        "test_cached_dense_slice_requires_slice_coverage": 2.619,
+        "test_cached_dense_slice_t2[False]": 0.564,
+        "test_cached_dense_slice_t2[True]": 0.564,
+        "test_cached_manifest_options_refuse_before_export[options0-64 lowercase hexadecimal]": 0.001,
+        "test_cached_manifest_options_refuse_before_export[options1-64 lowercase hexadecimal]": 0.002,
+        "test_cached_manifest_options_refuse_before_export[options2-64 lowercase hexadecimal]": 0.002,
+        "test_cached_manifest_options_refuse_before_export[options3-64 lowercase hexadecimal]": 0.002,
+        "test_cached_manifest_options_refuse_before_export[options4-requires --cached-units or --cached-expert-units]": 0.001,
+        "test_cached_manifest_options_refuse_before_export[options5-requires --cached-units or --cached-expert-units]": 0.001,
+        "test_cached_manifest_options_refuse_before_export[options6-not allowed with argument --cached-units-sha256]": 0.002,
+        "test_cached_mixed_dense_partitions": 1.597,
+        "test_explicit_manifest_producer_opt_in": 0.475,
+        "test_export_does_not_inherit_source_role_manifest[stock-twin]": 4.316,
+        "test_export_does_not_inherit_source_role_manifest[wire]": 0.777,
+        "test_fresh_dense_slice_matches_independent_encode[window0]": 2.315,
+        "test_fresh_dense_slice_matches_independent_encode[window1]": 2.338,
+        "test_fresh_dense_slice_matches_independent_encode[window2]": 4.478,
+        "test_joined_encodes_take_each_key_in_loop_order": 0.0,
+        "test_joined_expert_encodes_group_across_names_and_write_the_one_unit_bytes[5]": 18.143,
+        "test_manifest_digest_mismatch_precedes_bundle[composed]": 0.428,
+        "test_manifest_digest_mismatch_precedes_bundle[flat]": 0.428,
+        "test_no_selection_authenticates_nothing": 0.0,
+        "test_parts_at_different_encode_batches_refuse_to_merge": 0.005,
+        "test_parts_from_different_producers_refuse_to_merge": 0.004,
+        "test_parts_with_different_scale_bindings_refuse_to_merge": 0.003,
+        "test_served_scale_rejects_whole_unit_slice[part1]": 0.0,
+        "test_served_scale_rejects_whole_unit_slice[part2]": 0.0,
+        "test_served_scale_rejects_whole_unit_slice[x]": 0.001,
+        "test_served_scale_requires_slice_tensor[part1]": 0.0,
+        "test_served_scale_requires_slice_tensor[x]": 0.0,
+        "test_sliced_donor_policy[missing_static_receipt_scale]": 0.0,
+        "test_sliced_donor_policy[scale_free]": 0.0,
+        "test_split_fused_roles_write_only_indexed_shards[existing-twin]": 0.449,
+        "test_split_fused_roles_write_only_indexed_shards[existing-wire]": 0.462,
+        "test_split_fused_roles_write_only_indexed_shards[index-twin]": 0.368,
+        "test_split_fused_roles_write_only_indexed_shards[index-wire]": 0.697,
+        "test_split_fused_roles_write_only_indexed_shards[part]": 4.267,
+        "test_split_fused_roles_write_only_indexed_shards[stock-twin]": 0.44,
+        "test_the_genuine_ancestor_reference_is_a_full_commit_name": 0.0,
+        "test_the_projection_omits_exactly_what_the_wheel_omits": 0.001,
+        "test_the_scale_binding_seals_the_bytes_the_roles_consumed": 21.395,
+        "test_this_process_imports_a_shadow_and_refuses_by_variable_name": 0.201,
+        "test_unpinned_manifest_cannot_load_producers[composed]": 0.429,
+        "test_unpinned_manifest_cannot_load_producers[rooted]": 0.429,
+        "test_whole_export_claims_both_destinations[stock-twin]": 1.747,
+        "test_whole_export_claims_both_destinations[wire]": 2.216
+      },
+      "tests/test_inductor_determinism_knob.py": {
+        "test_knob_summary_names_the_post_compile_reset": 0.002
+      },
+      "tests/test_native_moe_tp_owner_runtime.py": {
+        "test_a_bf16_panel_on_the_selected_owners_route_is_refused[torch]": 0.024,
+        "test_a_bf16_panel_on_the_selected_owners_route_is_refused[triton]": 0.024,
+        "test_a_glm_owner_panel_validates_at_its_own_family_and_cut[1-TESSERA_BF16_K1_R1024]": 0.073,
+        "test_a_glm_owner_panel_validates_at_its_own_family_and_cut[1-TESSERA_E4M3_K1_R1024]": 0.075,
+        "test_a_glm_owner_panel_validates_at_its_own_family_and_cut[2-TESSERA_BF16_K1_R1024]": 0.072,
+        "test_a_glm_owner_panel_validates_at_its_own_family_and_cut[2-TESSERA_E2M1x2_K2_R896]": 0.35,
+        "test_a_glm_owner_panel_validates_at_its_own_family_and_cut[2-TESSERA_E4M3_K1_R1024]": 0.073,
+        "test_a_member_named_by_its_projection_reaches_the_panel_validator": 0.111,
+        "test_a_routed_partial_reaches_the_runtimes_own_reduction_or_refuses": 0.001,
+        "test_a_runner_registered_inside_its_own_layer_is_refused": 0.001,
+        "test_a_single_rank_resource_claim_carries_its_own_identity_and_no_peers": 0.0,
+        "test_an_fp8_owner_never_declares_the_materialising_launch": 0.357,
+        "test_an_unknown_or_unparseable_format_is_refused": 0.0,
+        "test_binding_reads_the_live_group_and_refuses_a_mismatch": 0.001,
+        "test_each_members_cut_decodes_to_this_ranks_own_render[1-0]": 11.619,
+        "test_each_members_cut_decodes_to_this_ranks_own_render[2-0]": 1.777,
+        "test_each_members_cut_decodes_to_this_ranks_own_render[2-1]": 1.816,
+        "test_the_collective_is_counted_at_the_runner_callsite_or_refused": 0.001,
+        "test_the_committed_glm_documents_declare_their_own_cut[1]": 0.001,
+        "test_the_committed_glm_documents_declare_their_own_cut[2]": 0.001,
+        "test_the_distributed_declaration_must_agree_with_the_geometry": 0.001,
+        "test_the_execution_record_is_the_owners_own_cut[1]": 0.001,
+        "test_the_execution_record_is_the_owners_own_cut[2]": 0.001,
+        "test_the_glm_correction_bias_block_is_checked_against_the_actual_payload": 0.01,
+        "test_the_member_map_names_the_exact_slice_this_rank_loads[1-0]": 0.048,
+        "test_the_member_map_names_the_exact_slice_this_rank_loads[2-0]": 0.003,
+        "test_the_member_map_names_the_exact_slice_this_rank_loads[2-1]": 0.003,
+        "test_the_operator_receipt_names_a_standalone_context_and_owns_no_kv": 0.001,
+        "test_the_owner_format_names_its_family_grid_and_rung[TESSERA_BF16_K1_R1024-TESSERA_BF16-BF16-1024]": 0.0,
+        "test_the_owner_format_names_its_family_grid_and_rung[TESSERA_E2M1x2_K2_R896-TESSERA_NVFP4-E2M1x2-896]": 0.001,
+        "test_the_owner_format_names_its_family_grid_and_rung[TESSERA_E4M3_K1_R1024-TESSERA_FP8-E4M3-1024]": 0.001,
+        "test_the_owner_releases_the_runner_when_it_is_dropped": 0.075,
+        "test_the_owner_route_set_comes_from_the_plugins_own_launch_table": 0.287,
+        "test_the_panel_binds_the_source_at_the_module_and_the_render_at_the_rank": 0.143,
+        "test_the_panel_refuses_a_route_from_another_family_or_cut[decoder]": 0.094,
+        "test_the_panel_refuses_a_route_from_another_family_or_cut[execution]": 0.025,
+        "test_the_panel_refuses_a_route_from_another_family_or_cut[policy]": 0.095,
+        "test_the_panel_refuses_a_route_from_another_family_or_cut[rung]": 0.101,
+        "test_the_panel_refuses_a_route_from_another_family_or_cut[symbol]": 0.103,
+        "test_the_prepare_seam_names_the_source_and_the_render_widths_separately": 0.001,
+        "test_the_rank_local_member_rows_are_the_cut_and_the_container_rows_are_not[1]": 0.0,
+        "test_the_rank_local_member_rows_are_the_cut_and_the_container_rows_are_not[2]": 0.0,
+        "test_the_request_roster_carries_the_geometrys_own_bias_payload": 0.001,
+        "test_the_route_record_geometry_is_the_ranks_own_gate_up_stack[1]": 0.0,
+        "test_the_route_record_geometry_is_the_ranks_own_gate_up_stack[2]": 0.0,
+        "test_the_runner_is_kept_beside_the_layer_that_it_owns": 0.001,
+        "test_the_selected_block_is_required_exactly_where_no_production_owner_exists": 0.001,
+        "test_the_serving_config_builds_the_owners_own_cut[1]": 0.003,
+        "test_the_serving_config_builds_the_owners_own_cut[2]": 0.001,
+        "test_the_sidecar_the_loader_gets_is_the_owners_own_recipe[1-TESSERA_BF16_K1_R1024-TESSERA_BF16]": 0.004,
+        "test_the_sidecar_the_loader_gets_is_the_owners_own_recipe[1-TESSERA_E2M1x2_K2_R896-TESSERA_NVFP4]": 0.399,
+        "test_the_sidecar_the_loader_gets_is_the_owners_own_recipe[1-TESSERA_E4M3_K1_R1024-TESSERA_FP8]": 0.005,
+        "test_the_sidecar_the_loader_gets_is_the_owners_own_recipe[2-TESSERA_BF16_K1_R1024-TESSERA_BF16]": 0.004,
+        "test_the_sidecar_the_loader_gets_is_the_owners_own_recipe[2-TESSERA_E2M1x2_K2_R896-TESSERA_NVFP4]": 0.004,
+        "test_the_sidecar_the_loader_gets_is_the_owners_own_recipe[2-TESSERA_E4M3_K1_R1024-TESSERA_FP8]": 0.004
+      },
+      "tests/test_native_shape_time_application.py": {
+        "test_binary_observation_uses_existing_maps_and_never_loader": 0.02,
+        "test_bound_observation_records_distinct_identities_and_sampling": 0.193,
+        "test_bound_observation_refuses_unbound_or_unverified_context[digest]": 0.189,
+        "test_bound_observation_refuses_unbound_or_unverified_context[panel_bytes]": 0.203,
+        "test_bound_observation_refuses_unbound_or_unverified_context[runtime_bytes]": 0.198,
+        "test_bound_observation_refuses_unbound_or_unverified_context[token]": 0.29,
+        "test_certified_worker_verifies_the_named_package_at_the_expected_commit": 0.218,
+        "test_certified_zero_keeps_before_device_refusal": 0.096,
+        "test_certified_zero_keeps_changed_contract_refusal": 0.094,
+        "test_certified_zero_keeps_preflight_software_refusal": 0.097,
+        "test_certified_zero_keeps_tampered_raw_contract_refusal": 0.122,
+        "test_certified_zero_keeps_the_source_pin_refusal": 0.099,
+        "test_changed_runtime_contract_refuses_before_device_query": 0.098,
+        "test_changed_runtime_contract_stamps_in_dev_mode": 0.138,
+        "test_check_emits_bound_observation_after_verified_preflight": 0.298,
+        "test_check_writes_no_observation_on_a_refused_bound_request[digest]": 0.182,
+        "test_check_writes_no_observation_on_a_refused_bound_request[local_panel]": 0.23,
+        "test_check_writes_no_observation_on_a_refused_bound_request[no_digest]": 0.176,
+        "test_current_cpu_job_joins_the_unchanged_original_measurement[none]": 0.188,
+        "test_current_cpu_job_joins_the_unchanged_original_measurement[producer]": 0.18,
+        "test_current_cpu_job_joins_the_unchanged_original_measurement[wire_roles]": 0.179,
+        "test_current_cpu_job_joins_the_unchanged_original_measurement[worker]": 0.185,
+        "test_dev_run_requires_no_installation_proof": 0.142,
+        "test_dirty_runtime_and_missing_vcs_identity_refuse": 0.0,
+        "test_dirty_unversioned_candidate_stamps_and_continues": 0.156,
+        "test_execution_semantics_refuse_in_dev_mode": 0.098,
+        "test_external_final_panel_replay_uses_verified_owner_and_refuses_drift": 0.121,
+        "test_external_request_defers_contract_validation_to_installed_owner": 0.214,
+        "test_foreign_installed_metadata_cannot_label_actual_runtime": 0.0,
+        "test_job_hash_is_checked_before_json_or_imports": 0.001,
+        "test_legacy_cell_record_proof_stamps_in_dev_mode": 0.35,
+        "test_legacy_cell_uses_independently_bound_runtime_and_record_proof": 0.286,
+        "test_local_public_plan_keeps_strict_validator": 0.096,
+        "test_local_public_plan_rejects_external_b40_contract": 0.097,
+        "test_local_public_plan_rejects_external_b40_loader_roster": 0.098,
+        "test_origin_boundary_refuses_before_native_setup[foreign_cache]": 0.005,
+        "test_origin_boundary_refuses_before_native_setup[foreign_module]": 0.005,
+        "test_origin_boundary_refuses_before_native_setup[producer_root]": 0.003,
+        "test_origin_boundary_refuses_before_native_setup[producer_src]": 0.003,
+        "test_origin_boundary_refuses_before_native_setup[pythonpath]": 0.003,
+        "test_panel_byte_integrity_still_refuses_in_dev_mode": 0.101,
+        "test_panel_execution_semantics_refuse_in_dev_mode": 0.099,
+        "test_panel_refuses_changed_installation_verifier": 0.327,
+        "test_panel_validator_stays_the_local_entry_point_and_the_handoff_is_versioned": 0.193,
+        "test_phase_argv_is_isolated_and_preserves_admission": 0.259,
+        "test_positive_receipt_refuses_false_evidence[activation]": 0.188,
+        "test_positive_receipt_refuses_false_evidence[cpu_only_trace]": 0.192,
+        "test_positive_receipt_refuses_false_evidence[duplicate_row]": 0.144,
+        "test_positive_receipt_refuses_false_evidence[empty_netdata]": 0.186,
+        "test_positive_receipt_refuses_false_evidence[energy]": 0.196,
+        "test_positive_receipt_refuses_false_evidence[error_netdata]": 0.184,
+        "test_positive_receipt_refuses_false_evidence[extra_field]": 0.138,
+        "test_positive_receipt_refuses_false_evidence[fake_median]": 0.18,
+        "test_positive_receipt_refuses_false_evidence[float_count]": 0.185,
+        "test_positive_receipt_refuses_false_evidence[missing_code]": 0.112,
+        "test_positive_receipt_refuses_false_evidence[missing_context]": 0.182,
+        "test_positive_receipt_refuses_false_evidence[missing_scope]": 0.142,
+        "test_positive_receipt_refuses_false_evidence[nan]": 0.162,
+        "test_positive_receipt_refuses_false_evidence[native]": 0.093,
+        "test_positive_receipt_refuses_false_evidence[no_fast_power]": 0.189,
+        "test_positive_receipt_refuses_false_evidence[no_trace]": 0.096,
+        "test_positive_receipt_refuses_false_evidence[noncanonical_wire]": 0.181,
+        "test_positive_receipt_refuses_false_evidence[numeric_claim]": 0.16,
+        "test_positive_receipt_refuses_false_evidence[pair]": 0.181,
+        "test_positive_receipt_refuses_false_evidence[platform]": 0.182,
+        "test_positive_receipt_refuses_false_evidence[prep_geometry]": 0.179,
+        "test_positive_receipt_refuses_false_evidence[prep_roles]": 0.18,
+        "test_positive_receipt_refuses_false_evidence[prep_wire]": 0.182,
+        "test_positive_receipt_refuses_false_evidence[producer_as_runtime]": 0.142,
+        "test_positive_receipt_refuses_false_evidence[raw_samples]": 0.093,
+        "test_positive_receipt_refuses_false_evidence[sample_bool]": 0.18,
+        "test_positive_receipt_refuses_false_evidence[sample_count]": 0.182,
+        "test_positive_receipt_refuses_false_evidence[shape]": 0.182,
+        "test_positive_receipt_refuses_false_evidence[single_box]": 0.183,
+        "test_positive_receipt_refuses_false_evidence[state]": 0.181,
+        "test_positive_receipt_refuses_false_evidence[wire]": 0.094,
+        "test_positive_receipt_refuses_false_evidence[wrong_cell_source]": 0.228,
+        "test_positive_receipt_refuses_false_evidence[wrong_interval]": 0.183,
+        "test_positive_receipt_refuses_false_evidence[wrong_trace_type]": 0.184,
+        "test_preflight_execution_semantics_refuse_in_dev_mode": 0.101,
+        "test_preflight_installation_commit_difference_stamps": 0.097,
+        "test_preflight_is_pure_and_positive": 3.827,
+        "test_preflight_refuses_unbound_or_failed_runtime_proof[argv]": 0.098,
+        "test_preflight_refuses_unbound_or_failed_runtime_proof[bool_rc]": 0.1,
+        "test_preflight_refuses_unbound_or_failed_runtime_proof[copied_roster]": 0.104,
+        "test_preflight_refuses_unbound_or_failed_runtime_proof[job]": 0.099,
+        "test_preflight_refuses_unbound_or_failed_runtime_proof[module_bytes]": 0.104,
+        "test_preflight_refuses_unbound_or_failed_runtime_proof[raw]": 0.107,
+        "test_preflight_refuses_unbound_or_failed_runtime_proof[rc]": 0.099,
+        "test_preflight_refuses_unbound_or_failed_runtime_proof[request]": 0.097,
+        "test_preflight_refuses_unbound_or_failed_runtime_proof[root]": 0.103,
+        "test_preflight_refuses_unbound_or_failed_runtime_proof[validator]": 0.099,
+        "test_preflight_refuses_unbound_or_failed_runtime_proof[worker]": 0.099,
+        "test_preflight_software_difference_stamps_and_continues": 0.098,
+        "test_preflight_tampered_raw_contract_stamps_in_dev_mode": 0.102,
+        "test_preparation_uses_public_exact_wire_path": 0.193,
+        "test_prepared_triton_lane_refuses_before_timing": 0.157,
+        "test_publish_file_then_directory_sync[False]": 0.001,
+        "test_publish_file_then_directory_sync[True]": 0.001,
+        "test_repeated_runtime_observation_inserts_overlay_once": 0.009,
+        "test_request_hash_and_json_share_the_same_owned_bytes": 0.215,
+        "test_request_refuses_before_native_preparation[cell_source]": 0.22,
+        "test_request_refuses_before_native_preparation[contract]": 0.221,
+        "test_request_refuses_before_native_preparation[empty_hosts]": 0.228,
+        "test_request_refuses_before_native_preparation[extra]": 0.232,
+        "test_request_refuses_before_native_preparation[samples_bool]": 0.213,
+        "test_request_refuses_before_native_preparation[tp2]": 0.213,
+        "test_route_must_be_emitted_by_this_apply[False]": 0.0,
+        "test_route_must_be_emitted_by_this_apply[True]": 0.0,
+        "test_runtime_commit_comes_from_actual_imported_checkout": 0.0,
+        "test_runtime_origins_accept_installed_roster": 0.006,
+        "test_runtime_origins_bind_the_installation_verifier": 0.006,
+        "test_sealed_request_hash_is_checked_before_json": 0.154,
+        "test_software_observation_does_not_query_device": 0.217,
+        "test_source_pin_difference_stamps_and_continues": 0.139,
+        "test_source_pin_difference_stamps_and_continues_in_dev_mode": 0.191,
+        "test_true_even_median_and_positive_binding": 0.181,
+        "test_verified_preflight_is_immutable_and_external_panel_requires_it": 0.1
+      },
+      "tests/test_native_shape_time_scopes.py": {
+        "test_a_checkout_shadow_ahead_of_the_install_is_refused": 0.048,
+        "test_a_clean_wheel_style_install_at_the_pinned_commit_is_accepted": 0.056,
+        "test_a_missing_record_is_refused": 0.057,
+        "test_a_missing_recorded_file_is_refused": 0.113,
+        "test_a_tampered_recorded_byte_is_refused": 0.058,
+        "test_an_editable_unversioned_or_wrong_commit_install_is_refused[direct0-non-editable Git install]": 0.043,
+        "test_an_editable_unversioned_or_wrong_commit_install_is_refused[direct1-non-editable Git install]": 0.025,
+        "test_an_editable_unversioned_or_wrong_commit_install_is_refused[direct2-non-editable Git install]": 0.031,
+        "test_an_editable_unversioned_or_wrong_commit_install_is_refused[direct3-non-editable Git install]": 0.03,
+        "test_an_editable_unversioned_or_wrong_commit_install_is_refused[direct4-non-editable Git install]": 0.024,
+        "test_an_unrecorded_package_file_is_refused_and_checked_bytecode_is_allowed": 0.117,
+        "test_checked_hash_cache_is_allowed": 0.059,
+        "test_dense_tp2_panel_validates": 0.288,
+        "test_real_install_verifier_result_satisfies_panel_installation_schema": 0.463,
+        "test_request_accepts_dense_tp1_and_tp2[1]": 4.534,
+        "test_request_accepts_dense_tp1_and_tp2[2]": 0.37,
+        "test_request_accepts_routed_tp2": 8.9,
+        "test_request_refuses_other_scopes_by_name[compiled-supports eager/resident only]": 0.268,
+        "test_request_refuses_other_scopes_by_name[dense_tp3-admits dense TP1/TP2 and routed_moe TP2 only]": 0.265,
+        "test_request_refuses_other_scopes_by_name[routed_tp1-admits dense TP1/TP2 and routed_moe TP2 only]": 0.263,
+        "test_request_refuses_other_scopes_by_name[streamed-supports eager/resident only]": 0.264,
+        "test_request_refuses_other_scopes_by_name[tp_mismatch-scope TP degree differs]": 0.537,
+        "test_request_refuses_other_scopes_by_name[unknown_route-dispatch registry]": 0.269,
+        "test_request_refuses_routed_geometry_mismatch": 0.343,
+        "test_routed_tp2_panel_validates": 0.348,
+        "test_the_worker_calls_the_repository_verifier_and_names_no_published_pb_one": 0.0,
+        "test_tp1_preparation_carries_no_partition_key": 0.121,
+        "test_two_distributions_owning_the_module_are_refused": 0.041,
+        "test_unrecorded_bytecode_cannot_bypass_record[malformed]": 0.098,
+        "test_unrecorded_bytecode_cannot_bypass_record[sourceless]": 0.112,
+        "test_unrecorded_bytecode_cannot_bypass_record[unchecked]": 0.111,
+        "test_worker_dense_tp2_uses_public_builder": 0.236,
+        "test_worker_refuses_routed_tp1": 0.257,
+        "test_worker_routed_tp2_uses_production_builder": 0.276
+      },
+      "tests/test_per_unit_rung_loader.py": {
+        "test_a_mixed_bf16_stack_tp2_rank_cuts_match_standalone_uniform_tiles": 0.666,
+        "test_a_mixed_fp8_stack_tp2_rank_cuts_match_standalone_uniform_tiles": 0.593,
+        "test_a_mixed_stack_decodes_bitwise_to_each_units_standalone_uniform_export": 0.966,
+        "test_a_mixed_stack_refuses_an_incompatible_piece_major_knob_by_name": 0.229,
+        "test_a_window_axis_holds_mixed_units_in_exact_flat_storage_matching_the_units_path": 0.008,
+        "test_a_window_axis_keeps_the_uniform_path_allocation_unchanged": 0.002,
+        "test_a_window_axis_refuses_a_mixed_part_without_predeclared_sizes": 0.002,
+        "test_a_window_axis_refuses_a_unit_off_its_predeclared_size": 0.002,
+        "test_a_wire_at_another_experts_rung_refuses_by_name": 0.017,
+        "test_an_expert_matrix_is_refused_on_the_nvfp4_route_by_name": 0.0,
+        "test_an_expert_matrix_must_cover_every_expert_and_role_exactly": 3.805,
+        "test_dense_members_follow_the_source_before_mapping[layer-parse_compact_blob_for_scheme]": 0.11,
+        "test_dense_members_follow_the_source_before_mapping[layer-parse_tessera_blob_for_scheme]": 0.005,
+        "test_dense_members_follow_the_source_before_mapping[roles-parse_compact_blob_for_scheme]": 0.004,
+        "test_dense_members_follow_the_source_before_mapping[roles-parse_tessera_blob_for_scheme]": 0.004,
+        "test_dense_members_follow_the_source_before_mapping[slice-parse_compact_blob_for_scheme]": 0.006,
+        "test_dense_members_follow_the_source_before_mapping[slice-parse_tessera_blob_for_scheme]": 0.006,
+        "test_every_matrix_rung_is_put_through_the_lane_rung_gate": 0.103,
+        "test_grouped_soa_accepts_the_mixed_flat_stack_and_refuses_broken_offsets": 0.002,
+        "test_head_only_accepts_the_bare_weight_when_its_mapping_is_known": 0.214,
+        "test_reference_moe_rejects_swapped_equal_rate_experts": 0.022,
+        "test_the_compact_reader_resolves_each_experts_declaration": 0.015,
+        "test_the_intake_derives_exact_flat_sizes_for_r1024_and_r1088_at_both_ranks": 0.001,
+        "test_unset_piece_major_keeps_every_native_rate_usable[TESSERA_BF16-BF16]": 0.001,
+        "test_unset_piece_major_keeps_every_native_rate_usable[TESSERA_FP8-E4M3]": 0.016
+      },
+      "tests/test_producer_plan_public.py": {
+        "test_mixed_rank_layout_refuses_unpredictable_cut_before_write": 0.421,
+        "test_public_producer_api_and_safe_path_cli_use_real_expert_geometry[None-e4m3mma]": 1.114,
+        "test_public_producer_api_and_safe_path_cli_use_real_expert_geometry[sm_86-e4m3]": 1.108,
+        "test_substack_projection_keeps_uniform_plan_and_prices_units[False]": 23.784,
+        "test_substack_projection_keeps_uniform_plan_and_prices_units[True]": 42.138
+      },
+      "tests/test_serving_bf16_gemv.py": {
+        "test_a_bresenham_mix_inside_the_supported_set_is_eligible": 0.0,
+        "test_a_mixed_schedule_with_one_unsupported_column_is_not_eligible": 0.127,
+        "test_a_rate_outside_the_supported_set_is_not_eligible[1792]": 0.136,
+        "test_a_rate_outside_the_supported_set_is_not_eligible[768]": 0.087,
+        "test_a_shard_start_state_is_not_eligible": 0.134,
+        "test_a_window_outside_the_supported_set_is_not_eligible": 0.0,
+        "test_decode_is_gemv_is_the_m_rule_in_one_place": 0.0,
+        "test_decode_regime_serves_the_folded_native_window_gemm[1-fused]": 0.0,
+        "test_decode_regime_serves_the_folded_native_window_gemm[1-triton]": 0.0,
+        "test_decode_regime_serves_the_folded_native_window_gemm[2-fused]": 0.0,
+        "test_decode_regime_serves_the_folded_native_window_gemm[2-triton]": 0.0,
+        "test_decode_regime_serves_the_folded_native_window_gemm[3-fused]": 0.0,
+        "test_decode_regime_serves_the_folded_native_window_gemm[3-triton]": 0.0,
+        "test_decode_regime_serves_the_folded_native_window_gemm[4-fused]": 0.0,
+        "test_decode_regime_serves_the_folded_native_window_gemm[4-triton]": 0.0,
+        "test_decode_regime_serves_the_folded_native_window_gemm[5-fused]": 0.0,
+        "test_decode_regime_serves_the_folded_native_window_gemm[5-triton]": 0.0,
+        "test_decode_regime_serves_the_folded_native_window_gemm[8-fused]": 0.0,
+        "test_decode_regime_serves_the_folded_native_window_gemm[8-triton]": 0.0,
+        "test_eligibility_is_derived_from_the_kernel_constants": 0.009,
+        "test_gemv_and_torch_agree_with_measured_differences": 0.0,
+        "test_gemv_max_m_is_the_kernel_build_limit": 0.0,
+        "test_gemv_symbol_and_module_name_are_the_kernel_and_contract_values": 0.0,
+        "test_low_rungs_are_eligible[1024]": 0.089,
+        "test_low_rungs_are_eligible[256]": 3.103,
+        "test_low_rungs_are_eligible[512]": 0.091,
+        "test_m_tile_is_the_kernel_build_rule": 0.0,
+        "test_optional_gemv_extension_is_not_needed_by_dense_dispatch": 0.0,
+        "test_prefill_keeps_the_folded_native_window_path[16]": 0.0,
+        "test_prefill_keeps_the_folded_native_window_path[64]": 0.0,
+        "test_rate1_columns_keep_dense_dispatch_across_decode_sizes": 0.0,
+        "test_resident_also_holds_only_the_packed_native_bundle": 0.0,
+        "test_rung_outside_reference_gemv_range_uses_dense_native": 0.0,
+        "test_streamed_apply_routes_by_m_and_rate_one": 2.037,
+        "test_streamed_keeps_packed_values_and_row_scales": 0.0,
+        "test_supported_rungs_declare_the_same_dense_compile_graph": 0.0,
+        "test_the_dispatch_survives_a_compiled_forward_with_a_dynamic_token_dim": 0.0,
+        "test_the_materialised_branch_survives_cuda_graph_capture[prefill-m16]": 0.0,
+        "test_the_materialised_branch_survives_cuda_graph_capture[rate1-fallback-m4]": 0.0,
+        "test_the_retained_run_descriptor_lives_on_the_host": 0.0
+      },
+      "tests/test_serving_moe_route.py": {
+        "test_a_blob_longer_than_the_declared_stride_is_refused": 2.028,
+        "test_a_container_that_is_not_what_the_sidecar_declared_is_refused": 2.026,
+        "test_a_missing_expert_or_projection_is_refused_by_name": 2.033,
+        "test_the_dense_fp8_expectation_would_refuse_every_served_stack": 0.032,
+        "test_the_expert_stack_decodes_to_the_stock_pair_byte_for_byte": 9.637,
+        "test_the_served_records_symbol_reduces_into_the_expectation": 0.008,
+        "test_the_shard_vocabulary_is_the_groups_row_order_not_a_second_table": 0.0,
+        "test_the_wires_survive_the_padded_parameter_they_are_loaded_into": 2.08
+      },
+      "tests/test_window_repack_cpu.py": {
+        "test_a_bad_call_is_refused_by_name_and_writes_nothing[chunk_bytes-20]": 0.001,
+        "test_a_bad_call_is_refused_by_name_and_writes_nothing[col_starts-5]": 0.001,
+        "test_a_bad_call_is_refused_by_name_and_writes_nothing[col_starts-6]": 0.001,
+        "test_a_bad_call_is_refused_by_name_and_writes_nothing[col_starts-7]": 0.001,
+        "test_a_bad_call_is_refused_by_name_and_writes_nothing[col_starts-8]": 0.001,
+        "test_a_bad_call_is_refused_by_name_and_writes_nothing[group_byte0-26]": 0.001,
+        "test_a_bad_call_is_refused_by_name_and_writes_nothing[group_byte0-28]": 0.001,
+        "test_a_bad_call_is_refused_by_name_and_writes_nothing[group_byte0: 2 is not a multiple of 4-27]": 0.001,
+        "test_a_bad_call_is_refused_by_name_and_writes_nothing[group_col0-25]": 0.001,
+        "test_a_bad_call_is_refused_by_name_and_writes_nothing[n_cols-23]": 0.001,
+        "test_a_bad_call_is_refused_by_name_and_writes_nothing[n_tiles-24]": 0.001,
+        "test_a_bad_call_is_refused_by_name_and_writes_nothing[out-14]": 0.001,
+        "test_a_bad_call_is_refused_by_name_and_writes_nothing[out-15]": 0.001,
+        "test_a_bad_call_is_refused_by_name_and_writes_nothing[out-16]": 0.001,
+        "test_a_bad_call_is_refused_by_name_and_writes_nothing[perm-10]": 0.001,
+        "test_a_bad_call_is_refused_by_name_and_writes_nothing[perm-11]": 0.001,
+        "test_a_bad_call_is_refused_by_name_and_writes_nothing[perm-12]": 0.001,
+        "test_a_bad_call_is_refused_by_name_and_writes_nothing[perm-13]": 0.002,
+        "test_a_bad_call_is_refused_by_name_and_writes_nothing[perm-9]": 0.001,
+        "test_a_bad_call_is_refused_by_name_and_writes_nothing[plane-0]": 0.001,
+        "test_a_bad_call_is_refused_by_name_and_writes_nothing[plane-1]": 0.001,
+        "test_a_bad_call_is_refused_by_name_and_writes_nothing[plane-2]": 0.001,
+        "test_a_bad_call_is_refused_by_name_and_writes_nothing[plane-30]": 0.001,
+        "test_a_bad_call_is_refused_by_name_and_writes_nothing[plane-3]": 0.001,
+        "test_a_bad_call_is_refused_by_name_and_writes_nothing[plane-4]": 0.001,
+        "test_a_bad_call_is_refused_by_name_and_writes_nothing[rate-17]": 0.001,
+        "test_a_bad_call_is_refused_by_name_and_writes_nothing[rate-31]": 0.001,
+        "test_a_bad_call_is_refused_by_name_and_writes_nothing[row0-21]": 0.001,
+        "test_a_bad_call_is_refused_by_name_and_writes_nothing[rows_local-22]": 0.001,
+        "test_a_bad_call_is_refused_by_name_and_writes_nothing[tile_bytes|group_byte0-29]": 0.001,
+        "test_a_bad_call_is_refused_by_name_and_writes_nothing[tile_rows-18]": 0.001,
+        "test_a_bad_call_is_refused_by_name_and_writes_nothing[tile_rows-19]": 0.001,
+        "test_a_column_that_runs_past_the_plane_is_refused": 0.001,
+        "test_a_group_writes_only_its_own_slices": 0.001,
+        "test_a_whole_tile_cut_has_no_tail_to_zero[14]": 0.001,
+        "test_a_whole_tile_cut_has_no_tail_to_zero[3]": 0.001,
+        "test_a_whole_tile_cut_has_no_tail_to_zero[8]": 0.001,
+        "test_bit_offsets_past_2_pow_31_are_not_truncated": 0.001,
+        "test_channel_window_reads_back_as_the_reference_weights[BF16-768-14-both]": 0.006,
+        "test_channel_window_reads_back_as_the_reference_weights[BF16-768-14-cols]": 0.006,
+        "test_channel_window_reads_back_as_the_reference_weights[BF16-768-14-rows]": 0.009,
+        "test_channel_window_reads_back_as_the_reference_weights[BF16-768-14-whole]": 13.781,
+        "test_channel_window_reads_back_as_the_reference_weights[BF16-896-14-both]": 0.008,
+        "test_channel_window_reads_back_as_the_reference_weights[BF16-896-14-cols]": 0.007,
+        "test_channel_window_reads_back_as_the_reference_weights[BF16-896-14-rows]": 0.01,
+        "test_channel_window_reads_back_as_the_reference_weights[BF16-896-14-whole]": 2.628,
+        "test_channel_window_reads_back_as_the_reference_weights[E4M3-1536-8-both]": 0.007,
+        "test_channel_window_reads_back_as_the_reference_weights[E4M3-1536-8-cols]": 0.006,
+        "test_channel_window_reads_back_as_the_reference_weights[E4M3-1536-8-rows]": 0.009,
+        "test_channel_window_reads_back_as_the_reference_weights[E4M3-1536-8-whole]": 5.925,
+        "test_empty_cuts": 0.001,
+        "test_every_rate_is_the_oracle[1-32]": 0.018,
+        "test_every_rate_is_the_oracle[1-512]": 0.001,
+        "test_every_rate_is_the_oracle[10-32]": 0.001,
+        "test_every_rate_is_the_oracle[10-512]": 0.001,
+        "test_every_rate_is_the_oracle[11-32]": 0.001,
+        "test_every_rate_is_the_oracle[11-512]": 0.001,
+        "test_every_rate_is_the_oracle[12-32]": 0.001,
+        "test_every_rate_is_the_oracle[12-512]": 0.001,
+        "test_every_rate_is_the_oracle[13-32]": 0.001,
+        "test_every_rate_is_the_oracle[13-512]": 0.001,
+        "test_every_rate_is_the_oracle[14-32]": 0.001,
+        "test_every_rate_is_the_oracle[14-512]": 0.001,
+        "test_every_rate_is_the_oracle[2-32]": 0.001,
+        "test_every_rate_is_the_oracle[2-512]": 0.001,
+        "test_every_rate_is_the_oracle[3-32]": 0.001,
+        "test_every_rate_is_the_oracle[3-512]": 0.001,
+        "test_every_rate_is_the_oracle[4-32]": 0.001,
+        "test_every_rate_is_the_oracle[4-512]": 0.001,
+        "test_every_rate_is_the_oracle[5-32]": 0.001,
+        "test_every_rate_is_the_oracle[5-512]": 0.001,
+        "test_every_rate_is_the_oracle[6-32]": 0.001,
+        "test_every_rate_is_the_oracle[6-512]": 0.001,
+        "test_every_rate_is_the_oracle[7-32]": 0.001,
+        "test_every_rate_is_the_oracle[7-512]": 0.001,
+        "test_every_rate_is_the_oracle[8-32]": 0.001,
+        "test_every_rate_is_the_oracle[8-512]": 0.001,
+        "test_every_rate_is_the_oracle[9-32]": 0.001,
+        "test_every_rate_is_the_oracle[9-512]": 0.001,
+        "test_importance_placed_stored_window_repacks_bit_exact_on_cpu[BF16-656-both]": 0.008,
+        "test_importance_placed_stored_window_repacks_bit_exact_on_cpu[BF16-656-cols]": 0.006,
+        "test_importance_placed_stored_window_repacks_bit_exact_on_cpu[BF16-656-rows]": 0.009,
+        "test_importance_placed_stored_window_repacks_bit_exact_on_cpu[BF16-656-whole]": 2.944,
+        "test_importance_placed_stored_window_repacks_bit_exact_on_cpu[E2M1x2-272-both]": 0.005,
+        "test_importance_placed_stored_window_repacks_bit_exact_on_cpu[E2M1x2-272-cols]": 0.005,
+        "test_importance_placed_stored_window_repacks_bit_exact_on_cpu[E2M1x2-272-rows]": 0.008,
+        "test_importance_placed_stored_window_repacks_bit_exact_on_cpu[E2M1x2-272-whole]": 1.867,
+        "test_importance_placed_stored_window_repacks_bit_exact_on_cpu[E2M1x2-448-both]": 0.006,
+        "test_importance_placed_stored_window_repacks_bit_exact_on_cpu[E2M1x2-448-cols]": 0.005,
+        "test_importance_placed_stored_window_repacks_bit_exact_on_cpu[E2M1x2-448-rows]": 0.008,
+        "test_importance_placed_stored_window_repacks_bit_exact_on_cpu[E2M1x2-448-whole]": 1.434,
+        "test_importance_placed_stored_window_repacks_bit_exact_on_cpu[E4M3-880-both]": 0.006,
+        "test_importance_placed_stored_window_repacks_bit_exact_on_cpu[E4M3-880-cols]": 0.006,
+        "test_importance_placed_stored_window_repacks_bit_exact_on_cpu[E4M3-880-rows]": 0.009,
+        "test_importance_placed_stored_window_repacks_bit_exact_on_cpu[E4M3-880-whole]": 2.935,
+        "test_inputs_col_starts_and_perm_may_not_overlap_out": 0.0,
+        "test_lut_window_reads_back_as_the_reference_codes[448-both]": 0.006,
+        "test_lut_window_reads_back_as_the_reference_codes[448-cols]": 0.005,
+        "test_lut_window_reads_back_as_the_reference_codes[448-rows]": 0.008,
+        "test_lut_window_reads_back_as_the_reference_codes[448-whole]": 1.533,
+        "test_lut_window_reads_back_as_the_reference_codes[704-both]": 0.005,
+        "test_lut_window_reads_back_as_the_reference_codes[704-cols]": 0.005,
+        "test_lut_window_reads_back_as_the_reference_codes[704-rows]": 0.008,
+        "test_lut_window_reads_back_as_the_reference_codes[704-whole]": 1.906,
+        "test_mixed_rates_fill_one_buffer_group_by_group": 0.001,
+        "test_plane_and_out_may_not_overlap": 0.001,
+        "test_rows_local_above_tile_capacity_clamps_without_overflow": 0.001,
+        "test_rows_past_one_tile_and_every_rate_up_to_the_dense_bound": 1.105,
+        "test_scratch_is_reused_and_a_stale_buffer_changes_nothing[rows]": 0.012,
+        "test_scratch_is_reused_and_a_stale_buffer_changes_nothing[whole]": 0.009,
+        "test_the_cpu_path_imports_neither_triton_nor_vllm": 0.006,
+        "test_the_device_is_a_string_or_a_device[cpu]": 0.008,
+        "test_the_device_is_a_string_or_a_device[torch]": 0.008,
+        "test_the_empty_early_return_still_checks_the_operands[n_cols]": 0.0,
+        "test_the_empty_early_return_still_checks_the_operands[n_tiles]": 0.0,
+        "test_the_layout_by_hand": 0.003,
+        "test_the_tail_is_zero_and_the_last_valid_bit_is_kept": 0.0,
+        "test_without_out_the_rest_of_the_buffer_is_zero": 0.001
       }
     }
   },
@@ -2754,8 +3378,754 @@
           ],
           "junit_sha256": "a9908ae71a743d7f72c547a8778d0378f33a1f99e5f73241e8afcadc38054615"
         }
+      ],
+      "tests/test_audit_byte_baseline.py": [
+        {
+          "commit": "437fa55a7596cc85b930532a567d57606d6c1755",
+          "invocation": "04fb71ad-fb0b-4a01-8abe-94701438e5df",
+          "shard": [
+            5,
+            8
+          ],
+          "junit_sha256": "936367e4989bc85f248087f9a32cd4493166d7123dddcb06676cd7b2069faed7",
+          "inventory_sha256": "65f0fad3f1482d62d33a82ba9a9c7f960ad47ce6e76f057cd85962618aa48140"
+        },
+        {
+          "commit": "437fa55a7596cc85b930532a567d57606d6c1755",
+          "invocation": "04fb71ad-fb0b-4a01-8abe-94701438e5df",
+          "shard": [
+            4,
+            8
+          ],
+          "junit_sha256": "911961928d6628a2aff19619152f9afa5981fda7e95b6ee0d2f222d9502ecff9",
+          "inventory_sha256": "bdfe64f26e82e1264b028b40045107f9f7ee3426ea4d0092d28b909f285f5f96"
+        },
+        {
+          "commit": "437fa55a7596cc85b930532a567d57606d6c1755",
+          "invocation": "04fb71ad-fb0b-4a01-8abe-94701438e5df",
+          "shard": [
+            8,
+            8
+          ],
+          "junit_sha256": "4f0fe185905d2c147af1a31d9f9e5ef1b3433431838f47069d3bcf3032adf330",
+          "inventory_sha256": "8d6df7ffd29d7e39abfb4093ba623acbcd1f5127529d31dbbd9ee0fed8db198f"
+        },
+        {
+          "commit": "437fa55a7596cc85b930532a567d57606d6c1755",
+          "invocation": "04fb71ad-fb0b-4a01-8abe-94701438e5df",
+          "shard": [
+            7,
+            8
+          ],
+          "junit_sha256": "03345c9b3dd978646cd14922ca49959f1eaf30c70827dac91cf2869293b9bfb3",
+          "inventory_sha256": "73766e9460daf4a3d8893ff4cd2b85c6bb5f3b46026761f2dae60d92cd4c6336"
+        },
+        {
+          "commit": "437fa55a7596cc85b930532a567d57606d6c1755",
+          "invocation": "04fb71ad-fb0b-4a01-8abe-94701438e5df",
+          "shard": [
+            2,
+            8
+          ],
+          "junit_sha256": "bf4c3618ca9b19f4189c508823d6238c84e6262dd126bf83b0fc5a3cce96bd19",
+          "inventory_sha256": "f269dd88e84d9f3401d1056e100de443b31355171f15064f61bc583176d3965a"
+        },
+        {
+          "commit": "437fa55a7596cc85b930532a567d57606d6c1755",
+          "invocation": "04fb71ad-fb0b-4a01-8abe-94701438e5df",
+          "shard": [
+            3,
+            8
+          ],
+          "junit_sha256": "a7d480e4a74d1e4f942ea7ae6d4e071764c32ee9c0bcc68a040b065bca6441c4",
+          "inventory_sha256": "bfa4b2154cee2659fccef33d94c3dd559aff4e1169f9145c66b97a7a6da1eade"
+        },
+        {
+          "commit": "437fa55a7596cc85b930532a567d57606d6c1755",
+          "invocation": "04fb71ad-fb0b-4a01-8abe-94701438e5df",
+          "shard": [
+            6,
+            8
+          ],
+          "junit_sha256": "e15b082403a71a1f51decc059029a01787f2756fb40aa2bb77bf02b8473c7b55",
+          "inventory_sha256": "63341710356cbb6983069143e9e4f2a3c09b3a63c066f2ab117737fac8bc5912"
+        },
+        {
+          "commit": "437fa55a7596cc85b930532a567d57606d6c1755",
+          "invocation": "04fb71ad-fb0b-4a01-8abe-94701438e5df",
+          "shard": [
+            1,
+            8
+          ],
+          "junit_sha256": "624b94332f2fc992ebc8011330cabd262f4dd16cd893d49e8c1848ad128284a8",
+          "inventory_sha256": "61ec7ac5fb616597df173e9dc5d62bf2fd8fdeecf4d88d50abaa5822358853a7"
+        },
+        {
+          "commit": "437fa55a7596cc85b930532a567d57606d6c1755",
+          "invocation": "c19e7cd6-bc35-405d-bc4b-a5910c830a7c",
+          "shard": [
+            4,
+            8
+          ],
+          "junit_sha256": "4483ba8639e479c8d5ed651d0adc3409ecd30d27303eb632fd2c0c9a391c87d6",
+          "inventory_sha256": "e20077690eb391dd51988775312424f7d373df10ad882d2967f538b1771d6d8a"
+        },
+        {
+          "commit": "437fa55a7596cc85b930532a567d57606d6c1755",
+          "invocation": "c19e7cd6-bc35-405d-bc4b-a5910c830a7c",
+          "shard": [
+            8,
+            8
+          ],
+          "junit_sha256": "50e85db87df1fbc38dccdced427b3d213a715c726214512d5a9782a130bafa71",
+          "inventory_sha256": "4d46c4531faef4dd7b7c041409182d3de532d2af6d45dfec1fa9684180174809"
+        },
+        {
+          "commit": "437fa55a7596cc85b930532a567d57606d6c1755",
+          "invocation": "c19e7cd6-bc35-405d-bc4b-a5910c830a7c",
+          "shard": [
+            5,
+            8
+          ],
+          "junit_sha256": "44961408d14e8f1859aeb6484a92a38ddc7271bdb1e73c80699004aa21018760",
+          "inventory_sha256": "09e9bef61af2b252522c3ed89619dcd253ed77c1c903c8838f97e3891cf9d24c"
+        },
+        {
+          "commit": "437fa55a7596cc85b930532a567d57606d6c1755",
+          "invocation": "c19e7cd6-bc35-405d-bc4b-a5910c830a7c",
+          "shard": [
+            7,
+            8
+          ],
+          "junit_sha256": "e311c7bfbace9d084c198d3886478bd20b221ac77817216c594ca75a065c43af",
+          "inventory_sha256": "523db14b220934bb8041ee8e0e7a434d8728485631c44dea8231a9b398e5c9b9"
+        },
+        {
+          "commit": "437fa55a7596cc85b930532a567d57606d6c1755",
+          "invocation": "c19e7cd6-bc35-405d-bc4b-a5910c830a7c",
+          "shard": [
+            6,
+            8
+          ],
+          "junit_sha256": "222fa58db1b636d2667902913cd7e9eebfa5f072e9f77ba02fa01092cbe03bff",
+          "inventory_sha256": "5bc78f87a26aeddba3a44cb1fadad96490189a42ef99fcae4e8e6611062de273"
+        },
+        {
+          "commit": "437fa55a7596cc85b930532a567d57606d6c1755",
+          "invocation": "c19e7cd6-bc35-405d-bc4b-a5910c830a7c",
+          "shard": [
+            2,
+            8
+          ],
+          "junit_sha256": "0567f4fbc5e1b86b143d81353dc5e54c3b09116c8b395ede868aca3eb02ada60",
+          "inventory_sha256": "2ed7b36062781612fb602c811aec5dc3ea863446c8d303497d4e6f384328ffc5"
+        },
+        {
+          "commit": "437fa55a7596cc85b930532a567d57606d6c1755",
+          "invocation": "c19e7cd6-bc35-405d-bc4b-a5910c830a7c",
+          "shard": [
+            3,
+            8
+          ],
+          "junit_sha256": "59237c67d27dec193a6b29e1c4eed475b0b331912871a43b42476132b856e3c4",
+          "inventory_sha256": "8b80eec16176bba6dba52a181ab97053d4ea96a1ff2e0dfe42df8587b78f6aea"
+        },
+        {
+          "commit": "437fa55a7596cc85b930532a567d57606d6c1755",
+          "invocation": "c19e7cd6-bc35-405d-bc4b-a5910c830a7c",
+          "shard": [
+            1,
+            8
+          ],
+          "junit_sha256": "83097fa44b7e6ac880f420d7b7652b4e315742c2697702cd5102515f541f27d6",
+          "inventory_sha256": "67f098ddacf0fa1b82744d18a612fc0ff641ba77a0601be05a2eaa1d6aced402"
+        }
+      ],
+      "tests/test_bench_routed_load_nvfp4.py": [
+        {
+          "commit": "437fa55a7596cc85b930532a567d57606d6c1755",
+          "invocation": "04fb71ad-fb0b-4a01-8abe-94701438e5df",
+          "shard": [
+            1,
+            1
+          ],
+          "junit_sha256": "29ece7a5105da41160395dda0653a458d2810cc41769b1f7e2ed9457e6bfbe36",
+          "inventory_sha256": "770d1f8f717b6f5cd9c5799c143eb8b90b5c48bf72eff7567dbeda355aa72d95"
+        },
+        {
+          "commit": "437fa55a7596cc85b930532a567d57606d6c1755",
+          "invocation": "c19e7cd6-bc35-405d-bc4b-a5910c830a7c",
+          "shard": [
+            1,
+            1
+          ],
+          "junit_sha256": "a42290d9e749c50699d7074425a4be3c45c4d15cce0917e776041cc0622edf60",
+          "inventory_sha256": "9b89356b50e32c549f183d5dcfa978c1a109121b50aebaf6975788739eac7795"
+        }
+      ],
+      "tests/test_embedding_gather.py": [
+        {
+          "commit": "437fa55a7596cc85b930532a567d57606d6c1755",
+          "invocation": "04fb71ad-fb0b-4a01-8abe-94701438e5df",
+          "shard": [
+            1,
+            1
+          ],
+          "junit_sha256": "6686260b6a7bad8fd4f581cb01f9b4c069be21a4587d33572d4ce95261b4b74f",
+          "inventory_sha256": "5b9802a000b178a04389fcf46eb1458fef302ad1f5247a9ab6e0eec5a542a118"
+        },
+        {
+          "commit": "437fa55a7596cc85b930532a567d57606d6c1755",
+          "invocation": "c19e7cd6-bc35-405d-bc4b-a5910c830a7c",
+          "shard": [
+            1,
+            1
+          ],
+          "junit_sha256": "cc521afcb48aa374eb633df63059de7cdafee90b75883d2ed8fa11968235cc5e",
+          "inventory_sha256": "ce248fd550f9c4003aa766f27f153759a52f1653347cf4b0fec3a81a6a2821fe"
+        }
+      ],
+      "tests/test_export_plan_cache.py": [
+        {
+          "commit": "437fa55a7596cc85b930532a567d57606d6c1755",
+          "invocation": "04fb71ad-fb0b-4a01-8abe-94701438e5df",
+          "shard": [
+            1,
+            3
+          ],
+          "junit_sha256": "b4b32dcb9627fc7ab87f24432499a95184224015e4d44333c15d01c2e8877817",
+          "inventory_sha256": "e4c56dec895bd3ad79f0c8f42ba8127b65b69d4c37aba9a0f36c9ae618735cd6"
+        },
+        {
+          "commit": "437fa55a7596cc85b930532a567d57606d6c1755",
+          "invocation": "04fb71ad-fb0b-4a01-8abe-94701438e5df",
+          "shard": [
+            2,
+            3
+          ],
+          "junit_sha256": "81055029af66b08a434bab74e34927ef8b0c9cef36c760823f10091337cf5f2d",
+          "inventory_sha256": "13aa7c3d421c5d272192aa0617fbef4d55aefef50b84929b7919f204b47f27b7"
+        },
+        {
+          "commit": "437fa55a7596cc85b930532a567d57606d6c1755",
+          "invocation": "04fb71ad-fb0b-4a01-8abe-94701438e5df",
+          "shard": [
+            3,
+            3
+          ],
+          "junit_sha256": "6a4b9e3d3f0b6b842d0f16a0c1aadbc0ecd78616583461e684094c02b86d8a81",
+          "inventory_sha256": "6d5de37ad608fd0e5e12524dada61e8364e568a15547b8dd22a2e34d77146b6a"
+        },
+        {
+          "commit": "437fa55a7596cc85b930532a567d57606d6c1755",
+          "invocation": "c19e7cd6-bc35-405d-bc4b-a5910c830a7c",
+          "shard": [
+            1,
+            3
+          ],
+          "junit_sha256": "4c494a02457226a7a174fc3504926b7ec49b2a43a19b001270cc40f1f4d27ec1",
+          "inventory_sha256": "1f26147eeb062b1d5b1afe6b63a77bacfe68abfa0bee840bb714f2c7db836e80"
+        },
+        {
+          "commit": "437fa55a7596cc85b930532a567d57606d6c1755",
+          "invocation": "c19e7cd6-bc35-405d-bc4b-a5910c830a7c",
+          "shard": [
+            2,
+            3
+          ],
+          "junit_sha256": "b48f4f9077939c400e94d210106bd847d68056f3f15c984724847381c8f209f6",
+          "inventory_sha256": "5192cac6c28ffe82c1312ba9d2c9201bf83ec77884145ae85646c30977343fb5"
+        },
+        {
+          "commit": "437fa55a7596cc85b930532a567d57606d6c1755",
+          "invocation": "c19e7cd6-bc35-405d-bc4b-a5910c830a7c",
+          "shard": [
+            3,
+            3
+          ],
+          "junit_sha256": "d251cf6cdbe29ad42e52215e7c6601bfa729d111313c62c6e5e06937807bb7cd",
+          "inventory_sha256": "7f735486f512118930057bf77ff793d9f17e37f6858e1269281608d325a6d9fc"
+        }
+      ],
+      "tests/test_export_serving.py": [
+        {
+          "commit": "437fa55a7596cc85b930532a567d57606d6c1755",
+          "invocation": "04fb71ad-fb0b-4a01-8abe-94701438e5df",
+          "shard": [
+            5,
+            8
+          ],
+          "junit_sha256": "ed90c4a0c1a6ff97eb89c9afd3300d63b3182d335502b1b75556e7fad55dadc8",
+          "inventory_sha256": "161859d679eb2644c656aab7c52141d1fbc29eadc957f2830a7933c42b74a3b2"
+        },
+        {
+          "commit": "437fa55a7596cc85b930532a567d57606d6c1755",
+          "invocation": "04fb71ad-fb0b-4a01-8abe-94701438e5df",
+          "shard": [
+            4,
+            8
+          ],
+          "junit_sha256": "7a661215c9d88f39bb4e76a98f05bf258f5feaff586e94c7338dc13c7c2bd98e",
+          "inventory_sha256": "9292ac4a09e8dd8faa05e16d2d0a4efe26f89f33b2c69fdb27ff9ab31b0351d2"
+        },
+        {
+          "commit": "437fa55a7596cc85b930532a567d57606d6c1755",
+          "invocation": "04fb71ad-fb0b-4a01-8abe-94701438e5df",
+          "shard": [
+            3,
+            8
+          ],
+          "junit_sha256": "09fd5ed8cad725c85890cbf5869b244ec63c3f807343560d8f083d2a6750d555",
+          "inventory_sha256": "342ee357eb8b866a9dc0456e7694b9783489287c1ef10ed4d056f3cb14bf7786"
+        },
+        {
+          "commit": "437fa55a7596cc85b930532a567d57606d6c1755",
+          "invocation": "04fb71ad-fb0b-4a01-8abe-94701438e5df",
+          "shard": [
+            8,
+            8
+          ],
+          "junit_sha256": "f935e51d027d36aac2db36e4de476543e53a358e6da04d4efb977b2782612e79",
+          "inventory_sha256": "15bbf58b4d22bd4b679c181e2d16fa647174cb335bd87878a079b4f0569b860e"
+        },
+        {
+          "commit": "437fa55a7596cc85b930532a567d57606d6c1755",
+          "invocation": "04fb71ad-fb0b-4a01-8abe-94701438e5df",
+          "shard": [
+            6,
+            8
+          ],
+          "junit_sha256": "2ca8057513baee48a56a7e0c02561c59a68b0971a7235aaeeea6074916104536",
+          "inventory_sha256": "07d7942bf36438ea381be2456705fb2bb1df15506164e6681e7acacdbf381791"
+        },
+        {
+          "commit": "437fa55a7596cc85b930532a567d57606d6c1755",
+          "invocation": "04fb71ad-fb0b-4a01-8abe-94701438e5df",
+          "shard": [
+            2,
+            8
+          ],
+          "junit_sha256": "5fe2c5e9000d4d6add49cc4ba3b78e4d23f473bbaaeda3b3be47271eaa50a4c8",
+          "inventory_sha256": "872145517eb341a22ec61a3f504825727beea6c3bc6acde7edf8c0e6db0ce24a"
+        },
+        {
+          "commit": "437fa55a7596cc85b930532a567d57606d6c1755",
+          "invocation": "04fb71ad-fb0b-4a01-8abe-94701438e5df",
+          "shard": [
+            7,
+            8
+          ],
+          "junit_sha256": "8ba917cb248abfec200a2f55f7903c70c3517495a8173d0fa98c22387653a61f",
+          "inventory_sha256": "fc8c746ca7b9958016eef5ccf1da12d9fc4924491cb68558002ec196427c58be"
+        },
+        {
+          "commit": "437fa55a7596cc85b930532a567d57606d6c1755",
+          "invocation": "04fb71ad-fb0b-4a01-8abe-94701438e5df",
+          "shard": [
+            1,
+            8
+          ],
+          "junit_sha256": "e3c97aa7fab4cfe8406f427f92870c58ccb826e61c2629fe1bc2b5d1442faabb",
+          "inventory_sha256": "46b08a4c28c4c77e6568a1482b1907bc10ff9add5c177f4de64db4af69900c96"
+        },
+        {
+          "commit": "437fa55a7596cc85b930532a567d57606d6c1755",
+          "invocation": "c19e7cd6-bc35-405d-bc4b-a5910c830a7c",
+          "shard": [
+            4,
+            8
+          ],
+          "junit_sha256": "71c9c0fa0688cb25e38bbfab4d6d7b2888f2aaff20a150aaf3a9e6f688d016de",
+          "inventory_sha256": "ce1efeebf2cbe8e509a6505f529fe43eb52e3df5f20e2560e26ee6e547eede94"
+        },
+        {
+          "commit": "437fa55a7596cc85b930532a567d57606d6c1755",
+          "invocation": "c19e7cd6-bc35-405d-bc4b-a5910c830a7c",
+          "shard": [
+            5,
+            8
+          ],
+          "junit_sha256": "a0ad3510d4946c2bf2a9bac712a0313724f54a4df8464f5d4638db29888d1fd6",
+          "inventory_sha256": "0902ac7947886bb5f454d4c211c7f6afedef6ff3e7ab2fa4c96aad2917cd15e0"
+        },
+        {
+          "commit": "437fa55a7596cc85b930532a567d57606d6c1755",
+          "invocation": "c19e7cd6-bc35-405d-bc4b-a5910c830a7c",
+          "shard": [
+            3,
+            8
+          ],
+          "junit_sha256": "bd5bc20da0ee500783ab4465801e8167ef883d383d5a0f06232254cb8cabff9f",
+          "inventory_sha256": "da1c31cdb7fe7e252a0ebd63a3395ffb2c038c9f66d769992c147ddc345db6f4"
+        },
+        {
+          "commit": "437fa55a7596cc85b930532a567d57606d6c1755",
+          "invocation": "c19e7cd6-bc35-405d-bc4b-a5910c830a7c",
+          "shard": [
+            6,
+            8
+          ],
+          "junit_sha256": "4e96b747532dcd4bae6a506f6ed0665ec61a74d942b485fc2e8255f85203350b",
+          "inventory_sha256": "826d465c1e337bca5475ce194e48fbe3faad3bbebc703ab5f6e46afd4bf66432"
+        },
+        {
+          "commit": "437fa55a7596cc85b930532a567d57606d6c1755",
+          "invocation": "c19e7cd6-bc35-405d-bc4b-a5910c830a7c",
+          "shard": [
+            8,
+            8
+          ],
+          "junit_sha256": "86fa811f363a036cb81b21e899fef71e27712cfe17b7f1eabdfadfa98041467e",
+          "inventory_sha256": "f6d52b2bc414c48b185aa8b31056a3375f6b5d6a9b6ba61eed756216144572d5"
+        },
+        {
+          "commit": "437fa55a7596cc85b930532a567d57606d6c1755",
+          "invocation": "c19e7cd6-bc35-405d-bc4b-a5910c830a7c",
+          "shard": [
+            2,
+            8
+          ],
+          "junit_sha256": "9d399732f92911e5e3bd7c00d06eb7d6486b7ca08bfdc0740dcd43df806ed211",
+          "inventory_sha256": "cc87899b874323d214e33850bcf975dbf3931f4644926139c2426df413cfc7ba"
+        },
+        {
+          "commit": "437fa55a7596cc85b930532a567d57606d6c1755",
+          "invocation": "c19e7cd6-bc35-405d-bc4b-a5910c830a7c",
+          "shard": [
+            7,
+            8
+          ],
+          "junit_sha256": "135d4397a5055c46621132637f4dcc5e4eb4e189683bdc05a972c7677265a7ac",
+          "inventory_sha256": "5355b5c5f22aa6d0a892f0c3cb2771d20fc479794fc7f347e31d351d647aac21"
+        },
+        {
+          "commit": "437fa55a7596cc85b930532a567d57606d6c1755",
+          "invocation": "c19e7cd6-bc35-405d-bc4b-a5910c830a7c",
+          "shard": [
+            1,
+            8
+          ],
+          "junit_sha256": "96796bc0fb0457dd6a9ff68507fc8a048667702a10aeaaf9276794da255d2655",
+          "inventory_sha256": "1b4452df47dc63e495fd000e67540d816cd510e6fb1bd676fe84bcbd837bc242"
+        }
+      ],
+      "tests/test_inductor_determinism_knob.py": [
+        {
+          "commit": "437fa55a7596cc85b930532a567d57606d6c1755",
+          "invocation": "04fb71ad-fb0b-4a01-8abe-94701438e5df",
+          "shard": [
+            1,
+            1
+          ],
+          "junit_sha256": "5c387dfc1babce402f22f78162c527811a92fbb96cf33a2ab8d30b316d4850ac",
+          "inventory_sha256": "f3021b53d43eb321df1b2e15ec36093b69654a96a5c51ad6ece178bdb1b22d7e"
+        },
+        {
+          "commit": "437fa55a7596cc85b930532a567d57606d6c1755",
+          "invocation": "c19e7cd6-bc35-405d-bc4b-a5910c830a7c",
+          "shard": [
+            1,
+            1
+          ],
+          "junit_sha256": "2d4f5fa07edb52e6c4d07625602b624b4d6a393a5d533b0f6b48c367eb711f00",
+          "inventory_sha256": "5d219044d6d903eec53c19f60797d608448662da2d3c38da990d244f096a2010"
+        }
+      ],
+      "tests/test_native_moe_tp_owner_runtime.py": [
+        {
+          "commit": "437fa55a7596cc85b930532a567d57606d6c1755",
+          "invocation": "04fb71ad-fb0b-4a01-8abe-94701438e5df",
+          "shard": [
+            1,
+            1
+          ],
+          "junit_sha256": "859bcee94d1770fafb30af45d2d685e98235379f8599787765d680cf9810dca6",
+          "inventory_sha256": "e79eb8b3f45cd9ebb8686a1ec7aa717c914f73eb6133428c2b3c7b5c9f0d337b"
+        },
+        {
+          "commit": "437fa55a7596cc85b930532a567d57606d6c1755",
+          "invocation": "c19e7cd6-bc35-405d-bc4b-a5910c830a7c",
+          "shard": [
+            1,
+            1
+          ],
+          "junit_sha256": "1ea0ae8158738f70d5f23c7620f958b8673118a8d8bec9d5c4a1264c5352fa6d",
+          "inventory_sha256": "bac05ed5298a7fe41eff4aafb6892bac5c35fe9f5e2e29ee17695522af11a832"
+        }
+      ],
+      "tests/test_native_shape_time_application.py": [
+        {
+          "commit": "437fa55a7596cc85b930532a567d57606d6c1755",
+          "invocation": "04fb71ad-fb0b-4a01-8abe-94701438e5df",
+          "shard": [
+            1,
+            1
+          ],
+          "junit_sha256": "d7b1c220b11902daf6ab35463b87c3547d3ac1035af50f0d78bbaedc0b7f3fd9",
+          "inventory_sha256": "4115be854d3c5d16594d14c70ee70b40c615a253ebbed1f7f11918207fe17930"
+        },
+        {
+          "commit": "437fa55a7596cc85b930532a567d57606d6c1755",
+          "invocation": "c19e7cd6-bc35-405d-bc4b-a5910c830a7c",
+          "shard": [
+            1,
+            1
+          ],
+          "junit_sha256": "ebb961c3b9edf0d593334c2efd840b7b29cdc7b3d8ea58f25af785332aeb93c3",
+          "inventory_sha256": "b27dedbd8ed07f24a5256734171a8d09b70cbba7fc6938d3f08da7e1699e22af"
+        }
+      ],
+      "tests/test_native_shape_time_scopes.py": [
+        {
+          "commit": "437fa55a7596cc85b930532a567d57606d6c1755",
+          "invocation": "04fb71ad-fb0b-4a01-8abe-94701438e5df",
+          "shard": [
+            2,
+            4
+          ],
+          "junit_sha256": "b91dfd1fa333e2d2fdbb7a256fe2de310de13403ef08f6fa6346d8b5659caade",
+          "inventory_sha256": "1782be0ec28d51f2078201d6f3ac35e7137ab0c4efef2715e9b900a2698cb778"
+        },
+        {
+          "commit": "437fa55a7596cc85b930532a567d57606d6c1755",
+          "invocation": "04fb71ad-fb0b-4a01-8abe-94701438e5df",
+          "shard": [
+            3,
+            4
+          ],
+          "junit_sha256": "e8d5f2559ffc8ec32b17c74774ddafa24227444555e45a8362dfd17c2e09c450",
+          "inventory_sha256": "44ae15c424fed9ad754c78d909e6e8c39cf44d6a8fd5e083166b7475b1512ec6"
+        },
+        {
+          "commit": "437fa55a7596cc85b930532a567d57606d6c1755",
+          "invocation": "04fb71ad-fb0b-4a01-8abe-94701438e5df",
+          "shard": [
+            4,
+            4
+          ],
+          "junit_sha256": "38b06376ebda5b0b3e49f96b5153e24be6e75c90520ed9120e6ea284f31dafbb",
+          "inventory_sha256": "637b70a6bd1ab0ac8955eccc4e283da9e0778cb5f0d0694c8a8904eb3e71b1f2"
+        },
+        {
+          "commit": "437fa55a7596cc85b930532a567d57606d6c1755",
+          "invocation": "04fb71ad-fb0b-4a01-8abe-94701438e5df",
+          "shard": [
+            1,
+            4
+          ],
+          "junit_sha256": "8cc620ef24b1230a0bb9f0a864af92a8b0cec9acadd688335178b42682a60f69",
+          "inventory_sha256": "c38f40417272dc0f6672a39532856f28181c28f0968f19c81e0ca8c10d4868cd"
+        },
+        {
+          "commit": "437fa55a7596cc85b930532a567d57606d6c1755",
+          "invocation": "c19e7cd6-bc35-405d-bc4b-a5910c830a7c",
+          "shard": [
+            2,
+            4
+          ],
+          "junit_sha256": "5b320b02cbe34879870a47c971eab028178addcf0b7869945ebedd5ddef0039a",
+          "inventory_sha256": "d5463cf4266182ee1ffa6a5a15b964af82540d7902045772909018e01c2101f2"
+        },
+        {
+          "commit": "437fa55a7596cc85b930532a567d57606d6c1755",
+          "invocation": "c19e7cd6-bc35-405d-bc4b-a5910c830a7c",
+          "shard": [
+            3,
+            4
+          ],
+          "junit_sha256": "e5fa6d946b4a8e319a64484cee8eadb1205aa6767a81a70f863ae31de66e3cd6",
+          "inventory_sha256": "98b80fcc2c5dbc86772459a3ed4453e1c2922ce1b7e355154d3e9935ba7e7fb5"
+        },
+        {
+          "commit": "437fa55a7596cc85b930532a567d57606d6c1755",
+          "invocation": "c19e7cd6-bc35-405d-bc4b-a5910c830a7c",
+          "shard": [
+            4,
+            4
+          ],
+          "junit_sha256": "1433b521e35b37dca31d316a6a409d538ca1849b1176629937db254880d25ae3",
+          "inventory_sha256": "d8a825a5eec8c69ca6347d62f4aa1458ce4e216d62d59255ed1b073924736bce"
+        },
+        {
+          "commit": "437fa55a7596cc85b930532a567d57606d6c1755",
+          "invocation": "c19e7cd6-bc35-405d-bc4b-a5910c830a7c",
+          "shard": [
+            1,
+            4
+          ],
+          "junit_sha256": "9d0ad62a069c3d69ddf62a629f2f8a40ddb3689fe05947fa35a4de08f3e75193",
+          "inventory_sha256": "7bb45a2a600ecd6eacc3639993a096357521ef890305c4e8b2760f5ba92bf5a8"
+        }
+      ],
+      "tests/test_per_unit_rung_loader.py": [
+        {
+          "commit": "437fa55a7596cc85b930532a567d57606d6c1755",
+          "invocation": "04fb71ad-fb0b-4a01-8abe-94701438e5df",
+          "shard": [
+            1,
+            1
+          ],
+          "junit_sha256": "4263861638aae9deb2e7f65d482b8c9403462a108c177541b6230d8a4958e3df",
+          "inventory_sha256": "753bfb249c11395c54d27e522dbe1a80f98ce257abefaa977234c25529b9481c"
+        },
+        {
+          "commit": "437fa55a7596cc85b930532a567d57606d6c1755",
+          "invocation": "c19e7cd6-bc35-405d-bc4b-a5910c830a7c",
+          "shard": [
+            1,
+            1
+          ],
+          "junit_sha256": "b4cde33ca5dfb8dbf0f5d0b31fa8bc4064d1232f992f2f00e6e85df1fae3cfd7",
+          "inventory_sha256": "1a18fde2857c321be9dccad19794d276b757e408363e6ae0722d00e9240e5462"
+        }
+      ],
+      "tests/test_producer_plan_public.py": [
+        {
+          "commit": "437fa55a7596cc85b930532a567d57606d6c1755",
+          "invocation": "04fb71ad-fb0b-4a01-8abe-94701438e5df",
+          "shard": [
+            3,
+            3
+          ],
+          "junit_sha256": "db2586d2ee338221707e108a035763913e8f14d43fa5d4c28664a0e5202062f9",
+          "inventory_sha256": "c1d8ba17e9f243bba11940f92168cba2eeeb60d739be5c15c80b3b1c6c5c1f75"
+        },
+        {
+          "commit": "437fa55a7596cc85b930532a567d57606d6c1755",
+          "invocation": "04fb71ad-fb0b-4a01-8abe-94701438e5df",
+          "shard": [
+            2,
+            3
+          ],
+          "junit_sha256": "85fa6561f66f9f4481af65e74bedb0599efe52e33b690ed31d1f15658bb65cc3",
+          "inventory_sha256": "c6e4f88ac9b07c5c0b52821ec307464e941b82a3157493fd1371b8ae0668c1f4"
+        },
+        {
+          "commit": "437fa55a7596cc85b930532a567d57606d6c1755",
+          "invocation": "04fb71ad-fb0b-4a01-8abe-94701438e5df",
+          "shard": [
+            1,
+            3
+          ],
+          "junit_sha256": "a8ad8d034f4731495586fd4289ccac2281b3a53405aaa35deddab4286f1ab8a1",
+          "inventory_sha256": "5a1e3b008309984a769b21c9ee501f83427e3aa53743958aa5f62b55631839bf"
+        },
+        {
+          "commit": "437fa55a7596cc85b930532a567d57606d6c1755",
+          "invocation": "c19e7cd6-bc35-405d-bc4b-a5910c830a7c",
+          "shard": [
+            3,
+            3
+          ],
+          "junit_sha256": "ebe49509857fd6e8f49eb2cd750ac94cd9799c96773c1b255b1b4b845a14b90c",
+          "inventory_sha256": "9e75b64badf7a9e1b781a6ae6d3b3ad96d6601c8a9d4d7d9c422b16c551f23cd"
+        },
+        {
+          "commit": "437fa55a7596cc85b930532a567d57606d6c1755",
+          "invocation": "c19e7cd6-bc35-405d-bc4b-a5910c830a7c",
+          "shard": [
+            2,
+            3
+          ],
+          "junit_sha256": "882321f2c56872761e63d8876388e021e8985f8a229d909089c1bf9f01021bc9",
+          "inventory_sha256": "f83bb9584bcfaacc91725d16131ef32183c1590452afc707a0a9e6097e072b2d"
+        },
+        {
+          "commit": "437fa55a7596cc85b930532a567d57606d6c1755",
+          "invocation": "c19e7cd6-bc35-405d-bc4b-a5910c830a7c",
+          "shard": [
+            1,
+            3
+          ],
+          "junit_sha256": "eabf575820721182f629ce4e98eae3fadcc9f62315129ff96e19b34c0c334cf8",
+          "inventory_sha256": "04c9460b253c28b027ed143d5ae7c5ce215c9e1249af81e0d8be20daefc5d45b"
+        }
+      ],
+      "tests/test_serving_bf16_gemv.py": [
+        {
+          "commit": "437fa55a7596cc85b930532a567d57606d6c1755",
+          "invocation": "04fb71ad-fb0b-4a01-8abe-94701438e5df",
+          "shard": [
+            1,
+            1
+          ],
+          "junit_sha256": "ead77bed98aa5f78056a5e5c280eed6165373815f10f410af2653faf054a96ac",
+          "inventory_sha256": "9c651a896339e7f414e275cdd2aeaf1fbdacb3d15aae90312e5a4ea18066a072"
+        },
+        {
+          "commit": "437fa55a7596cc85b930532a567d57606d6c1755",
+          "invocation": "c19e7cd6-bc35-405d-bc4b-a5910c830a7c",
+          "shard": [
+            1,
+            1
+          ],
+          "junit_sha256": "3b0f3e60e9bcf0af8586e63fc33b8d3a0b2ed82939d21087f17f4974c5a23dd3",
+          "inventory_sha256": "60a2f068ca5f44f4db515d76e1653345d3ea0054a791546eb09ac7c2d5e9e62c"
+        }
+      ],
+      "tests/test_serving_moe_route.py": [
+        {
+          "commit": "437fa55a7596cc85b930532a567d57606d6c1755",
+          "invocation": "04fb71ad-fb0b-4a01-8abe-94701438e5df",
+          "shard": [
+            1,
+            1
+          ],
+          "junit_sha256": "c5787bd6bb62b3d9786e3d219900711fa8dd0cba890e0f6b501275cfa29b0dfe",
+          "inventory_sha256": "abd70e0910721131503d737036d6dd3d949a5969ee129f932fcb926acabec2de"
+        },
+        {
+          "commit": "437fa55a7596cc85b930532a567d57606d6c1755",
+          "invocation": "c19e7cd6-bc35-405d-bc4b-a5910c830a7c",
+          "shard": [
+            1,
+            1
+          ],
+          "junit_sha256": "787ccbfc7173fef8f4fc04400e6a3ac3a36e006fd39d839b99e0bc49389ce198",
+          "inventory_sha256": "be7415880fa6736732c3f5dd6d224c3a88bba88a93803f3e53e84b688844727f"
+        }
+      ],
+      "tests/test_window_repack_cpu.py": [
+        {
+          "commit": "437fa55a7596cc85b930532a567d57606d6c1755",
+          "invocation": "04fb71ad-fb0b-4a01-8abe-94701438e5df",
+          "shard": [
+            1,
+            1
+          ],
+          "junit_sha256": "41a88b5af563078b3986ec0ae326ad6dd731b9601c6872a81e12245e70d252c7",
+          "inventory_sha256": "28a5174bf25bb4c583b743e782c95be5f26d9ef6cb108ad9f2b45f47fc379d63"
+        },
+        {
+          "commit": "437fa55a7596cc85b930532a567d57606d6c1755",
+          "invocation": "c19e7cd6-bc35-405d-bc4b-a5910c830a7c",
+          "shard": [
+            1,
+            1
+          ],
+          "junit_sha256": "a94f524c4dd28d5622c14217019e74edefb2199c8ebbb6cbb3b6015ca4a3546c",
+          "inventory_sha256": "dc2e877a76bec6f8a95536a8d663655158ff899bb3b540d28a83ae0995bbf510"
+        }
       ]
     }
   },
-  "bazel_estimator": "Bazel test.xml: the largest summed JUnit time of a file over its runs, every shard included; node_seconds holds the largest time of each node"
+  "bazel_estimator": "Bazel test.xml: the largest summed JUnit time of a file over its runs, every shard included; node_seconds holds the largest time of each node; component_count holds the largest inventory.json count of fixture components",
+  "component_count": {
+    "torch": {
+      "tests/test_audit_byte_baseline.py": 79,
+      "tests/test_bench_routed_load_nvfp4.py": 1,
+      "tests/test_embedding_gather.py": 1,
+      "tests/test_export_plan_cache.py": 6,
+      "tests/test_export_serving.py": 50,
+      "tests/test_inductor_determinism_knob.py": 1,
+      "tests/test_native_moe_tp_owner_runtime.py": 55,
+      "tests/test_native_shape_time_application.py": 18,
+      "tests/test_native_shape_time_scopes.py": 18,
+      "tests/test_per_unit_rung_loader.py": 1,
+      "tests/test_producer_plan_public.py": 5,
+      "tests/test_serving_bf16_gemv.py": 40,
+      "tests/test_serving_moe_route.py": 8,
+      "tests/test_window_repack_cpu.py": 118
+    }
+  }
 }
