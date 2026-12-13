@@ -2934,7 +2934,6 @@ ts_py_library(
         ":serving/backend",
         ":serving/dispatch_spec",
         ":serving/flags",
-        ":serving/scheme",
         ":serving/source_identity",
         ":serving/storage",
     ],
