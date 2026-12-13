@@ -1065,15 +1065,17 @@ The host selects `routed_proj_grouped_bk256` without a device read when these co
 The launch has `!fast_m1`, `T <= 2`, K and N divisible by 256, and four 16-byte aligned weight planes.
 It also requires `T * M * top_k <= INT_MAX` and `2 * M * top_k >= experts * capacity(T)`.
 For LFM with 32 experts and four routes, this means M ≥ 32 for T2 and M ≥ 64 for T1.
-Each eight-warp CTA owns a 32-column tile (`MW=4, NW=2, NPW=2`) and up to 12 chunks (96 T2 or 192 T1 routes).
+Each eight-warp CTA owns a 64-column tile (`MW=4, NW=2, NPW=4`) and up to 12 chunks (96 T2 or 192 T1 routes).
 It streams weights with `ld.global.cs.L2::256B` and stages activations with `cp.async.ca` for four K64 steps.
-`w13` loads 16 gate rows and 16 up rows, applies `silu_mul_bf16_exact` in registers and writes BF16 `[R, N]`.
+`w13` loads 32 gate rows and 32 up rows, applies `silu_mul_bf16_exact` in registers and writes BF16 `[R, N]`.
 `w2` writes expert-sorted `route_out[pos]` for `reduce_topk_inv_vec8` to read through `inv_routes`.
 The two-stage BK=128 fallback requires K and N divisible by 128, 16-byte aligned codes and `2 * M * top_k > experts * capacity(T)`.
-The earlier Wave 6 register, spill and occupancy measurements do not qualify these narrower tiles.
 An optional `[M]` CUDA `is_padding` mask keeps active (`False`) rows fail-closed on nonfinite inputs while skipping and zeroing padded (`True`) capture/replay rows (addressing the uninitialized `causal_conv1d_fn` `NULL_BLOCK_ID=0` capture buffer in [issue 1950](https://github.com/RobTand/tessera/issues/1950)), and an optional `int64[4]` CUDA `call_counter` atomically attests `[active_calls, active_tokens, active_token_terms, all_padded_calls]` inside both eager and full CUDA graph replays.
-Each MMA starts at zero and returns one FP32 K64 fragment.
-The kernel adds fragments in K order, applies the global scales and adds terms in FP64 before rounding to BF16.
+The hardware chains K64 instructions in FP32 ([issue 3107](https://github.com/RobTand/tessera/issues/3107)).
+A small term between large opposite K64 products can round away.
+T1 and T2 use `epilogue_t1_exact` and `epilogue_t2_exact`. BK=256 T2 uses `epilogue_t2_interval`.
+These epilogues use FP32 when the bounds prove the same BF16 result as FP64 scaling. Otherwise they use FP64.
+T3 and T4 scale and add the FP32 dots in term order in FP64 before BF16 rounding.
 For finite BF16 gates at or below −89, SwiGLU uses `exp(gate)` in FP64 to keep the negative tail.
 `nvfp4_multi_term_gemm` leaves activation and clipping to the caller; `nvfp4_multi_term_routed_moe` supports `"silu"` and refuses unsupported activations by name.
 The JIT targets sm_120a or sm_121a according to the input device.

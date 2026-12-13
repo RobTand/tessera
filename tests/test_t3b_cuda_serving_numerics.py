@@ -25,17 +25,24 @@ pytestmark = pytest.mark.parametrize("live", [pytest.param(False, id="contract")
 
 
 def test_k64_cancellation(live):
-    x = torch.zeros(1, 192, dtype=torch.bfloat16)
-    x[0, ::64] = torch.tensor([21 / 8, 3 / 32768, -21 / 8])
-    q, s, a = nv.quantize_nvfp4_multi_term(x.abs(), 1)
+    # One exact product per K64. The incoming FP32 accumulator loses the middle term (#3107).
+    x = torch.zeros(2, 192, dtype=torch.bfloat16)
+    x[:, ::64] = torch.tensor([[21 / 8, 3 / 32768, -21 / 8], [21 / 8, 0, 0]])
+    q, s, a = nv.quantize_nvfp4_multi_term(x[:1].abs(), 1)
     w = q[0], s[0], a[0].reciprocal()
+    expected = sum((x.float() * x[:1].abs()).T[::64]).bfloat16()
     if live:
-        y = nv.nvfp4_multi_term_gemm(nv.quantize_nvfp4_multi_term_cuda(x.cuda(), 2), tuple(t.cuda() for t in w))
-        assert y.item() == 9 * 2**-30
+        for terms in (1, 2):
+            y = nv.nvfp4_multi_term_gemm(nv.quantize_nvfp4_multi_term_cuda(x.cuda(), terms), tuple(t.cuda() for t in w))
+            assert torch.equal(y[:, 0].cpu(), expected)
     else:
-        assert nv.nvfp4_multi_term_oracle(nv.quantize_nvfp4_multi_term(x, 2), w).item() == 9 * 2**-30
-        assert NV.count("mma.sync.aligned.kind::mxf4nvf4") == 1
-        assert "double (&dot)[4]" in NV and "float chunk[4] = {}" in NV
+        assert expected.tolist() == [0, 6.875]
+        assert nv.nvfp4_multi_term_oracle(nv.quantize_nvfp4_multi_term(x, 2), w)[0].item() == 9 * 2**-30
+        assert "add_k64(double" not in NV and '"+f"(d[0])' in NV
+        assert NV.count("float d[GW][NPW][4] = {}") == NV.count("NW = 2, NPW = 4;") == 2
+        assert "use_grouped ? n / 64 : (n + 7) / 8" in NV
+        for epilogue in ("epilogue_t1_exact", "epilogue_t2_exact", "epilogue_t2_interval"):
+            assert f"= {epilogue}(" in NV
 
 
 @pytest.mark.parametrize("terms", [3, 4])
