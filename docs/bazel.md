@@ -40,6 +40,7 @@ Without node estimates, it assigns components in turn. The runner checks each no
 
 The generator sets the Bazel timeout class of a target from three times the largest of these values: the file time, the default budget, each slow-node budget of the file, and each measured node time of the file in that lane.
 The generator does not divide the file time by the shard count. A Bazel timeout stops one shard. A component stays in one shard, and each shard pays the start cost of the file again, so one shard can take most of the file time.
+A measured `worst_shard_seconds` never lowers a class. It applies only when three times the largest value above is more than 3600 s, and all of these are true: the target has more than one shard, no node of the file is quarantined, the `component_count` is an integer of at least the shard count, and the measurement had at most the target's shards. Its time must be finite nonnegative seconds. Then the target gets `eternal` if three times the largest of the worst shard sum, the budgets and the node times is at most 3600 s. In all other cases, a largest value above 1200 s stops the generator.
 The file time is the bound on a shard that does not change with the layout. A file time above 100 seconds gives `long` (900 seconds), and a file time above 300 seconds gives `eternal` (3600 seconds).
 The runner still stops each node at its own limit.
 

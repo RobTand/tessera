@@ -115,10 +115,12 @@ def strings(values, indent='        '):
 
 
 def gate_tables(root):
-    """Read file durations, quarantined nodes, per-lane node measurements and fixture-component counts."""
+    """Read file durations, quarantined nodes, per-lane node measurements, fixture-component counts and worst
+    shard sums."""
     durations = json.loads((root / DURATIONS).read_text())
     quarantine = json.loads((root / QUARANTINE).read_text())['lanes']
-    return durations['lanes'], quarantine, durations.get('node_seconds', {}), durations.get('component_count', {})
+    return (durations['lanes'], quarantine, *(durations.get(name, {}) for name in (
+        'node_seconds', 'component_count', 'worst_shard_seconds')))
 
 
 def lane_packages(root):
@@ -128,7 +130,14 @@ def lane_packages(root):
     return {'bytes': sorted(set(bytes_)), 'torch': sorted(set(bytes_) | set(torch))}
 
 
-def test_attributes(path, lane, durations, quarantine, budget, root=ROOT, node_seconds=None, component_count=None):
+def entry(table, lane, path):
+    """table[lane][path], or None where a level is not a JSON object, as the Rust twin reads it."""
+    table = table.get(lane) if isinstance(table, dict) else None
+    return table.get(path) if isinstance(table, dict) else None
+
+
+def test_attributes(path, lane, durations, quarantine, budget, root=ROOT, node_seconds=None, component_count=None,
+                    worst_shard_seconds=None):
     """args, shard_count and timeout for one test file in one lane.
 
     The file's slice of the gate's budgets travels as an argument, so a budget
@@ -143,22 +152,34 @@ def test_attributes(path, lane, durations, quarantine, budget, root=ROOT, node_s
         attributes['tags'] = ['manual', 'gate-quarantine']
     elif deselect:
         attributes['args'] += ['--deselect=' + node for node in deselect]
-    seconds = durations.get(lane, {}).get(path)
-    measured = (node_seconds or {}).get(lane, {}).get(path) or {}
+    seconds = entry(durations, lane, path)
+    measured = entry(node_seconds, lane, path)
+    measured = measured if isinstance(measured, dict) else {}
+    counted = entry(component_count, lane, path)
+    # A count is an unsigned 64-bit integer, as the Rust twin parses it.
+    counted = counted if type(counted) is int and 0 < counted < 1 << 64 else None
     if seconds is not None and seconds > SHARD_SECONDS:
-        counted = (component_count or {}).get(lane, {}).get(path)
         # The source bounds the fixture components, or the collector counted them. Removing a bridge node
         # can split a component, so a quarantined node lifts both bounds.
-        bounds = () if deselect else (component_limit(root / path, root), type(counted) is int and counted)
+        bounds = () if deselect else (component_limit(root / path, root), counted)
         shards = min(MAX_SHARDS, math.ceil(seconds / SHARD_SECONDS), *(b for b in bounds if b and b > 0))
         attributes['shard_count'] = shards
         if shards > 1 and measured:
             own['node_seconds'] = {path + '::' + name: value for name, value in measured.items()}
     # Bazel tokenizes args like a shell, so the JSON is shell-quoted.
     attributes['args'].insert(0, '--budget=' + shlex.quote(json.dumps(own, sort_keys=True, separators=(',', ':'))))
-    # Bazel's timeout stops a shard. A fixture component stays in one shard and each shard pays the
-    # file's start cost, so only the whole file time bounds a shard, whatever the layout.
-    needed = max(seconds or 0, own['seconds'], *own['slow'].values(), *measured.values()) * 3
+    # Bazel's timeout stops a shard. A fixture component stays in one shard and each shard pays the file's
+    # start cost, so the whole file time bounds a shard. Only where that bound is beyond Bazel's maximum,
+    # the file splits into at least this many components and a measured worst shard sum of at most this
+    # many shards fits, does the target get the maximum class: a measurement never lowers a class.
+    rest = [own['seconds'], *own['slow'].values(), *measured.values()]
+    needed = max(seconds or 0, *rest) * 3
+    shards = attributes.get('shard_count', 1)
+    worst = entry(worst_shard_seconds, lane, path)
+    if (needed > 3600 and shards > 1 and not deselect and counted is not None and counted >= shards
+            and isinstance(worst, dict) and type(worst.get('shards')) is int and 1 <= worst['shards'] <= shards
+            and type(worst.get('seconds')) in (int, float) and 0 <= worst['seconds'] < math.inf):
+        needed = max(3600, max(worst['seconds'], *rest) * 3)
     attributes['timeout'] = next((name for name, limit in (
         ('moderate', 300), ('long', 900), ('eternal', 3600)) if limit >= needed), None)
     if attributes['timeout'] is None:
@@ -180,7 +201,7 @@ def generate(root=ROOT, files=None):
     if cycles:
         raise GenerationError('import cycles: ' + '; '.join(', '.join(component) for component in cycles))
     owner = {path: (package_of(path), library_name(path)) for path in evidence.modules}
-    durations, quarantine, node_seconds, component_count = gate_tables(root)
+    durations, quarantine, node_seconds, component_count, worst_shard_seconds = gate_tables(root)
     budget = json.loads((root / BUDGET).read_text())
     trees = Trees(files)
     # Filegroups tools/bazel/test_inputs.bzl names must exist.
@@ -201,7 +222,8 @@ def generate(root=ROOT, files=None):
             name = stem if lane == 'torch' else f'{stem}.bytes'
             packages[home].append((name, 'ts_py_test', {
                 'path': path, 'library': label(*owner[path], home), 'data': own, 'deps': programs,
-                **test_attributes(path, lane, durations, quarantine, budget, root, node_seconds, component_count)}))
+                **test_attributes(path, lane, durations, quarantine, budget, root, node_seconds, component_count,
+                                  worst_shard_seconds)}))
     # gate_collect validates the existence of every file named by the flaky
     # table before collecting any assignment. These are data, not imports.
     flaky_files = {node.split('::', 1)[0] for node in json.loads((root / FLAKY).read_text())}

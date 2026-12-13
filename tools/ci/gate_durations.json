@@ -479,7 +479,7 @@
       "tests/test_activation_attestation.py": 0.18500000000000005,
       "tests/test_activation_attestation_runtime.py": 0.0,
       "tests/test_alphabet.py": 5.3500000000000005,
-      "tests/test_audit_byte_baseline.py": 555.992,
+      "tests/test_audit_byte_baseline.py": 1740.033,
       "tests/test_audit_doc_claims.py": 13.831,
       "tests/test_audit_type_discipline.py": 0.026000000000000002,
       "tests/test_batched_encode_identity.py": 0.008,
@@ -2106,95 +2106,6 @@
         "test_overflowing_window_encode_refuses_bytes[2-2-cuda]": 0.001,
         "test_rate_streams_write_the_serial_bytes": 0.0
       },
-      "tests/test_audit_byte_baseline.py": {
-        "test_a_shard_row_decodes_to_its_parent_sliced": 0.004,
-        "test_an_s6b_layout_row_catches_the_all_zero_group_rule": 0.135,
-        "test_cpu_class_export_read_roundtrip_preserves_source_wire_bytes[False]": 128.316,
-        "test_cpu_class_export_read_roundtrip_preserves_source_wire_bytes[True]": 74.678,
-        "test_cpu_gather_reads_tile_history_and_the_cut_start_state[choice0-None]": 12.366,
-        "test_cpu_gather_reads_tile_history_and_the_cut_start_state[choice1-None]": 12.314,
-        "test_cpu_gather_reads_tile_history_and_the_cut_start_state[choice2-None]": 12.976,
-        "test_cpu_gather_reads_tile_history_and_the_cut_start_state[choice3-None]": 12.151,
-        "test_cpu_gather_reads_tile_history_and_the_cut_start_state[choice4-None]": 60.422,
-        "test_cpu_gather_reads_tile_history_and_the_cut_start_state[choice5-f16]": 0.142,
-        "test_cuda_gather_matches_the_stock_twin_and_the_reference_decode[choice0-None-1-0]": 0.0,
-        "test_cuda_gather_matches_the_stock_twin_and_the_reference_decode[choice0-None-2-1]": 0.0,
-        "test_cuda_gather_matches_the_stock_twin_and_the_reference_decode[choice1-None-1-0]": 0.0,
-        "test_cuda_gather_matches_the_stock_twin_and_the_reference_decode[choice1-None-2-1]": 0.0,
-        "test_cuda_gather_matches_the_stock_twin_and_the_reference_decode[choice2-None-1-0]": 0.0,
-        "test_cuda_gather_matches_the_stock_twin_and_the_reference_decode[choice2-None-2-1]": 0.0,
-        "test_cuda_gather_matches_the_stock_twin_and_the_reference_decode[choice3-None-1-0]": 0.0,
-        "test_cuda_gather_matches_the_stock_twin_and_the_reference_decode[choice3-None-2-1]": 0.0,
-        "test_cuda_gather_matches_the_stock_twin_and_the_reference_decode[choice4-None-1-0]": 0.0,
-        "test_cuda_gather_matches_the_stock_twin_and_the_reference_decode[choice4-None-2-1]": 0.0,
-        "test_cuda_gather_matches_the_stock_twin_and_the_reference_decode[choice5-None-1-0]": 0.0,
-        "test_cuda_gather_matches_the_stock_twin_and_the_reference_decode[choice5-None-2-1]": 0.0,
-        "test_cuda_gather_matches_the_stock_twin_and_the_reference_decode[choice6-None-1-0]": 0.0,
-        "test_cuda_gather_matches_the_stock_twin_and_the_reference_decode[choice6-None-2-1]": 0.0,
-        "test_cuda_gather_matches_the_stock_twin_and_the_reference_decode[choice7-f16-1-0]": 0.0,
-        "test_cuda_gather_matches_the_stock_twin_and_the_reference_decode[choice7-f16-2-1]": 0.0,
-        "test_cuda_gather_refuses_misplaced_operands[choice0]": 0.0,
-        "test_cuda_gather_refuses_misplaced_operands[choice1]": 0.0,
-        "test_cuda_gather_refuses_misplaced_operands[choice2]": 0.0,
-        "test_cuda_gather_refuses_misplaced_operands[choice3]": 0.0,
-        "test_cuda_gather_refuses_misplaced_operands[choice4]": 0.0,
-        "test_cuda_gather_replays_under_graph_capture[choice0]": 0.0,
-        "test_cuda_gather_replays_under_graph_capture[choice1]": 0.0,
-        "test_cuda_gather_replays_under_graph_capture[choice2]": 0.0,
-        "test_cuda_gather_replays_under_graph_capture[choice3]": 0.0,
-        "test_cuda_gather_replays_under_graph_capture[choice4]": 0.0,
-        "test_dense_fused_and_triton_written_and_resident_bytes[bf16-r4-value]": 0.863,
-        "test_dense_fused_and_triton_written_and_resident_bytes[bf16-r9-value]": 2.47,
-        "test_dense_fused_and_triton_written_and_resident_bytes[bf16-rdna-triton-fallback]": 0.827,
-        "test_dense_fused_and_triton_written_and_resident_bytes[bf16-triton-narrow]": 0.898,
-        "test_dense_fused_and_triton_written_and_resident_bytes[bf16-two-run-value]": 1.756,
-        "test_dense_fused_and_triton_written_and_resident_bytes[fp8-rdna-triton-fallback]": 0.816,
-        "test_dense_fused_and_triton_written_and_resident_bytes[fp8-t1-e4m3]": 0.745,
-        "test_dense_fused_and_triton_written_and_resident_bytes[fp8-t1-e4m3mma]": 0.754,
-        "test_dense_fused_and_triton_written_and_resident_bytes[fp8-t2-e4m3]": 0.887,
-        "test_dense_fused_and_triton_written_and_resident_bytes[fp8-t2-e4m3mma]": 1.931,
-        "test_dense_fused_and_triton_written_and_resident_bytes[fp8-triton-narrow]": 0.425,
-        "test_embedding_gather_reads_the_audited_paired_window": 0.491,
-        "test_every_case_names_a_grid_a_reader_would_accept": 7.858,
-        "test_gather_refuses_bad_metadata_by_name_in_eager_empty_and_fake[choice0]": 0.096,
-        "test_gather_refuses_bad_metadata_by_name_in_eager_empty_and_fake[choice1]": 0.092,
-        "test_gather_refuses_bad_metadata_by_name_in_eager_empty_and_fake[choice2]": 1.712,
-        "test_gather_refuses_bad_metadata_by_name_in_eager_empty_and_fake[choice3]": 2.322,
-        "test_gather_refuses_bad_metadata_by_name_in_eager_empty_and_fake[choice4]": 1.409,
-        "test_mixed_dense_partitions_preserve_source_wire_bytes": 2.577,
-        "test_one_term_e4m3_tied_role_needs_no_vllm_quantizer": 0.025,
-        "test_projection_matrix_reaches_padding_and_all_direct_buffer_dtypes": 29.692,
-        "test_rank_span_rows_build_the_shard_the_cutter_writes": 2.797,
-        "test_rdna_routed_stacks_hold_each_table_once_at_the_exporters_price": 5.729,
-        "test_resident_fragment_matrix_preserves_served_bytes": 40.748,
-        "test_resident_matrix_reaches_piece_major_and_pins_wire_and_bijection": 17.973,
-        "test_served_window_matrix_covers_both_structures_and_all_pure_classes": 0.0,
-        "test_served_window_matrix_records_actual_bytes_and_detects_table_changes": 0.296,
-        "test_the_batch_matrix_joins_the_exporter_shape": 18.298,
-        "test_the_encode_matrix_covers_every_serialisable_grid": 3.795,
-        "test_the_layout_matrix_writes_every_plane_the_others_cannot": 8.237,
-        "test_the_matrix_encodes_every_scale_plane_a_reader_accepts": 6.357,
-        "test_the_shape_matrix_alone_is_blind_to_that_mutation": 5.212,
-        "test_the_value_matrix_catches_the_channel_refit_mutation": 4.558,
-        "test_the_value_matrix_catches_the_initial_reach_floor": 8.468,
-        "test_the_value_matrix_reaches_every_condition_the_shape_matrix_cannot": 0.0,
-        "test_the_value_slice_refuses_rather_than_skipping": 0.003,
-        "test_tied_vocab_refuses_a_cached_library_without_its_gather[choice0-dense_gather]": 1.575,
-        "test_tied_vocab_refuses_a_cached_library_without_its_gather[choice1-dense_gather_fp4]": 0.042,
-        "test_tied_vocab_refuses_cuda_shapes_and_the_other_platform_price": 0.023,
-        "test_tied_vocab_written_and_resident_bytes[gfx1201-choice0]": 7.553,
-        "test_tied_vocab_written_and_resident_bytes[gfx1201-choice1]": 7.351,
-        "test_tied_vocab_written_and_resident_bytes[gfx1201-choice2]": 4.1,
-        "test_tied_vocab_written_and_resident_bytes[gfx1201-choice3]": 0.034,
-        "test_tied_vocab_written_and_resident_bytes[sm_121-choice10]": 8.55,
-        "test_tied_vocab_written_and_resident_bytes[sm_121-choice4]": 9.004,
-        "test_tied_vocab_written_and_resident_bytes[sm_121-choice5]": 8.824,
-        "test_tied_vocab_written_and_resident_bytes[sm_121-choice6]": 12.791,
-        "test_tied_vocab_written_and_resident_bytes[sm_121-choice7]": 0.058,
-        "test_tied_vocab_written_and_resident_bytes[sm_121-choice8]": 7.733,
-        "test_tied_vocab_written_and_resident_bytes[sm_121-choice9]": 8.137,
-        "test_window_completion_uses_one_zero_and_preserves_wire_bytes": 0.422
-      },
       "tests/test_bench_routed_load_nvfp4.py": {
         "test_a_layer_streams_with_a_bounded_read_ahead": 0.006,
         "test_a_rank_holds_its_own_half_at_tp2": 0.0,
@@ -2730,6 +2641,97 @@
         "test_the_layout_by_hand": 0.007,
         "test_the_tail_is_zero_and_the_last_valid_bit_is_kept": 0.001,
         "test_without_out_the_rest_of_the_buffer_is_zero": 0.001
+      },
+      "tests/test_audit_byte_baseline.py": {
+        "test_a_shard_row_decodes_to_its_parent_sliced": 0.05,
+        "test_an_s6b_layout_row_catches_the_all_zero_group_rule": 0.812,
+        "test_channel_refuses_to_write_a_tiny_nonzero_tensor": 4.353,
+        "test_cpu_class_export_read_roundtrip_preserves_source_wire_bytes[False]": 368.079,
+        "test_cpu_class_export_read_roundtrip_preserves_source_wire_bytes[True]": 133.254,
+        "test_cpu_gather_reads_tile_history_and_the_cut_start_state[choice0-None]": 69.655,
+        "test_cpu_gather_reads_tile_history_and_the_cut_start_state[choice1-None]": 69.305,
+        "test_cpu_gather_reads_tile_history_and_the_cut_start_state[choice2-None]": 64.486,
+        "test_cpu_gather_reads_tile_history_and_the_cut_start_state[choice3-None]": 99.528,
+        "test_cpu_gather_reads_tile_history_and_the_cut_start_state[choice4-None]": 36.255,
+        "test_cpu_gather_reads_tile_history_and_the_cut_start_state[choice5-f16]": 0.438,
+        "test_cuda_gather_matches_the_stock_twin_and_the_reference_decode[choice0-None-1-0]": 0.0,
+        "test_cuda_gather_matches_the_stock_twin_and_the_reference_decode[choice0-None-2-1]": 0.001,
+        "test_cuda_gather_matches_the_stock_twin_and_the_reference_decode[choice1-None-1-0]": 0.0,
+        "test_cuda_gather_matches_the_stock_twin_and_the_reference_decode[choice1-None-2-1]": 0.0,
+        "test_cuda_gather_matches_the_stock_twin_and_the_reference_decode[choice2-None-1-0]": 0.0,
+        "test_cuda_gather_matches_the_stock_twin_and_the_reference_decode[choice2-None-2-1]": 0.0,
+        "test_cuda_gather_matches_the_stock_twin_and_the_reference_decode[choice3-None-1-0]": 0.0,
+        "test_cuda_gather_matches_the_stock_twin_and_the_reference_decode[choice3-None-2-1]": 0.0,
+        "test_cuda_gather_matches_the_stock_twin_and_the_reference_decode[choice4-None-1-0]": 0.001,
+        "test_cuda_gather_matches_the_stock_twin_and_the_reference_decode[choice4-None-2-1]": 0.0,
+        "test_cuda_gather_matches_the_stock_twin_and_the_reference_decode[choice5-None-1-0]": 0.0,
+        "test_cuda_gather_matches_the_stock_twin_and_the_reference_decode[choice5-None-2-1]": 0.0,
+        "test_cuda_gather_matches_the_stock_twin_and_the_reference_decode[choice6-None-1-0]": 0.0,
+        "test_cuda_gather_matches_the_stock_twin_and_the_reference_decode[choice6-None-2-1]": 0.0,
+        "test_cuda_gather_matches_the_stock_twin_and_the_reference_decode[choice7-f16-1-0]": 0.0,
+        "test_cuda_gather_matches_the_stock_twin_and_the_reference_decode[choice7-f16-2-1]": 0.001,
+        "test_cuda_gather_refuses_misplaced_operands[choice0]": 0.0,
+        "test_cuda_gather_refuses_misplaced_operands[choice1]": 0.001,
+        "test_cuda_gather_refuses_misplaced_operands[choice2]": 0.0,
+        "test_cuda_gather_refuses_misplaced_operands[choice3]": 0.0,
+        "test_cuda_gather_refuses_misplaced_operands[choice4]": 0.0,
+        "test_cuda_gather_replays_under_graph_capture[choice0]": 0.0,
+        "test_cuda_gather_replays_under_graph_capture[choice1]": 0.0,
+        "test_cuda_gather_replays_under_graph_capture[choice2]": 0.0,
+        "test_cuda_gather_replays_under_graph_capture[choice3]": 0.0,
+        "test_cuda_gather_replays_under_graph_capture[choice4]": 0.0,
+        "test_dense_fused_and_triton_written_and_resident_bytes[bf16-r4-value]": 4.897,
+        "test_dense_fused_and_triton_written_and_resident_bytes[bf16-r9-value]": 4.093,
+        "test_dense_fused_and_triton_written_and_resident_bytes[bf16-rdna-triton-fallback]": 6.114,
+        "test_dense_fused_and_triton_written_and_resident_bytes[bf16-triton-narrow]": 2.08,
+        "test_dense_fused_and_triton_written_and_resident_bytes[bf16-two-run-value]": 4.137,
+        "test_dense_fused_and_triton_written_and_resident_bytes[fp8-rdna-triton-fallback]": 4.507,
+        "test_dense_fused_and_triton_written_and_resident_bytes[fp8-t1-e4m3]": 3.999,
+        "test_dense_fused_and_triton_written_and_resident_bytes[fp8-t1-e4m3mma]": 3.906,
+        "test_dense_fused_and_triton_written_and_resident_bytes[fp8-t2-e4m3]": 5.133,
+        "test_dense_fused_and_triton_written_and_resident_bytes[fp8-t2-e4m3mma]": 3.937,
+        "test_dense_fused_and_triton_written_and_resident_bytes[fp8-triton-narrow]": 2.118,
+        "test_embedding_gather_reads_the_audited_paired_window": 1.181,
+        "test_every_case_names_a_grid_a_reader_would_accept": 4.208,
+        "test_gather_refuses_bad_metadata_by_name_in_eager_empty_and_fake[choice0]": 11.862,
+        "test_gather_refuses_bad_metadata_by_name_in_eager_empty_and_fake[choice1]": 1.348,
+        "test_gather_refuses_bad_metadata_by_name_in_eager_empty_and_fake[choice2]": 6.664,
+        "test_gather_refuses_bad_metadata_by_name_in_eager_empty_and_fake[choice3]": 7.765,
+        "test_gather_refuses_bad_metadata_by_name_in_eager_empty_and_fake[choice4]": 4.459,
+        "test_mixed_dense_partitions_preserve_source_wire_bytes": 6.782,
+        "test_one_group_matches_an_explicit_ldl_block_on_the_captured_slice": 0.089,
+        "test_one_term_e4m3_tied_role_needs_no_vllm_quantizer": 7.091,
+        "test_projection_matrix_reaches_padding_and_all_direct_buffer_dtypes": 102.978,
+        "test_rank_span_rows_build_the_shard_the_cutter_writes": 14.353,
+        "test_rdna_routed_stacks_hold_each_table_once_at_the_exporters_price": 15.964,
+        "test_resident_fragment_matrix_preserves_served_bytes": 131.533,
+        "test_resident_matrix_reaches_piece_major_and_pins_wire_and_bijection": 74.291,
+        "test_served_window_matrix_covers_both_structures_and_all_pure_classes": 0.001,
+        "test_served_window_matrix_records_actual_bytes_and_detects_table_changes": 1.443,
+        "test_the_batch_matrix_joins_the_exporter_shape": 123.547,
+        "test_the_encode_matrix_covers_every_serialisable_grid": 22.815,
+        "test_the_layout_matrix_writes_every_plane_the_others_cannot": 33.598,
+        "test_the_matrix_encodes_every_scale_plane_a_reader_accepts": 20.027,
+        "test_the_shape_matrix_alone_is_blind_to_that_mutation": 31.201,
+        "test_the_value_matrix_catches_the_channel_refit_mutation": 24.672,
+        "test_the_value_matrix_catches_the_initial_reach_floor": 23.389,
+        "test_the_value_matrix_reaches_every_condition_the_shape_matrix_cannot": 0.001,
+        "test_the_value_slice_refuses_rather_than_skipping": 22.798,
+        "test_tied_vocab_refuses_a_cached_library_without_its_gather[choice0-dense_gather]": 8.13,
+        "test_tied_vocab_refuses_a_cached_library_without_its_gather[choice1-dense_gather_fp4]": 3.927,
+        "test_tied_vocab_refuses_cuda_shapes_and_the_other_platform_price": 0.081,
+        "test_tied_vocab_written_and_resident_bytes[gfx1201-choice0]": 17.496,
+        "test_tied_vocab_written_and_resident_bytes[gfx1201-choice1]": 21.434,
+        "test_tied_vocab_written_and_resident_bytes[gfx1201-choice2]": 12.942,
+        "test_tied_vocab_written_and_resident_bytes[gfx1201-choice3]": 0.095,
+        "test_tied_vocab_written_and_resident_bytes[sm_121-choice10]": 28.686,
+        "test_tied_vocab_written_and_resident_bytes[sm_121-choice4]": 44.679,
+        "test_tied_vocab_written_and_resident_bytes[sm_121-choice5]": 43.129,
+        "test_tied_vocab_written_and_resident_bytes[sm_121-choice6]": 31.526,
+        "test_tied_vocab_written_and_resident_bytes[sm_121-choice7]": 0.116,
+        "test_tied_vocab_written_and_resident_bytes[sm_121-choice8]": 34.339,
+        "test_tied_vocab_written_and_resident_bytes[sm_121-choice9]": 50.064,
+        "test_window_completion_uses_one_zero_and_preserves_wire_bytes": 2.396
       }
     }
   },
@@ -3381,164 +3383,300 @@
       ],
       "tests/test_audit_byte_baseline.py": [
         {
-          "commit": "437fa55a7596cc85b930532a567d57606d6c1755",
-          "invocation": "04fb71ad-fb0b-4a01-8abe-94701438e5df",
-          "shard": [
-            5,
-            8
-          ],
-          "junit_sha256": "936367e4989bc85f248087f9a32cd4493166d7123dddcb06676cd7b2069faed7",
-          "inventory_sha256": "65f0fad3f1482d62d33a82ba9a9c7f960ad47ce6e76f057cd85962618aa48140"
-        },
-        {
-          "commit": "437fa55a7596cc85b930532a567d57606d6c1755",
-          "invocation": "04fb71ad-fb0b-4a01-8abe-94701438e5df",
-          "shard": [
-            4,
-            8
-          ],
-          "junit_sha256": "911961928d6628a2aff19619152f9afa5981fda7e95b6ee0d2f222d9502ecff9",
-          "inventory_sha256": "bdfe64f26e82e1264b028b40045107f9f7ee3426ea4d0092d28b909f285f5f96"
-        },
-        {
-          "commit": "437fa55a7596cc85b930532a567d57606d6c1755",
-          "invocation": "04fb71ad-fb0b-4a01-8abe-94701438e5df",
-          "shard": [
-            8,
-            8
-          ],
-          "junit_sha256": "4f0fe185905d2c147af1a31d9f9e5ef1b3433431838f47069d3bcf3032adf330",
-          "inventory_sha256": "8d6df7ffd29d7e39abfb4093ba623acbcd1f5127529d31dbbd9ee0fed8db198f"
-        },
-        {
-          "commit": "437fa55a7596cc85b930532a567d57606d6c1755",
-          "invocation": "04fb71ad-fb0b-4a01-8abe-94701438e5df",
-          "shard": [
-            7,
-            8
-          ],
-          "junit_sha256": "03345c9b3dd978646cd14922ca49959f1eaf30c70827dac91cf2869293b9bfb3",
-          "inventory_sha256": "73766e9460daf4a3d8893ff4cd2b85c6bb5f3b46026761f2dae60d92cd4c6336"
-        },
-        {
-          "commit": "437fa55a7596cc85b930532a567d57606d6c1755",
-          "invocation": "04fb71ad-fb0b-4a01-8abe-94701438e5df",
-          "shard": [
-            2,
-            8
-          ],
-          "junit_sha256": "bf4c3618ca9b19f4189c508823d6238c84e6262dd126bf83b0fc5a3cce96bd19",
-          "inventory_sha256": "f269dd88e84d9f3401d1056e100de443b31355171f15064f61bc583176d3965a"
-        },
-        {
-          "commit": "437fa55a7596cc85b930532a567d57606d6c1755",
-          "invocation": "04fb71ad-fb0b-4a01-8abe-94701438e5df",
-          "shard": [
-            3,
-            8
-          ],
-          "junit_sha256": "a7d480e4a74d1e4f942ea7ae6d4e071764c32ee9c0bcc68a040b065bca6441c4",
-          "inventory_sha256": "bfa4b2154cee2659fccef33d94c3dd559aff4e1169f9145c66b97a7a6da1eade"
-        },
-        {
-          "commit": "437fa55a7596cc85b930532a567d57606d6c1755",
-          "invocation": "04fb71ad-fb0b-4a01-8abe-94701438e5df",
-          "shard": [
-            6,
-            8
-          ],
-          "junit_sha256": "e15b082403a71a1f51decc059029a01787f2756fb40aa2bb77bf02b8473c7b55",
-          "inventory_sha256": "63341710356cbb6983069143e9e4f2a3c09b3a63c066f2ab117737fac8bc5912"
-        },
-        {
-          "commit": "437fa55a7596cc85b930532a567d57606d6c1755",
-          "invocation": "04fb71ad-fb0b-4a01-8abe-94701438e5df",
+          "commit": "bcb5468a6d40dfdb227ecf9737cbdc7a34ea162b",
+          "invocation": "afe773d6-cb5c-4510-ab0d-b3a8aa5f6ebf",
           "shard": [
             1,
             8
           ],
-          "junit_sha256": "624b94332f2fc992ebc8011330cabd262f4dd16cd893d49e8c1848ad128284a8",
-          "inventory_sha256": "61ec7ac5fb616597df173e9dc5d62bf2fd8fdeecf4d88d50abaa5822358853a7"
+          "junit_sha256": "b9a6eefa29232b1e88e8a9519ac3e83e0f242ed8e71f6e1c6995cf178cdb7b47",
+          "inventory_sha256": "7ed0ea41274f43f1e987564f5f1b94aeaedbe16b666d657ceaec8887d7fc73b5"
         },
         {
-          "commit": "437fa55a7596cc85b930532a567d57606d6c1755",
-          "invocation": "c19e7cd6-bc35-405d-bc4b-a5910c830a7c",
-          "shard": [
-            4,
-            8
-          ],
-          "junit_sha256": "4483ba8639e479c8d5ed651d0adc3409ecd30d27303eb632fd2c0c9a391c87d6",
-          "inventory_sha256": "e20077690eb391dd51988775312424f7d373df10ad882d2967f538b1771d6d8a"
-        },
-        {
-          "commit": "437fa55a7596cc85b930532a567d57606d6c1755",
-          "invocation": "c19e7cd6-bc35-405d-bc4b-a5910c830a7c",
-          "shard": [
-            8,
-            8
-          ],
-          "junit_sha256": "50e85db87df1fbc38dccdced427b3d213a715c726214512d5a9782a130bafa71",
-          "inventory_sha256": "4d46c4531faef4dd7b7c041409182d3de532d2af6d45dfec1fa9684180174809"
-        },
-        {
-          "commit": "437fa55a7596cc85b930532a567d57606d6c1755",
-          "invocation": "c19e7cd6-bc35-405d-bc4b-a5910c830a7c",
-          "shard": [
-            5,
-            8
-          ],
-          "junit_sha256": "44961408d14e8f1859aeb6484a92a38ddc7271bdb1e73c80699004aa21018760",
-          "inventory_sha256": "09e9bef61af2b252522c3ed89619dcd253ed77c1c903c8838f97e3891cf9d24c"
-        },
-        {
-          "commit": "437fa55a7596cc85b930532a567d57606d6c1755",
-          "invocation": "c19e7cd6-bc35-405d-bc4b-a5910c830a7c",
-          "shard": [
-            7,
-            8
-          ],
-          "junit_sha256": "e311c7bfbace9d084c198d3886478bd20b221ac77817216c594ca75a065c43af",
-          "inventory_sha256": "523db14b220934bb8041ee8e0e7a434d8728485631c44dea8231a9b398e5c9b9"
-        },
-        {
-          "commit": "437fa55a7596cc85b930532a567d57606d6c1755",
-          "invocation": "c19e7cd6-bc35-405d-bc4b-a5910c830a7c",
-          "shard": [
-            6,
-            8
-          ],
-          "junit_sha256": "222fa58db1b636d2667902913cd7e9eebfa5f072e9f77ba02fa01092cbe03bff",
-          "inventory_sha256": "5bc78f87a26aeddba3a44cb1fadad96490189a42ef99fcae4e8e6611062de273"
-        },
-        {
-          "commit": "437fa55a7596cc85b930532a567d57606d6c1755",
-          "invocation": "c19e7cd6-bc35-405d-bc4b-a5910c830a7c",
+          "commit": "bcb5468a6d40dfdb227ecf9737cbdc7a34ea162b",
+          "invocation": "afe773d6-cb5c-4510-ab0d-b3a8aa5f6ebf",
           "shard": [
             2,
             8
           ],
-          "junit_sha256": "0567f4fbc5e1b86b143d81353dc5e54c3b09116c8b395ede868aca3eb02ada60",
-          "inventory_sha256": "2ed7b36062781612fb602c811aec5dc3ea863446c8d303497d4e6f384328ffc5"
+          "junit_sha256": "1aae7f0cf69a297dce92283d72e16b44c6064ab40dbd24e2b9e67358bcaab733",
+          "inventory_sha256": "e9cc07db436a943c09adc806028725565bd114286d88ea4fdf93b78b6558f03f"
         },
         {
-          "commit": "437fa55a7596cc85b930532a567d57606d6c1755",
-          "invocation": "c19e7cd6-bc35-405d-bc4b-a5910c830a7c",
+          "commit": "bcb5468a6d40dfdb227ecf9737cbdc7a34ea162b",
+          "invocation": "afe773d6-cb5c-4510-ab0d-b3a8aa5f6ebf",
           "shard": [
             3,
             8
           ],
-          "junit_sha256": "59237c67d27dec193a6b29e1c4eed475b0b331912871a43b42476132b856e3c4",
-          "inventory_sha256": "8b80eec16176bba6dba52a181ab97053d4ea96a1ff2e0dfe42df8587b78f6aea"
+          "junit_sha256": "771c1f66a4e715a3bea06045ed91c85b94c9094faa81b987e1913469be86bce7",
+          "inventory_sha256": "2779c450ab9619e13de30784d9bc38e513365c471d73e696a98b581b9c76541e"
         },
         {
-          "commit": "437fa55a7596cc85b930532a567d57606d6c1755",
-          "invocation": "c19e7cd6-bc35-405d-bc4b-a5910c830a7c",
+          "commit": "bcb5468a6d40dfdb227ecf9737cbdc7a34ea162b",
+          "invocation": "afe773d6-cb5c-4510-ab0d-b3a8aa5f6ebf",
+          "shard": [
+            4,
+            8
+          ],
+          "junit_sha256": "7069c72962b07371ff4486c7a245ef614a289e0b46db9a0257ac63ea88089e38",
+          "inventory_sha256": "4f79520756d8900204897801f127f8cfa1d229f79182853e554cd23119a59147"
+        },
+        {
+          "commit": "bcb5468a6d40dfdb227ecf9737cbdc7a34ea162b",
+          "invocation": "afe773d6-cb5c-4510-ab0d-b3a8aa5f6ebf",
+          "shard": [
+            5,
+            8
+          ],
+          "junit_sha256": "de7822ecec4e3b7f1948e5bda457e0c972cfd8d59edebbb87441938cbe5b00c4",
+          "inventory_sha256": "335b3f756d6dd2661e756403b52479205fa32bd7cd96282da1690004c07e7291"
+        },
+        {
+          "commit": "bcb5468a6d40dfdb227ecf9737cbdc7a34ea162b",
+          "invocation": "afe773d6-cb5c-4510-ab0d-b3a8aa5f6ebf",
+          "shard": [
+            6,
+            8
+          ],
+          "junit_sha256": "9d6f0b7ea20e39b8e4681ba26adbe4c280ac1f7817c4d5ba49b582b0690bd091",
+          "inventory_sha256": "39b984c3c49beae5453f82e0a32940be526a09273c4efac89f1696b4148d691a"
+        },
+        {
+          "commit": "bcb5468a6d40dfdb227ecf9737cbdc7a34ea162b",
+          "invocation": "afe773d6-cb5c-4510-ab0d-b3a8aa5f6ebf",
+          "shard": [
+            7,
+            8
+          ],
+          "junit_sha256": "aa457f19505f350196c74f72e2eff10f28f59b53df4c0710671fbb6e499c57a5",
+          "inventory_sha256": "ca6886fe7e33bc02127e02a5a5083076f4cc7836968e904464245363b28b81ef"
+        },
+        {
+          "commit": "bcb5468a6d40dfdb227ecf9737cbdc7a34ea162b",
+          "invocation": "afe773d6-cb5c-4510-ab0d-b3a8aa5f6ebf",
+          "shard": [
+            8,
+            8
+          ],
+          "junit_sha256": "f708f964633fd296d96bc23a9cc733dc12021051b6d80752654bc3276cb94136",
+          "inventory_sha256": "dd8c77ba3c27b4f7b5b99f2fc4da428747a7ee8e8c8625025cce425e42af5859"
+        },
+        {
+          "commit": "d4bcdcafea89f01f58a0699ea6cc24d2aae1988c",
+          "invocation": "0e53b713-7ee1-4c46-ad0e-9d3fabab1856",
           "shard": [
             1,
             8
           ],
-          "junit_sha256": "83097fa44b7e6ac880f420d7b7652b4e315742c2697702cd5102515f541f27d6",
-          "inventory_sha256": "67f098ddacf0fa1b82744d18a612fc0ff641ba77a0601be05a2eaa1d6aced402"
+          "junit_sha256": "b19e28cb29b232f655a50d5cc46867a9d678b2e9bcf07070515babf186b4589e"
+        },
+        {
+          "commit": "d4bcdcafea89f01f58a0699ea6cc24d2aae1988c",
+          "invocation": "0e53b713-7ee1-4c46-ad0e-9d3fabab1856",
+          "shard": [
+            2,
+            8
+          ],
+          "junit_sha256": "fe6976671afb81e0c3c4c2c1c962aa903078886727e3f1678667ba85e176a2c9"
+        },
+        {
+          "commit": "d4bcdcafea89f01f58a0699ea6cc24d2aae1988c",
+          "invocation": "0e53b713-7ee1-4c46-ad0e-9d3fabab1856",
+          "shard": [
+            3,
+            8
+          ],
+          "junit_sha256": "3ce1a625212b030d110b45a679a95d9ff81313f4608eca897c82d8577c3f8160"
+        },
+        {
+          "commit": "d4bcdcafea89f01f58a0699ea6cc24d2aae1988c",
+          "invocation": "0e53b713-7ee1-4c46-ad0e-9d3fabab1856",
+          "shard": [
+            4,
+            8
+          ],
+          "junit_sha256": "b357ac1c643e8b46e49517ecc7dc2f012cc5ed48643a84e6be7af27ca888d954"
+        },
+        {
+          "commit": "d4bcdcafea89f01f58a0699ea6cc24d2aae1988c",
+          "invocation": "0e53b713-7ee1-4c46-ad0e-9d3fabab1856",
+          "shard": [
+            5,
+            8
+          ],
+          "junit_sha256": "a3314dd84f57ad6fbe0daab4604778e2e053d18e879a219a6e11aa20a2f75386"
+        },
+        {
+          "commit": "d4bcdcafea89f01f58a0699ea6cc24d2aae1988c",
+          "invocation": "0e53b713-7ee1-4c46-ad0e-9d3fabab1856",
+          "shard": [
+            6,
+            8
+          ],
+          "junit_sha256": "dd46c9caf01e2fbada8b2d45963209679f917ba8c22d115092e94cc0c0352713"
+        },
+        {
+          "commit": "d4bcdcafea89f01f58a0699ea6cc24d2aae1988c",
+          "invocation": "0e53b713-7ee1-4c46-ad0e-9d3fabab1856",
+          "shard": [
+            7,
+            8
+          ],
+          "junit_sha256": "1652cde5b7f25d7a370b9816da2d1928747fb2014900ec92fcf763244044220d"
+        },
+        {
+          "commit": "d4bcdcafea89f01f58a0699ea6cc24d2aae1988c",
+          "invocation": "0e53b713-7ee1-4c46-ad0e-9d3fabab1856",
+          "shard": [
+            8,
+            8
+          ],
+          "junit_sha256": "5678502110cc065461f4ce48c7e72c5c0f76ce1ad0c4d69165f57aa6ee5d6d27"
+        },
+        {
+          "commit": "e33e6a0a3907091b568ae8dc9b74df1ad06829f8",
+          "invocation": "54b1387b-df47-4a1d-ae67-0679a7a52c81",
+          "shard": [
+            1,
+            8
+          ],
+          "junit_sha256": "d886d3282c7ca2de916ae48fade9a8c7054bef62d02d0e8a2e7f2bc3c805db05"
+        },
+        {
+          "commit": "e33e6a0a3907091b568ae8dc9b74df1ad06829f8",
+          "invocation": "54b1387b-df47-4a1d-ae67-0679a7a52c81",
+          "shard": [
+            2,
+            8
+          ],
+          "junit_sha256": "de8beeee1f923df83e678d8d1dfe89dfbc409f0801afb2c7c05d4a03c57fadb5"
+        },
+        {
+          "commit": "e33e6a0a3907091b568ae8dc9b74df1ad06829f8",
+          "invocation": "54b1387b-df47-4a1d-ae67-0679a7a52c81",
+          "shard": [
+            3,
+            8
+          ],
+          "junit_sha256": "2588853413b6e338525c977c2b1bdf3297a915e78c4fed1d6c9244b8dff7d1c9"
+        },
+        {
+          "commit": "e33e6a0a3907091b568ae8dc9b74df1ad06829f8",
+          "invocation": "54b1387b-df47-4a1d-ae67-0679a7a52c81",
+          "shard": [
+            4,
+            8
+          ],
+          "junit_sha256": "1fb8c335b32be2e82b04a4f6ad77b5df823b524a33da78c336096226d8b0f521"
+        },
+        {
+          "commit": "e33e6a0a3907091b568ae8dc9b74df1ad06829f8",
+          "invocation": "54b1387b-df47-4a1d-ae67-0679a7a52c81",
+          "shard": [
+            5,
+            8
+          ],
+          "junit_sha256": "05a406dec86fdda9166715919afe95feb7def289e064c5e658164f6277312cd5"
+        },
+        {
+          "commit": "e33e6a0a3907091b568ae8dc9b74df1ad06829f8",
+          "invocation": "54b1387b-df47-4a1d-ae67-0679a7a52c81",
+          "shard": [
+            6,
+            8
+          ],
+          "junit_sha256": "c62fe760d289164e3f8efa740adc5669867b8467d56aec10f5fc58719ec13e98"
+        },
+        {
+          "commit": "e33e6a0a3907091b568ae8dc9b74df1ad06829f8",
+          "invocation": "54b1387b-df47-4a1d-ae67-0679a7a52c81",
+          "shard": [
+            7,
+            8
+          ],
+          "junit_sha256": "b5274f83fdb3e8f71f43aec61d5976ba3861ce14d02e440edcb67c9132e8a898"
+        },
+        {
+          "commit": "e33e6a0a3907091b568ae8dc9b74df1ad06829f8",
+          "invocation": "54b1387b-df47-4a1d-ae67-0679a7a52c81",
+          "shard": [
+            8,
+            8
+          ],
+          "junit_sha256": "a245cb2cf0e1053deb601d7e22d904038fb27acd8e53fd8d72019ef0188581b4"
+        },
+        {
+          "commit": "de5bb7708eb15bea86480b1bf9b49d024573caf2",
+          "invocation": "df93ae06-718e-47f6-b2cb-028796c0b819",
+          "shard": [
+            1,
+            8
+          ],
+          "junit_sha256": "556b2b8054091940a9a23ae4ef12113a1f286cdcbc6270044f3fd985af7cb470"
+        },
+        {
+          "commit": "de5bb7708eb15bea86480b1bf9b49d024573caf2",
+          "invocation": "df93ae06-718e-47f6-b2cb-028796c0b819",
+          "shard": [
+            2,
+            8
+          ],
+          "junit_sha256": "b87d38d5a81873131e9bb8404e3409627a863acf51e60badbda6cbd929040f50"
+        },
+        {
+          "commit": "de5bb7708eb15bea86480b1bf9b49d024573caf2",
+          "invocation": "df93ae06-718e-47f6-b2cb-028796c0b819",
+          "shard": [
+            3,
+            8
+          ],
+          "junit_sha256": "213a85a0d9f8dd44f422b56e7ac367dc57b81e464eff0a2bf84e6ca682f0aa27"
+        },
+        {
+          "commit": "de5bb7708eb15bea86480b1bf9b49d024573caf2",
+          "invocation": "df93ae06-718e-47f6-b2cb-028796c0b819",
+          "shard": [
+            4,
+            8
+          ],
+          "junit_sha256": "708f8e6bc0da58551f3b7a6306ae05f9f7bbfd68e7587f5d2bf23578118ecbf9"
+        },
+        {
+          "commit": "de5bb7708eb15bea86480b1bf9b49d024573caf2",
+          "invocation": "df93ae06-718e-47f6-b2cb-028796c0b819",
+          "shard": [
+            5,
+            8
+          ],
+          "junit_sha256": "7e81b0399f044b7fb97cf5c457702eb7473e7a6258eae805a2220716ad39b681"
+        },
+        {
+          "commit": "de5bb7708eb15bea86480b1bf9b49d024573caf2",
+          "invocation": "df93ae06-718e-47f6-b2cb-028796c0b819",
+          "shard": [
+            6,
+            8
+          ],
+          "junit_sha256": "f16ffccbd11edf80d362765bb8c0461f1ac60be99faba685e792a6e26ff1eb5c"
+        },
+        {
+          "commit": "de5bb7708eb15bea86480b1bf9b49d024573caf2",
+          "invocation": "df93ae06-718e-47f6-b2cb-028796c0b819",
+          "shard": [
+            7,
+            8
+          ],
+          "junit_sha256": "d1f8e4791aed7798c1bb65b1457a878c561081b562ce0b33cbe80414ba766523"
+        },
+        {
+          "commit": "de5bb7708eb15bea86480b1bf9b49d024573caf2",
+          "invocation": "df93ae06-718e-47f6-b2cb-028796c0b819",
+          "shard": [
+            8,
+            8
+          ],
+          "junit_sha256": "d6fc6eeef90ab43a30a2688b162ce7ce51e09d81cd1d567f0f38d344934f93f1"
         }
       ],
       "tests/test_bench_routed_load_nvfp4.py": [
@@ -4841,7 +4979,6 @@
   "bazel_estimator": "Bazel test.xml: the largest summed JUnit time of a file over its runs, every shard included; node_seconds holds the largest time of each node; component_count holds the largest inventory.json count of fixture components",
   "component_count": {
     "torch": {
-      "tests/test_audit_byte_baseline.py": 79,
       "tests/test_bench_routed_load_nvfp4.py": 1,
       "tests/test_embedding_gather.py": 1,
       "tests/test_export_plan_cache.py": 6,
@@ -4854,7 +4991,16 @@
       "tests/test_producer_plan_public.py": 5,
       "tests/test_serving_bf16_gemv.py": 40,
       "tests/test_serving_moe_route.py": 8,
-      "tests/test_window_repack_cpu.py": 118
+      "tests/test_window_repack_cpu.py": 118,
+      "tests/test_audit_byte_baseline.py": 81
+    }
+  },
+  "worst_shard_seconds": {
+    "torch": {
+      "tests/test_audit_byte_baseline.py": {
+        "seconds": 501.333,
+        "shards": 8
+      }
     }
   }
 }

@@ -191,6 +191,7 @@ struct Tables<'a> {
     budget: &'a Value,
     node_seconds: &'a Value,
     component_count: &'a Value,
+    worst_shard_seconds: &'a Value,
 }
 
 fn test_attributes(
@@ -205,6 +206,7 @@ fn test_attributes(
         budget,
         node_seconds,
         component_count,
+        worst_shard_seconds,
     } = *tables;
     let mut attributes = vec![("lane", Attr::Str(lane.into()))];
     let deselect: Vec<String> = quarantine
@@ -251,6 +253,10 @@ fn test_attributes(
         .and_then(|l| l.get(path))
         .and_then(Value::as_object)
         .filter(|measured| !measured.is_empty());
+    let counted = component_count
+        .get(lane)
+        .and_then(|counts| counts.get(path))
+        .and_then(Value::as_u64);
     if let Some(value) = file_seconds
         && value > SHARD_SECONDS
     {
@@ -258,10 +264,6 @@ fn test_attributes(
         // Removing a bridge node can split a component, so a quarantined node lifts both bounds.
         let mut shards = MAX_SHARDS.min((value / SHARD_SECONDS).ceil());
         if deselect.is_empty() {
-            let counted = component_count
-                .get(lane)
-                .and_then(|counts| counts.get(path))
-                .and_then(Value::as_u64);
             let fixed = shard::component_limit(&root.join(path), root)?;
             for bound in [fixed, counted.map(u128::from)] {
                 if let Some(bound) = bound.filter(|b| *b > 0) {
@@ -292,14 +294,27 @@ fn test_attributes(
     if let Some(shards) = shard_count {
         attributes.push(("shard_count", Attr::Int(shards)));
     }
-    let mut needed = file_seconds
-        .filter(|s| *s != 0.0)
-        .unwrap_or(0.0)
-        .max(num(&seconds).context("budget seconds")?);
+    // Bazel's timeout stops a shard. A fixture component stays in one shard and each shard pays the file's
+    // start cost, so the whole file time bounds a shard. Only where that bound is beyond Bazel's maximum,
+    // the file splits into at least this many components and a measured worst shard sum of at most this
+    // many shards fits, does the target get the maximum class: a measurement never lowers a class.
+    let mut rest = num(&seconds).context("budget seconds")?;
     for limit in slow.values().chain(measured.into_iter().flat_map(|nodes| nodes.values())) {
-        needed = needed.max(num(limit).context("node seconds")?);
+        rest = rest.max(num(limit).context("node seconds")?);
     }
-    needed *= 3.0;
+    let mut needed = file_seconds.filter(|s| *s != 0.0).unwrap_or(0.0).max(rest) * 3.0;
+    let shards = shard_count.unwrap_or(1).max(0) as u64;
+    let worst = worst_shard_seconds
+        .get(lane)
+        .and_then(|l| l.get(path))
+        .filter(|_| needed > 3600.0 && shards > 1 && deselect.is_empty())
+        .filter(|_| counted.is_some_and(|c| c >= shards))
+        .filter(|w| w.get("shards").and_then(Value::as_u64).is_some_and(|n| (1..=shards).contains(&n)))
+        .and_then(|w| w.get("seconds").and_then(num))
+        .filter(|s| *s >= 0.0 && s.is_finite());
+    if let Some(worst) = worst {
+        needed = (worst.max(rest) * 3.0).max(3600.0);
+    }
     let timeout = [("moderate", 300.0), ("long", 900.0), ("eternal", 3600.0)]
         .into_iter()
         .find(|(_, limit)| *limit >= needed);
@@ -438,7 +453,11 @@ pub fn generate(evidence: &Evidence, graph: &Graph) -> Result<BTreeMap<String, S
     let timings = json_file(root, DURATIONS)?;
     let durations = timings.get("lanes").cloned().context("durations lanes")?;
     let table = |name: &str| timings.get(name).cloned().unwrap_or(Value::Null);
-    let (node_seconds, component_count) = (table("node_seconds"), table("component_count"));
+    let (node_seconds, component_count, worst_shard_seconds) = (
+        table("node_seconds"),
+        table("component_count"),
+        table("worst_shard_seconds"),
+    );
     let quarantine = json_file(root, QUARANTINE)?
         .get("lanes")
         .cloned()
@@ -450,6 +469,7 @@ pub fn generate(evidence: &Evidence, graph: &Graph) -> Result<BTreeMap<String, S
         budget: &budget,
         node_seconds: &node_seconds,
         component_count: &component_count,
+        worst_shard_seconds: &worst_shard_seconds,
     };
     let mut trees = Trees::new(&evidence.files);
     let tree_label = Regex::new(r#""//([\w/]*):files(/[\w./-]+)?""#).expect("static regex");
