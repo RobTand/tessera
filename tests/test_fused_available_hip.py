@@ -447,6 +447,6 @@ def test_a_tcq_plan_that_cannot_be_ordered_or_drained_is_dropped_unrun(tcq, monk
     tcq.faults["synchronize", "warm"] = drain = RuntimeError("drain")
     with pytest.raises(RuntimeError, match="neither order") as raised:
         graph_call(monkeypatch, tcq.plan)
-    assert type(raised.value) is enc._TCQCaptureUnsyncedError and raised.value.__cause__ is drain
+    assert type(raised.value) is window_viterbi._CaptureUnsyncedError and raised.value.__cause__ is drain
     names = [name for name, _, _ in tcq.calls]
     assert names.count("run") == 1 and "replay" not in names and not enc._tcq_maps()[0]

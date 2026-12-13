@@ -172,31 +172,6 @@ def _tcq_maps():
     return plans, _TCQ_LOCAL.seen
 
 
-class _TCQCaptureUnsyncedError(RuntimeError):
-    """A failed TCQ capture left work on its warm stream that the caller is not ordered after."""
-
-
-def _join(current, warm):
-    """Order ``current`` after ``warm``, or else drain ``warm``.
-
-    The caller of a failed capture runs the plan eagerly on ``current``, over
-    the buffers that the warm-up writes on ``warm``.  When neither step
-    works, those buffers can still be written, and the caller must drop the
-    plan without running it.
-    """
-    try:
-        current.wait_stream(warm)
-    except Exception:
-        try:
-            warm.synchronize()
-        except Exception as error:
-            raise _TCQCaptureUnsyncedError(
-                "the TCQ capture could neither order the caller after its warm "
-                "stream nor drain it, so the plan's buffers can still be written"
-            ) from error
-        raise
-
-
 class _TCQPlan:
     """One TCQ Viterbi's tensors, and the graph that replays its step loop.
 
@@ -420,7 +395,7 @@ class _TCQPlan:
         the caller's stream again only after ``capture_end`` returns, so the
         outer ``torch.cuda.stream`` does it when the capture raises.
         """
-        from .window_viterbi import _CAPTURE_LOCK
+        from .window_viterbi import _CAPTURE_LOCK, _join
 
         with _CAPTURE_LOCK, torch.cuda.device(self.device):
             current = torch.cuda.current_stream(self.device)
@@ -613,12 +588,14 @@ def viterbi_columns(
         try:
             plan.capture()
         except Exception as error:
+            from .window_viterbi import _CaptureUnsyncedError
+
             # A capture that will not take is a performance loss, never a
             # wrong answer: the eager replay below is the same ops on the same
             # tensors.  The plan is dropped so the next call does not retry,
             # and a plan whose warm stream can still write is never run.
             _tcq_maps()[0].pop(key, None)
-            if isinstance(error, _TCQCaptureUnsyncedError):
+            if isinstance(error, _CaptureUnsyncedError):
                 raise
     plan.replay()
     return plan.anchors.clone(), plan.bits.clone(), plan.sse() if want_sse else None

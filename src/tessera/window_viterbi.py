@@ -1043,6 +1043,31 @@ def _layout(device, low: int, cols: int, chunk: int):
     return nmax, width, descs
 
 
+class _CaptureUnsyncedError(RuntimeError):
+    """A failed graph capture left work on its warm stream that the caller is not ordered after."""
+
+
+def _join(current, warm):
+    """Order ``current`` after ``warm``, or else drain ``warm``.
+
+    The caller of a failed capture runs the plan eagerly on ``current``, over
+    the buffers that the warm-up writes on ``warm``.  When neither step
+    works, those buffers can still be written, and the caller must drop the
+    plan without running it.
+    """
+    try:
+        current.wait_stream(warm)
+    except Exception:
+        try:
+            warm.synchronize()
+        except Exception as error:
+            raise _CaptureUnsyncedError(
+                "the capture could neither order the caller after its warm "
+                "stream nor drain it, so the plan's buffers can still be written"
+            ) from error
+        raise
+
+
 class _WindowPlan:
     """One window Viterbi's tensors, and the graph that replays its batch.
 
