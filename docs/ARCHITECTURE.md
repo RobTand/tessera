@@ -12820,10 +12820,10 @@ ship-card check) can import it without the serving plugin. An arm is equal
 when every choice of both tessera#508 equality passes is bit-identical to a
 choice from an eager run of the same batch. Each captured FULL descriptor also
 requires a successful replay in the same rank, process, owner, and capture
-bound. Every eager and graph arm must also be one measurement: each carries the same
-`SHARED_ARM_SCOPE` (speculative tokens, `max_model_len`, `max_num_seqs`, TP size), and each
-arm's image and Tessera source digest equal the header's (`ARM_HEADER_FIELDS`). Only the
-compilation config separates a graph arm from its eager pool (tessera#1226).
+bound. Both `finish` and `verify` require all arms to share every field in
+`SCOPE_FIELDS` except `compilation_config` (tessera#1226). Each arm repeats
+the image and Tessera source digest. The v2 header also supplies the model
+config digest and fabric. Any copy on an arm must match the header.
 `verify` re-applies the rule and matches the serve's
 image, model config digest, Tessera source digest, compilation config,
 speculative tokens, `max_model_len`, `max_num_seqs`, TP size and fabric

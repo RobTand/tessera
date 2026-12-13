@@ -15,17 +15,15 @@ mode, run the tessera#508 equality set
 top-20 logprobs, batch 1 at prompt lengths 1..2000 and batches 2..8 admitted
 paused, 48 choices per pass, two passes per serve.  A graph choice is a
 MEMBER when its token ids and every top-20 list are bit-identical to the same
-choice of some eager run of the same batch. Every arm, eager or graph, carries
-the same :data:`SHARED_ARM_SCOPE` and the header's image and Tessera source
-digest (:data:`ARM_HEADER_FIELDS`): only the compilation config separates them,
-or the pool judges another serve (tessera#1226). An arm is ``equal`` when every
+choice of some eager run of the same batch. All arms must agree on every
+scope field except the compilation config (tessera#1226). An arm is ``equal`` when every
 choice is a member and every captured FULL graph descriptor has a successful
 host replay in the same rank, process, owner and capture bound, and no owner
 recorded a replay failure.
 
 THE SCOPE.  An arm attests exactly the serve it ran: image, model (by config
 digest), Tessera source digest, ``compilation_config`` as given, speculative
-token count, ``max_model_len``, ``max_num_seqs`` and tensor-parallel size.
+token count, ``max_model_len``, ``max_num_seqs``, tensor-parallel size and fabric.
 :func:`verify` matches every one of them exactly; nothing is extrapolated
 from a stub to an artifact, from TP 1 to TP 2, or from one ``max_model_len``
 to another.
@@ -92,16 +90,15 @@ SCOPE_FIELDS = ("image", "model_config_sha256", "tessera_src_sha256", "compilati
                 "speculative_tokens", "max_model_len", "max_num_seqs", "tensor_parallel_size",
                 "fabric")
 
-#: The scope fields each arm record carries itself (:func:`attestation` reads them off the arm).
-ARM_SCOPE_FIELDS = ("compilation_config", "speculative_tokens", "max_model_len", "max_num_seqs",
-                    "tensor_parallel_size")
-#: The arm-local scope every eager and graph arm of one receipt shares: all of it but the
-#: compilation config, which is what separates a graph arm from its eager pool (tessera#1226).
+#: The header supplies these scope fields for every arm.
+ARM_HEADER_FIELDS = {"image": ("runtime", "image"), "model_config_sha256": ("model", "config_sha256"),
+                     "tessera_src_sha256": ("tessera", "src_sha256"), "fabric": ("runtime", "fabric")}
+ARM_SCOPE_FIELDS = tuple(f for f in SCOPE_FIELDS if f not in ARM_HEADER_FIELDS)
 SHARED_ARM_SCOPE = tuple(f for f in ARM_SCOPE_FIELDS if f != "compilation_config")
-assert set(ARM_SCOPE_FIELDS) <= set(SCOPE_FIELDS)
-#: Each arm's own record of a header fact, ``(arm field, header block, header field)``: an arm
-#: measured on another image or Tessera tree is another serve (tessera#1226).
-ARM_HEADER_FIELDS = (("image", "runtime", "image"), ("src_sha256", "tessera", "src_sha256"))
+
+
+def _header_scope(receipt: dict) -> dict:
+    return {f: (receipt.get(block) or {}).get(key) for f, (block, key) in ARM_HEADER_FIELDS.items()}
 
 #: The text-config keys that name a model's sparse-attention selection threshold: GLM-5.3's
 #: indexer ``index_topk`` and Qwen4's QSA ``indexer_budget``.
@@ -186,15 +183,20 @@ def population_refusal(receipt: dict) -> str | None:
     total = receipt.get("equality_set", {}).get("choices_per_pass")
     if type(total) is not int or total != CHOICES_PER_PASS:
         return "equality_set choices_per_pass contradicts the authoritative protocol"
-    first = (eager + graph)[0]
-    header = {f: (receipt.get(block) or {}).get(key) for f, block, key in ARM_HEADER_FIELDS}
-    if not all(isinstance(v, str) and v for v in header.values()):
-        return f"malformed receipt header: it names no image or Tessera source digest ({header})"
+    first = eager[0]
+    header = _header_scope(receipt)
+    if receipt.get("schema") == SCHEMA_V1:
+        del header["fabric"]
+    for field, value in header.items():
+        if not isinstance(value, str) or not value:
+            return f"malformed receipt header: invalid {field}"
+    # v2 repeats image and src_sha256 on each arm. Any other copy must also agree.
+    header["src_sha256"] = header["tessera_src_sha256"]
     for arm in eager + graph:
-        missing = [f for f in (*SHARED_ARM_SCOPE, *header) if f not in arm]
+        missing = [f for f in (*SHARED_ARM_SCOPE, "image", "src_sha256") if f not in arm]
         differ = [f for f in SHARED_ARM_SCOPE if f not in missing
                   and canonical(arm[f]) != canonical(first.get(f))]
-        differ += [f for f in header if f not in missing and arm[f] != header[f]]
+        differ += [f for f in header if f in arm and arm[f] != header[f]]
         if missing or differ:
             return (f"arm {arm['name']} is not one measurement with arm {first['name']} and the "
                     f"header: shared scope missing {missing}, differing {differ}")
@@ -205,6 +207,8 @@ def population_refusal(receipt: dict) -> str | None:
                 return f"arm {arm['name']} conflicts with its declared {role} role"
             if not complete_passes(arm):
                 return f"malformed population for arm {arm['name']}: incomplete or invalid required equality passes"
+    if "fabric" in header:
+        return fabric_refusal(header["fabric"], first["tensor_parallel_size"])
     return None
 
 
@@ -286,11 +290,8 @@ def replayed_everything(graph: dict, tensor_parallel_size: int, dispatch_attempt
 
 def attestation(receipt: dict, arm: dict) -> dict:
     """The scope one equal arm attests."""
-    return {"execution_mode": "compiled", "image": receipt["runtime"]["image"],
-            "model_config_sha256": receipt["model"]["config_sha256"],
-            "tessera_src_sha256": receipt["tessera"]["src_sha256"],
-            **{f: arm[f] for f in ARM_SCOPE_FIELDS},
-            "fabric": receipt["runtime"].get("fabric"), "arm": arm["name"]}
+    return {"execution_mode": "compiled", **_header_scope(receipt),
+            **{f: arm[f] for f in ARM_SCOPE_FIELDS}, "arm": arm["name"]}
 
 
 def finish(receipt: dict) -> dict:
@@ -408,10 +409,6 @@ def _rederive(receipt: dict) -> tuple[dict | None, str | None]:
     if why:
         return None, why
     rederived = finish({**receipt, "arms": [arm.copy() for arm in receipt["arms"]]})
-    for entry in rederived["attests"]:
-        why = fabric_refusal(entry["fabric"], entry["tensor_parallel_size"])
-        if why:
-            return None, f"the receipt's arm {entry['arm']}: {why}"
     if rederived["verdict"] != receipt.get("verdict") or rederived["verdict"] != "equal":
         bad = [a["name"] for a in rederived["arms"] if not a["equal"]]
         return None, f"verdict is {rederived['verdict']!r} by the rule (arms not equal: {bad})"
