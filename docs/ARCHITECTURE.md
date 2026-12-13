@@ -340,9 +340,11 @@ precedes the library arguments. An empty library selection fails before the
 native-build record is written. `FLUX_SCRATCH` overrides `/tmp/flux-vanilla`.
 Single-thread build duration is unmeasured. Size its admitted walltime from
 measurement before use.
-`serve_lock.sh`, `run_gemv_bench.sh` and `graph_attest_nightly/census-nightly.sh`
-only query Docker. `t16_census/census_stub.sh` delegates container lifetime to
-the Podman launcher. Its TP2-window check is before launch.
+`graph_attest_nightly/census-nightly.sh` only queries Docker. `serve_lock.sh`
+also stops and removes the container that `SERVE_LOCK_REAP_CONTAINER` names,
+for a dead lock owner, when no other container runs. `t16_census/census_stub.sh`
+delegates container lifetime to the Podman launcher. Its TP2-window check is
+before launch.
 
 Re-stamped 2026-11-10 for the owned GPU container launcher. The `run` entry
 in `tools/_flux_gpu_jobspec.py` accepts a digest-pinned container request
@@ -10701,7 +10703,7 @@ parse, `unpack_moe_wires`, `prepare_tessera_moe_experts` -- and it is where the
 stride stops being an argument: at one shape and one rung the blobs of a group
 differ in length, because the manifest's `global_scale` is an exact varint
 ratio whose width follows its value. On the GPU,
-`experiments/moe_route_load_probe.sh` takes the same bytes further: its
+`experiments/moe_route_load_probe.py` takes the same bytes further: its
 `positive_exported` arm loads what the exporter wrote through
 `RoutedExperts.load_weights` and executes it through vLLM's own fused-MoE
 kernel, matching the arm the probe encoded itself digit for digit while the
