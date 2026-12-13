@@ -10093,7 +10093,11 @@ strips each routed WINDOW expert wire before any record prices it, so
 the written bytes. `wire_bytes` stays the logical unit, with the table
 included. The exporter writes each distinct table once, as a 1-D `uint8`
 tensor keyed by its sha256 hex, to `tessera_shared_alphabets.safetensors`
-(`shared_alphabet.SIDECAR_NAME`). It records
+(`shared_alphabet.SIDECAR_NAME`). That file name is reserved. An exported
+shard keeps its source name, and the loader reads that name as the sidecar
+with or without the flag. So the exporter refuses a source shard of that name
+before it encodes, with or without the flag, and a part whose index names it
+as a weight shard is refused. It records
 `shared_alphabets: {file, sha256, tables: {sha256: bytes}}` in
 `tessera_serving_manifest.json` and `totals.shared_alphabet_bytes`. It
 declares `quantization_config.schema_minor = 9` in every part of the run.

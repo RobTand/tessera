@@ -805,6 +805,27 @@ def test_a_part_sidecar_its_manifest_does_not_name_refuses(tmp_path, damage, mes
     assert not (tmp_path / "merged").exists()
 
 
+def test_a_part_whose_index_names_the_sidecar_as_a_weight_shard_refuses(tmp_path):
+    """Codex R1 P0-1 on #3086: a part keeps its source shard names, so a weight shard named
+    as the sidecar is refused by that name, by validation and by the merge."""
+    from tessera.shared_alphabet import SIDECAR_NAME
+
+    source, paths, _plan = _moe_plan_parts(tmp_path)
+    (paths[0] / "model.safetensors").rename(paths[0] / SIDECAR_NAME)
+    index_path = paths[0] / "model.safetensors.index.json"
+    index = json.loads(index_path.read_text())
+    index["weight_map"] = dict.fromkeys(index["weight_map"], SIDECAR_NAME)
+    index_path.write_text(json.dumps(index))
+    _change(paths[0], lambda manifest: manifest["export_partition"].update(
+        output_sha256={SIDECAR_NAME: parts.sha256_file(paths[0] / SIDECAR_NAME)}))
+    message = f"partition 0: the index names {SIDECAR_NAME} as a weight shard"
+    with pytest.raises(ValueError, match=message):
+        parts.validate_serving_part(paths[0], source, partition=(0, 2))
+    with pytest.raises(ValueError, match=message):
+        parts.merge_serving_parts(paths, tmp_path / "merged", source)
+    assert not (tmp_path / "merged").exists()
+
+
 def test_a_part_sidecar_that_is_a_symlink_refuses(tmp_path):
     """Codex R1 P1-4 on #3086: a part's sidecar is read as a regular file, never through a
     symlink, by the part's validation and by the merge."""

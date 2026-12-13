@@ -967,6 +967,35 @@ def test_dedup_window_tables_writes_each_table_once_and_serves_the_same_units(
                     read(blob, role, STACK)
 
 
+@pytest.mark.parametrize("extra", [(), ("--dedup-window-tables",)], ids=["self-contained", "dedup"])
+def test_a_source_shard_named_as_the_sidecar_is_refused_before_any_encode(
+        tmp_path, monkeypatch, cpu_trellis_patch, extra):
+    """Codex R1 P0-1 on #3086: an exported shard keeps its source name.  A source shard
+    named ``tessera_shared_alphabets.safetensors`` would be overwritten by the sidecar while
+    the weight index still names it, and without the flag the loader would read it as a
+    sidecar.  The exporter refuses it by name before it encodes or writes a shard."""
+    import export_moe_write_support as support
+    from tessera.shared_alphabet import SIDECAR_NAME
+
+    write = support._write
+
+    def named_as_the_sidecar(root, tensors, config=None):
+        src = write(root, tensors, config)
+        (src / "model.safetensors").rename(src / SIDECAR_NAME)
+        return src
+
+    monkeypatch.setattr(support, "_write", named_as_the_sidecar)
+    monkeypatch.setattr(*cpu_trellis_patch)
+    monkeypatch.setattr(export, "encode_linear_planes", partial(export.encode_linear_planes, scale_refit=0))
+    scales, plan = _nvfp4_scales(experts=2), {STACK: {"grid": "E2M1x2", "q256": 896}}
+    with pytest.raises(SystemExit, match=f"source shard {SIDECAR_NAME}: that file name is reserved"):
+        _export(tmp_path, monkeypatch, _nvfp4_stack_tensors(experts=2), plan, "--device", "cpu",
+                "--input-scales", str(_input_scales_file(tmp_path, scales)), *extra,
+                config=_nvfp4_config(experts=2))
+    assert not (tmp_path / "out" / SIDECAR_NAME).exists()
+    assert not (tmp_path / "out" / "config.json").exists()
+
+
 def test_validate_nvfp4_routed_input_scales_uses_logical_expert_and_source_projection():
     """Preflight resolves logical donor keys (including LFM w1/w3/w2 spellings)
     to storage sidecar keys and refuses missing or non-finite/non-positive donor scales."""

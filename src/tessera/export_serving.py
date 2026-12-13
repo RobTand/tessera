@@ -3455,6 +3455,13 @@ def _main(resources):
     shards, shapes, expert_shapes, routed_shapes = quantizable(
         args.src, selected=selected_names - stock_heads, config=src_config, snapshot=source_snapshot,
         inspected_shapes=inspected_shapes, head_owners=selected_heads)
+    if SIDECAR_NAME in shards:
+        # An exported shard keeps its source name, and the loader reads this
+        # name as the shared-table sidecar with or without the flag
+        # (``moe_route.checkpoint_shared_tables``).
+        raise SystemExit(f"source shard {SIDECAR_NAME}: that file name is reserved for a Tessera "
+                         "checkpoint's shared WINDOW tables (tessera#2934), and an exported shard "
+                         "keeps its source name; rename the source shard")
     source_tensor_names = {name for names in shards.values() for name in names}
     embedding = None
     selected_embeddings = [name for name in sorted(selected_names) if is_embedding_weight(name)]

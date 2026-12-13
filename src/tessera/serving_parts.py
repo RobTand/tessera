@@ -1198,7 +1198,12 @@ def _prove_part_contents(rank, count, path, part, manifest, index, whole, source
         raise ValueError(f"partition {rank}: plan disagrees with sealed export identity")
     if set(local_map) != _expected_outputs(owned, modules):
         raise ValueError(f"partition {rank}: written tensor coverage disagrees with source and encoded modules")
+    from .shared_alphabet import SIDECAR_NAME
+
     files = set(local_map.values())
+    if SIDECAR_NAME in files:
+        raise ValueError(f"partition {rank}: the index names {SIDECAR_NAME} as a weight shard; "
+                         "that file name is reserved for the part's shared WINDOW tables")
     if files != set(part["output_sha256"]):
         raise ValueError(f"partition {rank}: output sha256 coverage disagrees with index")
 
@@ -1213,8 +1218,6 @@ def _prove_part_contents(rank, count, path, part, manifest, index, whole, source
                 raise ValueError(f"tensor appears in two files: {name}")
             actual[name] = filename
         payloads.append((payload, filename))
-    from .shared_alphabet import SIDECAR_NAME
-
     tables = _part_tables(rank, path, manifest)
     if files != {p.name for p in path.glob("*.safetensors")} - {SIDECAR_NAME} or (owned and not files):
         raise ValueError(f"partition {rank}: output shard coverage disagrees with directory")
