@@ -2148,6 +2148,32 @@ def test_v79_to_v84_documents_keep_the_routed_rows_they_published(contract):
             validate_serving_contract(historical)
 
 
+def test_routed_refusal_keeps_the_dense_triton_launch(contract, monkeypatch):
+    from tessera.serving import dispatch_spec as spec, ext
+
+    doc = copy.deepcopy(contract)
+    rows = {e["module_name_prefix"]: e for e in doc["native_extensions"]}
+    assert set(ext._ROUTED_FUSED_LIBRARIES.values()) == set(ext.ROUTED_WINDOW_CLASS_DECODERS)
+    monkeypatch.setattr(ext, "NATIVE_EXTENSIONS", doc["native_extensions"])
+    for prefix, library in ext._ROUTED_FUSED_LIBRARIES.items():
+        row = rows[prefix]
+        launch = spec.WINDOW_CLASS_LAUNCHES[library]
+        assert row["lane"]["decoder"] == launch["decoder"] == ext.ROUTED_WINDOW_CLASS_DECODERS[library]
+        assert launch["structures"] == (spec.STRUCTURE_ROUTED_MOE,)
+        assert row["when_unavailable"] == {
+            mode: {"status": ext.FALLBACK_REFUSED, "decoder": None} for mode in spec.MODES}
+        for route in row["routes"]:
+            launches = spec.ROUTE_LAUNCHES[route]
+            assert launch in launches
+            dense = [item for item in launches if item["symbol"] == spec.WINDOW_GEMM_SYMBOL]
+            assert dense and all(item["structures"] == (spec.STRUCTURE_DENSE,) and item["lane"] is None
+                                 and item["when_lane_absent"] is False for item in dense)
+            with monkeypatch.context() as patch:
+                patch.setitem(row["when_unavailable"]["resident"], "decoder", dense[0]["decoder"])
+                with pytest.raises(ValueError, match=launch["decoder"]):
+                    validate_serving_contract(doc)
+
+
 def test_a_scoped_routed_lane_check_finds_the_class_launch_it_names(contract):
     """v85 (tessera#1239): each routed fused lane's ``lane.decoder`` is its class
     launch's, so a producer's scoped lane check finds the launch that serves it.

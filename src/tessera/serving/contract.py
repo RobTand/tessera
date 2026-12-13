@@ -1418,17 +1418,8 @@ def _validate_native_extensions(entries: Any, where: str, version: int) -> None:
     can produce -- the JIT module name carries a build-identity hash, so no
     exact basename exists to publish.
 
-    ``when_unavailable`` is per RESIDENCY and not an ``optional`` boolean on
-    purpose: "this build may not have compiled it" and "the route runs without
-    it" are two facts, and the second differs by mode (resident substitutes a
-    named decoder, streamed refuses).  A fingerprint that exists to tell those
-    serves apart needs the substitute's name, and needs to know that an absent
-    extension with a streamed route record is an impossible pair.
-
-    Imported here rather than at module scope for the reason ``loader_axes``
-    gives: this module is read by a producer with no torch, and ``ext`` and
-    ``lane`` are torch-free, but keeping the contract reader's module-level
-    dependencies to ``json`` is the property that keeps that true.
+    ``when_unavailable`` gives the substitute for this lane per residency.
+    A refusal applies only to the structure that ``lane.decoder`` serves.
     """
     from .ext import FALLBACK_REFUSED, FALLBACK_STATUSES, LANE_FIELDS, \
         LANE_REQUIREMENT_FIELDS, native_extensions_for_version
@@ -1557,8 +1548,7 @@ def _validate_native_extensions(entries: Any, where: str, version: int) -> None:
         if not isinstance(behaviours, Mapping) or sorted(behaviours) != sorted(MODES):
             raise ValueError(
                 f"{at}.when_unavailable must answer for exactly the residencies "
-                f"{sorted(MODES)}: what a serve does without this library is a different answer "
-                "per mode, which is why this is not an 'optional' boolean")
+                f"{sorted(MODES)} for lane {lane['decoder']!r}")
         for mode in MODES:
             spot = f"{at}.when_unavailable[{mode!r}]"
             _require_keys(behaviours[mode], spot, required={"status", "decoder"})
@@ -1568,8 +1558,8 @@ def _validate_native_extensions(entries: Any, where: str, version: int) -> None:
                     f"{spot}.status {status!r} is not one of {list(FALLBACK_STATUSES)}")
             if status == FALLBACK_REFUSED and decoder is not None:
                 raise ValueError(
-                    f"{spot} refuses and still names a decoder {decoder!r}; a refused serve does "
-                    "not exist, so there is nothing for a census to have recorded")
+                    f"{spot} refuses and still names a decoder {decoder!r}. "
+                    f"Lane {lane['decoder']!r} has no substitute for its structure.")
             if status != FALLBACK_REFUSED and not (isinstance(decoder, str) and decoder):
                 raise ValueError(
                     f"{spot} substitutes and names no decoder; the substitute's name is the "
