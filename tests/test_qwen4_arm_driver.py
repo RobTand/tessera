@@ -419,6 +419,18 @@ def test_an_arm_without_its_final_snapshot_is_refused_by_name(rig, monkeypatch, 
     assert snapshot["final"] is False and not alive(launch["pid"])
 
 
+def test_a_refused_arm_is_not_added_to_the_manifest(rig, monkeypatch, tmp_path):
+    assert driver.main(_argv(rig, eager="rE1")) == 0
+    monkeypatch.setenv("FAKE_MODE", "provisional")
+    with pytest.raises(SystemExit, match="rE2: a dispatch snapshot is not final"):
+        driver.main(_argv(rig, eager="rE2", graph="", compilation_config=None))
+    assert set(json.loads((rig.receipts / "manifest.json").read_text())) == {"rE1", "rG1"}
+    # A later receipt.py run over the same directory cannot read the refused arm as evidence.
+    refused = _producer(rig, tmp_path / "receipt.json")
+    assert refused.returncode != 0 and not (tmp_path / "receipt.json").exists()
+    assert "rE2: the manifest names no flux_job_id for this arm" in refused.stderr
+
+
 @pytest.mark.parametrize("killed_at", ["rE1", "rE1-long"])
 def test_a_serve_that_dies_under_its_probes_is_refused(rig, monkeypatch, killed_at):
     # The dead serve leaves its ready marker, so each probe of the fixture still passes.
@@ -463,7 +475,7 @@ def test_a_failed_probe_stops_the_serve_and_starts_no_later_arm(rig, monkeypatch
         driver.main(_argv(rig))
     assert not alive(_launch(rig, "rE1")["pid"])
     assert _nothing_started(rig, ["rE2", "rG1"])
-    assert set(json.loads((rig.receipts / "manifest.json").read_text())) == {"rE1"}
+    assert not (rig.receipts / "manifest.json").exists()
 
 
 def test_the_envelope_stops_a_descendant_that_the_serve_left(rig, monkeypatch):

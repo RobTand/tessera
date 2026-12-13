@@ -15,7 +15,7 @@ The arms run one after the other inside one deadline. For each arm the driver:
 
 1. refuses an arm name that has a directory or a manifest entry (a name is used once), and
    a ``config.json`` whose digest is not the planned one;
-2. writes ``RECEIPTS/ARM/engine-args-ARM.txt`` and adds the arm to ``RECEIPTS/manifest.json``;
+2. writes ``RECEIPTS/ARM/engine-args-ARM.txt``;
 3. starts the serve with the tessera#702 observer and a new ``GA_DISPATCH_ATTEMPT``;
 4. polls the readiness command until it exits 0;
 5. runs the equality set twice (ARM, ARM-r2) and the long-context screen once (ARM-long),
@@ -23,7 +23,8 @@ The arms run one after the other inside one deadline. For each arm the driver:
 6. sends SIGTERM to the serve, at which the worker must publish its final dispatch snapshot;
 7. refuses the arm if the serve exited before that SIGTERM or with an unclean status, if a
    dispatch snapshot is not this launch's final one, or if a graph arm did not replay every
-   captured graph (the receipt's own rule).
+   captured graph (the receipt's own rule);
+8. adds the arm to ``RECEIPTS/manifest.json`` only when no check above refused it.
 
 ``receipt.py`` beside this file owns the launch-record grammar, and
 ``tessera.graph_receipt`` owns the verdict. The driver calls them and restates neither.
@@ -255,7 +256,6 @@ def run_arm(a: argparse.Namespace, envelope, arm: str, eager: bool, argv: list[s
                          "planned digest")
     arm_dir.mkdir(parents=True)  # exclusive: a second run of this name stops here
     (arm_dir / f"engine-args-{arm}.txt").write_text("".join(f"{k}={v}\n" for k, v in record.items()))
-    record_launch(a.receipts, arm, {"flux_job_id": a.flux_job_id, "dispatch_attempt": attempt})
     python_path = os.pathsep.join(filter(None, [str(HOOKS.parent), str(ROOT / "src"), os.environ.get("PYTHONPATH")]))
     # Paused admission needs the development endpoints. Breakable graphs run mixed batches
     # through graphs that tessera.serving.glm53_graphs.eager_gaps did not inspect.
@@ -306,6 +306,8 @@ def run_arm(a: argparse.Namespace, envelope, arm: str, eager: bool, argv: list[s
     if not eager and not graph_receipt.replayed_everything(graph, TENSOR_PARALLEL_SIZE, attempt):
         raise SystemExit(f"{arm}: the final dispatch snapshot does not show a replay of every captured "
                          "FULL graph (graph_receipt.replayed_everything)")
+    # Only an arm that passed every check above is evidence; its directory keeps a refused name used.
+    record_launch(a.receipts, arm, {"flux_job_id": a.flux_job_id, "dispatch_attempt": attempt})
 
 
 def build_receipt(a: argparse.Namespace, planned) -> int:
