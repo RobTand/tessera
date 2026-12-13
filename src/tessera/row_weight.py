@@ -60,3 +60,19 @@ def check_row_weight(row_weight: "torch.Tensor | None",
     if not bool((w.isfinite() & (w > 0)).all()):
         raise GrammarError("row_weight must be finite and strictly positive in every row")
     return None if bool(w.min() == w.max()) else w
+
+
+def shared_row_weight(w: torch.Tensor, sv: torch.Tensor | None) -> torch.Tensor:
+    """Bound the Fisher factor before the trellis and shared LUT fit.
+
+    Mix three parts observation with one part unit mean. A single large
+    observation can still dominate the mean. Limit its advantage to 64:1.
+    Normalise first so even the largest finite float64 has a safe sum.
+    """
+    w = w / w.max()
+    w = w + w.mean() / 3
+    w = (w / w.max()).clamp_min(1 / 64)
+    if sv is not None:
+        w *= sv.to("cpu", torch.float64).square()
+        w /= w.max()
+    return w.float()

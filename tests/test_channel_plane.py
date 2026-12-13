@@ -797,6 +797,31 @@ def _same_encode(a, b):
     return True
 
 
+@pytest.mark.parametrize("grid,plane,rate", [(E4M3_GRID, CHANNEL, 5), (K2, ScalePlaneKind.LUT, 8)],
+                         ids=["fp8", "nvfp4"])
+@pytest.mark.parametrize("rare_majority", [False, True], ids=["isolated", "vocab"])
+def test_window_protects_low_fisher_rows(grid, plane, rate, rare_majority):
+    rows, cols = 32, 128
+    w = torch.randn(rows, cols, generator=torch.Generator().manual_seed(42)) * .02
+    if rare_majority:
+        rw = torch.logspace(-12, -35, rows)
+        rw[[0, 1, 6, 14, 19, 24, 31]] = 1.
+    else:
+        rw = torch.ones(rows)
+        rw[17] = 1e-16
+    args = grid, (rate,) * cols, CODE
+    kw = dict(body=WINDOW, window_bits=12, scale_plane=plane, scale_refit=2,
+              completion=0, trellis_weighting="scale")
+    single = encode_unit(w, *args, row_weight=rw, **kw)
+    batch = encode_units([w, w], *args, row_weight=[rw, None], **kw)
+    assert _same_encode(single, batch[0])
+    weighted, plain = (reconstruct_unit(u, grid, CODE).float() for u in batch)
+    rel = (weighted - w).norm(dim=1) / w.norm(dim=1)
+    assert rel.max() < .35, rel
+    assert (torch.nn.functional.cosine_similarity(weighted, w) > .9).all()
+    assert ((weighted - w).square().sum(1) @ rw) < ((plain - w).square().sum(1) @ rw)
+
+
 @pytest.mark.parametrize("weighting", ["none", "scale"])
 @pytest.mark.parametrize("body", list(BodyKind), ids=[b.name for b in BodyKind])
 @pytest.mark.parametrize("plane", list(ScalePlaneKind), ids=[p.name for p in ScalePlaneKind])

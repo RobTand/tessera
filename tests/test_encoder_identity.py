@@ -304,14 +304,15 @@ def test_a_compatibility_witness_contributes_exactly_when_its_bytes_moved(
         assert (contribution == b"") is neutral, case.label
         if not neutral:
             assert contribution.endswith(encoded), case.label
-        # The layout change (#144), refit fix (#360) and fractional importance
-        # placement (#2727) moved these witnesses.
+        # Layout, refit, fractional placement and bounded Fisher weights
+        # moved these witnesses. Keep their original baselines.
         if case.label in {
             "e4m3-1024/window-channel-unraised-boundary",
             "e4m3-1024/window-channel-refit-cancellation",
             "e2m1-768/s6b", "e2m1-768/diagonals", "e2m1-256/completion",
             "e2m1-768/release", "e2m1-768/shard",
             "e4m3-640/channel+activation-fractional",
+            "e4m3-1024/channel+hout-diag", "e2m1x2-768/lut+hout-diag",
         }:
             assert not neutral, f"{case.label} matches its superseded baseline {computed}"
 
@@ -320,7 +321,7 @@ def test_a_compatibility_witness_contributes_exactly_when_its_bytes_moved(
     prior = b"".join(value for case, value in contributions if not case.fp64_cutoff)
     assert identity == hashlib.sha256(ei._DOMAIN + prior).digest()
     prior = b"".join(value for case, value in contributions if not case.label.endswith("+hout-diag"))
-    assert identity == hashlib.sha256(ei._DOMAIN + prior).digest()
+    assert identity != hashlib.sha256(ei._DOMAIN + prior).digest()
 
 
 @pytest.mark.parametrize("label, branch", [

@@ -7460,8 +7460,9 @@ Two witnesses pass a seeded output diagonal through `ActivationSource.hout_diags
 (#2914). Row zero has more weight than all other rows together. Both witnesses
 weight the trellis. E4M3 q1024 uses the weighted CHANNEL median without a refit.
 E2M1x2 q768 uses one plain LUT refit. Both disable LDLQ to isolate row weighting.
-Each contribution adds zero bytes to the identity hash while it matches its
-SHA-256 at `30dccb581`. A change to either encoded contribution changes the ID.
+Both witnesses now differ from their SHA-256 baselines at `30dccb581`.
+The identity includes both encoded contributions. A merge rejects parts
+from the previous encoder.
 
 The E2M1x2 identity fixtures cover the research WINDOW L12 recipe at q768 and
 the research TCQ recipe at q896. The served q896 witness uses `served_recipe`
@@ -8356,13 +8357,19 @@ floating-point tensor, finite, strictly positive, not an `is_neg()` view.
 `scale_channel.channel_global` and `ActivationSource` all read it, and the
 producer reads it before it copies anything. It refuses by name, checks at the
 input's own precision (widened exactly to float64), and returns `None` for an
-empty or a constant vector, because `c * L` has the minimisers of `L`. The objective becomes
-`sum_r w_r (W_r - W_hat_r) H (W_r - W_hat_r)^T`. With segment-2a diagonals the
-working-basis factor is `w_r * sv_r^2`. `check_row_weight` keeps exact un-divided
-float64 masses so CHANNEL's weighted lower median (`math.fsum`) sees exact input
-ratios with zero rounding; with segment-2a diagonals, an exact power-of-two
-`ldexp` shift avoids overflow in `w * sv^2` without rounding any mantissa bit.
-The trellis and the LUT refit read one peak-normalised fp32 copy in `[fp32 tiny, 1]`.
+empty or a constant vector, because `c * L` has the minimisers of `L`.
+
+[Bounded Fisher weights](https://github.com/RobTand/tessera/issues/3102)
+keep a shared Viterbi path from spending a low-weight row on its neighbours.
+`row_weight.shared_row_weight` computes `x = hout_diag / max(hout_diag)` in
+float64. It mixes the observation with the unit mean, with
+`z = (3 x + mean(x)) / 4` and `w = max(z / max(z), 1/64)`.
+The mean includes rare rows even when they form most of the unit.
+The floor bounds the ratio even when one row dominates the mean.
+The trellis and LUT refit share the same fp32 factors. With segment-2a
+diagonals, multiply by `sv_r^2` and normalise again before the cast.
+The bound applies to Fisher weights. The scale and basis factors still
+convert errors to source units.
 
 A positive per-row factor cancels in every per-row decision: the CHANNEL row
 refit, its accept test and its floor, the S6b and MX block refits (their blocks
@@ -8394,11 +8401,9 @@ rows share:
   fit (`_fit_lut`), an approximation older than this change; the accept test on
   the full weighted quadratic decides between it and the table the unit has.
 
-Four decisions that rows share stay **unweighted**: the initial amax LUT table
-(`_pack_scales_lut`), the fractional-rung column placement
-(`column_importance_tensor`, tessera#2727), the segment-2a column factor
-(`fit_diagonals`) and the release order. The screen below ran with the
-placement active on its fractional rungs.
+The CHANNEL median and fractional column ranking use the original Fisher
+masses. The initial amax LUT table, segment-2a column fit and release order
+use no Fisher weights.
 
 `encode_units` keeps each unit's own weight through the joined calls, so a unit
 in a batch is the unit alone, field for field. Under `"none"`, a batch that

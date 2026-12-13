@@ -23,7 +23,6 @@ The pass order is forced by what each stage needs:
 from __future__ import annotations
 
 import collections
-import math
 import os
 import threading
 from contextlib import contextmanager
@@ -75,7 +74,8 @@ from .manifest import WINDOW_BITS_MAX, BodyKind, RotationState, ScalePlaneKind
 from .errors import GrammarError, NonFiniteWindowCost
 from .window_cost import WindowCost, require_window_chunk, traceback_dtype, traceback_row_bytes, window_chunk
 from .grammar import require_release_defined, require_scale_groups
-from .scale_channel import _ChannelInit, _ChannelRefit, _run_channel_inits, _run_channel_refits, check_row_weight
+from .row_weight import check_row_weight, shared_row_weight
+from .scale_channel import _ChannelInit, _ChannelRefit, _run_channel_inits, _run_channel_refits
 from .scale_codec import GROUP_WEIGHTS
 from .trellis import SUBSET_COUNT, ConvCode, TCQ
 
@@ -2395,9 +2395,8 @@ def _refit_scales_lut_metric_steps(
     per-row factor exactly, the sixteen-entry table is SHARED across rows, so
     its fit weights and every cross-row cost comparison must carry it or the
     plane is chosen for the balanced coordinates instead of the objective.
-    ``None`` -- every encode without diagonals -- is byte for byte the refit
-    that was always here.  An output Fisher weight (``encode_unit``'s
-    ``row_weight``) arrives on the same argument as ``w_r`` or ``w_r sv_r^2``.
+    With output Fisher weights, this argument carries the bounded factor
+    times ``sv_r^2`` when present. It is ``None`` without either factor.
 
     ``_refit_scales_lut`` minimises the plain squared error, for which a
     16-block's scale is ``<w, u> / <u, u>`` over its own sixteen columns and
@@ -3111,20 +3110,11 @@ def encode_unit(
     nothing.  Independent of ``refit_gauss_seidel``: the two are separate
     treatments and are measured as such.
 
-    ``row_weight`` is the output-channel Fisher diagonal ``hout_diag``, one
-    positive factor per row (``scale_channel.check_row_weight``), and makes
-    the objective ``sum_r w_r (W_r - W_hat_r) H (W_r - W_hat_r)^T``.  With
-    segment-2a diagonals the working-basis factor is ``w_r * sv_r^2``.  A
-    per-row factor cancels in every per-row decision, so it moves only the
-    decisions rows share: the trellis branch metric down each column (both
-    bodies; ``w`` times the ``"scale"`` weight, or ``w`` alone under
-    ``"none"``, normalised per column), the CHANNEL plane's binade
-    (``scale_channel.channel_global``) and the LUT plane's sixteen-entry
-    table with its cross-row accept test, plain or metric-aware.  Four
-    shared decisions stay unweighted: the initial amax LUT table, the
-    fractional-rung column placement, the ``fit_diagonals`` column factor and
-    the release order.  ``None``, and any constant vector, is the unweighted
-    encode byte for byte.
+    ``row_weight`` supplies one positive Fisher weight per output row.
+    CHANNEL uses the exact masses for its global scale. Both trellises
+    and the shared LUT fit use ``row_weight.shared_row_weight``. The factor
+    cancels in row-local decisions. A constant vector gives the same
+    bytes as ``None``.
     Encoder-side: no byte of the wire's grammar moves.
 
     ``span`` is the trellis super-symbol length (``viterbi_columns``) and
@@ -3528,21 +3518,9 @@ def _encode_unit_steps(
         fit_diagonals(rotated) if with_diagonals else None
     )
     work = apply_diagonals(rotated, fitted) if fitted else rotated
-    # The source objective's row weight in the working basis: a balanced row's
-    # error is ``sv_r`` times its source error, so ``w_r`` becomes ``w_r sv_r^2``.
-    # Without diagonals, ``row_weight`` stays exact un-divided float64 for
-    # CHANNEL's exact median; with diagonals, an exact power-of-two exponent
-    # shift avoids overflow in ``w * sv^2`` without rounding a single mantissa
-    # bit.  The trellis and the LUT refit read one peak-normalised fp32 copy in
-    # ``[fp32 tiny, 1]``.
     row_weight32 = None
     if row_weight is not None:
-        if fitted is not None:
-            shift = -math.frexp(float(row_weight.max()))[1]
-            row_weight = torch.ldexp(row_weight, torch.tensor(shift, dtype=torch.int32))
-            row_weight = row_weight * fitted.sv.to("cpu", torch.float64).pow(2)
-        rw = row_weight / row_weight.max()
-        row_weight32 = rw.to(torch.float32).clamp_min(torch.finfo(torch.float32).tiny).to(device)
+        row_weight32 = shared_row_weight(row_weight, fitted.sv if fitted else None).to(device)
     # One refusal for every body and scale plane (tessera#2841).
     finite = work.isfinite().all()
     if not ((yield _FiniteCheck(finite)) if _batched else bool(finite)):
