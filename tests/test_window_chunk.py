@@ -384,6 +384,83 @@ def test_r2_codex_regressions_warm_join_worker_exit_and_concurrent_first_plan(mo
     assert wv._retained_bytes(dev) == 0
 
 
+@pytest.mark.parametrize("holder,expected", [("another thread", (3, 450)), ("this thread", (4, 448))])
+def test_a_wide_default_plan_keeps_its_owned_inputs_in_the_shared_budget(monkeypatch, holder, expected):
+    """``window_chunk`` prices a column's traceback, state and front. A persistent plan
+    also owns its targets and weight rows over ``_plan_cols`` columns, so a 448-column
+    default call priced at the scratch chunk overspent a tight shared budget (tessera#2957).
+    This thread's plans leave first; then the chunk narrows until the plan fits beside
+    what other threads retain, and a plan that does not fit even at one column runs alone.
+
+    The sizes are counted from ``_plan_buffers``' allocations: an a1 R = 2 column of
+    1024 steps is 1024 * (1024 + 8) state and traceback bytes plus a 4-byte cost, and
+    the weighted targets of a 448-column plan (450 at a chunk of 3, 5 or 6) are
+    2 * 1024 * 4 bytes a column. The budget is eight columns at ``window_chunk``'s price,
+    8 * (1024 * 1032 + 4 * 2**14) = 8,978,432 bytes. The held plan (one column, no
+    weights) is 1,126,428 bytes. A chunk of 4 is 7,963,996 bytes and 5 is 9,036,888, so
+    alone the call fits 4. Beside the held plan the call has 7,852,004 bytes, which fits a
+    chunk of 3 (6,924,064 bytes) and not 4. Before, the chunk was 8 alone and 6 beside it.
+    """
+    from types import SimpleNamespace
+    import threading
+
+    meta = torch.device("meta")
+    steps, budget = 1024, 8 * _column_bytes(1024, L, 2, native=True)
+    monkeypatch.setenv(wv._GRAPH_ENV, "1")
+    monkeypatch.delenv(wv._BEST_TILE_ENV, raising=False)
+    monkeypatch.delenv(wv._SCAN_UNROLL_ENV, raising=False)
+    monkeypatch.setattr(wv, "_cuda_ext", lambda device: None)
+    monkeypatch.setattr(wv, "_L2_BUDGET", 4 << 20)
+    monkeypatch.setattr(torch.cuda, "get_device_properties",
+                        lambda device: SimpleNamespace(multi_processor_count=48))
+    monkeypatch.setattr(wv._WindowPlan, "drain", lambda plan: None)
+    monkeypatch.setattr(window_cost, "WINDOW_CHUNK_BYTES", budget)
+
+    def call(cols, chunk, has_weights, default_chunk):
+        return wv._plan_for_call(device=meta, rows=steps, cols=cols, arity=1, size=1 << L,
+                                 rate=2, chunk=chunk, has_weights=has_weights,
+                                 cuda_kind="a1", default_chunk=default_chunk)[0]
+
+    def wide():
+        plan = call(448, 8, True, True)
+        seen.append((wv._retained_bytes(meta), plan.chunk, plan.cols, plan.buffer_bytes))
+
+    def hold():
+        held.append(call(1, 1, False, False))
+        ready.set()
+        assert done.wait(timeout=60)
+        wv.window_plan_cache_clear()
+
+    seen, held, ready, done = [], [], threading.Event(), threading.Event()
+    wv.window_plan_cache_clear()
+    try:
+        if holder == "another thread":
+            holder_thread = threading.Thread(target=hold)
+            holder_thread.start()
+            assert ready.wait(timeout=60)
+            assert held[0].buffer_bytes == 1_126_428
+            wide()
+            done.set()
+            holder_thread.join(timeout=60)
+            assert not holder_thread.is_alive()
+        else:
+            held.append(call(1, 1, False, False))
+            wide()
+            assert all(plan is not held[0] for plan in wv._window_maps()[0].values())
+        retained, chunk, cols, nbytes = seen[0]
+        assert retained <= budget, f"retained {retained} bytes over a {budget}-byte budget"
+        assert (chunk, cols) == expected
+        # One column does not fit a quarter-column budget: it runs alone, as before.
+        monkeypatch.setattr(window_cost, "WINDOW_CHUNK_BYTES", budget // 32)
+        wv.window_plan_cache_clear()
+        seen.clear()
+        wide()
+        assert seen[0][1:3] == (1, 448) and seen[0][0] == seen[0][3] > budget // 32
+    finally:
+        done.set()
+        wv.window_plan_cache_clear()
+
+
 @pytest.mark.parametrize("entry", ["encode", "fused"])
 def test_both_entry_points_budget_the_targets_device(monkeypatch, entry):
     """The default chunk is sized from the budget of the device the targets are on."""
@@ -562,8 +639,12 @@ def test_cuda_capped_default_chunk_is_the_reference_bit_for_bit(monkeypatch, gra
     else:
         vectors = torch.randn(1 << L, arity, generator=g).cuda()
     assert wv._select_cuda_kind(targets.device, L, rate, arity, kind == "a2_u8") == kind
+    # A persistent plan also owns its inputs. The Triton plan's dense arity-2 table is
+    # 131,072 bytes, so at a chunk of 3 the plan is 364,604 bytes, over the 295,935-byte
+    # budget, and it runs at 2 (288,852 bytes); its SSE sums in chunks of 2 (tessera#2957).
+    sse_chunk = 2 if graph == "1" and kind is None else fused_chunk
     ref, _ = encode.viterbi_window(targets, vectors, L, rate, weights, impl="reference")
-    _, ref_sse = encode.viterbi_window(targets, vectors, L, rate, weights, chunk=fused_chunk,
+    _, ref_sse = encode.viterbi_window(targets, vectors, L, rate, weights, chunk=sse_chunk,
                                        impl="reference")
     whole, _ = encode.viterbi_window(targets, vectors, L, rate, weights, chunk=11, impl="fused")
     seen = _record_chunks(monkeypatch)

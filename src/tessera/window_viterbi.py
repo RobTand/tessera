@@ -1524,6 +1524,22 @@ def _plan_cols(cols: int, chunk: int) -> int:
     return min(1 << (cols - 1).bit_length(), -(-cols // chunk) * chunk)
 
 
+def _widest_chunk(chunk: int, fits) -> int:
+    """The widest chunk in ``[1, chunk]`` whose plan ``fits``, by bisection; ``1`` when none does.
+
+    A plan's bytes grow with its chunk except where ``_plan_cols`` rounds its
+    columns up to whole chunks, so the answer is the widest fit wherever the
+    bytes are monotone, and always a chunk that fits or the one-column plan.
+    """
+    if fits(chunk):
+        return chunk
+    lo, hi = 1, chunk            # ``hi`` does not fit; ``lo`` fits or is 1
+    while hi - lo > 1:
+        mid = (lo + hi) // 2
+        lo, hi = (mid, hi) if fits(mid) else (lo, mid)
+    return lo
+
+
 def _plan_for_call(*, device, rows, cols, arity, size, rate, chunk, has_weights,
                    cuda_kind=None, gvec_rows: int = 0, default_chunk: bool = False):
     """The plan this call runs on, and whether it should be captured.
@@ -1592,25 +1608,34 @@ def _plan_for_call(*, device, rows, cols, arity, size, rate, chunk, has_weights,
     # Atomically size default chunks against live retained + in-flight bytes,
     # evict LRU plans if needed, and reserve this plan's bytes BEFORE any
     # allocation so concurrent first-time workers cannot double-spend budget.
+    # When this thread holds no plan, a default chunk narrows until the whole
+    # plan, owned inputs included, fits beside what other threads retain.
     dev_key = _device_key(device)
     steps = rows // arity
     back_row = _back_row_bytes(cuda_kind, 1 << rate, size >> rate)
+
+    def plan_bytes(active_chunk):
+        return _plan_buffers(
+            device=device, rows=rows, cols=_plan_cols(cols, active_chunk), arity=arity,
+            size=size, rate=rate, chunk=active_chunk, has_weights=has_weights,
+            owns_input=True, cuda_kind=cuda_kind, gvec_rows=gvec_rows)[-1]
+
     reserved = 0
     while True:
         with _PLAN_BUDGET_LOCK:
             budget = window_chunk_bytes(device)
+            retained = _retained_bytes_locked(dev_key)
             if default_chunk:
-                other = max(0, _retained_bytes_locked(dev_key)
-                            - _thread_retained_bytes_locked(plans, dev_key))
+                other = max(0, retained - _thread_retained_bytes_locked(plans, dev_key))
                 chunk = window_chunk(steps, size, back_row, device,
                                      budget_bytes=max(0, budget - other))
+                if not plans:
+                    # ``window_chunk`` prices scratch, not the inputs this plan owns.
+                    chunk = _widest_chunk(chunk, lambda c: retained + plan_bytes(c) <= budget)
             plan_cols = _plan_cols(cols, chunk)
-            incoming = _plan_buffers(
-                device=device, rows=rows, cols=plan_cols, arity=arity,
-                size=size, rate=rate, chunk=chunk, has_weights=has_weights,
-                owns_input=True, cuda_kind=cuda_kind, gvec_rows=gvec_rows)[-1]
+            incoming = plan_bytes(chunk)
             if not plans or (len(plans) < _WINDOW_PLAN_CACHE
-                             and _retained_bytes_locked(dev_key) + incoming <= budget):
+                             and retained + incoming <= budget):
                 _INFLIGHT_BY_DEVICE[dev_key] = _INFLIGHT_BY_DEVICE.get(dev_key, 0) + incoming
                 reserved = incoming
                 break

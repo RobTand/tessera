@@ -8177,7 +8177,11 @@ budget for default chunks and retained plans. Off CUDA it is
 `torch.cuda.mem_get_info` currently reports free whenever new scratch is sized,
 and `_plan_for_call` tracks retained plan bytes across threads per device so
 concurrent encoder workers share that device allowance rather than multiplying
-it. Default-chunk persistent plan keys omit the transient chunk count so
+it. A persistent plan also owns copies of its targets and weight rows, which
+`window_chunk` does not price, so a default-chunk plan built when the thread
+holds no plan narrows its chunk until the whole plan fits beside the other
+threads' retained bytes; a one-column plan that still does not fit runs alone,
+as before. Default-chunk persistent plan keys omit the transient chunk count so
 steady-state hits replay without cache thrashing while misses and plan growths
 recheck live free memory (shrinking the physical chunk under later VRAM
 pressure instead of OOMing). The budget reads memory,
