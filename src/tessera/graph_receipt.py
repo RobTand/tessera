@@ -90,15 +90,14 @@ SCOPE_FIELDS = ("image", "model_config_sha256", "tessera_src_sha256", "compilati
                 "speculative_tokens", "max_model_len", "max_num_seqs", "tensor_parallel_size",
                 "fabric")
 
-#: The header supplies these scope fields for every arm.
-ARM_HEADER_FIELDS = {"image": ("runtime", "image"), "model_config_sha256": ("model", "config_sha256"),
-                     "tessera_src_sha256": ("tessera", "src_sha256"), "fabric": ("runtime", "fabric")}
-ARM_SCOPE_FIELDS = tuple(f for f in SCOPE_FIELDS if f not in ARM_HEADER_FIELDS)
+#: Each header field names its required arm copy (if any), header block and key.
+_HEADER_SCOPE = {"image": ("image", "runtime", "image"),
+                 "tessera_src_sha256": ("src_sha256", "tessera", "src_sha256"),
+                 "model_config_sha256": (None, "model", "config_sha256"),
+                 "fabric": (None, "runtime", "fabric")}
+ARM_HEADER_FIELDS = tuple(row for row in _HEADER_SCOPE.values() if row[0])
+ARM_SCOPE_FIELDS = tuple(f for f in SCOPE_FIELDS if f not in _HEADER_SCOPE)
 SHARED_ARM_SCOPE = tuple(f for f in ARM_SCOPE_FIELDS if f != "compilation_config")
-
-
-def _header_scope(receipt: dict) -> dict:
-    return {f: (receipt.get(block) or {}).get(key) for f, (block, key) in ARM_HEADER_FIELDS.items()}
 
 #: The text-config keys that name a model's sparse-attention selection threshold: GLM-5.3's
 #: indexer ``index_topk`` and Qwen4's QSA ``indexer_budget``.
@@ -174,6 +173,10 @@ def complete_passes(arm: dict) -> bool:
                     and 0 <= p["members"] <= CHOICES_PER_PASS for p in passes))
 
 
+def _header_scope(receipt: dict) -> dict:
+    return {f: (receipt.get(block) or {}).get(key) for f, (_, block, key) in _HEADER_SCOPE.items()}
+
+
 def population_refusal(receipt: dict) -> str | None:
     """The shared population gate, independent of declared verdicts and totals."""
     eager, graph = receipt.get("eager_pool") or [], receipt.get("arms") or []
@@ -191,9 +194,10 @@ def population_refusal(receipt: dict) -> str | None:
         if not isinstance(value, str) or not value:
             return f"malformed receipt header: invalid {field}"
     # v2 repeats image and src_sha256 on each arm. Any other copy must also agree.
-    header["src_sha256"] = header["tessera_src_sha256"]
+    copies = {f: receipt[block][key] for f, block, key in ARM_HEADER_FIELDS}
+    header.update(copies)
     for arm in eager + graph:
-        missing = [f for f in (*SHARED_ARM_SCOPE, "image", "src_sha256") if f not in arm]
+        missing = [f for f in (*SHARED_ARM_SCOPE, *copies) if f not in arm]
         differ = [f for f in SHARED_ARM_SCOPE if f not in missing
                   and canonical(arm[f]) != canonical(first.get(f))]
         differ += [f for f in header if f in arm and arm[f] != header[f]]
