@@ -8933,7 +8933,9 @@ Qwen4 GDN `in_proj_b`/`in_proj_a` with 32 rows on `column` is refused at TP2: th
 16-row tile has no native E2M1 launch. The same 32-row owner on `none` is admitted.
 A two-term FP8 module with 32 rows on `column` is refused at TP16: 2 rows are not
 a multiple of the fused kernel's 4. Each `--require-lane` is asked of the rank tile
-through `require_lane_compatibility`, as for a head. A head also keeps the
+through `require_lane_compatibility`, as for a head. The dense `native_library` binds only when
+each rank tile also meets the fused shape (`dense_library_for`). A rank tile that falls back to Triton
+leaves the module unpinned and priced on `LANE_TRITON`. A head also keeps the
 mainloop's K multiple (`mainloop_column_reason`) on its columns, because a head is
 never K-sharded and `validate_tessera_scheme` asks it of the scheme's columns at
 load. A `row` module is K-sharded. The exporter calls `require_full_activation_k`

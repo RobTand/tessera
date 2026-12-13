@@ -1785,12 +1785,21 @@ def _pricing_backend(target_platform: str | None) -> str:
         raise SystemExit(str(exc)) from exc
 
 
-def dense_library_for(family, roles, target_platform=None):
-    """Select a library only when the CUDA price includes a fused table."""
+def dense_library_for(family, roles, target_platform=None, *, axis=None, tp_size=1):
+    """The ``(native_library, lane)`` a dense module is priced and bound at.
+
+    A library binds only when the CUDA price includes a fused table. A module cut
+    ``tp_size`` ways on ``axis`` binds one only when each rank tile meets the fused
+    shape too; else it is priced, and each rank serves, ``LANE_TRITON``.
+    """
     if is_rdna_pricing_backend(target_platform) or not dense_fused_roles_eligible(family, roles):
-        return None
+        return None, None
+    from tessera.serving.dispatch_spec import fused_dense_shape_reason
+    if axis is not None and any(fused_dense_shape_reason(*dense_rank_shape(r["rows"], r["cols"], axis, tp_size))
+                                for r in roles):
+        return None, "triton"
     from tessera.routed_fused import library_for
-    return library_for("value" if family == BF16 else "e4m3", token=target_platform)
+    return library_for("value" if family == BF16 else "e4m3", token=target_platform), None
 
 
 def priced_platforms(target_platform: str | None, contract=None) -> frozenset[str]:
@@ -4824,10 +4833,11 @@ def _main(resources):
                 role_tile = RDNA_TILE_ROWS if use_rdna_tile else TILE_ROWS
                 native_roles = [{**role, "tile_rows": role_tile} for role in raw_roles]
             try:
-                dense_library = dense_library_for(family, native_roles, args.target_platform)
+                dense_library, dense_lane = dense_library_for(family, native_roles, args.target_platform,
+                                                              axis=cut_axes.get(module), tp_size=args.fit_tp_size)
                 record["resident_bytes_resident_mode"] = dense_resident_bytes_resident_mode(
                     family, rows_total, cols, native_roles=native_roles, backend=pricing_backend,
-                    activation_contract=operator, native_library=dense_library)
+                    activation_contract=operator, native_library=dense_library, lane=dense_lane)
             except (ValueError, GrammarError) as exc:
                 raise SystemExit(f"{module}: cannot price native retained planes from its wire ({exc})") from exc
             if family == NVFP4:

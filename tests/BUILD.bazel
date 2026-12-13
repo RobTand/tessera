@@ -7934,6 +7934,7 @@ ts_py_library(
         "//src/tessera:serving/backend",
         "//src/tessera:serving/contract",
         "//src/tessera:serving/dispatch_spec",
+        "//src/tessera:serving/native_window",
         "//src/tessera:serving/scheme",
         "//src/tessera:serving/telemetry",
         "//src/tessera:serving_parts",
