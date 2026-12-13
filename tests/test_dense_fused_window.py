@@ -1352,3 +1352,23 @@ def test_dense_rejects_overlap_before_any_role_writes(monkeypatch, writer):
             rf.dense_forward_roles_t2([first, last], torch.zeros(2, 1, 256), torch.ones(2, 1),
                                       out, executed=counts)
     assert torch.equal(last.words, before) and not calls
+
+
+def test_two_term_dense_launch_passes_exactly_the_native_parameters(monkeypatch):
+    """tessera#3092: the unreachable in-kernel split reduction is gone from the library, and the
+    two-term entry receives one Python argument for each native parameter."""
+    source = (Path(rf.__file__).with_name("serving") / "csrc" / "routed_fused_window.cu").read_text()
+    for dead in ("fixup", "tile_sem", "BAR_CONS", "dense_forward_roles(", '"dense_forward_roles"'):
+        assert dead not in source, dead
+    signature = source[source.index("void dense_forward_roles_t2("):]
+    params = signature[signature.index("(") + 1:signature.index(")")]
+    calls, n = [], 512
+    monkeypatch.setattr(rf, "_ext", lambda library: types.SimpleNamespace(
+        dense_forward_roles_t2=lambda *a: calls.append(a)))
+    monkeypatch.setattr(rf, "_sm_count", lambda index: 48)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    role = rf.FusedDenseWindowRole(family="e4m3", rows=n, cols=n, words=None, table16=torch.zeros(1, dtype=torch.uint8),
+                                   init=None, has_init=None, wscale=None, runs=None, bdesc=None,
+                                   tile_words=64 * n, slot_words=8)
+    rf.dense_forward_roles_t2([role], torch.zeros(2, 1, n), torch.ones(2, 1), torch.empty(1, n))
+    assert [len(a) for a in calls] == [params.count(",") + 1]

@@ -1854,9 +1854,8 @@ def _dense_roles(roles, x, a_scale, out, *, counter_slot=None, zeroed=False, exe
             counter = torch.empty((1,), dtype=torch.int32, device=x.device)
         partial = (torch.empty((s, m, role.rows, 2), dtype=torch.float32, device=x.device) if s > 1
                    else x.new_empty(0, dtype=torch.float32))
-        # The trailing False is the library's in-kernel split reduction, which no launch takes.
         lib.dense_forward_roles_t2(
             x, a_scale, [role.words], [role.table16], [role.init], [role.has_init], [role.wscale], [role.runs],
             [role.bdesc], int(role.tile_words), int(role.slot_words), counter, int(s), partial,
-            out.narrow(1, offset, role.rows), sms, int(bm), False, executed if i == 0 else None, not zeroed)
+            out.narrow(1, offset, role.rows), sms, int(bm), executed if i == 0 else None, not zeroed)
         offset += role.rows

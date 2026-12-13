@@ -51,14 +51,9 @@
 // an fp32 workspace ``[S, M, N]`` and ``dense_reduce_kernel`` sums the ``S``
 // partials in fixed order and applies the epilogue -- deterministic, and the
 // same fp32 operation order as the unsplit epilogue once the sum is formed.
-// On the E4M3 libraries (``MULTI``, tessera#750 WP2) one launch takes all of a
-// merged Linear's roles -- their 128-row blocks are one item list, each role's
-// planes its own tensors (``DenseRoles``) -- and the split is reduced in the
-// kernel: the last split of a tile to arrive (a per-tile arrival count) sums
-// the partials in the same fixed order and applies the same epilogue, so the
-// output is bitwise the two-launch one.  A split reduced in the kernel keeps
-// at least STAGES + 1 K chunks per item, which is what keeps an item's
-// descriptor and row-scale slot live until its fixup is done with it.
+// On the E4M3 libraries (``MULTI``, tessera#750 WP2) an unsplit launch can take
+// a merged Linear's roles -- their 128-row blocks are one item list, each
+// role's planes its own tensors (``DenseRoles``); a split launch takes one role.
 // The dense identity is ``tessera::fused_window_dense`` (``serving.native_
 // window``), decoders ``native_fused_window_dense`` / ``native_fused_window_dense_bf16``.
 //
@@ -464,7 +459,6 @@ __host__ __device__ constexpr PairKey pair_of(int tile_words, int K) {
 constexpr int BAR_FULL0 = 1;
 constexpr int BAR_EMPTY0 = 3;
 constexpr int BAR_PROD = 5;
-[[maybe_unused]] constexpr int BAR_CONS = 6;       // MULTI && SPLIT: the consumers' split fixup
 
 __device__ __forceinline__ void bar_sync(int id, int count) {
     asm volatile("bar.sync %0, %1;" :: "r"(id), "r"(count) : "memory");
@@ -874,10 +868,7 @@ struct Params {
     int dense_sb_group;            // DENSE: consecutive superblocks per group
     float* partial;                // DENSE && SPLIT: fp32 [S, M, N] raw accumulators
     // ---- appended (tessera#750 WP2): the E4M3 libraries' dense launch (MULTI)
-    // takes a module's roles in one launch and reduces its K split in-kernel.
-    // The fields above keep their offsets, so no other launch moves.
-    int fixup;                     // MULTI && SPLIT: 1 = the last split of a tile reduces it
-    int32_t* tile_sem;             // MULTI && SPLIT && fixup: [n_blocks * superblocks] arrivals
+    // takes a module's roles in one launch.
     DenseRoles roles;              // MULTI: the module's roles (N = the module's total rows)
     unsigned long long* executed;
     // ---- appended (tessera#2560): the routed tables' expert strides, in
@@ -953,9 +944,9 @@ __global__ void __launch_bounds__(THREADS, 1) routed_fused_kernel(const Params p
     // The activation ring (MMA8_A_RING): the routed two-run launches.
     constexpr bool A_RING = MMA8_A_RING && TWO && !DENSE;
     constexpr bool PREFETCH_A = PREFETCH_DISTANCE > 0 && !DENSE && !TWO && !A_RING;
-    // The E4M3 libraries' dense launch: a module's roles in one launch, its K
-    // split reduced in-kernel (``DenseRoles``, ``fixup``).  The value family's
-    // dense launch and every routed launch keep their code.
+    // The E4M3 libraries' dense launch: a module's roles in one launch
+    // (``DenseRoles``).  The value family's dense launch and every routed
+    // launch keep their code.
     constexpr bool MULTI = DENSE && FP8;
     // #793: only single-run MMA8 launches stage stream history.
     // Keep PREV_REGION_BYTES allocated so layout/ABI and bank mapping stay fixed.
@@ -1953,79 +1944,6 @@ __global__ void __launch_bounds__(THREADS, 1) routed_fused_kernel(const Params p
                     }
                 }
             }
-            if constexpr (MULTI && SPLIT) {
-                if (p.fixup) {
-                    // The split fixup.  Every split of a tile has written its
-                    // raw partial; the one that arrives last sums the S
-                    // partials in split order from 0.f -- dense_reduce_kernel's
-                    // operation order -- and applies the epilogue, so the
-                    // output is bitwise the two-launch one.  ``wsc[slot]`` is
-                    // still this item's: every item has at least STAGES + 1
-                    // chunks (the host refuses a split that leaves fewer), so
-                    // the producers cannot reach item + 2's slot before the
-                    // consumers start item + 1.
-                    __threadfence();
-                    bar_sync(BAR_CONS, THREADS - PRODUCER_THREADS);
-                    if (tid == PRODUCER_THREADS) {
-                        const int sb = desc[slot * 8 + 2];
-                        const int tile = (role_pick(p.roles.block0, e) + nb) * dense_nsb + sb;
-                        const int before = atomicAdd(p.tile_sem + tile, 1);
-                        __threadfence();
-                        claim[1] = before == p.k_split - 1;
-                    }
-                    bar_sync(BAR_CONS, THREADS - PRODUCER_THREADS);
-                    if (claim[1]) {
-                        #pragma unroll
-                        for (int mi = 0; mi < MI; ++mi) {
-                            #pragma unroll
-                            for (int hr = 0; hr < (T2 ? 1 : 2); ++hr) {
-                                const int r = (WROWS * mw + 16 * mi) / (T2 ? 2 : 1) + 8 * hr + (lane >> 2);
-                                if (r >= mb) continue;
-                                const int pos = pos0 + r;
-                                const float a_s = p.a_scale[pos];
-                                #pragma unroll
-                                for (int sg = 0; sg < NSEG; ++sg) {
-                                    const int cb = 32 * nw + SEGSTRIDE * sg + SEGW * q4;
-                                    if (n0 + cb >= n_role) continue;
-                                    if constexpr (T2) {
-                                        const int col = col0 + n0 + cb;
-                                        uint32_t w[SEGW / 2] = {};
-                                        #pragma unroll
-                                        for (int c = 0; c < SEGW; ++c) {
-                                            const auto dot = reduce_term_pair(p, pos, col + c);
-                                            const auto bits = dense_t2_bits(dot, a_s, p.a_scale[(long)p.rows_x + pos],
-                                                                            wsc[slot * BN + cb + c], p.executed, col + c == 0);
-                                            w[c >> 1] |= uint32_t(bits) << (16 * (c & 1));
-                                        }
-                                        store_seg(out + (long)pos * p.out_stride + col, w);
-                                    } else {
-                                        float y[SEGW];
-                                        #pragma unroll
-                                        for (int c = 0; c < SEGW; ++c) y[c] = 0.f;
-                                        for (int s = 0; s < p.k_split; ++s) {
-                                            const float* src = p.partial + ((long)s * p.rows_x + pos) * p.N + col0 + n0 + cb;
-                                            if constexpr (SEGW == 4) {
-                                                const float4 v = __ldcg(reinterpret_cast<const float4*>(src));
-                                                y[0] += v.x; y[1] += v.y; y[2] += v.z; y[3] += v.w;
-                                            } else {
-                                                const float2 v = __ldcg(reinterpret_cast<const float2*>(src));
-                                                y[0] += v.x; y[1] += v.y;
-                                            }
-                                        }
-                                        uint32_t w[SEGW / 2] = {};
-                                        #pragma unroll
-                                        for (int c = 0; c < SEGW; ++c) {
-                                            const float v = __fmul_rn(__fmul_rn(y[c], a_s), wsc[slot * BN + cb + c]);
-                                            w[c >> 1] |= (uint32_t)bf16_bits_rn(v) << (16 * (c & 1));
-                                        }
-                                        store_seg(out + (long)pos * p.out_stride + col0 + n0 + cb, w);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
             ++item_idx;
         }
     }
@@ -2426,7 +2344,7 @@ unsigned vector_grid(int64_t vectors) {
 
 // Return the grid for the separate reduction. Empty work still makes its terminal claims.
 unsigned check_dense_output(const torch::Tensor& out, const torch::Tensor& partial, const torch::Tensor& counter,
-                            int64_t M, int64_t N, int64_t split, int64_t bm, int64_t blocks, int64_t grid, bool fixup, int terms = 1) {
+                            int64_t M, int64_t N, int64_t split, int64_t bm, int64_t blocks, int64_t grid, int terms = 1) {
     check_counter(counter);
     TORCH_CHECK(M <= CLAIM_MAX, "x rows must fit int32");
     TORCH_CHECK(out.is_cuda() && out.dim() == 2 && out.scalar_type() == torch::kBFloat16
@@ -2434,17 +2352,12 @@ unsigned check_dense_output(const torch::Tensor& out, const torch::Tensor& parti
                 && out.stride(0) % 2 == 0, "out must be a bf16 [M, N] view with unit column stride and an even row stride");
     const int64_t nsb = ceil_blocks(M, bm);
     check_work(nsb, split, blocks, grid);
-    check_alignment(out, split > 1 && !fixup ? 8 : 4, "out");
+    check_alignment(out, split > 1 ? 8 : 4, "out");
     if (split == 1) return 0;
-    check_alignment(partial, fixup && !FAMILY_MMA8 ? 8 : 16, "partial");
+    check_alignment(partial, 16, "partial");
     TORCH_CHECK(partial.is_cuda() && partial.scalar_type() == torch::kFloat32 && partial.is_contiguous()
                 && partial.numel() % split == 0 && partial.numel() / split == M * N * terms,
                 "partial must be contiguous fp32 [S, M, N]");
-    if (fixup) {
-        TORCH_CHECK(counter.numel() >= 1 + blocks * nsb, "an in-kernel split fixup needs ",
-                    1 + blocks * nsb, " zeroed counter slots: one work counter and one arrival count per tile");
-        return 0;
-    }
     TORCH_CHECK(out.stride(0) % 4 == 0, "a split-K launch needs out's row stride to be a multiple of 4 elements");
     return vector_grid(M * (N / 4));
 }
@@ -4086,12 +3999,10 @@ void routed_fused_forward(
 // The dense launch: the roles of a dense Linear (route m = row m, no weight)
 // into ``out``, a ``[M, sum(N_r)]`` view whose rows may be strided, role r at
 // column ``sum(N_<r)``.  ``k_split`` > 1 accumulates each split's K range into
-// ``partial`` ([S, M, sum(N_r)] fp32); ``fixup`` reduces it in-kernel (the
-// last split of a tile to arrive, tessera#750 WP2; the E4M3 libraries only,
-// arrival counts in ``counter[1 ..]``), otherwise ``dense_reduce_kernel``
-// reduces it after the launch (one role).  Both sum in split order from 0.f.
-// More than one role needs the E4M3 libraries' launch (``DenseRoles``).  The
-// caller zeroes ``counter`` in-stream before the call.
+// ``partial`` ([S, M, sum(N_r)] fp32), and ``dense_reduce_kernel`` reduces it
+// after the launch (one role), in split order from 0.f.  More than one role
+// needs the E4M3 libraries' launch (``DenseRoles``).  The caller zeroes
+// ``counter`` in-stream before the call.
 template<bool T2 = false>
 void dense_launch(
     bool fp8, const torch::Tensor& x, const torch::Tensor& a_scale,
@@ -4099,7 +4010,7 @@ void dense_launch(
     c10::ArrayRef<torch::Tensor> inits, c10::ArrayRef<torch::Tensor> has_inits,
     c10::ArrayRef<torch::Tensor> wscales, c10::ArrayRef<torch::Tensor> runs,
     c10::ArrayRef<torch::Tensor> bdescs, int64_t tile_words, int64_t slot_words, const torch::Tensor& counter,
-    int64_t k_split, const torch::Tensor& partial, const torch::Tensor& out, int64_t grid, int64_t bm, bool fixup,
+    int64_t k_split, const torch::Tensor& partial, const torch::Tensor& out, int64_t grid, int64_t bm,
     const torch::Tensor& executed = {}, bool zero_counter = false) {
     TORCH_CHECK(fp8 == FAMILY_FP8, "this library serves the ", FAMILY_FP8 ? "E4M3" : "value",
                 " family only; the other family's library is a separate native extension");
@@ -4121,7 +4032,6 @@ void dense_launch(
                 && (int)wscales.size() == R && (int)runs.size() == R && (int)bdescs.size() == R,
                 "every role plane takes one tensor per role");
     TORCH_CHECK(R == 1 || FAMILY_FP8, "more than one role per launch is the E4M3 libraries' dense launch");
-    TORCH_CHECK(!fixup || FAMILY_FP8, "the in-kernel split fixup is the E4M3 libraries' dense launch");
     if (fp8) {
         TORCH_CHECK(x.scalar_type() == torch::kFloat8_e4m3fn, "the E4M3 family takes an e4m3 x");
         TORCH_CHECK(a_scale.is_cuda() && a_scale.scalar_type() == torch::kFloat32
@@ -4189,20 +4099,11 @@ void dense_launch(
     // launch's bound on the same protocol (tessera#805).
     TORCH_CHECK(k_split >= 1 && k_split <= nk / 2, "k_split must be in [1, K / ", 2 * BK,
                 "]: every split item keeps two K chunks, so no descriptor slot is rewritten before it is read");
-    // Every item of a split the kernel reduces itself keeps at least
-    // STAGES + 1 chunks: the producers run at most STAGES chunks ahead of the
-    // consumers, so a slot two items back (its descriptor, its row scales) is
-    // never rewritten before the fixup has finished with it.  A split reduced
-    // after the launch (``fixup`` false: the one-role entry) keeps the bound
-    // of the check above (tessera#805): two chunks per item, K / (2 * BK).
-    TORCH_CHECK(k_split == 1 || !fixup || k_split <= nk / (STAGES + 1), "k_split ", k_split,
-                " leaves a split fewer than ", STAGES + 1, " of the ", nk,
-                " K chunks; the in-kernel fixup takes at most ", nk / (STAGES + 1));
     TORCH_CHECK(has_width(FAMILY_FP8, FAMILY_MMA8, 2, bm) && (bm == BM || k_split == 1), "bm ", bm,
                 ": the dense launch takes ", BM, "-row superblocks, or ", BM_WIDE,
                 " unsplit in the E4M3 family's library");
-    TORCH_CHECK(k_split == 1 || fixup || R == 1, "a split reduced after the launch takes one role");
-    const unsigned reduce_grid = check_dense_output(out, partial, counter, M, n_total, k_split, T2 ? bm / 2 : bm, blocks_total, grid, fixup, T2 ? 2 : 1);
+    TORCH_CHECK(k_split == 1 || R == 1, "a split reduced after the launch takes one role");
+    const unsigned reduce_grid = check_dense_output(out, partial, counter, M, n_total, k_split, T2 ? bm / 2 : bm, blocks_total, grid, T2 ? 2 : 1);
     if constexpr (T2) {
         TORCH_CHECK(k_split == 1 || (partial.dim() == 4 && partial.size(0) == k_split &&
                     partial.size(1) == M && partial.size(2) == n_total && partial.size(3) == 2),
@@ -4253,8 +4154,6 @@ void dense_launch(
     p.rows_x = (int)M;
     p.k_split = (int)k_split;
     p.partial = k_split > 1 ? partial.data_ptr<float>() : nullptr;
-    p.fixup = (k_split > 1 && fixup) ? 1 : 0;
-    p.tile_sem = p.fixup ? counter.data_ptr<int32_t>() + 1 : nullptr;
     p.roles = roles;
     if constexpr (T2) {
         if (executed.defined()) p.executed = reinterpret_cast<unsigned long long*>(executed.data_ptr<int64_t>());
@@ -4296,21 +4195,9 @@ void dense_forward(
                  c10::ArrayRef<torch::Tensor>(&table, 1), c10::ArrayRef<torch::Tensor>(&init, 1),
                  c10::ArrayRef<torch::Tensor>(&has_init, 1), c10::ArrayRef<torch::Tensor>(&wscale, 1),
                  c10::ArrayRef<torch::Tensor>(&runs, 1), c10::ArrayRef<torch::Tensor>(&bdesc, 1),
-                 tile_words, slot_words, counter, k_split, partial, out, grid, bm, false);
+                 tile_words, slot_words, counter, k_split, partial, out, grid, bm);
 }
 
-// A merged Linear's roles in one launch, the split reduced in-kernel: the E4M3
-// libraries' dense entry (tessera#750 WP2).
-void dense_forward_roles(
-    bool fp8, torch::Tensor x, torch::Tensor a_scale,
-    std::vector<torch::Tensor> words, std::vector<torch::Tensor> tables, std::vector<torch::Tensor> inits,
-    std::vector<torch::Tensor> has_inits, std::vector<torch::Tensor> wscales, std::vector<torch::Tensor> runs,
-    std::vector<torch::Tensor> bdescs, int64_t tile_words, int64_t slot_words, torch::Tensor counter,
-    int64_t k_split, torch::Tensor partial, torch::Tensor out, int64_t grid, int64_t bm, bool fixup) {
-    TORCH_CHECK(FAMILY_FP8, "dense_forward_roles is the E4M3 libraries' entry");
-    dense_launch(fp8, x, a_scale, words, tables, inits, has_inits, wscales, runs, bdescs, tile_words, slot_words,
-                 counter, k_split, partial, out, grid, bm, fixup);
-}
 #if TESSERA_ROUTED_FUSED_FP8
 std::tuple<at::Tensor, at::Tensor> quantize_t2_packed(const at::Tensor& x, bool pad) {
     if (x.dim() != 2 || x.size(0) != 0) return tessera_two_term_fp8_quant::packed(x, pad);
@@ -4327,9 +4214,9 @@ void dense_forward_roles_t2(
     std::vector<torch::Tensor> inits, std::vector<torch::Tensor> has_inits, std::vector<torch::Tensor> wscales,
     std::vector<torch::Tensor> runs, std::vector<torch::Tensor> bdescs, int64_t tile_words, int64_t slot_words,
     torch::Tensor counter, int64_t split, torch::Tensor partial, torch::Tensor out, int64_t grid,
-    int64_t bm, bool fixup, std::optional<torch::Tensor> executed, bool zero_counter) {
+    int64_t bm, std::optional<torch::Tensor> executed, bool zero_counter) {
     dense_launch<true>(true, x, scale, words, tables, inits, has_inits, wscales, runs, bdescs, tile_words,
-                       slot_words, counter, split, partial, out, grid, bm, fixup,
+                       slot_words, counter, split, partial, out, grid, bm,
                        executed.value_or(torch::Tensor()), zero_counter);
 }
 #endif
@@ -4497,7 +4384,7 @@ void dense_forward_fp4(
                 "]: every split item keeps two K chunks, so no descriptor slot is rewritten before it is read");
     const int blocks = (int)ceil_blocks(N, fp4::BN);
     const unsigned reduce_grid = check_dense_output(out, partial, counter, M, N, k_split, T2 ? fp4::BM_T2 : BM,
-                                                   blocks, grid, false, T2 ? 2 : 1);
+                                                   blocks, grid, T2 ? 2 : 1);
     fp4::check_fp4_slot(2, slot_words, x);
 
     fp4::Params p{};
@@ -4685,7 +4572,6 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("quantize_t2_packed", &quantize_t2_packed,
           pybind11::arg("x"), pybind11::arg("pad_zero_row") = false);
 #endif
-    if constexpr (FAMILY_FP8) m.def("dense_forward_roles", &dense_forward_roles);
     m.attr("MAX_ROLES") = MAX_ROLES;
     m.attr("STAGES") = STAGES;
     m.attr("BM") = BM;

@@ -5738,6 +5738,12 @@ ts_py_library(
     srcs = [
         "test_dense_fused_window.py",
     ],
+    data = [
+        "//src/tessera:serving/csrc/dense_schedule.cuh",
+        "//src/tessera:serving/csrc/nvfp4_quant.cuh",
+        "//src/tessera:serving/csrc/routed_fused_window.cu",
+        "//src/tessera:serving/csrc/two_term_fp8_quant.cuh",
+    ],
     deps = [
         "//src/tessera:__init__",
         "//src/tessera:compact_prep",
