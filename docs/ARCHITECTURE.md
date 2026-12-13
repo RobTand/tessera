@@ -9902,17 +9902,19 @@ rank reads bytes that another rank holds exclusively
 (`tests/test_tp_byte_slices.py`), so tessera#2912's rule that a rank never
 reads another rank's exclusive bytes holds on every span but the halo. The
 halo moves no wire byte. `tests/test_tp_byte_slice_overhead.py` (BuildBuddy
-`d77897e9-90b4-49ee-bfb6-815eaa375ed1`) measures it at 4096 B per rank on the
-12288x2048 and 1024x2048 row cuts. At TP=8, over the four census recipes,
-that is 0.24-0.27% and 2.4-2.8% of a rank's read. The tables that every
-rank reads whole (17-33 KB) cost more than the halo. The rejected option
-stores the 7 tile-boundary states of a TP=8 cut in the whole unit. That is a
-new plane: a schema minor, a writer change and moved bytes. By arithmetic,
-7 boundaries x 14 state bits per column against `rows x 4.25` body bits adds
-0.19% to a 12288-row unit, 2.3% to a 1024-row expert and 36% to a 64-row
-unit, so it misses tessera#2912's 0.1% target on every census shape. The
-halo percentages are of a rank's read; the stored-state percentages are of
-the unit. A change to this decision is a wire change.
+`d77897e9-90b4-49ee-bfb6-815eaa375ed1`) measures a 4096 B halo in the largest
+rank read of the 12288x2048 and 1024x2048 row cuts (rank 0 reads no halo).
+At TP=8, over the four census recipes, that is 0.24-0.27% and 2.4-2.8% of
+that rank's read. The tables that every rank reads whole (17-33 KB) cost more
+than the halo. The rejected option stores the 7 tile-boundary states of a
+TP=8 cut in the whole unit. That is a new plane: a schema minor, a writer
+change and moved bytes. By arithmetic, 7 boundaries x 14 state bits x 2048
+columns is 25088 B. Against the unit's wire bytes in the same receipt, over
+the four recipes, that adds 0.19-0.21% to a 12288-row unit, 2.2-2.5% to a
+1024-row expert and 25-32% to a 64-row unit. So it misses tessera#2912's
+target (under 0.1% of wire bytes) on every census shape. The halo
+percentages are of the largest rank's read; the stored-state percentages are
+of the unit's wire bytes. A change to this decision is a wire change.
 
 **The column period of a mixed schedule is derived, not the superblock.**
 `shard_geometry.column_period` is the one home. A RELEASE plane keeps the
