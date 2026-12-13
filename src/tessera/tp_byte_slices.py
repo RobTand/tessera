@@ -5,9 +5,8 @@ cuts its own shard (``tessera.slicing``).  This module says which BYTES of
 that one blob the cut reads, so a store (``TierStore``: pinned host RAM, an
 RDMA RAM disk, NVMe) can give each rank its ``1/tp`` of the payload and no
 more.  It reads only the header and the manifest (``container.parse_head``).
-Neither importing it nor planning a cut loads torch
-(``tests/test_tp_byte_slices.py`` plans in a process that blocks it); only
-the refusal of a rotated unit imports ``diagonals`` for its message.  ``tessera.tp_assemble`` builds the rank's unit from the
+Planning and refusal both work without torch.
+``tessera.tp_assemble`` builds the rank's unit from the
 fetched spans, bit for bit the unit ``slicing.slice_unit`` cuts from the whole
 blob.
 
@@ -182,15 +181,19 @@ def plan_segments(head, *, unit_id: "str | None" = None, axis: str, tp_rank: int
     One plan for the store and the assembler, so the two cannot disagree on
     which bytes hold which bits.
     """
+    if type(tp_size) is not int or tp_size < 1:
+        raise GrammarError(f"tp_size must be a positive integer, got {tp_size!r}")
+    if type(tp_rank) is not int or not 0 <= tp_rank < tp_size:
+        raise GrammarError(f"tp_rank {tp_rank!r} is not a rank of tp_size {tp_size}. "
+                           f"Use an integer in [0, {tp_size}).")
+    if type(base_offset) is not int or base_offset < 0:
+        raise GrammarError(f"base_offset must be a non-negative integer, got {base_offset!r}")
+    if axis not in AXES:
+        raise GrammarError(f"axis is one of {AXES}, got {axis!r}")
     head = _head(head)
     manifest = head.manifest
     generation = manifest.manifest_digest()
     unit_id = manifest.branch.unit_id if unit_id is None else str(unit_id)
-    tp_rank, tp_size = int(tp_rank), int(tp_size)
-    if tp_size < 1 or not 0 <= tp_rank < tp_size:
-        raise GrammarError(f"rank {tp_rank} of tp_size {tp_size} is not a rank of that world")
-    if axis not in AXES:
-        raise GrammarError(f"axis is one of {AXES}, got {axis!r}")
     if tp_size == 1:
         total = head.region_offset + head.region_bytes
         return [Segment(ShardByteSpan(unit_id, "whole", 0, 1, "whole", base_offset, total, generation),

@@ -322,7 +322,7 @@ def test_full_rate_tcq_odd_world_matches_every_cut(axis, tp):
     width = 16 if axis == "row" else 32
     for rank in range(tp):
         args = dict(axis=axis, tp_rank=rank, tp_size=tp)
-        fetched = _fetch(blob, plan_tp_byte_slices(blob, **args))
+        fetched = _fetch(memoryview(blob), plan_tp_byte_slices(blob, **args))
         got = assemble_rank_unit_from_spans(blob, fetched, **args).unit
         cut = (rank * width, (rank + 1) * width)
         want = slice_unit(parsed, **({"rows": cut} if axis == "row" else {"cols": cut}))

@@ -9872,8 +9872,8 @@ declines to make about vLLM's replication rule, which is neither.)
 The artifact stays TP-agnostic and its bytes do not change. What is added is
 the byte map of a cut. `tp_byte_slices.plan_tp_byte_slices(head, *, unit_id,
 axis, tp_rank, tp_size, base_offset=0)` reads the header and the manifest
-alone (`container.parse_head`; planning loads no torch, tested in a process
-that blocks it) and returns a tuple of
+alone (`container.parse_head`). It can plan a cut or refuse a rotated unit
+without torch. It returns a tuple of
 `ShardByteSpan(unit_id, axis, tp_rank, tp_size, plane, offset_bytes,
 length_bytes, generation)`: the byte ranges of the shared blob that rank `tp_rank` of
 `tp_size` reads for an equal `row` or `column` cut, each bound to `generation =
@@ -9882,12 +9882,16 @@ require the complete full terminal matching the header's declared region length,
 the blob once with `container.parse` at staging time, and return its manifest digest for
 `TierStore` backends (refusing legal prefix terminals, tessera#2933). `offset_bytes` is
 absolute in the store's blob (`base_offset` is where the unit starts).
-`tp_assemble.assemble_rank_unit_from_spans(head, fetched, ...)` builds the
-rank's unit from those spans alone, and it is the unit `slicing.slice_unit`
-cuts from the whole blob, field for field and written byte for byte. The
-planes go through `unit_codec._unit_fields`, the whole-unit reader's own
-builder, and the start state through `slicing._initial_state`, the cutter's
-own replay. `serving.sharding.role_byte_spans` and `shard_role_from_spans`
+Both the planner and assembler require Python `int` values for `tp_size`,
+`tp_rank` and `base_offset`. They reject booleans. They require `tp_size >= 1`,
+`0 <= tp_rank < tp_size` and `base_offset >= 0`.
+
+`tp_assemble.assemble_rank_unit_from_spans(head, fetched, ...)` requires a
+mapping with exactly the planned spans as keys. Each value must be a buffer
+of the planned byte length. The rank's unit matches the fields and bytes of
+the cut from `slicing.slice_unit`. This includes the parent's `completion_limit`,
+which is `None` for full-rate TCQ. The assembler uses `unit_codec._unit_fields`
+to build the planes and `slicing._initial_state` to replay the start state. `serving.sharding.role_byte_spans` and `shard_role_from_spans`
 are the same pair for one role of a `ShardPlan`. They ask with the role's own
 shard index and count (`role.lo // width`, `role.shards`), never the process
 rank, so KV replication keeps its #32 rule.
@@ -9960,8 +9964,9 @@ outside a rank's spans and requires the built unit to equal `slice_unit`'s
 over every `dataclasses.fields` entry, its decode to equal the TP=1 decode
 sliced, and its written bytes to equal the cutter's shard bytes. It covers
 both bodies, all four scale planes, the segment-2a diagonals, arity 2, mixed
-schedules, a clipped halo and a full one, at TP=2, 4 and 8 on both axes. A
-control flips one bit inside a span and the result moves. Each rank's CPU
+schedules, a clipped halo and a full one, at TP=2, 4 and 8 on both axes.
+Full-rate TCQ also has field checks for every rank on both axes at TP=3 and 5.
+A control flips one bit inside a span and the result moves. Each rank's CPU
 `x @ W_r.T` equals the same product over the TP=1 decode's slice, bit for
 bit. `experiments/audit_byte_baseline.py`'s `rank_span` matrix pins the bytes
 each rank reads and the shard it builds, and
