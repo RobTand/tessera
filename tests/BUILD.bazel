@@ -25563,6 +25563,7 @@ ts_py_library(
         "//src/tessera:serving/endpoint_runtime",
         "//src/tessera:serving/flags",
         "//src/tessera:serving/glm53_graphs",
+        "//src/tessera:serving/mhc_fusion",
         "//src/tessera:serving/mla_sparse_sm120",
         "//src/tessera:serving/pinned_embedding",
         "//src/tessera:serving/projection_routes",

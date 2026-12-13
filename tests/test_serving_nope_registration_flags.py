@@ -1,19 +1,13 @@
 """Check stock plugin registration after the NoPE flag removal."""
+import os
+import sys
+from importlib import reload
+
 import pytest
 
 
-def test_zero_tessera_environment(monkeypatch, tmp_path):
-    import hashlib
-    import os
-    import sys
-    from importlib import reload
-    from importlib.util import find_spec
-    from types import ModuleType, SimpleNamespace
-
-    import tessera
-    from tessera import serving
-    from tessera.serving import flags
-
+@pytest.fixture
+def mode_reads(monkeypatch):
     for name in tuple(os.environ):
         if name.startswith("TESSERA_"):
             monkeypatch.delenv(name)
@@ -26,14 +20,38 @@ def test_zero_tessera_environment(monkeypatch, tmp_path):
         return getitem(env, key)
 
     monkeypatch.setattr(type(os.environ), "__getitem__", read_env)
-    monkeypatch.setattr(flags, "_LATCHED", {})
+    return mode_reads
+
+
+def test_zero_tessera_environment_imports_without_torch(monkeypatch, mode_reads):
+    monkeypatch.setitem(sys.modules, "torch", None)
+    import tessera
+    from tessera import serving
+
     reload(tessera)
     reload(serving)
+    assert callable(serving.register)
+    assert mode_reads == []
+
+
+def test_zero_tessera_environment(monkeypatch, tmp_path, mode_reads):
+    pytest.importorskip("torch")
+    import hashlib
+    from importlib.util import find_spec
+    from types import ModuleType, SimpleNamespace
+    from unittest.mock import Mock
+
+    import tessera
+    from tessera import serving
+    from tessera.serving import flags, mhc_fusion
+
+    monkeypatch.setattr(flags, "_LATCHED", {})
 
     def stub(name, **attributes):
         module = ModuleType(name)
         vars(module).update(attributes)
         monkeypatch.setitem(sys.modules, name, module)
+        return module
 
     class LinearBase:
         def __init__(self, quant_config=None, prefix=""):
@@ -53,11 +71,16 @@ def test_zero_tessera_environment(monkeypatch, tmp_path):
          get_quantization_config=configs.__getitem__)
     stub("vllm.model_executor.layers.quantization.base_config",
          QuantizationConfig=object, QuantizeMethodBase=object)
-    stub("vllm.model_executor.layers.linear", LinearBase=LinearBase)
+    class UnquantizedLinearMethod:
+        pass
+
+    stub("vllm.model_executor.layers.linear", LinearBase=LinearBase,
+         UnquantizedLinearMethod=UnquantizedLinearMethod)
     context = SimpleNamespace(
         quant_config=stock_quant, compilation_config=SimpleNamespace(static_forward_context={}))
-    stub("vllm.config", get_current_vllm_config=lambda: context,
-         get_current_vllm_config_or_none=lambda: context)
+    vllm_config = stub("vllm.config", get_current_vllm_config=lambda: context,
+                       get_current_vllm_config_or_none=lambda: context)
+    stub("vllm", config=vllm_config)
 
     from tessera.serving import stock_nvfp4_t2
 
@@ -112,7 +135,7 @@ def test_zero_tessera_environment(monkeypatch, tmp_path):
     assert LinearBase(prefix="stock.proj").quant_config is None
     assert mode_reads == []
 
-    checkpoint = {"quant_method": "tessera", "config_groups": {"proj": {
+    checkpoint = {"quant_method": "tessera", "ignore": ["stock.proj"], "config_groups": {"proj": {
         "targets": ["model.layers.0.mlp.down_proj"],
         "scheme": {"family": "TESSERA_FP8", "grid": "E4M3", "body": "WINDOW", "plane": "CHANNEL",
                    "q256": 1024, "rows": 1024, "columns": 2048, "wire_bytes": 262144,
@@ -122,4 +145,11 @@ def test_zero_tessera_environment(monkeypatch, tmp_path):
         config_type.from_config(checkpoint)
     assert mode_reads == ["TESSERA_SERVE_MODE"]
     monkeypatch.setenv("TESSERA_SERVE_MODE", "resident")
-    assert config_type.from_config(checkpoint)._mode == "resident"
+    config = config_type.from_config(checkpoint)
+    assert config._mode == "resident"
+
+    context.quant_config = config
+    install_mhc = Mock(wraps=mhc_fusion.install_mhc_fusion)
+    monkeypatch.setattr(mhc_fusion, "install_mhc_fusion", install_mhc)
+    assert isinstance(config.get_quant_method(LinearBase(), "stock.proj"), UnquantizedLinearMethod)
+    install_mhc.assert_called_once_with(context)
