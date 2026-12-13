@@ -173,6 +173,11 @@ def test_the_value_matrix_catches_the_channel_refit_mutation(monkeypatch):
     )
 
 
+def test_channel_refuses_to_write_a_tiny_nonzero_tensor():
+    with pytest.raises(GrammarError, match="CHANNEL global scale.*denominator"):
+        encode_linear(torch.full((8, 64), 2.0 ** -80), grid=_load().BF16_GRID, q256=1024)
+
+
 def test_the_value_matrix_catches_the_initial_reach_floor(monkeypatch):
     """Removing #87's upward landing must move a baseline digest.
 

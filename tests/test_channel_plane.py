@@ -491,6 +491,28 @@ def test_a_finite_row_whose_fp32_squares_overflow_is_refused_and_not_floored():
         assert str(batch.value) == str(single.value)
 
 
+@pytest.mark.parametrize("exponent", [-80, -130, -149])
+def test_tiny_channel_rows_keep_their_rms_and_expose_an_unwritable_global(exponent):
+    tiny = 2.0 ** exponent
+    peak = torch.tensor([1.0, 0.0, 2.0 ** -63, tiny])
+    work = peak[:, None].expand(-1, 16)
+    assert torch.equal(_initial_targets(work, 1.0, None)[0], peak)
+    assert _initial_targets(work, 2.0, 1.0)[0][-1] == tiny
+    sparse = torch.zeros(2, 16)
+    sparse[:, 0] = torch.tensor([2.0 ** -63 * (1 + 2.0 ** -23), tiny])
+    assert _initial_targets(sparse, 1.0, None)[0].tolist() == [2.0 ** -65, tiny / 4]
+    assert initial_channel_scale(work[2:3], 1.0)[2] == 2.0 ** -63
+    with pytest.raises(GrammarError, match="CHANNEL global scale.*denominator"):
+        initial_channel_scale(work[-1:], 1.0)
+    with pytest.raises(GrammarError, match="CHANNEL global scale.*denominator"):
+        _run_channel_inits([_ChannelInit(work[-1:], 1.0, None)])
+
+
+def test_channel_global_refuses_a_median_below_the_wire_range():
+    with pytest.raises(GrammarError, match="CHANNEL global scale.*denominator"):
+        channel_global(torch.tensor([2.0 ** -64]))
+
+
 def test_the_fp16_range_refusal_counts_bf16_row_scales_in_fp64():
     """bf16 rounds ``65504`` up to ``65536``, so a bf16 row scale of exactly
     that word was above the range and was not counted."""

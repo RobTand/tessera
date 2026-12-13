@@ -54,11 +54,7 @@ __all__ = [
 
 #: fp16's largest finite value; a stored row word may not exceed it.
 _FP16_MAX = 65504.0
-#: The exponent field of an fp32 word: alone, it is the value's binade.
-_FP32_EXPONENT = 0x7F800000
-#: The largest ``|e|`` for which the manifest can write a global ``2^e``: it
-#: writes the exact ratio, so ``2^|e|`` must be a varint the codec holds.
-#: Read off ``canonical.fits_uint``, the codec's one statement of its range.
+#: Largest exponent of a power of two that fits the unsigned denominator.
 _WIRE_EXPONENT = next(k for k in range(4096) if not fits_uint(2 ** (k + 1)))
 
 
@@ -185,34 +181,14 @@ def check_refit_metric(metric: torch.Tensor, cols: int) -> torch.Tensor:
 def channel_global(scale: torch.Tensor, row_weight: "torch.Tensor | None" = None) -> float:
     """A power of two that puts the median row scale near one.
 
-    fp16 holds five decades; a global keeps every row's stored word normal
-    whatever the tensor's magnitude, and a power of two keeps the product
-    ``word * global`` exact in fp32.
+    The median uses positive finite scales. An all-zero unit uses 1.
+    With row weights, use the exact lower median by Fisher mass. Adjust
+    its binade to hold the largest row and fit the wire where possible.
 
-    The manifest writes it as a ratio, so it is writable exactly while the
-    median row scale's binade is inside the codec's varint
-    (``canonical.fits_uint``, 64 bits: exponents down to -63).  No grid peak
-    enters: the row scale is ``rms / sigma``.  Measured with ``encode_linear``
-    on ``randn`` rows: E4M3 (sigma ~2**7) writes at median row rms ``2**-40``
-    and is refused at ``2**-60``; BF16 (sigma 1) writes at ``2**-63`` and is
-    refused at ``2**-64`` -- a dead tensor either way.
-
-    A finite row scale above ``65504`` times this binade has no fp16 word over
-    it, and is refused here, where the global is decided (tessera#2841).
-
-    ``row_weight`` (``check_row_weight``) makes the median the **weighted**
-    lower median: the binade centres the rows that carry half the output
-    Fisher mass, not half the rows.  A row word keeps a full fp16 mantissa
-    anywhere between ``2^-14`` and ``65504``, so the global decides only which
-    rows fall off the normal range; under a weight those are the rows the
-    objective prices least.  The top row is a constraint, not a preference:
-    a weighted binade too low to hold it is raised to the smallest that does,
-    so a weight never refuses a tensor the unweighted global accepts.  The
-    weighted rank is decided exactly (``_weighted_lower_median``): a sum in
-    float would absorb a light row into a heavy one and pick the wrong
-    binade.  And the weighted binade is kept on the wire: one whose ratio the
-    codec cannot write is moved to the nearest binade it can
-    (``_WIRE_EXPONENT``), still holding the top row.
+    Refuse a scale above 65504 times the global (tessera#2841). Refuse
+    a global below ``2**-63`` because its denominator exceeds the unsigned
+    varint range (tessera#2871). For BF16 with sigma 1 this limit applies
+    directly to the median row RMS.
     """
     return _channel_globals(scale.reshape(1, -1), [check_row_weight(row_weight, scale.numel())])[0]
 
@@ -252,6 +228,8 @@ def _channel_globals(scales, row_weights=None):
                 f"{loud} of {scales.shape[1]} row scales are above fp16's range over a "
                 f"global of {g}; the largest is {top} and the largest word is {_FP16_MAX * g}"
             )
+        if not fits_uint(g.as_integer_ratio()[1]):
+            raise GrammarError(f"CHANNEL global scale {g} has an unwritable denominator")
     return globals_
 
 
@@ -280,11 +258,7 @@ def _weighted_lower_median(mass: "list[float]") -> int:
 
 
 def _wire_binade(g: float, top: float) -> float:
-    """The binade nearest ``g`` that the wire can write and that holds ``top``.
-
-    ``g`` itself when no such binade exists; the manifest then refuses it by
-    name, as it refuses an unweighted global out of range.
-    """
+    """Limit the weighted exponent if the resulting scale still holds ``top``."""
     e = round(math.log2(g))
     landed = min(max(e, -_WIRE_EXPONENT), _WIRE_EXPONENT)
     if landed != e and not _FP16_MAX * 2.0 ** landed < top < math.inf:
@@ -313,22 +287,13 @@ def land_channel_scale(
 ) -> "tuple[torch.Tensor, torch.Tensor]":
     """Store ``scale`` as fp16 words over ``global_scale``.
 
-    Returns ``(stored fp16 [rows], effective fp32 [rows])`` where the
-    effective scale is re-derived from the stored word -- the value the
-    decoder will reconstruct and therefore the one the trellis quantises
-    against.  A zero or non-finite row lands on the floor the clamp applies to
-    every row, so that no target is ever divided by zero; its codes decode to
-    nothing either way.  That floor is ``2^-14``, the smallest positive
-    **normal** fp16 word -- not the smallest positive one, since fp16's
-    subnormals run down to ``2^-24``.  Staying above them is what keeps every
-    stored row word carrying its full mantissa.
+    Return the stored fp16 words and the effective fp32 scales that the
+    decoder reconstructs. The trellis uses those same scales. Zero and
+    non-finite targets use the smallest normal fp16 word, ``2^-14``.
 
-    The clamp at the top word saturates, and this function does not refuse it:
-    a host read here would cost every refit pass one.  The callers own the
-    refusal.  The initial plane's rows are refused by :func:`channel_global`.
-    A floor is refused by :func:`_bump_below_floor`.  A refit candidate may
-    saturate, because its accept test prices the landed word.  A direct call
-    with another global saturates silently.
+    The upper clamp saturates without a host read. ``channel_global``
+    checks the initial range and ``_bump_below_floor`` checks the floor.
+    A refit prices the stored word, so it can accept a saturated candidate.
     """
     if global_scale <= 0 or not math.isfinite(global_scale):
         raise GrammarError(f"the CHANNEL global scale must be positive and finite, got {global_scale}")
@@ -411,23 +376,26 @@ def _initial_targets(work, sigma, reach):
         raise GrammarError(f"the channel source sigma must be positive, got {sigma}")
     w = work.float()
     amax = w.abs().amax(dim=1)
-    # An fp32 square overflows above 1.8e19, and the ``+inf`` rms sent a finite
-    # row to the ``2^-14`` floor.  A row of 2.0 or louder is squared at its own
-    # binade instead.  A power of two scales exactly, so a row whose squares
-    # fit keeps its bits, and a row below 2.0 is divided by 1.0 (tessera#2856).
-    binade = (amax.view(torch.int32) & _FP32_EXPONENT).view(torch.float32).clamp_min(1.0)
-    rms = (w / binade[:, None]).pow(2).mean(dim=1).sqrt() * binade
+    # frexp handles subnormal peaks and gives zero a finite divisor.
+    # Preserve fp32 rounding when the peak square is normal. A sparse
+    # row can still have a subnormal mean at that boundary.
+    _, exponent = torch.frexp(amax)
+    binade = torch.ldexp(torch.ones_like(amax), exponent - 1)
+    small = torch.where(amax < math.sqrt(torch.finfo(w.dtype).tiny), binade, 1.0)
+    large = torch.where(amax >= 1.0, binade, 1.0)
+    rms = (w / (small * large)[:, None]).square().mean(dim=1).sqrt() * large
     row_sigma = torch.full_like(rms, float(sigma))
     floor = over = None
     if reach is not None:
         if not reach > 0:
             raise GrammarError(f"the body's reach must be positive grid units, got {reach}")
-        # A row's largest weight in grid units is ``amax / rms * sigma``; past
-        # the reach the row starts at ``reach * rms / amax`` instead.
-        over = amax * float(sigma) > float(reach) * rms
-        row_sigma = torch.where(over, float(reach) * rms / amax.clamp_min(1e-30), row_sigma)
+        peak = amax / small
+        limit = float(reach) * rms
+        over = peak * float(sigma) > limit
+        row_sigma = torch.where(over, limit / peak.masked_fill(~over, 1.0), row_sigma)
         floor = amax / float(reach)
-    return rms / row_sigma, floor, over
+    # A sparse row's target can be smaller than the least fp32 subnormal.
+    return (rms / row_sigma) * small.double(), floor, over
 
 
 def _land_initial(scale, floor, where, global_scale, bump):

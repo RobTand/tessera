@@ -8425,15 +8425,14 @@ rows share:
   so that fp32 path costs stay O(1). The window body (reference, Triton
   and native) and `viterbi_columns` already take per-position weights, so
   `window_viterbi.py` and every kernel are unchanged.
-- **CHANNEL binade.** `channel_global` takes the weighted lower median,
-  decided exactly: the first rank whose prefix mass reaches the rest, by the
-  sign of a `math.fsum` difference, so no weight ratio absorbs one row into
-  another. An unweighted unit keeps the rank `(n - 1) // 2`. A weighted binade
-  too low for the loudest row is raised to the smallest binade that holds that
-  row. A weighted binade whose ratio the codec cannot write is moved to the
-  nearest one it can (read off `canonical.fits_uint`: `2^-63` to `2^63`), still
-  holding that row. A weight never refuses a
-  tensor that the unweighted global accepts.
+- **CHANNEL binade.** For peaks below `2^-63`, the encoder computes the RMS
+  and reach adjustment in units of the peak's binade (tessera#2871).
+  It restores the scale in fp64 so even a sparse subnormal row counts.
+  Larger peaks keep the original fp32 rounding. `channel_global` takes the
+  lower median of positive finite scales. With weights, `math.fsum` finds
+  the first rank whose cumulative mass reaches the remaining mass. The
+  weighted binade adjusts for the largest row and the wire range. The encoder
+  refuses a global whose denominator fails `canonical.fits_uint` before fp16 landing.
 - **LUT table.** The sixteen-entry fit and the cost between tables carry the
   weight on the plain refit and on the metric-aware refit. The plain refit
   refuses a row weight when a 16-weight block crosses a row
