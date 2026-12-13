@@ -2183,8 +2183,7 @@ def parse_args(argv=None, env=None):
     ap.add_argument("--attention-backend", default=None, metavar="NAME",
                     help="vLLM attention_backend argument. Leave unset to use the vLLM default.")
     ap.add_argument("--kv-cache-dtype", default=None, metavar="DTYPE",
-                    help="vLLM's kv_cache_dtype engine argument, passed unchanged (the GLM53 "
-                         "NoPE backend accepts only fp8_ds_mla); unset leaves vLLM's default")
+                    help="vLLM kv_cache_dtype argument. Leave unset to use the vLLM default.")
     ap.add_argument("--tokenizer", help="Local tokenizer path inside the checkpoint.")
     ap.add_argument("--tokenizer-mode", help="Tokenizer mode for the serving engine.")
     ap.add_argument("--engram-config", type=_json_object, metavar="JSON",
@@ -2671,7 +2670,7 @@ def _run_census(args, checkpoint):
     phases = {phase: per_rank[0] for phase, per_rank in phases_by_rank.items()}
     refusals = refusals_by_rank[0]
 
-    mode = os.environ.get(TESSERA_MODE_ENV, "")
+    mode = os.environ.get(TESSERA_MODE_ENV, "") if qc.get("quant_method") in tessera.SUPPORTED_QUANT_METHODS else ""
     checked = validate_census_observations(
         phases_by_rank=phases_by_rank, identities=identities,
         refusals_by_rank=refusals_by_rank, declared=declared, declared_rungs=declared_rungs,
