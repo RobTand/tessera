@@ -25,11 +25,12 @@ across its Triton launches; the native kernels take their own ``CUDAGuard``.
 The launch tests make ``torch.cuda.device`` a stack that starts at ``cuda:0``,
 record each Triton launch, and put the tensors on ``meta``, which stands in for
 ``cuda:1``: a device that is not the current one.  The captured TCQ trellis
-(``encode._TCQPlan``) makes its streams and graph on the current device too,
-so its capture and replay tests log each CUDA call with the device that was
-current when it was made (tessera#2965).  They also make each step of a capture
-raise, and check what the caller gets back: its own stream, and a plan that it
-can run eagerly, or no plan.
+(``encode._TCQPlan``) and the captured window Viterbi
+(``window_viterbi._WindowPlan``) make their streams and graphs on the current
+device too, so their capture and replay tests log each CUDA call with the
+device that was current when it was made (tessera#2965).  They also make each
+step of a capture raise, and check what the caller gets back: its own stream,
+and a plan that it can run eagerly, or no plan.
 """
 import contextlib
 import sys
@@ -296,15 +297,25 @@ def test_every_tcq_launch_runs_on_the_targets_device(launches):
     on_targets_device(launches, targets)
 
 
+class Held:
+    """A plan buffer on the plan's device: it logs each stream it is recorded on."""
+    is_cuda = True
+
+    def __init__(self, log):
+        self.log = log
+
+    def record_stream(self, stream):
+        self.log("record_stream", stream.name)
+
+
 @pytest.fixture
-def tcq(monkeypatch, cuda0):
-    """A ``_TCQPlan`` on ``cuda:1`` with ``cuda:0`` current, and a log of the CUDA calls it makes.
+def stubs(monkeypatch, cuda0):
+    """The CUDA calls of a plan's capture on ``cuda:1`` with ``cuda:0`` current, as a log.
 
     Each entry is ``(call, current device, argument)``, and a stream is logged
     by name: ``main`` is the caller's, ``warm`` each one made.  The stubs take
     each call with or without a device, so a call that does not bind the plan's
-    device is logged under ``cuda:0`` instead of raising.  ``run`` stands for
-    the plan's ATen work and logs the stream it is queued on.  The graph stub
+    device is logged under ``cuda:0`` instead of raising.  The graph stub
     keeps the order of PyTorch 2.11's ``torch.cuda.graph``: it selects the
     capture stream before ``capture_begin``, and the previous stream again only
     after ``capture_end`` returns.  A logged call that is a key of ``faults``
@@ -364,11 +375,34 @@ def tcq(monkeypatch, cuda0):
     for name, value in (("current_stream", lambda device=None: log("current_stream") or now[0]), ("Stream", Stream),
                         ("stream", stream), ("CUDAGraph", Graph), ("graph", graph)):
         monkeypatch.setattr(torch.cuda, name, value)
-    monkeypatch.setattr(enc._TCQPlan, "run", lambda plan: log("run", now[0].name))
-    plan = object.__new__(enc._TCQPlan)
+    return types.SimpleNamespace(calls=calls, faults=faults, log=log, stream=lambda: now[0].name)
+
+
+def make_plan(monkeypatch, stubs, cls, work, buffer):
+    """A bare ``cls`` plan on ``cuda:1`` whose ``work`` logs the stream it is
+    queued on, and whose slot ``buffer`` holds a ``Held``."""
+    monkeypatch.setattr(cls, work, lambda plan: stubs.log("run", stubs.stream()))
+    plan = object.__new__(cls)
     plan.device, plan.graph = torch.device("cuda", 1), None
-    yield types.SimpleNamespace(plan=plan, calls=calls, faults=faults, stream=lambda: now[0].name)
+    setattr(plan, buffer, Held(stubs.log))
+    stubs.plan = plan
+    return stubs
+
+
+@pytest.fixture
+def tcq(monkeypatch, stubs):
+    """A ``_TCQPlan``; ``run`` stands for the plan's ATen work."""
+    yield make_plan(monkeypatch, stubs, enc._TCQPlan, "run", "cost_a")
     enc.tcq_plan_cache_clear()
+
+
+@pytest.fixture
+def window(monkeypatch, stubs):
+    """A ``_WindowPlan``; ``one_batch`` stands for its kernels."""
+    plan = make_plan(monkeypatch, stubs, window_viterbi._WindowPlan, "one_batch", "back").plan
+    plan.done, plan.ctl, plan.desc = None, torch.zeros(3, dtype=torch.int32), torch.ones(1, 3, dtype=torch.int32)
+    yield stubs
+    window_viterbi.window_plan_cache_clear()
 
 
 def graph_call(monkeypatch, plan):
@@ -382,17 +416,22 @@ def graph_call(monkeypatch, plan):
     return enc.viterbi_columns(targets, forest, ConvCode(), 0, span=2, impl="graph", want_sse=False)
 
 
-def test_a_tcq_capture_makes_its_streams_and_graph_on_the_plans_device(tcq):
-    """With another device current the capture records nothing: ATen runs ``run``
-    on its tensors' device and that device's stream, not on the stream the
-    capture opened, and a later replay returns the captured call's codes."""
-    tcq.plan.capture()
-    assert {now for _, now, _ in tcq.calls} == {tcq.plan.device}, tcq.calls
-    assert [(name, detail) for name, _, detail in tcq.calls] == [
-        ("current_stream", None), ("Stream", "warm"), ("wait", ("warm", "main")), ("stream", "warm"),
-        ("run", "warm"), ("wait", ("main", "warm")), ("CUDAGraph", None), ("stream", "warm"),
+@pytest.mark.parametrize("kind", ["window"])
+def test_a_capture_makes_its_streams_and_graph_on_the_plans_device(request, kind):
+    """With another device current the capture records nothing: ATen runs the
+    plan's work on its tensors' device and that device's stream, not on the
+    stream the capture opened, and a later replay returns the captured call's
+    codes.  Each plan buffer is recorded on the warm stream before the warm-up
+    writes it, so a plan dropped after a failed capture cannot free memory the
+    warm stream is still writing."""
+    plan = request.getfixturevalue(kind)
+    plan.plan.capture()
+    assert {now for _, now, _ in plan.calls} == {plan.plan.device}, plan.calls
+    assert [(name, detail) for name, _, detail in plan.calls] == [
+        ("current_stream", None), ("Stream", "warm"), ("wait", ("warm", "main")), ("record_stream", "warm"),
+        ("stream", "warm"), ("run", "warm"), ("wait", ("main", "warm")), ("CUDAGraph", None), ("stream", "warm"),
         ("graph", ("warm", "thread_local")), ("capture_begin", None), ("run", "warm"), ("capture_end", None)]
-    assert tcq.stream() == "main" and tcq.plan.graph is not None
+    assert plan.stream() == "main" and plan.plan.graph is not None
 
 
 @pytest.mark.parametrize("captured", [False, True])
@@ -450,3 +489,60 @@ def test_a_tcq_plan_that_cannot_be_ordered_or_drained_is_dropped_unrun(tcq, monk
     assert type(raised.value) is window_viterbi._CaptureUnsyncedError and raised.value.__cause__ is drain
     names = [name for name, _, _ in tcq.calls]
     assert names.count("run") == 1 and "replay" not in names and not enc._tcq_maps()[0]
+
+
+def window_call(monkeypatch, plan):
+    """``viterbi_window_fused`` with ``plan`` as the cached plan of the call's shape."""
+    plans = window_viterbi._window_maps()[0]
+    monkeypatch.setattr(window_viterbi, "_plan_for_call", lambda **kwargs: (plans.setdefault("shape", plan), True))
+    monkeypatch.setattr(window_viterbi, "_select_cuda_kind", lambda *args: None)
+    monkeypatch.setattr(window_viterbi._WindowPlan, "bind", lambda plan, *args, **kwargs: None)
+    targets, vectors = torch.empty(4, 8, device="meta"), torch.empty(1 << 4, 1, device="meta")
+    return window_viterbi.viterbi_window_fused(targets, vectors, 4, 1, chunk=8, want_sse=False)
+
+
+def failed_window_call(monkeypatch, window, match, tail=()):
+    """The call raises ``match`` and ends its log with ``tail``.  The caller has
+    its stream back, and no plan is left in the cache."""
+    with pytest.raises(RuntimeError, match=match) as raised:
+        window_call(monkeypatch, window.plan)
+    cuda1 = window.plan.device
+    assert window.calls[len(window.calls) - len(tail):] == [(name, cuda1, detail) for name, detail in tail]
+    assert window.stream() == "main" and window.plan.graph is None and not window_viterbi._window_maps()[0]
+    return raised.value
+
+
+def test_a_failed_window_warm_up_still_orders_the_callers_stream(window, monkeypatch):
+    """A later call on the caller's stream reuses memory the warm-up writes on
+    ``warm``, so the caller's stream must wait for ``warm`` even when the
+    warm-up raises.  The plan leaves the cache, so no later call finds it
+    uncaptured."""
+    window.faults["run", "warm"] = RuntimeError("warm-up")
+    failed_window_call(monkeypatch, window, "warm-up", [("run", "warm"), ("wait", ("main", "warm"))])
+
+
+@pytest.mark.parametrize("fault", ["capture_begin", "capture_end"])
+def test_a_failed_window_capture_gives_the_caller_its_stream_back(window, monkeypatch, fault):
+    """``torch.cuda.graph`` selects the caller's stream again only after
+    ``capture_end`` returns.  When ``capture_begin`` or ``capture_end`` raises,
+    ``warm`` stays current unless an outer context restores it, and every later
+    call of the caller then runs on ``warm``."""
+    window.faults[fault, None] = RuntimeError(fault)
+    failed_window_call(monkeypatch, window, fault)
+
+
+def test_a_window_capture_that_cannot_order_the_caller_drains_the_warm_stream(window, monkeypatch):
+    window.faults["wait", ("main", "warm")] = RuntimeError("join")
+    failed_window_call(monkeypatch, window, "join", [("wait", ("main", "warm")), ("synchronize", "warm")])
+
+
+def test_a_window_plan_that_cannot_be_ordered_or_drained_is_dropped(window, monkeypatch):
+    """When neither the wait nor the drain works, the warm stream may still
+    write the plan's buffers.  They were recorded on ``warm`` before the
+    warm-up, so dropping the plan does not free them under it."""
+    window.faults["wait", ("main", "warm")] = RuntimeError("join")
+    window.faults["synchronize", "warm"] = drain = RuntimeError("drain")
+    error = failed_window_call(monkeypatch, window, "neither order")
+    assert type(error) is window_viterbi._CaptureUnsyncedError and error.__cause__ is drain
+    names = [name for name, _, _ in window.calls]
+    assert names.index("record_stream") < names.index("run") and names.count("run") == 1
