@@ -36,9 +36,9 @@ combination of PSD matrices is PSD.
 cached inputs and hands each finalized ``H_e`` to a consumer ``sink`` at once.
 It writes nothing and retains nothing past the layer.  When the accumulators
 for every expert exceed ``budget_bytes`` the experts run in deterministic
-index-ordered chunks, one pass over the cached inputs per chunk; each expert's
-accumulation order is the same under every chunking, so the output does not
-depend on the budget.  :func:`stream_layers` repeats that layer by layer.
+index-ordered chunks.  Smaller budgets use one expert at a time and replay
+the inputs for pairs of transposed tiles.  :func:`stream_layers` repeats
+that process layer by layer.
 
 ``budget_bytes`` bounds the accounted accumulator bytes: the shared and expert
 float64 accumulators and the finalize temporaries.  The per-batch float64
@@ -71,8 +71,7 @@ OUTPUT_BYTES = 4        # float32
 @dataclass(frozen=True)
 class LayerReceipt:
     """What one layer's stream did.  Counts are exact.  The byte figures are this
-    module's ledger of its own tensors, not an allocator reading: the temporaries
-    of ``x.T @ x`` and ``@`` are outside it."""
+    module's tensors. They exclude internal BLAS workspace."""
 
     tokens: int
     calibration_sha256: str
@@ -170,40 +169,181 @@ class _Replay:
         self.digest = current
 
 
-def _pass(batches, lo, hi, shared, routed, mass, count, device, ledger):
+@dataclass(frozen=True)
+class _Plan:
+    mode: str
+    chunk: int
+    cells: int  # Gram entries per expert per pass, including both orientations
+    peak_bytes: int
+
+
+def _plan_layer(width, experts, budget_bytes):
+    for name, value in (("width", width), ("experts", experts)):
+        if type(value) is not int or value < 1:
+            raise GrammarError(f"{name} must be a positive integer, got {value!r}")
+    area = width * width
+    square, output = ACCUMULATOR_BYTES * area, OUTPUT_BYTES * area
+    fixed = 3 * square + output
+    if budget_bytes is None:
+        budget_bytes = fixed + experts * square
+    if type(budget_bytes) is not int:
+        raise GrammarError(f"budget_bytes must be a positive integer, got {budget_bytes!r}")
+    chunk = min(experts, (budget_bytes - fixed) // square)
+    if chunk >= 1:
+        return _Plan("chunk", chunk, area, fixed + chunk * square)
+    # A diagonal scalar needs one cell. An off-diagonal pair needs two.
+    pair = min(area, 2)
+    minimum = output + 2 * pair * ACCUMULATOR_BYTES
+    if budget_bytes < minimum:
+        raise GrammarError(f"budget_bytes {budget_bytes} at width {width} needs at least {minimum} bytes")
+    available = (budget_bytes - output) // ACCUMULATOR_BYTES
+    if available >= 2 * area:
+        return _Plan("resident", 1, area, output + 2 * square)
+    if available >= area + pair:
+        cells = available - area
+        return _Plan("routed", 1, cells, output + square + cells * ACCUMULATOR_BYTES)
+    cells = available // 2
+    return _Plan("both", 1, cells, output + 2 * cells * ACCUMULATOR_BYTES)
+
+
+def _tiles(width, capacity):
+    """Pack a square and its transposed pairs into passes. Split only at a pass boundary."""
+    full = slice(0, width)
+    pending = [(full, full)]
+    group, free = [], capacity
+    while pending:
+        r, c = pending.pop()
+        h, w = r.stop - r.start, c.stop - c.start
+        size = h * w * (1 if r == c else 2)
+        if size <= free:
+            group.append((r, c))
+            free -= size
+        elif free < 2:
+            yield group
+            group, free = [], capacity
+            pending.append((r, c))
+        elif r == c:
+            mid = r.start + h // 2
+            a, b = slice(r.start, mid), slice(mid, r.stop)
+            pending.extend(((b, b), (a, a), (a, b)))
+        else:
+            if h > w:
+                r, c, h, w = c, r, w, h
+            mid = c.start + (free // (2 * h) or w // 2)
+            pending.extend(((r, slice(mid, c.stop)), (r, slice(c.start, mid))))
+    yield group
+
+
+def _blocks(group, buffer):
+    """Map each direction to disjoint contiguous storage in the pass buffer."""
+    offset = 0
+    for r, c in group:
+        h, w = r.stop - r.start, c.stop - c.start
+        n = h * w
+        forward = buffer[offset:offset + n].view(h, w)
+        offset += n
+        reverse = forward
+        if r != c:
+            reverse = buffer[offset:offset + n].view(w, h)
+            offset += n
+        yield r, c, forward, reverse
+
+
+def _gram(group, buffer, left, right):
+    for r, c, forward, reverse in _blocks(group, buffer):
+        forward.addmm_(left[:, r].T, right[:, c])
+        if r != c:
+            reverse.addmm_(left[:, c].T, right[:, r])
+
+
+def _pass(batches, lo, hi, shared, routed, mass, count, device, ledger, group, first):
     """One walk of the cached inputs, accumulating experts ``[lo, hi)``."""
     tokens = 0
     for x, r in batches():
-        x64, r64 = x.to(device, torch.float64), r[:, lo:hi].to(device, torch.float64)
-        batch_bytes = ACCUMULATOR_BYTES * (x64.numel() + r64.numel())
+        columns = r[:, lo:hi]
+        x64, r64 = x.to(device, torch.float64), columns.to(device, torch.float64)
+        batch_bytes = (0 if x64 is x else x64.nbytes) + (0 if r64 is columns else r64.nbytes)
         ledger.hold(batch_bytes, batch=True)
         tokens += x64.shape[0]
         if shared is not None:
-            shared += x64.T @ x64
+            if shared.ndim == 2:
+                shared.addmm_(x64.T, x64)
+            else:
+                _gram(group, shared, x64, x64)
         for e in range(lo, hi):
             rows = torch.nonzero(r64[:, e - lo] > 0).flatten()
             if rows.numel() == 0:
                 continue
-            xs, w = x64.index_select(0, rows), r64[rows, e - lo]
-            ledger.hold(ACCUMULATOR_BYTES * 2 * xs.numel(), batch=True)
-            routed[e - lo] += (xs * w[:, None]).T @ xs
-            ledger.release(ACCUMULATOR_BYTES * 2 * xs.numel(), batch=True)
-            mass[e] += float(w.sum())
-            if not math.isfinite(mass[e]):
-                raise GrammarError(f"routing_weights: the routed mass of expert {e} overflows float64")
-            count[e] += int(rows.numel())
+            w = r64[rows, e - lo]
+            ledger.hold(w.nbytes, batch=True)
+            if first:
+                ledger.hold(ACCUMULATOR_BYTES, batch=True)
+                mass[e] += float(w.sum())
+                ledger.release(ACCUMULATOR_BYTES, batch=True)
+                if not math.isfinite(mass[e]):
+                    raise GrammarError(f"routing_weights: the routed mass of expert {e} overflows float64")
+                count[e] += int(rows.numel())
+            weighted = x64.index_select(0, rows)
+            ledger.hold(weighted.nbytes, batch=True)
+            weighted.mul_(w[:, None])
+            ledger.release(w.nbytes, batch=True)
+            del w
+            xs = x64.index_select(0, rows)
+            ledger.hold(xs.nbytes, batch=True)
+            _gram(group, routed[e - lo], weighted, xs)
+            ledger.release(weighted.nbytes + xs.nbytes, batch=True)
+            del weighted, xs
         ledger.release(batch_bytes, batch=True)
+        del x64, r64, columns
     return tokens
 
 
+def _blend(shared_mean, routed, mass, eps):
+    if mass <= 0.0 or eps == 1.0:
+        return routed.copy_(shared_mean)
+    return routed.div_(mass).mul_(1.0 - eps).add_(shared_mean, alpha=eps)
+
+
 def _finalize(shared_mean, routed, mass, eps):
-    """``H_e`` in float64 (symmetrised), from one routed accumulator."""
-    if mass <= 0.0:
-        blend = shared_mean.clone()
-    else:
-        blend = (routed / mass).mul_(1.0 - eps).add_(shared_mean, alpha=eps)
-    symmetric = blend + blend.T
-    return symmetric.mul_(0.5)
+    """Return the symmetric float64 mean for a full expert."""
+    blend = _blend(shared_mean, routed.clone(), mass, eps)
+    return (blend + blend.T).mul_(0.5)
+
+
+def _mirror(out, r, c, forward, reverse):
+    forward.add_(reverse.T).mul_(0.5)
+    out[r, c].copy_(forward)
+    out[c, r].copy_(out[r, c].T)
+
+
+def _diagonal(out, blend):
+    """Use a finished quadrant as scratch for both diagonal quadrants."""
+    n = len(blend) // 2
+    if len(blend) % 2:
+        _mirror(out, slice(-1, None), slice(None, -1), blend[-1:, :-1], blend[:-1, -1:])
+        out[-1, -1].copy_(blend[-1, -1])
+    if n:
+        a, b = slice(0, n), slice(n, 2 * n)
+        scratch = blend[a, b]
+        _mirror(out, a, b, scratch, blend[b, a])
+        for s in (a, b):
+            torch.add(blend[s, s], blend[s, s].T, out=scratch)
+            out[s, s].copy_(scratch.mul_(0.5))
+
+
+def _write_tiles(out, group, shared, routed, mass, eps):
+    local = shared.ndim == 1
+    if local:
+        _blend(shared, routed, mass, eps)
+    for r, c, forward, reverse in _blocks(group, routed):
+        if not local:
+            _blend(shared[r, c], forward, mass, eps)
+        if r == c:
+            _diagonal(out[r, c], forward)
+        else:
+            if not local:
+                _blend(shared[c, r], reverse, mass, eps)
+            _mirror(out, r, c, forward, reverse)
 
 
 @torch.no_grad()
@@ -216,63 +356,61 @@ def stream_layer(batches: Callable[[], Iterable[tuple[torch.Tensor, torch.Tensor
 
     ``batches()`` returns a fresh iterable of ``(inputs [n, width],
     routing_weights [n, experts])`` each call -- the layer's cached inputs,
-    replayed once per chunk.  ``sink`` gets experts in ascending order and owns
+    replayed once per chunk or tile group.  ``sink`` gets experts in ascending order and owns
     the float32 ``[width, width]`` tensor it receives.  ``budget_bytes`` bounds
     the accounted bytes (see the module docstring); ``None`` runs every expert
     in one pass.
     """
     _require_unit_interval("eps", eps)
-    for name, value in (("width", width), ("experts", experts)):
-        if type(value) is not int or value < 1:
-            raise GrammarError(f"{name} must be a positive integer, got {value!r}")
-    square = ACCUMULATOR_BYTES * width * width
-    # Resident for the whole layer: the shared accumulator.  A finalize holds
-    # two float64 matrices (the blend and its symmetrisation) and the float32 output.
-    fixed = 3 * square + OUTPUT_BYTES * width * width
-    chunk = experts
-    if budget_bytes is not None:
-        if type(budget_bytes) is not int or budget_bytes < 1:
-            raise GrammarError(f"budget_bytes must be a positive integer, got {budget_bytes!r}")
-        chunk = min(experts, (budget_bytes - fixed) // square)
-        if chunk < 1:
-            raise GrammarError(
-                f"budget_bytes {budget_bytes} cannot hold one expert at width {width}: "
-                f"the shared accumulator, one expert accumulator and the finalize "
-                f"temporaries need {fixed + square} bytes")
+    plan = _plan_layer(width, experts, budget_bytes)
+    chunk = plan.chunk
     batches = _Replay(batches, width, experts)
     ledger = _Ledger()
-    shared = torch.zeros(width, width, dtype=torch.float64, device=device)
-    ledger.hold(square)
+    shape = (plan.cells,) if plan.mode == "both" else (width, width)
+    shared = torch.empty(shape, dtype=torch.float64, device=device)
+    ledger.hold(shared.nbytes)
     mass, count = [0.0] * experts, [0] * experts
     tokens = passes = 0
     for lo in range(0, experts, chunk):
         hi = min(lo + chunk, experts)
-        routed = torch.zeros(hi - lo, width, width, dtype=torch.float64, device=device)
-        ledger.hold(square * (hi - lo))
-        seen = _pass(batches, lo, hi, shared if lo == 0 else None,
-                     routed, mass, count, device, ledger)
-        passes += 1
-        if lo == 0:
-            tokens = seen
-            if tokens == 0:
-                raise GrammarError("inputs: no calibration tokens")
-            shared_mean = shared.div_(tokens)
+        routed = shared.new_empty((hi - lo, plan.cells))
+        ledger.hold(routed.nbytes)
+        for index, group in enumerate(_tiles(width, plan.cells)):
+            accumulate = plan.mode == "both" or passes == 0
+            seen = _pass(batches, lo, hi, shared.zero_() if accumulate else None,
+                         routed.zero_(), mass, count, device, ledger, group, index == 0)
+            if passes == 0:
+                tokens = seen
+                if tokens == 0:
+                    raise GrammarError("inputs: no calibration tokens")
+            passes += 1
+            if accumulate:
+                shared.div_(tokens)
+            if plan.mode != "chunk":
+                if index == 0:
+                    out = torch.empty(width, width, dtype=torch.float32, device=device)
+                    ledger.hold(out.nbytes)
+                _write_tiles(out, group, shared, routed[0], mass[lo], eps)
         for e in range(lo, hi):
-            ledger.hold(2 * square + OUTPUT_BYTES * width * width)
-            H = _finalize(shared_mean, routed[e - lo], mass[e], eps)
-            out = H.float()
-            del H
-            if not bool(torch.isfinite(out).all()):
+            if plan.mode == "chunk":
+                out = torch.empty(width, width, dtype=torch.float32, device=device)
+                ledger.hold(out.nbytes + 2 * shared.nbytes)
+                out.copy_(_finalize(shared, routed[e - lo].view_as(shared), mass[e], eps))
+                ledger.release(2 * shared.nbytes)
+            if e == hi - 1:
+                ledger.release(routed.nbytes)
+                del routed
+            ledger.hold(2 * OUTPUT_BYTES)
+            finite = all(math.isfinite(float(v)) for v in torch.aminmax(out))
+            ledger.release(2 * OUTPUT_BYTES)
+            if not finite:
                 raise GrammarError(
                     f"H_e: expert {e}'s Hessian is not finite in float32 (inputs or routing "
                     f"weights too large for float32 output, or float64 accumulation overflowed)")
-            ledger.release(2 * square)
             sink(e, out)
+            ledger.release(out.nbytes)
             del out
-            ledger.release(OUTPUT_BYTES * width * width)
-        del routed
-        ledger.release(square * (hi - lo))
-    del shared, shared_mean
+    ledger.release(shared.nbytes)
     return LayerReceipt(
         tokens=tokens, experts=experts, chunk=chunk, passes=passes, calibration_sha256=batches.digest,
         routed_mass=tuple(mass), routed_tokens=tuple(count),
