@@ -434,13 +434,13 @@ def window(monkeypatch, stubs):
     window_viterbi.window_plan_cache_clear()
 
 
-def graph_call(monkeypatch, plan):
+def graph_call(monkeypatch, plan, want_sse=False):
     """``viterbi_columns(impl="graph")`` with ``plan`` as the cached plan of the call's shape."""
     plans = enc._tcq_maps()[0]
     monkeypatch.setattr(enc, "_tcq_plan", lambda key, **kwargs: plans.setdefault(key, plan))
     forest = enc.build_forest(7, grid=[g for g in SERIALISABLE_GRIDS.values() if g.name == "E2M1x2"][0])
     targets = types.SimpleNamespace(device=plan.device, shape=(4 * forest.grid.arity, 3), dtype=torch.float32)
-    return enc.viterbi_columns(targets, forest, ConvCode(), 0, span=2, impl="graph", want_sse=False)
+    return enc.viterbi_columns(targets, forest, ConvCode(), 0, span=2, impl="graph", want_sse=want_sse)
 
 
 @pytest.mark.parametrize("kind", ["tcq", "window"])
@@ -599,42 +599,57 @@ def test_an_interrupted_tcq_capture_drops_the_plan_unrun(tcq, monkeypatch):
 
 
 class Plane(Held):
-    """A plan buffer that also logs each copy a call returns of it."""
+    """A plan buffer named by its slot: it logs each stream it is recorded on,
+    and each copy a call returns of it."""
+
+    def __init__(self, log, name):
+        super().__init__(log)
+        self.name = name
+
+    def record_stream(self, stream):
+        self.log("record_stream", (stream.name, self.name))
 
     def clone(self):
-        self.log("clone")
+        self.log("clone", self.name)
         return self
 
 
-def with_planes(tcq):
-    """``tcq``'s plan with a ``Plane`` in every slot but its device, graph and fence.
+def with_planes(tcq, monkeypatch):
+    """``tcq``'s plan with a ``Plane`` in every slot but its device, graph and
+    fence, and an ``sse`` that logs its read.
 
-    Returns the log of one call on a stream: the buffers recorded on it, the
-    bind, the replay, the two output copies, and the fence after them."""
+    Returns the log of one call on a stream: each buffer recorded on it, the
+    bind, the replay, the two output copies, the ``sse`` read, and the fence
+    after them."""
     plan = tcq.plan
     buffers = [name for name in type(plan).__slots__ if name not in ("device", "graph", "done")]
     for name in buffers:
-        setattr(plan, name, Plane(tcq.log))
-    return lambda stream, run: [("record_stream", stream)] * len(buffers) + [
-        ("bind", stream), (run, stream), ("clone", None), ("clone", None), ("record", stream)]
+        setattr(plan, name, Plane(tcq.log, name))
+    monkeypatch.setattr(enc._TCQPlan, "sse", lambda plan: tcq.log("sse") or 0.0)
+    return lambda stream, run, want_sse=False: [
+        *[("record_stream", (stream, name)) for name in buffers], ("bind", stream), (run, stream),
+        ("clone", "anchors"), ("clone", "bits"), *[("sse", None)] * want_sse, ("record", stream)]
 
 
-def test_a_tcq_cache_hit_on_another_stream_waits_for_the_last_call(tcq, monkeypatch):
+@pytest.mark.parametrize("want_sse", [False, True])
+def test_a_tcq_cache_hit_on_another_stream_waits_for_the_last_call(tcq, monkeypatch, want_sse):
     """A cached plan replayed on stream ``side`` after stream ``main`` must not
-    bind over ``anchors`` while ``main`` still copies them out.  ``side`` waits
-    on the fence ``main`` recorded after its copies, before it binds; each call
-    records its own fence after its own copies; a cache clear drains the last."""
-    call = with_planes(tcq)
+    bind over ``anchors`` while ``main`` still copies them out or reads the
+    ``sse``.  ``side`` waits on the fence ``main`` recorded after its reads,
+    before it binds; each call records its own fence after its own reads; a
+    cache clear drains the last."""
+    call = with_planes(tcq, monkeypatch)
     tcq.plan.graph = torch.cuda.CUDAGraph()
     side = torch.cuda.Stream()
     side.name = "side"
     tcq.calls.clear()
-    graph_call(monkeypatch, tcq.plan)
+    graph_call(monkeypatch, tcq.plan, want_sse)
     with torch.cuda.stream(side):
-        graph_call(monkeypatch, tcq.plan)
+        graph_call(monkeypatch, tcq.plan, want_sse)
     enc.tcq_plan_cache_clear()
     log = [(name, detail) for name, _, detail in tcq.calls if name not in ("current_stream", "stream")]
-    assert log == [*call("main", "replay"), ("wait_event", "side"), *call("side", "replay"), ("synchronize", "done")]
+    assert log == [*call("main", "replay", want_sse), ("wait_event", "side"), *call("side", "replay", want_sse),
+                   ("synchronize", "done")]
     assert {now for name, now, _ in tcq.calls if name != "stream"} == {tcq.plan.device}, tcq.calls
 
 
@@ -642,9 +657,9 @@ def test_a_tcq_plan_whose_capture_fails_is_recorded_on_the_callers_stream(tcq, m
     """The plan of a failed capture leaves the cache and runs once, eagerly, on
     the caller's stream; then nothing holds it.  The allocator would hand its
     buffers out after the stream that allocated them, so each buffer is
-    recorded on the caller's stream first.  No cache hit can find the plan, so
-    it records no fence."""
-    call = with_planes(tcq)
+    recorded on the caller's stream, as the capture records each on its warm
+    stream.  No cache hit can find the plan, so it records no fence."""
+    call = with_planes(tcq, monkeypatch)
     tcq.faults["capture_begin", None] = RuntimeError("capture_begin")
     side = torch.cuda.Stream()
     side.name = "side"
@@ -652,10 +667,26 @@ def test_a_tcq_plan_whose_capture_fails_is_recorded_on_the_callers_stream(tcq, m
     with torch.cuda.stream(side):
         graph_call(monkeypatch, tcq.plan)
     log = [(name, detail) for name, _, detail in tcq.calls]
-    recorded = [detail for name, detail in log if name == "record_stream"]
-    assert recorded == ["side"] * recorded.count("warm") + ["warm"] * recorded.count("warm")
+    on_side = [entry for entry in call("side", "run") if entry[0] == "record_stream"]
+    on_warm = [("record_stream", ("warm", name)) for _, (_, name) in on_side]
+    assert [entry for entry in log if entry[0] == "record_stream"] == on_side + on_warm
     assert log[-3:] == call("side", "run")[-4:-1] and ("record", "side") not in log
     assert tcq.plan.graph is None and not enc._tcq_maps()[0]
+
+
+@pytest.mark.parametrize("raised", [None, RuntimeError("replay"), KeyboardInterrupt("replay")])
+def test_a_tcq_plan_whose_fence_fails_leaves_the_cache(tcq, monkeypatch, raised):
+    """A call that cannot record its fence leaves a plan no later call can wait
+    on, so the plan leaves the cache.  The fence error is raised only when the
+    call raised nothing else: it never replaces the call's error or interrupt."""
+    with_planes(tcq, monkeypatch)
+    tcq.plan.graph = torch.cuda.CUDAGraph()
+    tcq.faults["record", "main"] = fence = RuntimeError("fence")
+    if raised is not None:
+        tcq.faults["replay", "main"] = raised
+    with pytest.raises(type(raised or fence)) as caught:
+        graph_call(monkeypatch, tcq.plan)
+    assert caught.value is (raised or fence) and not enc._tcq_maps()[0]
 
 
 def test_evicted_and_cleared_tcq_plans_are_drained(monkeypatch):

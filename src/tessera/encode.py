@@ -616,7 +616,7 @@ def viterbi_columns(
     with torch.cuda.device(plan.device):
         plan.wait_previous()      # a cache hit on another stream must not overwrite
         plan.record_on(torch.cuda.current_stream(plan.device))
-        fence = True
+        fence, returned = True, False
         try:
             plan.bind(targets, weights)
             if plan.graph is None:
@@ -636,13 +636,24 @@ def viterbi_columns(
                     if not isinstance(error, Exception) or isinstance(error, _CaptureUnsyncedError):
                         raise
             plan.replay()
-            return plan.anchors.clone(), plan.bits.clone(), plan.sse() if want_sse else None
+            result = plan.anchors.clone(), plan.bits.clone(), plan.sse() if want_sse else None
+            returned = True
+            return result
         finally:
             if fence:
                 # Nothing above waited on the device, so the copies out may still
                 # read the plan; the next cache hit waits for them, and for any
-                # write a raising call queued before it raised.
-                plan.record_done()
+                # write a raising call queued before it raised.  A plan with no
+                # fence leaves the cache, and a fence error never replaces the
+                # error or interrupt that is already raised.
+                try:
+                    plan.record_done()
+                except BaseException:
+                    plans = _tcq_maps()[0]
+                    if plans.get(key) is plan:
+                        del plans[key]
+                    if returned:
+                        raise
 
 
 def _build_window_points_cpu(
