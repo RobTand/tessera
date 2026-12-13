@@ -242,7 +242,6 @@ def test_the_recorded_launch_is_the_launch_that_ran(completed):
         assert gr.valid_dispatch_attempt(attempt)
         assert launch["env"]["GA_DISPATCH_ATTEMPT"] == args["dispatch_attempt"] == attempt
         assert manifest[arm]["flux_job_id"] == args["flux_job_id"] == "fixture-job"
-        assert launch["knobs"] == []
         assert launch["env"]["VLLM_SERVER_DEV_MODE"] == "1"
         assert launch["env"]["VLLM_USE_BREAKABLE_CUDAGRAPH"] == "0"
         assert launch["env"]["PYTHONPATH"].split(os.pathsep)[:2] == [str(HOOKS.parent), str(ROOT / "src")]
@@ -254,14 +253,24 @@ def test_the_recorded_launch_is_the_launch_that_ran(completed):
         snapshot = json.loads((completed.receipts / arm / f"{arm}.dispatch.{launch['pid']}.json").read_text())
         assert (snapshot["final"], snapshot["attempt"]) == (True, attempt)
         assert not alive(launch["pid"])
-        for name in (arm, f"{arm}-r2", f"{arm}-long"):
-            probe = json.loads((completed.state / f"probe.{name}.json").read_text())
-            assert probe == {"T508_HOST": "127.0.0.1", "NO_PROXY": "*", "no_proxy": "*"}
-    assert (completed.state / "ready.no_proxy").read_text() == "*"
     graph, eager = _launch(completed, "rG1")["argv"], _launch(completed, "rE1")["argv"]
     assert graph[-3:] == ["--no-enforce-eager", "--compilation-config", gr.canonical(CC)]
     assert eager[-1] == "--enforce-eager" and "--compilation-config" not in eager
     assert graph[:-3] == eager[:-1]
+
+
+def test_the_probes_and_the_readiness_check_reach_only_the_local_serve(completed):
+    # The fixture's environment names another host and a proxy.
+    for arm in ARMS:
+        for name in (arm, f"{arm}-r2", f"{arm}-long"):
+            probe = json.loads((completed.state / f"probe.{name}.json").read_text())
+            assert probe == {"T508_HOST": "127.0.0.1", "NO_PROXY": "*", "no_proxy": "*"}
+    assert (completed.state / "ready.no_proxy").read_text() == "*"
+
+
+def test_the_serve_inherits_no_observer_knob(completed):
+    # The fixture's environment sets T508_HOST, T508_MOE_DETERMINISTIC and T695_DRAFT_LOG.
+    assert [_launch(completed, arm)["knobs"] for arm in ARMS] == [[], [], []]
 
 
 def _without_indexer_budget(rig):
