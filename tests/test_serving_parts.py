@@ -1031,6 +1031,12 @@ def test_routed_part_requires_roles(tmp_path):
         parts.validate_serving_part(path, source, partition=(0, 1))
 
 
+def test_nvfp4_gather_has_no_activation_scale():
+    name = "model.embed_tokens"
+    module = dict(structure="embedding_gather", family="TESSERA_NVFP4", roles=[dict(tensor=name + ".weight")])
+    assert parts._expected_outputs({name + ".weight"}, {name: module}) == {name + ".wire_bytes"}
+
+
 def test_routed_nvfp4_input_scales_are_expected_outputs(tmp_path):
     """A routed NVFP4 part writes one A-side scale per role, and merges.
 

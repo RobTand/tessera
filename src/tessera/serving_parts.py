@@ -701,11 +701,14 @@ def _module_wires(name: str, module: dict) -> list:
 
 
 def _expected_outputs(owned: set[str], modules: dict) -> set[str]:
+    from .vocab_geometry import EMBEDDING_OWNERS
+
     consumed, outputs = set(), set()
     for name, module in modules.items():
         roles = require_manifest_roles(module, name)
         structure = module.get("structure")
-        static = requires_input_global_scale(module_activation_contract(module["family"], module, name))
+        operator = module_activation_contract(module["family"], module, name)
+        static = name not in EMBEDDING_OWNERS and requires_input_global_scale(operator)
         consumed.update(manifest_role_source(structure, role) for role in roles)
         for wire, record in _module_wires(name, module):
             scale = wire_input_scale_key(wire)
