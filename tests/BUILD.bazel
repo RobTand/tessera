@@ -8,6 +8,18 @@ package(default_visibility = ["//visibility:public"])
 exports_files(glob(["**"], exclude = ["**/BUILD.bazel", "bazel-*/**", "*bazel-remote-grpc.log", "*execution_log.binpb.zst", ".pytest_cache/**", "**/__pycache__/**", "**/*.pyc"]))
 
 ts_py_library(
+    name = "_column_precision",
+    srcs = [
+        "_column_precision.py",
+    ],
+    deps = [
+        "//src/tessera:__init__",
+        "//src/tessera:encoder_identity",
+        "//src/tessera:linear_encoding",
+    ],
+)
+
+ts_py_library(
     name = "_endpoint_fixture",
     srcs = [
         "_endpoint_fixture.py",
@@ -3025,6 +3037,7 @@ ts_py_library(
         ":files/csrc",
         ":files/data",
         ":files/fixtures",
+        "_column_precision.py",
         "_endpoint_fixture.py",
         "_endpoint_runtime_fixture.py",
         "_gated_transport.py",
@@ -6560,6 +6573,7 @@ ts_py_library(
         "//src/tessera:scale_channel",
         "//src/tessera:slicing",
         "//src/tessera:unit_artifact",
+        ":_column_precision",
     ],
 )
 
@@ -11530,6 +11544,7 @@ ts_py_library(
         "test_issue1253_mla_collection.py",
     ],
     data = [
+        "_column_precision.py",
         "_endpoint_fixture.py",
         "_endpoint_runtime_fixture.py",
         "_gated_transport.py",
@@ -14088,6 +14103,7 @@ ts_py_library(
         "//src/tessera:errors",
         "//src/tessera:export",
         "//src/tessera:serving_parts",
+        ":_column_precision",
     ],
 )
 

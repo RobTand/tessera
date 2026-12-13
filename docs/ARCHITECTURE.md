@@ -7792,6 +7792,13 @@ placement with deterministic 2D Kronecker-Fisher importance placement
   silent reuse of older cached units, and `experiments/audit_byte_baseline.py`
   covers both `e4m3-640-128c/hessian+ldlq` and `e4m3-640-128c/hessian+ldlq+hout`
   in the value matrix (`tests/test_adjimp_fractional_rates.py`).
+  The `e4m3-640/channel+activation-fp64-cutoff` witness ([the FP64 cutoff witness issue](https://github.com/RobTand/tessera/issues/2952)) uses an
+  identity Hessian and zero refits. FP64 squares give the last 64 columns
+  a score advantage of `2^-45`. FP32 squares yield a tie, so the first 64
+  columns get the higher rate. Both schedules use `STORED`. The FP64
+  contribution matches its baseline at `8c6fa26cd` and adds no bytes to
+  the identity hash. FP32 squares change the identity, so the merge guard
+  refuses mixed parts before publication.
 
 What the batch buys is measured, not assumed, and it differs by body. The
 coset trellis (`_TCQPlan`, the E2M1_K2 cap rung) was launch-bound at
