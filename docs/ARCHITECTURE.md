@@ -104,7 +104,10 @@ On verified discrete GPUs (`serving.host_topology.detect_host_topology`: CUDA or
 Unindexed `torch.device("cuda")` targets resolve to `torch.cuda.current_device()` before topology probing, DLPack view construction, and self-checking so TP >= 2 ranks bind their own GPU.
 `PinnedHostEmbeddingMethod` stages `layer.weight` on CPU and declares `requires_device_loading = False`: loaders honoring `requires_device_loading` (vLLM >= v0.30) keep load-time peak VRAM at `0 B`, while older loaders whose `device_loading_context` unconditionally moves parameters to the GPU before `process_weights_after_loading` (e.g. vLLM v0.28) incur a transient load-time copy that `process_weights_after_loading` deletes once the mapped pinned host table is verified (`0 B` steady-state VRAM).
 Preparation pins and maps only the rank-local vocabulary rows (`[org_vocab_start_index:org_vocab_end_index]`), wraps the resolved device pointer as a zero-copy DLPack device view (`kDLCUDA` / `kDLROCM`), runs a 1-row load-time bit-exact self-check (aborting model load on mismatch rather than falling back to VRAM), deletes `layer.weight`, and executes `torch.nn.functional.embedding` with zero host synchronizations and full CUDA-graph capture/replay safety.
-On the pinned gfx1201 serve image (`vllm-rocm:0.30.0.dev0-rocm714-gfx1201`, torch `2.11.0+rocm7.2.4`), torch loads `libamdhip64` with `RTLD_LOCAL`. `CDLL(None)` therefore cannot resolve `hipHostGetDevicePointer`, and detection fails closed on a discrete RX 9070 XT. This route has not served on ROCm there (tessera#2913, measured 2026-12-10).
+On `vllm-rocm:0.30.0.dev0-rocm714-gfx1201`, torch `2.11.0+rocm7.2.4` loads `libamdhip64` with `RTLD_LOCAL`.
+The 2026-12-10 probe could not find `hipHostGetDevicePointer` through `CDLL(None)` on the RX 9070 XT (tessera#2913).
+`resolve_mapped_device_pointer` checks `CDLL(None)` first. If the symbol is absent, it uses `RTLD_NOLOAD | RTLD_LAZY` to search the loaded `libamdhip64.so` or `libcudart.so`.
+This lookup cannot map a new library or make its symbols global. Live verification on `celestia` with gfx1201 image `72394e46f616` is pending in Phase 2.
 On unified-memory devices (`is_integrated != 0`, including DGX Spark GB10 and AMD Strix Halo APUs), Apple Silicon MPS, CPUs, runtimes missing `cudaHostGetDevicePointer` / `hipHostGetDevicePointer`, or any unverified or failing topology probe, detection fails closed and leaves the stock VRAM-resident embedding untouched.
 A checkpoint that declares Tessera `embedding_gather` (`EmbeddingShard`) always takes precedence over pinned-host gather on every hardware topology; `ParallelLMHead`, tied vocabularies, added/LoRA vocabularies, and MTP draft construction are never intercepted.
 `mtp_draft_lifetime._target_load` accepts a prepared `PinnedHostEmbedding` on `target.model.embed_tokens` (validating rank-local row count, hidden width, dtype, device agreement, and dropped staging `weight`) so `Glm5NextMTPModel` shares the target's pinned embedding on discrete GPUs.
@@ -854,7 +857,8 @@ basename in `/proc/self/maps` (`memfd:tessera-wire-rs.so (deleted)`: the loader 
 `.so` suffix so a reader that keeps only shared-object mappings keeps it), the loader module, the ABI and each
 machine's SHA-256, built from the loader's own constants. A consumer that attests native residency must read this
 block before it pins v84. The native-load scanner names a `/proc/self/fd/<fd>` load by the `memfd_create` that made
-that descriptor, traced in the same function or through one call, and skips `CDLL(None)`, which maps nothing new.
+that descriptor, traced in the same function or through one call. It skips `CDLL(None)` and `ctypes.CDLL` calls with a proven `os.RTLD_NOLOAD` mode.
+Only `os.RTLD_LAZY`, `os.RTLD_LOCAL` and `ctypes.RTLD_LOCAL` can accompany that flag in a bitwise OR.
 
 **Routed library rows, contract v85 (tessera#1239).** The rows of `tessera_routed_fused_e4m3`,
 `tessera_routed_fused_mma_e4m3` and `tessera_routed_fused_value` publish what a routed stack does.

@@ -15,6 +15,7 @@ import contextlib
 import ctypes
 from dataclasses import dataclass
 import mmap
+import os
 import sys
 from typing import Any, Callable
 
@@ -248,26 +249,21 @@ def _parse_device(device: Any, torch_module: Any) -> tuple[str, int | None, str]
 
 
 def resolve_mapped_device_pointer(host_ptr: int, backend: str) -> int:
-    """Resolve the GPU-accessible device pointer for a mapped pinned host buffer.
-
-    Calls the live runtime's ``cudaHostGetDevicePointer`` /
-    ``hipHostGetDevicePointer`` symbol exported in the process namespace
-    (``CDLL(None)``, which maps no new shared library). Fails closed if the
-    symbol is unavailable, returns a nonzero status, or yields NULL — never
-    assumes ``dev_ptr == host_ptr`` without runtime verification.
-    """
+    """Ask the loaded runtime for the device pointer. Never assume host pointer identity."""
     if host_ptr <= 0:
         raise RuntimeError(f"invalid host pointer {host_ptr!r} for mapped host buffer")
-    symbol = "hipHostGetDevicePointer" if backend == "hip" else "cudaHostGetDevicePointer"
+    symbol, library = (("hipHostGetDevicePointer", "libamdhip64.so") if backend == "hip"
+                       else ("cudaHostGetDevicePointer", "libcudart.so"))
     try:
-        proc = ctypes.CDLL(None)
-        fn = getattr(proc, symbol, None)
-    except OSError:
-        fn = None
-    if fn is None:
+        fn = getattr(ctypes.CDLL(None), symbol, None)
+        if fn is None:
+            # Torch can load the runtime with RTLD_LOCAL. Missing flags stop the call.
+            runtime = ctypes.CDLL(library, mode=os.RTLD_NOLOAD | os.RTLD_LAZY)
+            fn = getattr(runtime, symbol)
+    except (AttributeError, OSError) as exc:
         raise RuntimeError(
-            f"{symbol} is unavailable in the process runtime; refusing unverified host mapping"
-        )
+            f"{symbol} is unavailable in the process runtime ({exc}); refusing unverified host mapping"
+        ) from exc
     if hasattr(fn, "argtypes"):
         fn.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p, ctypes.c_uint]
         fn.restype = ctypes.c_int
