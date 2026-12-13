@@ -3474,6 +3474,7 @@ ts_py_library(
         "test_projection_import.py",
         "test_projection_smoke.py",
         "test_provenance.py",
+        "test_qwen4_arm_driver.py",
         "test_qwen4_v81_replay.py",
         "test_qwen4_v83_replay.py",
         "test_qwen4_v87_replay.py",
@@ -11982,6 +11983,7 @@ ts_py_library(
         "test_projection_import.py",
         "test_projection_smoke.py",
         "test_provenance.py",
+        "test_qwen4_arm_driver.py",
         "test_qwen4_v81_replay.py",
         "test_qwen4_v83_replay.py",
         "test_qwen4_v87_replay.py",
@@ -18540,6 +18542,53 @@ ts_py_library(
         "//src/tessera:__init__",
         "//src/tessera:errors",
         "//src/tessera:provenance",
+    ],
+)
+
+ts_py_test(
+    name = "test_qwen4_arm_driver",
+    path = "tests/test_qwen4_arm_driver.py",
+    library = ":test_qwen4_arm_driver_lib",
+    deps = [
+        "//experiments:glm53_508_graph_qual/eq-member-508",
+        "//experiments:graph_attest_702/managed_window",
+    ],
+    lane = "torch",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_test(
+    name = "test_qwen4_arm_driver.bytes",
+    path = "tests/test_qwen4_arm_driver.py",
+    library = ":test_qwen4_arm_driver_lib",
+    deps = [
+        "//experiments:glm53_508_graph_qual/eq-member-508",
+        "//experiments:graph_attest_702/managed_window",
+    ],
+    lane = "bytes",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_library(
+    name = "test_qwen4_arm_driver_lib",
+    srcs = [
+        "test_qwen4_arm_driver.py",
+    ],
+    deps = [
+        "//experiments:glm53_508_graph_qual/digest/usercustomize",
+        "//experiments:graph_attest_702/qwen4_arm_driver",
+        "//src/tessera:__init__",
+        "//src/tessera:graph_receipt",
+        "//src/tessera:serving/__init__",
+        "//src/tessera:serving/source_identity",
+        ":graph_receipt_population_support",
+        ":managed_window_support",
     ],
 )
 
