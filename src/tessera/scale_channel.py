@@ -505,15 +505,9 @@ def refit_channel_scale(
     on.  A scale that is optimal for frozen codes and ruinous for the codes
     that follow is not a step this alternation may take.
 
-    ``metric`` changes which error that is, and nothing else.  ``None`` is the
-    plain squared error above.  A 1-D ``[cols]`` tensor is a per-input-column
-    weight (the diagonal-Hessian objective ``sum_j h_j e_ij^2``, or any power
-    of it).  A 2-D ``[cols, cols]`` tensor is the full Hessian, for which the
-    row's true proxy loss ``(w_r - s u_r) H (w_r - s u_r)^T`` is the same
-    scalar quadratic with ``A = u_r H u_r^T`` and ``B = w_r H u_r^T`` -- the
-    exact form, with no exponent to choose.  The monotone guard is evaluated
-    under whichever metric was asked for, so the *step* stays monotone in
-    *that* error -- the alternation does not, per the paragraph above.
+    A vector metric weights columns. A matrix H gives ``A = u H u^T`` and
+    ``B = w H u^T``. Both steps must also preserve or reduce the ordinary
+    squared error. A singular H alone can leave most of the row unconstrained.
 
     ``floor`` is a per-row lower bound on the effective scale, landed upward.
     It is how the body's reach survives a refit: a least-squares step is
@@ -528,40 +522,53 @@ def refit_channel_scale(
     fixed at the initial plane, which is where a row weight enters
     (``initial_channel_scale``).
     """
-    A, B = _refit_quadratic(work, units, metric)
-    return _land_refit(A, B, stored, floor, global_scale, _bump_below_floor)
+    return _land_refit(*_refit_quadratic(work, units, metric), stored, floor,
+                       global_scale, _bump_below_floor)
 
 
 def _refit_quadratic(work, units, metric):
     W = work.float()
     U = units.float()
+    A_euc = (U * U).sum(dim=1)
+    B_euc = (W * U).sum(dim=1)
     if metric is None:
-        A = (U * U).sum(dim=1)
-        B = (W * U).sum(dim=1)
+        return A_euc, B_euc, None, None
+    check_refit_metric(metric, W.shape[1])
+    m = metric.to(W)
+    if m.ndim == 1:
+        A = (U * U * m).sum(dim=1)
+        B = (W * U * m).sum(dim=1)
     else:
-        check_refit_metric(metric, W.shape[1])
-        if metric.ndim == 1:
-            m = metric.to(W.dtype).to(W.device).reshape(1, -1)
-            A = (U * U * m).sum(dim=1)
-            B = (W * U * m).sum(dim=1)
-        else:
-            H = metric.to(W.dtype).to(W.device)
-            UH = U @ H
-            A = (UH * U).sum(dim=1)
-            B = (UH * W).sum(dim=1)
-    return A, B
+        UH = U @ m
+        A = (UH * U).sum(dim=1)
+        B = (UH * W).sum(dim=1)
+    return A, B, A_euc, B_euc
 
 
-def _land_refit(A, B, stored, floor, global_scale, bump):
+def _land_refit(A, B, A_euc, B_euc, stored, floor, global_scale, bump):
     old_eff = stored.float() * global_scale
     valid = (A > 0) & (B > 0)
     candidate = torch.where(valid, B / A.clamp_min(1e-30), old_eff)
+    if A_euc is not None:
+        # Reflect the old scale about the Euclidean minimum. The two
+        # endpoints have equal loss, even when the minimum is negative.
+        other = 2 * (B_euc / A_euc.clamp_min(1e-30)) - old_eff
+        lo = torch.minimum(old_eff, other).clamp_min(0)
+        hi = torch.maximum(old_eff, other)
+        candidate = candidate.clamp(lo, hi)
     new_stored, new_eff = land_channel_scale(candidate, global_scale)
+    if A_euc is not None:
+        outside = (new_eff < lo) | (new_eff > hi)
+        new_stored = torch.where(outside, torch.nextafter(new_stored, stored), new_stored)
+        new_eff = new_stored.float() * global_scale
     # Compare the factored quadratic difference. Subtracting separately
     # rounded losses erases improvements below their shared magnitude
     # (and made a legacy FP8 row depend on the CPU reduction order, #360).
     delta = (new_eff - old_eff) * (A * (new_eff + old_eff) - 2 * B)
     keep_new = valid & (delta < 0)
+    if A_euc is not None:
+        delta_euc = (new_eff - old_eff) * (A_euc * (new_eff + old_eff) - 2 * B_euc)
+        keep_new &= delta_euc <= 0
     stored_out = torch.where(keep_new, new_stored, stored)
     if floor is not None:
         floor = floor.float()
@@ -576,11 +583,11 @@ def _land_batch(inputs, globals_, land):
     # division kernels. Group equal globals to retain the single-unit op.
     groups = {}
     for i, g in enumerate(globals_):
-        groups.setdefault(g, []).append(i)
+        groups.setdefault((g, tuple(x is None for x in inputs[i])), []).append(i)
     failures = []
     bump = partial(_bump_below_floor, failures=failures)
     results = [None] * len(inputs)
-    for g, indices in groups.items():
+    for (g, _), indices in groups.items():
         fields = zip(*(inputs[i] for i in indices))
         args = [None if col[0] is None else torch.stack(col) for col in fields]
         stored, effective = land(*args, g, bump)

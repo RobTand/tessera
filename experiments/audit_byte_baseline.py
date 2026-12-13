@@ -24,16 +24,8 @@ active baseline user ends.
 ``0 changed of 36`` for the CHANNEL-refit collapse fix (merge ``2b8ffe9``), and
 that zero was correct and meant nothing: every case ran with no refit metric, no
 LDLQ factor and no completion, so the conditions the fix touched were
-unreachable.  Re-measured here on the 18-encode shape matrix, reverting the
-``B > 0`` hold at ``scale_channel.py``'s refit still prints ``0 changed of 18``;
-the same revert moves every CHANNEL value case.  A byte proof is only a proof of
-the arithmetic its corpus reaches, and shape arithmetic is not value arithmetic.
-
-The value matrix is deliberately small -- five encodes of sixteen rows -- and
-costs about 13% of the encode half's wall-clock (measured 15.7s against the
-shape matrix's 117s, same process, box at load 108).  A proof harness that is
-too slow to run before *and* after every fix stops being run, which is a worse
-failure than a narrow one.
+unreachable. The one-bit BF16 value case detects removal of the CHANNEL
+``B > 0`` hold even with a regularised Hessian.
 
 Two conditions the audit fixes also touched stay out of reach here, and this
 harness does not claim them: the shared upward-landing helper's ``inf`` branch
@@ -180,16 +172,13 @@ class ValueCase(NamedTuple):
 # nothing: a case that spelled ``ldlq_sigma=1.0`` would stop tracking
 # ``DEFAULT_LDLQ_SIGMA`` the moment that default moved, and a moved default is
 # exactly the byte change this harness exists to catch.  ``ldlq_sigma=None`` is
-# LDLQ off, and it is off everywhere but that one case: the block loop costs
-# about 3x the encode, and one case is enough that a change to ``block_ldl`` or
-# to the block schedule moves a digest.  Every other case keeps the metric,
-# which is the condition this matrix was added for.
+# LDLQ off. Weighted refits still use the regularised metric.
 def _value_cases():
     g2 = tuple_grid(E2M1_GRID, 2)
     return [
         # CHANNEL plane, exact full-H quadratic (DEFAULT_REFIT_OBJECTIVE's
         # "channel": "hessian") plus LDLQ: the exporter's whole default recipe
-        # for the E4M3 wire, and the case the CHANNEL ``B > 0`` hold moves.
+        # for the E4M3 wire.
         ValueCase("e4m3-1024-128c/hessian+ldlq", E4M3_GRID, 1024, dict()),
         # Calibrated fractional rung (RobTand/tessera#2727, promoted to
         # diagonal-H Kronecker-Fisher in #2948): H[j,j] * ||W[:,j]||^2
@@ -198,6 +187,9 @@ def _value_cases():
         # Calibrated fractional rung with output Fisher (RobTand/tessera#2948):
         # H[j,j] * sum_i hout_diag[i] * W[i,j]^2 column placement.
         ValueCase("e4m3-640-128c/hessian+ldlq+hout", E4M3_GRID, 640, dict(), hout=True),
+        # At one bit the captured rows still reach the CHANNEL B <= 0
+        # hold after damping. Keep the four-bit case for grid comparison.
+        ValueCase("bf16-256-128c/hessian", BF16_GRID, 256, dict(ldlq_sigma=None)),
         # The same plane on the other grid that ships it, at the same shape --
         # exactly as the shape matrix pairs E4M3 with BF16: a digest that moves
         # on one and not the other localises the change to the alphabet rather

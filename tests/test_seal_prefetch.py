@@ -95,7 +95,7 @@ def test_a_plain_mapping_is_consumed_from_its_own_seal(monkeypatch):
         {name: tensor_identity(v)["sha256"] for name, v in H.items()}
     digests = counted(monkeypatch, tensor_digest, "tensor_identity")
     kwargs = _consume(source)
-    assert kwargs["refit_metric"].equal(H["a"])
+    assert kwargs["refit_metric"].equal(H["a"] + H["a"].diagonal().mean() * torch.eye(4))
     assert digests == [], "a unit the seal digested must not be digested again at consumption"
 
 
@@ -167,7 +167,7 @@ def test_a_bound_roster_is_digested_ahead_and_consumed_without_a_digest(resident
         {n: tensor_identity(v)["sha256"] for n, v in H.items()}
     digests = counted(monkeypatch, tensor_digest, "tensor_identity")
     kwargs = encode_kwargs(source)
-    assert kwargs["refit_metric"] is H["a"]
+    assert kwargs["refit_metric"].equal(2 * H["a"])
     assert digests == []
     # The prefetch read both units; only 'a' was served.
     assert source.hessians.receipt()["resident_units_observed"] == ["a"]
@@ -216,7 +216,7 @@ def test_a_resident_cuda_roster_is_digested_through_pinned_memory(resident, monk
         {n: tensor_identity(v)["sha256"] for n, v in H.items()}
     digests = counted(monkeypatch, tensor_digest, "tensor_identity")
     kwargs = encode_kwargs(source, device="cuda")
-    assert kwargs["refit_metric"] is device["a"]
+    assert kwargs["refit_metric"].equal(2 * device["a"])
     assert digests == []
     device["a"][1, 1] = -5.0
     with pytest.raises(GrammarError, match="edited in place or replaced"):

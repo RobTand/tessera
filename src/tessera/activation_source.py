@@ -520,9 +520,8 @@ class ActivationSource:
             if self.ldlq_sigma is None:
                 raise GrammarError(
                     "a derived-block budget with LDLQ off prices nothing: the "
-                    "block only exists inside the LDLQ schedule, and the "
-                    "penalty is read off the *regularised* Hessian, which needs "
-                    "ldlq_sigma. Pass a sigma, or drop the budget")
+                    "block only exists inside the LDLQ schedule. "
+                    "Pass a sigma, or drop the budget")
             object.__setattr__(self, "ldlq_block",
                                MappingProxyType({"max_penalty": penalty}))
         object.__setattr__(self, "refit_objective",
@@ -729,9 +728,6 @@ class ActivationSource:
                 f"weights-only would raise nothing and quietly price a different "
                 f"artifact, so the export refuses instead"
             )
-        H, ldl, hessian_diag, block, held, zero_hessian, captured = self._unit_metric(
-            key, in_features, device, rotation, with_diagonals, weight
-        )
         objective = self.objective_for(scale_plane)
         trailing = self.trailing_objective_for(scale_plane)
         # An unset trailing metric inherits the base metric (tessera#103).
@@ -746,28 +742,30 @@ class ActivationSource:
                 "'plain'. Set the base leg to 'plain' too, or name the "
                 "trailing weight you want.")
         objectives = (("refit_metric", objective), ("refit_metric_trailing", trailing))
+        H_reg, ldl, hessian_diag, block, held, zero_hessian = self._unit_metric(
+            key, in_features, device, rotation, with_diagonals, weight,
+            (objective, trailing),
+        )
         kwargs: dict = {"refit_reach_floor": bool(self.refit_reach_floor)}
         if ldl is not None:
             kwargs["ldl"] = checked_ldl_for_encode(ldl, block, clone=True) if held else ldl
             kwargs["ldl_block"] = block
             kwargs["hessian_diag"] = hessian_diag.clone() if held else hessian_diag
-        H_out = (
-            H.clone()
-            if (held and (objective == "hessian" or trailing == "hessian"))
-            else H
-        )
+        if held and "hessian" in (objective, trailing):
+            H_reg = H_reg.clone()
         diagonal = None
         for field, choice in objectives:
             if choice == "hessian":
-                kwargs[field] = H_out
+                kwargs[field] = H_reg
             elif choice not in (None, "plain"):
                 if diagonal is None:
-                    h = H.diagonal()
-                    if not held:
-                        zero_hessian = _is_zero_hessian(H, captured)
+                    h = H_reg.diagonal()
                     diagonal = torch.ones_like(h) if zero_hessian else h / h.mean()
+                    # Dead-column repair must not hide a nonzero capture
+                    # whose entire diagonal vanished in the working dtype.
+                    usable = zero_hessian or (hessian_diag.mean() > 0)
                 weights = diagonal.pow(float(choice.removeprefix("h^")))
-                if not bool((weights.isfinite() & (weights >= 0)).all()):
+                if not bool((weights.isfinite() & (weights >= 0)).all() & usable):
                     raise GrammarError(f"{key}: {field} {choice} must give finite non-negative weights")
                 kwargs[field] = weights
         kwargs["refit_gauss_seidel"] = self.gauss_seidel_for(scale_plane)
@@ -776,33 +774,12 @@ class ActivationSource:
         return kwargs
 
     def _unit_metric(self, key, in_features, device, rotation, with_diagonals,
-                     weight) -> tuple:
-        """Return ``(H, ldl, hessian_diag, block, held, zero_hessian, captured)`` for one unit.
+                     weight, choices) -> tuple:
+        """Share the regularised metric across refits and LDLQ in the working basis.
 
-        The metric uses the encoder's working basis. A held unit returns its
-        cached ``zero_hessian`` result. Other units return ``captured`` so a
-        diagonal-power objective can check the original bits.
-        ``ldl``, ``hessian_diag`` and ``block`` are ``None`` with LDLQ off.  When a caller asks
-        for one unit repeatedly across multiple planes, rates or row slices
-        (for example PrismaQuant's multi-format ``wire-shard`` loop, or
-        partitioned row slices in ``export_serving``), none of these
-        depends on the plane, the grid or the rate.  So a disk-backed reference owner's unit is read, authenticated and
-        factored once, and held in ONE slot until a call asks for another
-        unit, width, device or rotation.  Only a read that returned a private,
-        just-verified clone from an unbound owner is held -- never a plain
-        mapping's or a resident binding's tensor, which belong to the caller
-        and are proved again at every call, and never a ``with_diagonals``
-        metric, whose ``Du`` is fitted to the weight.  Holding does not depend
-        on ``TESSERA_SEAL_PREFETCH``: with prefetch off, the miss runs the
-        inline seal digest and then holds the verified private metric.  When
-        ``held`` is ``True``, callers must clone any tensor they expose in
-        returned kwargs so an encode that writes into its kwargs cannot reach
-        the next call.
-
-        What a held unit does not do is re-read its source file.  Its bytes
-        are the ones the commitment named when they were read, and no other
-        code has held them since, so they are what shapes the wire.  A file
-        changed under a held unit is refused at the next read of that unit.
+        Keep the original diagonal for rate allocation. Only a verified
+        private disk read can occupy the slot. A hit reuses that snapshot
+        across planes and rates. Clone each exposed tensor on a held unit.
         """
         seal = self._seal()
         from .hessian_capture import REFERENCE_OWNER_TYPES
@@ -814,16 +791,15 @@ class ActivationSource:
                         rotation)
                 held = getattr(self, "_held_unit", None)
                 if held is not None and held[0] == slot:
-                    H, ldl, hessian_diag, block, ready, zero_hessian = held[1]
+                    H_reg, ldl, hessian_diag, block, ready, zero_hessian = held[1]
                     if ready is not None:
-                        stream = torch.cuda.current_stream(H.device)
+                        stream = torch.cuda.current_stream(H_reg.device)
                         stream.wait_event(ready)
-                        H.record_stream(stream)
+                        H_reg.record_stream(stream)
+                        hessian_diag.record_stream(stream)
                         if ldl is not None:
                             ldl.record_stream(stream)
-                        if hessian_diag is not None:
-                            hessian_diag.record_stream(stream)
-                    return H, ldl, hessian_diag, block, True, zero_hessian, None
+                    return H_reg, ldl, hessian_diag, block, True, zero_hessian
             object.__setattr__(self, "_held_unit", None)
             # ``_read_and_verify`` returns a fresh private clone and the sha256
             # it just verified from disk; when seal prefetch is enabled the
@@ -866,13 +842,19 @@ class ActivationSource:
             rotated, _ = apply_rotation(weight, rotation)
             H = transport_metric(H, RotationState.NONE, diagonals=fit_diagonals(rotated))
             _check_metric(H, f"{key}: transported Hessian")
-        ldl = hessian_diag = block = None
-        if self.ldlq_sigma is not None:
-            from .compensate import _block_ldl, block_ldl, regularize_hessian
+        from .compensate import _block_ldl, block_ldl, regularize_hessian
 
-            H_reg = regularize_hessian(H, sigma_reg=float(self.ldlq_sigma))
-            if not bool(H_reg.diagonal().isfinite().all()):
-                raise GrammarError(f"{key}: regularised Hessian must be finite")
+        held = slot is not None and verified_sha256 is not None
+        if not held and self.ldlq_sigma is None and all(c in (None, "plain") for c in choices):
+            return None, None, None, None, False, None
+        check_zero = held or any(c and c.startswith("h^") for c in choices)
+        zero_hessian = check_zero and _is_zero_hessian(H, captured)
+        hessian_diag = H.diagonal().contiguous()
+        H_reg = regularize_hessian(H, sigma_reg=float(self.ldlq_sigma or DEFAULT_LDLQ_SIGMA))
+        if not bool(H_reg.diagonal().isfinite().all()):
+            raise GrammarError(f"{key}: regularised Hessian must be finite")
+        ldl = block = None
+        if self.ldlq_sigma is not None:
             block, C = self._block_and_cholesky(H_reg)
             ldl = block_ldl(H_reg, block) if C is None else _block_ldl(C, block)
             if (not isinstance(ldl, torch.Tensor) or ldl.shape != H_reg.shape
@@ -882,17 +864,11 @@ class ActivationSource:
                 raise GrammarError(f"{key}: block_ldl must return a contiguous {H_reg.dtype} "
                                    f"factor of shape {tuple(H_reg.shape)} on {H_reg.device}")
             ldl = checked_ldl_for_encode(ldl, block)
-            del H_reg, C
-            hessian_diag = H.diagonal().contiguous()
-        if slot is None or verified_sha256 is None:
-            return H, ldl, hessian_diag, block, False, None, captured
-        zero_hessian = _is_zero_hessian(H, captured)
-        ready = None
-        if H.is_cuda:
-            ready = torch.cuda.Event()
-            ready.record(torch.cuda.current_stream(H.device))
-        object.__setattr__(self, "_held_unit", (slot, (H, ldl, hessian_diag, block, ready, zero_hessian)))
-        return H, ldl, hessian_diag, block, True, zero_hessian, None
+        if held:
+            ready = torch.cuda.current_stream(H_reg.device).record_event() if H_reg.is_cuda else None
+            state = H_reg, ldl, hessian_diag, block, ready, zero_hessian
+            object.__setattr__(self, "_held_unit", (slot, state))
+        return H_reg, ldl, hessian_diag, block, held, zero_hessian
 
     @classmethod
     def from_capture(cls, path, *, resident_hessians=None, canonical_capture=None,

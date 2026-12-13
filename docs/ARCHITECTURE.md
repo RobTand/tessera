@@ -5548,7 +5548,7 @@ as the historical claim, and the caller's own mapping is not touched.
 
 Re-stamped 2026-12-05 for one read of a unit across all planes and rates.
 When a caller invokes `ActivationSource.for_unit` repeatedly for the same unit
-across multiple planes or rates, `(H, ldl, ldl_block)` depend only on the unit,
+across multiple planes or rates, `(H_reg, ldl, ldl_block)` depend only on the unit,
 its width, the device and the rotation -- never on the plane, the grid or the
 rate. Thus `ActivationSource._unit_metric` holds one unit in a single slot. It
 holds a unit only when the owner is an unbound `REFERENCE_OWNER_TYPES` instance
@@ -5559,16 +5559,11 @@ digest before holding the verified metric). It never holds a plain mapping's
 tensor, a resident binding's tensor (including a binding made after a disk
 read) or a `with_diagonals` metric: the caller owns those tensors, or the
 weight changes the metric. A call for a different unit, width, device or
-rotation clears the slot before reading, so the slot holds at most one `H` and
-one LDL factor (retaining `2 * 4 * n^2` bytes for an `n x n` float32 Hessian
-with LDLQ on, or `4 * n^2` bytes with LDLQ off, until the next unit/miss or the
-source's lifetime ends). On a miss, `H_reg` is freed immediately after
-`block_ldl`; `for_unit` clones `ldl` when held and clones `H` only when an
-objective exposes `"hessian"`. On a miss, the slot also records whether the
-captured Hessian is all zero. It checks the full matrix only if every diagonal
-entry has zero magnitude bits. For a nonzero diagonal, transient miss peak is
-`3 * 4 * n^2` without a `"hessian"` objective or `4 * 4 * n^2` with one,
-and an encode that writes into returned kwargs cannot mutate the held slot. On
+rotation clears the slot before reading. The slot holds one regularised
+matrix, the original working diagonal and, with LDLQ on, one LDL factor.
+It records whether the capture is all zero. It checks the full matrix only
+if every diagonal entry has zero magnitude bits. `for_unit` copies each
+tensor it exposes, so a caller cannot change the held values. On
 CUDA hits, the current stream waits on the producer event and records itself on
 the held tensors before reading or cloning. The body refusals of `for_unit` run
 on a hit, and the key check still refuses a closed owner or a replaced metadata
@@ -7489,6 +7484,22 @@ valid, while a coupled base followed by a separable trailing refit admits
 no-metric and zero-refit requests. `scale_refit=0` still means one trellis
 pass without refitting; the execution schedule and numerical refits are
 unchanged by this admission rule.
+
+[Low-rank refits](https://github.com/RobTand/tessera/issues/3100) use the
+same regularised Hessian as LDLQ after rotation and input scaling.
+With LDLQ off, weighted refits use `DEFAULT_LDLQ_SIGMA`.
+Both the base and trailing objectives use this matrix for `hessian`
+and its mean-normalised diagonal for `h^ALPHA`. An all-zero capture
+gives uniform diagonal weights. Rate allocation keeps the original
+working diagonal in `hessian_diag`.
+
+For fixed CHANNEL codes, let `c = (w·u)/(u·u)` and let `s0` be the
+old effective scale. A weighted refit clips the candidate to the positive
+part of the interval between `s0` and `2c - s0`. If fp16 rounding crosses
+the boundary, the encoder steps one word toward `s0`. It accepts the
+word only if the requested loss decreases and Euclidean loss does not
+increase. The reach floor still applies last. Single and batched refits
+use the same rule.
 
 Issue #360 fixes cancellation in the CHANNEL refit's acceptance guard. The
 quadratic loss difference is evaluated as
