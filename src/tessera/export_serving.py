@@ -5,12 +5,10 @@ SUPPORTED ENTRY POINT (tessera#687): ``python -m tessera.export_serving``.
 The historical ``experiments/export_tessera_serving.py`` path is a shim that
 imports this module.
 
-THREE FAMILIES, ONE PLUGIN.  ``tessera.serving.scheme`` names a family by the
-stock tile a module decodes to: ``TESSERA_NVFP4`` (an E2M1-based grid over the
-LUT plane, span-2 TCQ body -> the NVFP4 tile, W4A4), ``TESSERA_FP8`` (the
-E4M3 grid over the CHANNEL plane, window body -> the per-channel FP8 pair,
-W8A8), or ``TESSERA_BF16`` (the BF16 grid over the CHANNEL plane, window body
--> a plain bfloat16 tile, W16A16).  ``--grid``/``--q256`` set the default per
+THREE FAMILIES, ONE PLUGIN.  ``tessera.serving.scheme`` names each family by
+its stock tile. ``TESSERA_NVFP4`` uses E2M1x2 with WINDOW L=14 over the LUT
+scale plane (W4A4). ``TESSERA_FP8`` and ``TESSERA_BF16`` use WINDOW over CHANNEL
+for E4M3 (W8A8) and BF16 (W16A16). ``--grid`` and ``--q256`` set the default per
 Linear and ``--plan-json`` overrides it per tensor, so one checkpoint may
 carry all three and a single serve executes each on its own path: that is the
 product an allocator targets.  The 16-bit route exists because the E4M3
