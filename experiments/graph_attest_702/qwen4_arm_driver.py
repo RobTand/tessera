@@ -7,26 +7,29 @@
       [-- MORE VLLM SERVE FLAGS]
 
 Run it in the serving image, on an idle GPU. The image and its id are the launcher's facts:
-the driver records them and cannot inspect them. Each arm is one ``vllm serve`` of this
-checkout's ``src/`` (first on the serve's PYTHONPATH, so the recorded source digest is the
-served source). The arms run one after the other inside one deadline. For each arm the
-driver:
+the driver records them and cannot inspect them. Each arm is one ``vllm serve``. The driver
+puts this checkout's ``src/`` and the observer first on the serve's PYTHONPATH, records the
+digest of that ``src/``, and removes the observer's research knobs (``T508_*``, ``T695_*``)
+from the serve's environment. No CPU test shows that a live serve imports that ``src/``.
+The arms run one after the other inside one deadline. For each arm the driver:
 
-1. refuses an arm name that has a directory or a manifest entry (a name is used once);
+1. refuses an arm name that has a directory or a manifest entry (a name is used once), and
+   a ``config.json`` whose digest is not the planned one;
 2. writes ``RECEIPTS/ARM/engine-args-ARM.txt`` and adds the arm to ``RECEIPTS/manifest.json``;
 3. starts the serve with the tessera#702 observer and a new ``GA_DISPATCH_ATTEMPT``;
 4. polls the readiness command until it exits 0;
 5. runs the equality set twice (ARM, ARM-r2) and the long-context screen once (ARM-long),
    each against 127.0.0.1 with no proxy;
-6. sends SIGTERM to the serve, so that the worker publishes its final dispatch snapshot;
+6. sends SIGTERM to the serve, at which the worker must publish its final dispatch snapshot;
 7. refuses the arm if the serve exited before that SIGTERM or with an unclean status, if a
    dispatch snapshot is not this launch's final one, or if a graph arm did not replay every
    captured graph (the receipt's own rule).
 
 ``receipt.py`` beside this file owns the launch-record grammar, and
 ``tessera.graph_receipt`` owns the verdict. The driver calls them and restates neither.
-``--build-receipt`` builds the receipt from the arms of this invocation and refuses unless
-``graph_receipt.verify`` attests the launched scope.
+``--build-receipt`` builds the receipt from the arms of this invocation. Its destination is
+outside RECEIPTS, and it is replaced only by a receipt for which ``graph_receipt.verify``
+attests the planned scope.
 """
 from __future__ import annotations
 
