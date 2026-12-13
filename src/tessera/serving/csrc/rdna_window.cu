@@ -537,15 +537,16 @@ Tensor sum(const Tensor& routed, int top_k, Maybe shared) {
     require_wave32(routed);
     const c10::DeviceGuard guard(routed.device());
     TORCH_CHECK(routed.dim() == 2 && top_k > 0 && routed.size(0) % top_k == 0 && routed.size(0) / top_k <= INT_MAX &&
-                routed.size(1) <= INT_MAX, "routed must have shape [tokens * top_k, width]");
+                routed.size(1) <= INT_MAX, "routed must be [tokens * top_k, width] with tokens and width <= INT_MAX");
     plane(routed, routed, at::kBFloat16, routed.numel(), "routed");
     auto out = at::empty({routed.size(0) / top_k, routed.size(1)}, routed.options());
     if (shared) {
         TORCH_CHECK(shared->sizes() == out.sizes(), "shared must have shape [tokens,width]");
         plane(*shared, routed, at::kBFloat16, out.numel(), "shared");
     }
-    C10_HIP_CHECK(sum_routes(data<uint16_t>(routed), data<uint16_t>(shared), static_cast<uint16_t*>(out.data_ptr()),
-                             int(out.size(0)), top_k, int(out.size(1)), c10::hip::getCurrentHIPStream()));
+    C10_HIP_CHECK(tessera::rdna::sum_routes(
+        data<uint16_t>(routed), data<uint16_t>(shared), static_cast<uint16_t*>(out.data_ptr()), int(out.size(0)), top_k,
+        int(out.size(1)), c10::hip::getCurrentHIPStream()));
     return out;
 }
 }  // namespace
