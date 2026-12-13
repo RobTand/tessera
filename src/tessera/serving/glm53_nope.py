@@ -26,6 +26,7 @@ from vllm.v1.attention.backends.mla.sparse_utils import (
     triton_convert_req_index_to_global_index,
 )
 
+from .. import graph_receipt
 from .backend import probed_platform_token
 from .graph_equivalence import (graph_mode, num_draft_tokens, op_implementation_gap,
                                 padded_families, padded_token_counts)
@@ -97,14 +98,11 @@ _padded_token_counts = padded_token_counts
 #: matched every eager outcome of the suite, at 4096 they matched none,
 #: tessera#702). A receipt measured at one ``max_model_len`` does not speak
 #: for another.
-#: The value is the eager-equivalence verdict with every size captured, against
-#: an eager serve of the same speculative configuration: None when every
-#: output of the equality suite was one such a serve also produced, else what
-#: differs, with its measurement. Each receipt names its scope (model, tensor
-#: parallelism, image). Empty until a qualifying serve measures a drafter's
-#: graph path; until then speculative decoding is served eager.
+#: DFlash entries hold the full v2 receipt. The key binds it to the drafter,
+#: which v2 does not name. Other methods retain their eager-equivalence verdict
+#: (None for equal, otherwise the measured difference). No entries qualify yet.
 _SPECULATIVE_GRAPH_RECEIPTS: dict[tuple[str, int, bool | None, CompilationMode, CUDAGraphMode,
-                                  int], str | None] = {}
+                                  int], dict | str | None] = {}
 
 
 def _speculative_key(config):
@@ -146,16 +144,42 @@ def _drafter_reason(config) -> str | None:
             "drafter's sliding-window layers are. Serve method 'mtp'")
 
 
+def _dflash_graph_reason(config, key) -> str | None:
+    """Match the recorded launch to the live configuration and the full receipt."""
+    extra = getattr(config, "additional_config", None)
+    scope = extra.get("tessera_graph_scope") if isinstance(extra, dict) else None
+    serve = dict(scope if isinstance(scope, dict) else {},
+                 speculative_tokens=config.speculative_config.num_speculative_tokens,
+                 max_model_len=config.model_config.max_model_len,
+                 max_num_seqs=config.scheduler_config.max_num_seqs,
+                 tensor_parallel_size=getattr(config.parallel_config, "tensor_parallel_size", None))
+    why = graph_receipt.verify(_SPECULATIVE_GRAPH_RECEIPTS.get(key), serve)
+    if why:
+        return f"Tessera GLM53 NoPE refuses dflash graphs: {why}"
+    # v2 records the launch options as given, before vLLM resolves defaults.
+    options = serve["compilation_config"]
+    if not isinstance(options, dict) or not {"mode", "cudagraph_mode"} <= options.keys():
+        return "dflash compilation_config must name mode and cudagraph_mode"
+    for name, value in options.items():
+        active = getattr(config.compilation_config, name, object())
+        active = getattr(active, "name", active)
+        if type(active) is not type(value) or active != value:
+            return f"dflash compilation_config.{name} differs from the active configuration"
+    return None
+
+
 def _speculative_reason(config) -> str | None:
     """Admit a drafter under CUDA graphs only by receipt; refuse the rest by name."""
     spec = config.speculative_config
     graph = _graph_mode(config.compilation_config)
     if getattr(spec, "num_speculative_tokens_per_batch_size", None) is not None:
-        return (f"Tessera GLM53 NoPE refuses CUDA-graph mode {graph.name} with dynamic "
+        return (f"Tessera GLM53 NoPE refuses CUDA-graph mode {graph.name} for {spec.method!r} with dynamic "
                 "speculative decoding (num_speculative_tokens_per_batch_size): the decode "
                 "query width changes with the batch, and no receipt measures it (tessera#695); "
                 "serve it with CUDA-graph mode NONE")
     key = _speculative_key(config)
+    if spec.method == "dflash":
+        return _dflash_graph_reason(config, key)
     if key in _SPECULATIVE_GRAPH_RECEIPTS:
         return None
     measured = "; ".join(_describe_drafter(k) for k in sorted(
@@ -192,6 +216,8 @@ def eager_equivalence_gap(config) -> str | None:
     # Comparing [-1] to the enum demanded a receipt of every drafter serve,
     # eager included, from the commit that appended max_model_len to the key.
     if drafter is not None and drafter[4] != CUDAGraphMode.NONE:
+        if drafter[0] == "dflash":
+            return _speculative_reason(config)
         if drafter not in _SPECULATIVE_GRAPH_RECEIPTS:
             gaps.append(f"no receipt compares this drafter graph path with eager "
                         f"({_describe_drafter(drafter)}, tessera#695)")
@@ -314,7 +340,7 @@ def _report_equivalence(config) -> None:
               f"eager's; measure its quality on it: {gap}", file=sys.stderr, flush=True)
 
 
-def _config_reason(config) -> str | None:
+def _model_reason(config) -> str | None:
     hf = config.model_config.hf_text_config
     expected = dict(model_type="glm5_next_text", kv_lora_rank=512,
                     qk_nope_head_dim=256, qk_rope_head_dim=0,
@@ -328,7 +354,15 @@ def _config_reason(config) -> str | None:
             return f"Tessera GLM53 NoPE requires {name}=1"
     if config.kernel_config.enable_flashinfer_autotune is not False:
         return "Tessera GLM53 NoPE requires kernel_config.enable_flashinfer_autotune=false"
-    return _drafter_reason(config) or _execution_reason(config)
+    return None
+
+
+def _config_reason(config) -> str | None:
+    why = _model_reason(config) or _drafter_reason(config) or _execution_reason(config)
+    if (why and getattr(config.speculative_config, "method", None) == "dflash"
+            and "dflash" not in why and _graph_mode(config.compilation_config) != CUDAGraphMode.NONE):
+        return f"dflash: {why}"
+    return why
 
 
 class TesseraGLM53NoPEBackend(FlashInferMLASparseSM120Backend):
