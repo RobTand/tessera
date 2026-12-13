@@ -9091,7 +9091,10 @@ The two quantizers are one code: `serving/csrc/nvfp4_quant.cuh` holds the regist
 (`quantize_pairs`, `quantize_vec8`, `quantize_row`, `launch_quantize`), and `multi_term_nvfp4.cu` and the E2M1
 library of `routed_fused_window.cu` include it. `fp4::quantize_t2` is one launch with `terms = 2`. It has no FP32
 `[M, K]` residual buffer and no second launch. A width with no register-resident case keeps the residual row in
-shared memory, so `quantize_t2` refuses K above the device's opt-in shared-memory capacity, by name. The E2M1
+shared memory (`quantize_row`). A row wider than the opt-in shared memory (4 K bytes above it, for example
+K = 32768 on GB10) runs `quantize_row<SwiGLU, false>`: one launch, 0 B of dynamic shared memory and no global scratch.
+It reads x again for each term and subtracts the terms already written in the same `__fsub_rn` order, so it
+writes the same bits. The E2M1
 library builds without `--fmad=false`, so the header writes each product that feeds a division or a subtraction
 as `__fmul_rn`, and each residual as `__fsub_rn`. Only the `--fmad=false` library instantiates the SwiGLU cases.
 GB10 qualification is pending (Phase-2 v89): `torch.equal` on `q`, `sf` and `a` at each dispatch arm, 0 spills,

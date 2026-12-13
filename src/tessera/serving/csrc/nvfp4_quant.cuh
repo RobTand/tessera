@@ -13,10 +13,12 @@
 #include <cuda_fp8.h>
 #include <cfloat>
 #include <cstdint>
+#include <type_traits>
 
 namespace tessera::nvfp4_quant {
 constexpr unsigned FULL = 0xffffffff;
 constexpr int THREADS = 256;
+template<int V> using N = std::integral_constant<int, V>;
 
 template<int Width>
 __device__ __forceinline__ float max_lanes(float v) {
@@ -118,7 +120,10 @@ __global__ void quantize_pairs(const __nv_bfloat16 *x, uint8_t *q, uint8_t *sf,
     }
 }
 
-template<bool SwiGLU = false>
+// A Resident row keeps its residual in dynamic shared memory.  A row too wide for it
+// recomputes each term's residual from x and the codes, scales and multipliers already
+// written, with the same left-to-right __fsub_rn chain, so both write the same bits.
+template<bool SwiGLU = false, bool Resident = true>
 __global__ void quantize_row(const __nv_bfloat16 *x, uint8_t *q, uint8_t *sf,
                              float *globals, const bool *is_padding, int32_t *active_m1,
                              const int32_t *num_active, int rows, int row_div, int k, int terms) {
@@ -139,19 +144,21 @@ __global__ void quantize_row(const __nv_bfloat16 *x, uint8_t *q, uint8_t *sf,
         return;
     }
     if (active_m1 && row == 0 && lane == 0) active_m1[0] = 1;
-    float peak = 0;
-    for (int i = lane; i < k; i += THREADS) {
-        float v;
+    auto load = [&](int i) {
         if constexpr (SwiGLU) {
             int64_t g_idx = int64_t(row) * (2 * k) + i;
             float g = __bfloat162float(x[g_idx]);
             float u = __bfloat162float(x[g_idx + k]);
-            v = __bfloat162float(__float2bfloat16(__fmul_rn(__fdiv_rn(g, 1.f + expf(-g)), u)));
+            return __bfloat162float(__float2bfloat16(__fmul_rn(__fdiv_rn(g, 1.f + expf(-g)), u)));
         } else {
-            v = __bfloat162float(x[int64_t(row) * k + i]);
+            return __bfloat162float(x[int64_t(row) * k + i]);
         }
+    };
+    float peak = 0;
+    for (int i = lane; i < k; i += THREADS) {
+        float v = load(i);
         CUDA_KERNEL_ASSERT(isfinite(v) && "x must be finite");
-        residual[i] = v;
+        if constexpr (Resident) residual[i] = v;
         peak = fmaxf(peak, fabsf(v));
     }
     __syncthreads();
@@ -170,7 +177,23 @@ __global__ void quantize_row(const __nv_bfloat16 *x, uint8_t *q, uint8_t *sf,
         const int64_t index = int64_t(term) * rows + row;
         if (lane == 0) globals[index] = a;
         for (int i = 2 * lane; i < k; i += 2 * THREADS) {
-            float lo = residual[i], hi = residual[i + 1];
+            float lo, hi;
+            if constexpr (Resident) {
+                lo = residual[i];
+                hi = residual[i + 1];
+            } else {
+                lo = load(i);
+                hi = load(i + 1);
+                for (int u = 0; u < term; ++u) {
+                    const int64_t prior = int64_t(u) * rows + row;
+                    __nv_fp8_e4m3 scale;
+                    scale.__x = sf[prior * (k / 16) + i / 16];
+                    const float s = float(scale), b = globals[prior];
+                    const uint8_t bits = q[prior * (k / 2) + i / 2];
+                    lo = __fsub_rn(lo, decode(bits & 15, s, b));
+                    hi = __fsub_rn(hi, decode(bits >> 4, s, b));
+                }
+            }
             float group = max_lanes<8>(fmaxf(fabsf(lo), fabsf(hi)));
             __nv_fp8_e4m3 scale(__fmul_rn(__fdiv_rn(group, 6.f), a));
             if (lane % 8 == 0) sf[index * (k / 16) + i / 16] = scale.__x;
@@ -178,9 +201,13 @@ __global__ void quantize_row(const __nv_bfloat16 *x, uint8_t *q, uint8_t *sf,
             uint8_t a0 = encode(lo, s, a), a1 = encode(hi, s, a);
             q[index * (k / 2) + i / 2] = a0 | (a1 << 4);
             if (term + 1 < terms) {
-                residual[i] = __fsub_rn(lo, decode(a0, s, a));
-                residual[i + 1] = __fsub_rn(hi, decode(a1, s, a));
-                peak = fmaxf(peak, fmaxf(fabsf(residual[i]), fabsf(residual[i + 1])));
+                lo = __fsub_rn(lo, decode(a0, s, a));
+                hi = __fsub_rn(hi, decode(a1, s, a));
+                if constexpr (Resident) {
+                    residual[i] = lo;
+                    residual[i + 1] = hi;
+                }
+                peak = fmaxf(peak, fmaxf(fabsf(lo), fabsf(hi)));
             }
         }
         __syncthreads();
@@ -298,7 +325,8 @@ void launch_quantize(const __nv_bfloat16 *input, uint8_t *q, uint8_t *sf, float 
                      int rows, int row_div, int k, int terms, int device, cudaStream_t stream) {
     const bool vec2 = SwiGLU || (uintptr_t(input) % alignof(__nv_bfloat162) == 0);
     const bool vec8_ok = !SwiGLU && (rows > 32) && (uintptr_t(input) % 16 == 0);
-    auto run_pairs = [&]<int K, int Lanes>() {
+    auto run_pairs = [&](auto width, auto lanes) {
+        constexpr int K = decltype(width)::value, Lanes = decltype(lanes)::value;
         if constexpr (SwiGLU) {
             quantize_pairs<K, Lanes, true, true><<<rows, Lanes, 0, stream>>>(
                 input, q, sf, a, is_padding, active_m1, num_active, rows, row_div, terms);
@@ -310,38 +338,42 @@ void launch_quantize(const __nv_bfloat16 *input, uint8_t *q, uint8_t *sf, float 
                 input, q, sf, a, is_padding, active_m1, num_active, rows, row_div, terms);
         }
     };
-    auto run_vec8 = [&]<int K>() {
+    auto run_vec8 = [&](auto width) {
+        constexpr int K = decltype(width)::value;
         quantize_vec8<K><<<rows, K / 8, 0, stream>>>(
             input, q, sf, a, is_padding, active_m1, num_active, rows, row_div, terms);
     };
     if (k == 1024) {
-        if (rows <= 32) run_pairs.template operator()<1024, 512>();
-        else if (vec8_ok) run_vec8.template operator()<1024>();
-        else run_pairs.template operator()<1024, 256>();
+        if (rows <= 32) run_pairs(N<1024>{}, N<512>{});
+        else if (vec8_ok) run_vec8(N<1024>{});
+        else run_pairs(N<1024>{}, N<256>{});
     } else if (k == 1792) {
-        if (rows <= 32) run_pairs.template operator()<1792, 896>();
-        else if (vec8_ok) run_vec8.template operator()<1792>();
-        else run_pairs.template operator()<1792, 224>();
+        if (rows <= 32) run_pairs(N<1792>{}, N<896>{});
+        else if (vec8_ok) run_vec8(N<1792>{});
+        else run_pairs(N<1792>{}, N<224>{});
     } else if (k == 2048) {
-        if (rows <= 32) run_pairs.template operator()<2048, 1024>();
-        else if (vec8_ok) run_vec8.template operator()<2048>();
-        else run_pairs.template operator()<2048, 256>();
+        if (rows <= 32) run_pairs(N<2048>{}, N<1024>{});
+        else if (vec8_ok) run_vec8(N<2048>{});
+        else run_pairs(N<2048>{}, N<256>{});
     } else if (k == 4096) {
-        if (rows <= 32) run_pairs.template operator()<4096, 1024>();
-        else if (vec8_ok) run_vec8.template operator()<4096>();
-        else run_pairs.template operator()<4096, 256>();
+        if (rows <= 32) run_pairs(N<4096>{}, N<1024>{});
+        else if (vec8_ok) run_vec8(N<4096>{});
+        else run_pairs(N<4096>{}, N<256>{});
     } else {
         int max_shared = 0;
         C10_CUDA_CHECK(cudaDeviceGetAttribute(&max_shared, cudaDevAttrMaxSharedMemoryPerBlockOptin, device));
         cudaFuncAttributes attr;
         C10_CUDA_CHECK(cudaFuncGetAttributes(&attr, quantize_row<SwiGLU>));
-        TORCH_CHECK(int64_t(k) <= int64_t(max_shared - attr.sharedSizeBytes) / int64_t(sizeof(float)),
-                    "K exceeds the on-chip residual capacity on this device");
-        if (k * sizeof(float) > attr.maxDynamicSharedSizeBytes)
-            C10_CUDA_CHECK(cudaFuncSetAttribute(quantize_row<SwiGLU>, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                                max_shared - attr.sharedSizeBytes));
-        quantize_row<SwiGLU><<<rows, THREADS, k * sizeof(float), stream>>>(
-            input, q, sf, a, is_padding, active_m1, num_active, rows, row_div, k, terms);
+        if (int64_t(k) > int64_t(max_shared - attr.sharedSizeBytes) / int64_t(sizeof(float))) {
+            quantize_row<SwiGLU, false><<<rows, THREADS, 0, stream>>>(
+                input, q, sf, a, is_padding, active_m1, num_active, rows, row_div, k, terms);
+        } else {
+            if (k * sizeof(float) > attr.maxDynamicSharedSizeBytes)
+                C10_CUDA_CHECK(cudaFuncSetAttribute(quantize_row<SwiGLU>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                                    max_shared - attr.sharedSizeBytes));
+            quantize_row<SwiGLU><<<rows, THREADS, k * sizeof(float), stream>>>(
+                input, q, sf, a, is_padding, active_m1, num_active, rows, row_div, k, terms);
+        }
     }
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
