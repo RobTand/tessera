@@ -73,6 +73,9 @@ THRESHOLD_KEY = "indexer_budget"
 OWNED_FLAGS = receipt._LAUNCH_SCOPE_FLAGS | {"--port", "--served-model-name"}
 NOT_MEASURED = ("tensor_parallel_size above 1", "served KL against a BF16 teacher under graphs",
                 "graph-versus-eager speed")
+#: The observer's research knobs (digests, MoE finalize order, profiler, draft log). A release
+#: serve sets none, and the receipt records none, so the serve inherits none.
+OBSERVER_KNOBS = ("T508_", "T695_")
 #: A TP 1 serve listens here; the readiness check and the probes go nowhere else.
 LOCALHOST = "127.0.0.1"
 _IMAGE_ID = re.compile(r"(?:sha256:)?[0-9a-f]{64}")
@@ -236,7 +239,8 @@ def run_arm(a: argparse.Namespace, envelope, arm: str, eager: bool, argv: list[s
     python_path = os.pathsep.join(filter(None, [str(HOOKS.parent), str(ROOT / "src"), os.environ.get("PYTHONPATH")]))
     # Paused admission needs the development endpoints. Breakable graphs run mixed batches
     # through graphs that tessera.serving.glm53_graphs.eager_gaps did not inspect.
-    serve_env = {**os.environ, "PYTHONPATH": python_path, "GA_DISPATCH_LOG": str(arm_dir / f"{arm}.dispatch"),
+    serve_env = {**{k: v for k, v in os.environ.items() if not k.startswith(OBSERVER_KNOBS)},
+                 "PYTHONPATH": python_path, "GA_DISPATCH_LOG": str(arm_dir / f"{arm}.dispatch"),
                  "GA_DISPATCH_ATTEMPT": attempt, "VLLM_SERVER_DEV_MODE": "1", "VLLM_USE_BREAKABLE_CUDAGRAPH": "0"}
     # An inherited T508_HOST or proxy must not send a probe or the readiness check to another server.
     local = {**os.environ, "NO_PROXY": "*", "no_proxy": "*"}

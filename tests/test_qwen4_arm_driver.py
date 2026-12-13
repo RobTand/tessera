@@ -63,6 +63,7 @@ def stop(*_):
 signal.signal(signal.SIGTERM, stop)
 snapshot(False)
 record = dict(pid=os.getpid(), argv=argv, child=child and child.pid, served=value("--served-model-name"),
+              knobs=sorted(k for k in env if k.startswith(("T508_", "T695_"))),
               max_model_len=int(value("--max-model-len")),
               env={k: env.get(k) for k in ("GA_DISPATCH_ATTEMPT", "VLLM_SERVER_DEV_MODE",
                                            "VLLM_USE_BREAKABLE_CUDAGRAPH", "PYTHONPATH")})
@@ -162,6 +163,9 @@ def completed(tmp_path_factory):
         # Inherited settings that name another server (TEST-NET-1, RFC 5737).
         patch.setenv("T508_HOST", "192.0.2.1")
         patch.setenv("http_proxy", "http://192.0.2.1:9")
+        # Observer knobs: the first changes the MoE arithmetic, the second adds kernels to each step.
+        patch.setenv("T508_MOE_DETERMINISTIC", "1")
+        patch.setenv("T695_DRAFT_LOG", str(rig.state / "draft"))
         rig.out = rig.root / "receipt.json"
         rig.returncode = driver.main(_argv(rig, build_receipt=str(rig.out), commit="f" * 40))
     return rig
@@ -202,6 +206,7 @@ def test_the_recorded_launch_is_the_launch_that_ran(completed):
         assert gr.valid_dispatch_attempt(attempt)
         assert launch["env"]["GA_DISPATCH_ATTEMPT"] == args["dispatch_attempt"] == attempt
         assert manifest[arm]["flux_job_id"] == args["flux_job_id"] == "fixture-job"
+        assert launch["knobs"] == []
         assert launch["env"]["VLLM_SERVER_DEV_MODE"] == "1"
         assert launch["env"]["VLLM_USE_BREAKABLE_CUDAGRAPH"] == "0"
         assert launch["env"]["PYTHONPATH"].split(os.pathsep)[:2] == [str(HOOKS.parent), str(ROOT / "src")]
