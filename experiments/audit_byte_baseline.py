@@ -176,6 +176,9 @@ class ValueCase(NamedTuple):
 def _value_cases():
     g2 = tuple_grid(E2M1_GRID, 2)
     return [
+        # Observe initial upward landing before later refits can replace the word.
+        ValueCase("e4m3-1024-128c/initial+ldlq", E4M3_GRID, 1024,
+                  dict(refit_objective="plain"), dict(scale_refit=0)),
         # CHANNEL plane, exact full-H quadratic (DEFAULT_REFIT_OBJECTIVE's
         # "channel": "hessian") plus LDLQ: the exporter's whole default recipe
         # for the E4M3 wire.

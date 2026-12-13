@@ -446,13 +446,14 @@ def test_batched_encode_linears_matches_single_unit_bit_exact_with_distinct_sche
         assert torch.equal(unit_b.codes, unit_a.codes)
         assert unit_b.sse == unit_a.sse
 
-    # Direct explicit (ldl, refit_metric=H) without hessian_diag matches ActivationSource bit-exact on CHANNEL.
+    # Rate allocation uses the original diagonal. The refit uses the damped matrix.
     if plane is ScalePlaneKind.CHANNEL:
         direct = encode_linear_planes(
             weights[0],
             name="u0.weight",
             ldl=per_unit[0]["ldl"],
             ldl_block=per_unit[0]["ldl_block"],
+            hessian_diag=hessians["u0"].diagonal(),
             refit_metric=per_unit[0]["refit_metric"],
             **common,
         )
@@ -914,7 +915,7 @@ def test_r1_unconditional_diag_metric_and_rotated_psd_parity():
         )
 
     # P1-6: exact rank-1 integer PSD outer product under R_IN_ONLY has zero negative dust and
-    # matches bit-exact between ActivationSource.for_unit and direct refit_metric without hessian_diag.
+    # matches direct encoding with the transported allocation diagonal.
     g2 = torch.Generator(device="cpu").manual_seed(0)
     v = torch.randint(-20, 20, (cols,), generator=g2).float()
     v[-1] = -v[:-1].sum()
@@ -924,12 +925,14 @@ def test_r1_unconditional_diag_metric_and_rotated_psd_parity():
     kw = ActivationSource({"u": h_psd}, PROVENANCE, ldlq_block=cols).for_unit(
         "u.weight", cols, scale_plane=ScalePlaneKind.CHANNEL, rotation=RotationState.R_IN_ONLY,
     )
-    exp_src = encode_linear(w, grid=E4M3_GRID, q256=640, window_bits=8, scale_refit=1,
-                            name="u.weight", rotation=RotationState.R_IN_ONLY, **kw)
-    kw_direct = {k: val for k, val in kw.items() if k != "hessian_diag"}
-    exp_dir = encode_linear(w, grid=E4M3_GRID, q256=640, window_bits=8, scale_refit=1,
-                            name="u.weight", rotation=RotationState.R_IN_ONLY, **kw_direct)
-    assert exp_dir.blob == exp_src.blob
+    def encode(**metrics):
+        return encode_linear(w, grid=E4M3_GRID, q256=640, window_bits=8, scale_refit=1,
+                             name="u.weight", rotation=RotationState.R_IN_ONLY, **metrics).blob
+
+    assert encode(**kw) == encode(**dict(kw, hessian_diag=hw.diagonal()))
+    # Without an explicit allocation diagonal, use the supplied metric's own diagonal.
+    direct = {k: val for k, val in kw.items() if k != "hessian_diag"}
+    assert encode(**direct) == encode(**direct, hessian_diag=direct["refit_metric"].diagonal())
 
 
 

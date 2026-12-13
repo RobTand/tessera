@@ -291,7 +291,7 @@ def _is_zero_ieee(value, word_dtype):
     return not bool((words & torch.iinfo(word_dtype).max).any())
 
 
-def _is_zero_hessian(H, captured):
+def _is_zero_hessian(captured):
     # Inspect the captured magnitude bits so casts and denormal modes cannot hide them.
     word_dtype = {
         torch.float32: torch.int32,
@@ -300,7 +300,7 @@ def _is_zero_hessian(H, captured):
         torch.bfloat16: torch.int16,
     }.get(captured.dtype)
     if word_dtype is None:
-        captured, word_dtype = H, torch.int32
+        captured, word_dtype = captured.float(), torch.int32
     return _is_zero_ieee(captured.diagonal(), word_dtype) and _is_zero_ieee(captured, word_dtype)
 
 
@@ -728,6 +728,9 @@ class ActivationSource:
                 f"weights-only would raise nothing and quietly price a different "
                 f"artifact, so the export refuses instead"
             )
+        H_reg, ldl, hessian_diag, block, held, zero_hessian, captured = self._unit_metric(
+            key, in_features, device, rotation, with_diagonals, weight, scale_plane
+        )
         objective = self.objective_for(scale_plane)
         trailing = self.trailing_objective_for(scale_plane)
         # An unset trailing metric inherits the base metric (tessera#103).
@@ -742,10 +745,6 @@ class ActivationSource:
                 "'plain'. Set the base leg to 'plain' too, or name the "
                 "trailing weight you want.")
         objectives = (("refit_metric", objective), ("refit_metric_trailing", trailing))
-        H_reg, ldl, hessian_diag, block, held, zero_hessian = self._unit_metric(
-            key, in_features, device, rotation, with_diagonals, weight,
-            (objective, trailing),
-        )
         kwargs: dict = {"refit_reach_floor": bool(self.refit_reach_floor)}
         if ldl is not None:
             kwargs["ldl"] = checked_ldl_for_encode(ldl, block, clone=True) if held else ldl
@@ -760,12 +759,15 @@ class ActivationSource:
             elif choice not in (None, "plain"):
                 if diagonal is None:
                     h = H_reg.diagonal()
+                    if not held:
+                        zero_hessian = _is_zero_hessian(captured)
                     diagonal = torch.ones_like(h) if zero_hessian else h / h.mean()
                     # Dead-column repair must not hide a nonzero capture
                     # whose entire diagonal vanished in the working dtype.
-                    usable = zero_hessian or (hessian_diag.mean() > 0)
+                    usable = hessian_diag.mean() > 0
                 weights = diagonal.pow(float(choice.removeprefix("h^")))
-                if not bool((weights.isfinite() & (weights >= 0)).all() & usable):
+                valid = (weights.isfinite() & (weights >= 0)).all()
+                if not bool(valid if zero_hessian else valid & usable):
                     raise GrammarError(f"{key}: {field} {choice} must give finite non-negative weights")
                 kwargs[field] = weights
         kwargs["refit_gauss_seidel"] = self.gauss_seidel_for(scale_plane)
@@ -774,7 +776,7 @@ class ActivationSource:
         return kwargs
 
     def _unit_metric(self, key, in_features, device, rotation, with_diagonals,
-                     weight, choices) -> tuple:
+                     weight, scale_plane) -> tuple:
         """Share the regularised metric across refits and LDLQ in the working basis.
 
         Keep the original diagonal for rate allocation. Only a verified
@@ -799,7 +801,7 @@ class ActivationSource:
                         hessian_diag.record_stream(stream)
                         if ldl is not None:
                             ldl.record_stream(stream)
-                    return H_reg, ldl, hessian_diag, block, True, zero_hessian
+                    return H_reg, ldl, hessian_diag, block, True, zero_hessian, None
             object.__setattr__(self, "_held_unit", None)
             # ``_read_and_verify`` returns a fresh private clone and the sha256
             # it just verified from disk; when seal prefetch is enabled the
@@ -845,10 +847,9 @@ class ActivationSource:
         from .compensate import _block_ldl, block_ldl, regularize_hessian
 
         held = slot is not None and verified_sha256 is not None
-        if not held and self.ldlq_sigma is None and all(c in (None, "plain") for c in choices):
-            return None, None, None, None, False, None
-        check_zero = held or any(c and c.startswith("h^") for c in choices)
-        zero_hessian = check_zero and _is_zero_hessian(H, captured)
+        if (not held and self.ldlq_sigma is None and self.objective_for(scale_plane) == "plain"
+                and self.trailing_objective_for(scale_plane) in (None, "plain")):
+            return None, None, None, None, False, None, None
         hessian_diag = H.diagonal().contiguous()
         H_reg = regularize_hessian(H, sigma_reg=float(self.ldlq_sigma or DEFAULT_LDLQ_SIGMA))
         if not bool(H_reg.diagonal().isfinite().all()):
@@ -864,11 +865,13 @@ class ActivationSource:
                 raise GrammarError(f"{key}: block_ldl must return a contiguous {H_reg.dtype} "
                                    f"factor of shape {tuple(H_reg.shape)} on {H_reg.device}")
             ldl = checked_ldl_for_encode(ldl, block)
-        if held:
-            ready = torch.cuda.current_stream(H_reg.device).record_event() if H_reg.is_cuda else None
-            state = H_reg, ldl, hessian_diag, block, ready, zero_hessian
-            object.__setattr__(self, "_held_unit", (slot, state))
-        return H_reg, ldl, hessian_diag, block, held, zero_hessian
+        if not held:
+            return H_reg, ldl, hessian_diag, block, False, None, captured
+        zero_hessian = _is_zero_hessian(captured)
+        ready = torch.cuda.current_stream(H_reg.device).record_event() if H_reg.is_cuda else None
+        state = H_reg, ldl, hessian_diag, block, ready, zero_hessian
+        object.__setattr__(self, "_held_unit", (slot, state))
+        return H_reg, ldl, hessian_diag, block, True, zero_hessian, None
 
     @classmethod
     def from_capture(cls, path, *, resident_hessians=None, canonical_capture=None,
