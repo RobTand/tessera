@@ -168,7 +168,7 @@ def submit_and_collect(argv, directory, *, cores, memory_gib, walltime, fleet_ma
     resources = native(['resource', 'list'], 'resources-before')
     if resources.returncode:
         raise ValueError('Flux resource inspection failed; not submitted')
-    explicit = [arg.removeprefix('--requires=host:') for arg in argv if arg.startswith('--requires=host:')]
+    explicit = [arg.removeprefix('--requires=host:') for arg in argv[2:split] if arg.startswith('--requires=host:')]
     for host in explicit or ['sparky', 'sparklina']:
         for field in ('--query-gpu=utilization.gpu', '--query-compute-apps=process_name'):
             result = subprocess.run(['ssh', '-o', 'BatchMode=yes', host, 'nvidia-smi', field,

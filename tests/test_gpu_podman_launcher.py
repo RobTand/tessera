@@ -291,6 +291,15 @@ def test_submit_refuses_an_argv_that_does_not_carry_the_checked_request(tmp_path
     assert not out.exists() and not (negative / 'flux-calls').exists()
 
 
+def test_gpu_preflight_reads_the_host_pin_from_the_flux_options_only(tmp_path, monkeypatch):
+    """A payload argument that looks like a host pin must not move the idle-GPU preflight off the Sparks."""
+    module, argv, out = controlled_submission(tmp_path, monkeypatch)
+    argv[-1:] = ['/bin/echo', '--requires=host:decoy']
+    assert module['submit_and_collect'](argv, out, cores=1, memory_gib=8, walltime='10m') == 0
+    assert (out / 'sparky.utilization').is_file() and (out / 'sparklina.utilization').is_file()
+    assert not (out / 'decoy.utilization').exists()
+
+
 def test_launcher_converts_the_native_job_id_at_one_boundary(tmp_path):
     command, env, out = controlled_runtime(tmp_path)
     env['FLUX_JOB_ID'] = 'ƒ123'
