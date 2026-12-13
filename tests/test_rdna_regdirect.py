@@ -1,9 +1,11 @@
 """The Wave32 packer, independent window replay and native build boundary."""
 import ctypes
 from dataclasses import fields
+import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -1083,3 +1085,79 @@ def test_zero_mass_routes_keep_selected_logit_ratios(scoring):
         torch.testing.assert_close(weights, torch.tensor([0., -1.])[:k].softmax(0))
         raw = _rdna_topk_route_planes(x, top_k=k, renormalize=False, **options)
         assert not raw[2].any()
+
+
+# `hipcc --version` of the void venv SDK and of the celestia host, from the logs of #2460 and #3021.
+VOID_HIPCC = ("HIP version: 7.13.60980-c76140fa27\nAMD clang version 23.0.0git (https://github.com/ROCm/llvm-project.git "
+              "7beee31bc454a713137a7194c43f61c4525ebff4+PATCHED:2506c552d8428e2cc1778bef048b20f818e06bb3)")
+HOST_HIPCC = "HIP version: 7.1.52801-9999\nUbuntu clang version 21.1.8 (6ubuntu1)"
+CSRC = Path(__file__).resolve().parent / "csrc"
+
+
+def attested_hipcc():
+    from _rdna_hipcc_version import RECEIPT
+    return json.loads(RECEIPT.read_text())["compiler"]
+
+
+def test_isa_audit_accepts_the_serve_compiler():
+    from _rdna_hipcc_version import check_hipcc_version, normalize_hipcc_version
+
+    attested = attested_hipcc()
+    assert normalize_hipcc_version(attested + "\nTarget: x86_64-unknown-linux-gnu\nThread model: posix\n") == attested
+    for target, compiler in (("gfx1201", attested), ("gfx1151", attested), ("gfx1151", VOID_HIPCC)):
+        check_hipcc_version(compiler, target)
+
+
+@pytest.mark.parametrize("target,compiler,reason", [
+    ("gfx1201", HOST_HIPCC, "gfx1201: hipcc is"), ("gfx1151", HOST_HIPCC, "'AMD clang version 23.'"),
+    ("gfx1201", VOID_HIPCC, "gfx1201: hipcc is"),
+    ("gfx1151", VOID_HIPCC.replace("AMD clang", "clang"), "'AMD clang version 23.'"),
+    ("gfx1151", VOID_HIPCC.replace("version 23.", "version 22."), "'AMD clang version 23.'"),
+    ("gfx1151", VOID_HIPCC.partition("\n")[2], "'HIP version:' line"),
+    ("gfx1200", None, "unknown RDNA target 'gfx1200'")])
+def test_isa_audit_refuses_another_compiler_by_name(target, compiler, reason):
+    from _rdna_hipcc_version import RECEIPT, check_hipcc_version
+
+    compiler = compiler or attested_hipcc()
+    with pytest.raises(ValueError) as refusal:
+        check_hipcc_version(compiler, target)
+    assert reason in str(refusal.value)
+    if target != "gfx1200":
+        assert repr(compiler) in str(refusal.value) and RECEIPT.name in str(refusal.value)
+        assert target != "gfx1201" or repr(attested_hipcc()) in str(refusal.value)
+
+
+@pytest.mark.parametrize("receipt_compiler", ["", HOST_HIPCC])
+def test_isa_audit_refuses_a_receipt_without_the_serve_compiler(receipt_compiler):
+    from _rdna_hipcc_version import check_hipcc_version
+
+    with pytest.raises(ValueError, match="no 'compiler' field with an 'AMD clang version' line"):
+        check_hipcc_version(VOID_HIPCC, "gfx1151", receipt_compiler=receipt_compiler)
+
+
+@pytest.mark.parametrize("target", ["gfx1151", "gfx1201"])
+@pytest.mark.parametrize("script,args", [
+    (CSRC / "check_rdna_regdirect_a4.py", ("--target", None)), (CSRC / "check_rdna_regdirect.py", (None,)),
+    (CSRC / "check_rdna_regdirect_bf16.py", ("--target", None)), (CSRC / "rdna_window_isa.py", (None, "out"))],
+    ids=lambda value: getattr(value, "stem", None))
+def test_isa_audits_check_the_compiler_before_they_compile(script, args, target, tmp_path):
+    from _rdna_hipcc_version import RECEIPT
+
+    hipcc = tmp_path / "bin/hipcc"
+    hipcc.parent.mkdir()
+    # The stand-in compiler records each call that is not `--version`, then fails it.
+    hipcc.write_text('#!/bin/sh\nif [ "$1" = --version ]; then cat "$0.version"; else echo "$@" >> "$0.calls"; exit 1; fi\n')
+    hipcc.chmod(0o755)
+    calls = tmp_path / "bin/hipcc.calls"
+
+    def audit(compiler):
+        (tmp_path / "bin/hipcc.version").write_text(compiler + "\nTarget: x86_64-unknown-linux-gnu\n")
+        return subprocess.run([sys.executable, script, *(arg or target for arg in args)],
+                              cwd=tmp_path, capture_output=True, text=True,
+                              env=dict(os.environ, PATH=f"{hipcc.parent}{os.pathsep}{os.environ['PATH']}"))
+
+    refused = audit(HOST_HIPCC)
+    assert refused.returncode == 1 and not calls.exists() and not (tmp_path / "out").exists()
+    assert f"ValueError: {target}: hipcc is {HOST_HIPCC!r}" in refused.stderr and RECEIPT.name in refused.stderr
+    assert audit(attested_hipcc()).returncode == 1
+    assert f"--offload-arch={target}" in calls.read_text()

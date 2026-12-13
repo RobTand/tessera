@@ -134,6 +134,16 @@ ts_py_library(
 )
 
 ts_py_library(
+    name = "_rdna_hipcc_version",
+    srcs = [
+        "_rdna_hipcc_version.py",
+    ],
+    data = [
+        "//:docs/measurements/numerics/gfx1201_wmma_arith_receipt.json",
+    ],
+)
+
+ts_py_library(
     name = "_rdna_quant_build",
     srcs = [
         "_rdna_quant_build.py",
@@ -408,6 +418,7 @@ ts_py_library(
         "//src/tessera:__init__",
         "//src/tessera:rdna_regdirect",
         ":_rdna_gather_isa",
+        ":_rdna_hipcc_version",
         ":_rdna_sum_routes_isa",
         ":csrc/rdna_route_isa",
     ],
@@ -429,6 +440,7 @@ ts_py_library(
     ],
     deps = [
         ":_rdna_gather_isa",
+        ":_rdna_hipcc_version",
         ":_rdna_sum_routes_isa",
         ":csrc/rdna_route_isa",
     ],
@@ -450,6 +462,7 @@ ts_py_library(
     ],
     deps = [
         ":_rdna_gather_isa",
+        ":_rdna_hipcc_version",
         ":_rdna_sum_routes_isa",
         ":csrc/rdna_route_isa",
     ],
@@ -506,6 +519,7 @@ ts_py_library(
         "csrc/test_rdna_window.hip",
     ],
     deps = [
+        ":_rdna_hipcc_version",
         ":_rdna_sum_routes_isa",
         ":csrc/rdna_route_isa",
     ],
@@ -3043,6 +3057,7 @@ ts_py_library(
         "_nvfp4_stock.py",
         "_rdna_gate_up_sweep.py",
         "_rdna_gather_isa.py",
+        "_rdna_hipcc_version.py",
         "_rdna_quant_build.py",
         "_rdna_quant_sources.py",
         "_rdna_route_checks.py",
@@ -11590,6 +11605,7 @@ ts_py_library(
         "_nvfp4_stock.py",
         "_rdna_gate_up_sweep.py",
         "_rdna_gather_isa.py",
+        "_rdna_hipcc_version.py",
         "_rdna_quant_build.py",
         "_rdna_quant_sources.py",
         "_rdna_route_checks.py",
@@ -19315,10 +19331,14 @@ ts_py_library(
         "//src/tessera:routed_class_dispatch",
         "//src/tessera:wire",
         ":_rdna_gate_up_sweep",
+        ":_rdna_hipcc_version",
         ":_rdna_route_checks",
         ":_rdna_staging_check",
         ":_rdna_wmma_bounds",
         ":csrc/check_rdna_regdirect",
+        ":csrc/check_rdna_regdirect_a4",
+        ":csrc/check_rdna_regdirect_bf16",
+        ":csrc/rdna_window_isa",
     ],
 )
 
