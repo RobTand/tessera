@@ -85,7 +85,7 @@ while True:
 
 # The probe: it needs a ready serve, and it copies one pass of the protocol under its pass name.
 PROBE = r'''
-import json, os, pathlib, signal, sys, time
+import hashlib, json, os, pathlib, signal, sys, time
 port, out, name = sys.argv[1], pathlib.Path(sys.argv[2]), sys.argv[3]
 state = pathlib.Path(os.environ["FAKE_STATE"])
 (state / ("probe.%s.json" % name)).write_text(json.dumps(
@@ -111,9 +111,18 @@ if os.environ.get("FAKE_KILL_AT") == name:
     else:
         sys.exit("the serve did not die")
 summary = json.loads((state / kind / "T.eq.summary.json").read_text())
+diverge = os.environ.get("FAKE_DIVERGE_AT") == name
 for case in summary:
-    if case != "_admission":
-        (out / ("%s.eq.%s.json" % (name, case))).write_bytes((state / kind / ("T.eq.%s.json" % case)).read_bytes())
+    if case == "_admission":
+        continue
+    raw = json.loads((state / kind / ("T.eq.%s.json" % case)).read_text())
+    if diverge:  # one generated token that no eager pass produced, with its true digest
+        choice, diverge = raw["choices"][0], False
+        choice["token_ids"][0] += 1
+        digest = hashlib.sha256(json.dumps(choice["token_ids"]).encode())
+        digest.update(json.dumps(choice["logprobs"]["top_logprobs"], sort_keys=True).encode())
+        summary[case]["digests"][0] = digest.hexdigest()
+    (out / ("%s.eq.%s.json" % (name, case))).write_text(json.dumps(raw))
 (out / ("%s.eq.summary.json" % name)).write_text(json.dumps(summary))
 '''
 
@@ -192,12 +201,14 @@ def completed(tmp_path_factory):
         patch.setenv("T508_MOE_DETERMINISTIC", "1")
         patch.setenv("T695_DRAFT_LOG", str(rig.state / "draft"))
         rig.out = rig.root / "receipt.json"
+        rig.out.write_text("an earlier receipt")
         rig.returncode = driver.main(_argv(rig, build_receipt=str(rig.out), commit="f" * 40))
     return rig
 
 
 def test_the_arms_build_a_receipt_that_attests_the_launched_serve(completed):
     assert completed.returncode == 0
+    assert not completed.out.with_name(f"receipt.json.{os.getpid()}.tmp").exists()
     receipt = json.loads(completed.out.read_text())
     assert receipt["verdict"] == "equal"
     assert gr.equality_refusal(receipt) is None
@@ -271,6 +282,39 @@ def _stale_manifest_entry(rig):
     _write(rig.receipts / "manifest.json", {"rE2": {"flux_job_id": "earlier", "dispatch_attempt": "a" * 32}})
 
 
+def _receipt_over_the_manifest(rig):
+    return {"build_receipt": str(rig.receipts / "manifest.json")}
+
+
+def _receipt_in_an_arm_directory(rig):
+    return {"build_receipt": str(rig.receipts / "rG1" / "rG1.eq.summary.json")}
+
+
+def _receipt_in_another_runs_arm_directory(rig):
+    (rig.receipts / "earlier").mkdir(parents=True)
+    return {"build_receipt": str(rig.receipts / "earlier" / "engine-args-earlier.txt")}
+
+
+def _receipt_through_a_link_to_the_manifest(rig):
+    (rig.root / "alias.json").symlink_to(rig.receipts / "manifest.json")
+    return {"build_receipt": str(rig.root / "alias.json")}
+
+
+def _receipt_through_a_linked_directory(rig):
+    rig.receipts.mkdir()
+    (rig.root / "alias").symlink_to(rig.receipts, target_is_directory=True)
+    return {"build_receipt": str(rig.root / "alias" / "receipt.json")}
+
+
+def _receipt_is_the_receipts_directory(rig):
+    rig.receipts.mkdir()
+    return {"build_receipt": str(rig.receipts)}
+
+
+def _receipt_in_a_missing_directory(rig):
+    return {"build_receipt": str(rig.root / "missing" / "receipt.json")}
+
+
 @pytest.mark.parametrize("damage, changes, extra, refusal", [
     (None, {"interface": None}, (), "--interface"),
     (None, {"interface": ""}, (), "--interface"),
@@ -318,10 +362,17 @@ def _stale_manifest_entry(rig):
     (_glm_threshold, {}, (), "indexer_budget"),
     (_stale_arm_directory, {}, (), "rE2"),
     (_stale_manifest_entry, {}, (), "rE2"),
+    (_receipt_over_the_manifest, {}, (), "--build-receipt"),
+    (_receipt_in_an_arm_directory, {}, (), "--build-receipt"),
+    (_receipt_in_another_runs_arm_directory, {}, (), "--build-receipt"),
+    (_receipt_through_a_link_to_the_manifest, {}, (), "--build-receipt"),
+    (_receipt_through_a_linked_directory, {}, (), "--build-receipt"),
+    (_receipt_is_the_receipts_directory, {}, (), "--build-receipt"),
+    (_receipt_in_a_missing_directory, {}, (), "--build-receipt"),
 ])
 def test_a_plan_the_receipt_cannot_scope_is_refused_before_any_launch(rig, damage, changes, extra, refusal):
     if damage:
-        damage(rig)
+        changes = {**changes, **(damage(rig) or {})}
     with pytest.raises((SystemExit, driver.managed_window.Refused)) as refused:
         driver.main(_argv(rig, *extra, **changes))
     assert refusal in str(refused.value)
@@ -421,11 +472,24 @@ def test_a_model_config_that_changes_between_arms_stops_the_next_launch(rig, mon
 
 def test_a_model_config_that_changes_after_the_last_launch_is_not_attested(rig, monkeypatch):
     out = rig.root / "receipt.json"
+    out.write_text("an earlier receipt")
     monkeypatch.setenv("FAKE_MUTATE_AT", "rG1-long")
     # receipt.py hashes the new bytes for every arm and says equal; the planned digest does not match.
-    with pytest.raises(SystemExit, match="model_config_sha256"):
+    with pytest.raises(SystemExit, match="not published: .*model_config_sha256"):
         driver.main(_argv(rig, build_receipt=str(out)))
     assert graph_threshold(rig) == 2048 and (rig.receipts / "rG1" / "rG1-long.eq.summary.json").exists()
+    assert out.read_text() == "an earlier receipt"
+    assert not out.with_name(f"receipt.json.{os.getpid()}.tmp").exists()
+
+
+def test_a_receipt_that_is_not_equal_does_not_replace_the_destination(rig, monkeypatch):
+    out = rig.root / "receipt.json"
+    out.write_text("an earlier receipt")
+    monkeypatch.setenv("FAKE_DIVERGE_AT", "rG1-r2")
+    assert driver.main(_argv(rig, build_receipt=str(out))) == 1  # the producer's not_equal status
+    assert set(json.loads((rig.receipts / "manifest.json").read_text())) == set(ARMS)
+    assert out.read_text() == "an earlier receipt"
+    assert not out.with_name(f"receipt.json.{os.getpid()}.tmp").exists()
 
 
 def test_no_serve_starts_without_work_time_in_the_window(rig):

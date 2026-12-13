@@ -182,6 +182,13 @@ def plan(a: argparse.Namespace) -> list[tuple[str, bool, list[str], dict[str, st
                    & OWNED_FLAGS)
     if owned:
         raise SystemExit(f"serve flags: the driver writes {owned} itself")
+    if a.build_receipt:
+        # No directory is listed here, so the one rule that keeps the receipt off every arm's
+        # evidence, of this run or another, is a destination outside RECEIPTS.
+        out, root = a.build_receipt.resolve(), a.receipts.resolve()
+        if out == root or root in out.parents or out.is_dir() or not out.parent.is_dir():
+            raise SystemExit(f"--build-receipt: {a.build_receipt} must be a file outside {a.receipts}, "
+                             "in a directory that exists")
     launched = manifest(a.receipts)
     used = [arm for arm in arms if arm in launched or (a.receipts / arm).exists()]
     if used:
@@ -299,18 +306,13 @@ def run_arm(a: argparse.Namespace, envelope, arm: str, eager: bool, argv: list[s
 
 
 def build_receipt(a: argparse.Namespace, planned) -> int:
-    """Run the real producer on this invocation's arms; 0 iff the receipt attests the launched scope."""
+    """Run the real producer on this invocation's arms; 0 iff the receipt attests the launched scope.
+
+    The producer writes beside the destination. Only a verified receipt replaces the destination.
+    """
     names = {role: ",".join(arm for arm, eager, _, _ in planned if eager is (role == "--eager"))
              for role in ("--eager", "--graph")}
-    record = planned[0][3]
-    with tempfile.TemporaryDirectory(prefix="ga702-") as scratch:  # the producer's flat directory
-        done = subprocess.run(
-            [sys.executable, receipt.__file__, str(a.receipts), str(a.receipts / MANIFEST), str(a.build_receipt),
-             *(word for pair in names.items() for word in pair), "--interface", a.interface,
-             "--image", a.image, "--commit", a.commit, *(w for text in NOT_MEASURED for w in ("--not-measured", text))],
-            env={**os.environ, "TMPDIR": scratch})
-    if done.returncode:
-        return done.returncode
+    record, out = planned[0][3], a.build_receipt
     spec = json.loads(record["spec_json"] or "null")
     # The planned digest, never a new read: a config.json that changed after a launch must not verify.
     serve = {"image": a.image, "model_config_sha256": record["model_config_sha256"],
@@ -319,9 +321,22 @@ def build_receipt(a: argparse.Namespace, planned) -> int:
              "speculative_tokens": spec["num_speculative_tokens"] if spec else 0,
              "max_model_len": a.max_model_len, "max_num_seqs": a.max_num_seqs,
              "tensor_parallel_size": TENSOR_PARALLEL_SIZE, "fabric": graph_receipt.NO_FABRIC}
-    why = graph_receipt.verify(graph_equality.load_json_object(a.build_receipt), serve)
-    if why:
-        raise SystemExit(f"{a.build_receipt}: {why}")
+    unpublished = out.with_name(f"{out.name}.{os.getpid()}.tmp")
+    try:
+        with tempfile.TemporaryDirectory(prefix="ga702-") as scratch:  # the producer's flat directory
+            done = subprocess.run(
+                [sys.executable, receipt.__file__, str(a.receipts), str(a.receipts / MANIFEST), str(unpublished),
+                 *(word for pair in names.items() for word in pair), "--interface", a.interface, "--image", a.image,
+                 "--commit", a.commit, *(w for text in NOT_MEASURED for w in ("--not-measured", text))],
+                env={**os.environ, "TMPDIR": scratch})
+        if done.returncode:
+            return done.returncode
+        why = graph_receipt.verify(graph_equality.load_json_object(unpublished), serve)
+        if why:
+            raise SystemExit(f"{out}: not published: {why}")
+        os.replace(unpublished, out)
+    finally:
+        unpublished.unlink(missing_ok=True)
     return 0
 
 
