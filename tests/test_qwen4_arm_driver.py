@@ -15,6 +15,7 @@ import shlex
 import subprocess
 import sys
 import tempfile
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -479,16 +480,32 @@ def test_a_model_config_that_changes_between_arms_stops_the_next_launch(rig, mon
     assert graph_threshold(rig) == 2048 and _nothing_started(rig, ["rE2", "rG1"])
 
 
-def test_a_model_config_that_changes_after_the_last_launch_is_not_attested(rig, monkeypatch):
+def test_a_model_config_that_changes_after_the_last_launch_is_not_attested(rig, monkeypatch, capfd):
     out = rig.root / "receipt.json"
     out.write_text("an earlier receipt")
     monkeypatch.setenv("FAKE_MUTATE_AT", "rG1-long")
-    # receipt.py hashes the new bytes for every arm and says equal; the planned digest does not match.
-    with pytest.raises(SystemExit, match="not published: .*model_config_sha256"):
-        driver.main(_argv(rig, eager="rE1", build_receipt=str(out)))
+    # Every probe passed and the bytes still name the threshold; the launch records name other bytes.
+    assert driver.main(_argv(rig, eager="rE1", build_receipt=str(out))) == 1
+    assert "is not the config.json that the arm launched with" in capfd.readouterr().err
     assert graph_threshold(rig) == 2048 and (rig.receipts / "rG1" / "rG1-long.eq.summary.json").exists()
     assert out.read_text() == "an earlier receipt"
     assert not out.with_name(f"receipt.json.{os.getpid()}.tmp").exists()
+
+
+def test_a_receipt_for_another_scope_than_the_planned_one_is_not_published(rig):
+    a = driver.arguments(_argv(rig, eager="rE1"))
+    planned = driver.plan(a)
+    envelope = driver.managed_window.Envelope(time.time() + a.window_seconds)
+    for arm, eager, argv, record in planned:
+        driver.run_arm(a, envelope, arm, eager, argv, record)
+    a.build_receipt = rig.root / "control.json"
+    assert driver.build_receipt(a, planned) == 0 and gr.equality_refusal(json.loads(a.build_receipt.read_text())) is None
+    # The same equal receipt, but the caller now names a scope that no arm measured.
+    a.build_receipt, a.max_model_len = rig.root / "receipt.json", 4096
+    with pytest.raises(SystemExit, match=r"not published: .*max_model_len"):
+        driver.build_receipt(a, planned)
+    assert not a.build_receipt.exists()
+    assert not a.build_receipt.with_name(f"receipt.json.{os.getpid()}.tmp").exists()
 
 
 def test_a_receipt_that_is_not_equal_does_not_replace_the_destination(rig, monkeypatch):
@@ -559,6 +576,21 @@ def test_the_real_producer_refuses_a_blank_interface(completed, blank, tmp_path)
     refused = _producer(completed, tmp_path / "blank.json", interface=blank)
     assert refused.returncode != 0 and not (tmp_path / "blank.json").exists()
     assert "--interface names no vLLM interface" in refused.stderr
+
+
+def test_the_real_producer_refuses_a_model_config_that_changed_after_the_launch(completed, tmp_path):
+    # A later receipt.py run, with no driver process: the launch records carry the launched digest.
+    path = completed.model / "config.json"
+    original = path.read_text()
+    control = _producer(completed, tmp_path / "control.json")
+    assert control.returncode == 0, control.stdout + control.stderr
+    path.write_text(json.dumps({"text_config": {"indexer_budget": 2048}, "edited_after_launch": True}))
+    try:
+        refused = _producer(completed, tmp_path / "changed.json")
+    finally:
+        path.write_text(original)
+    assert refused.returncode != 0 and not (tmp_path / "changed.json").exists()
+    assert "is not the config.json that the arm launched with (model_config_sha256)" in refused.stderr
 
 
 @pytest.mark.parametrize("record", ["manifest", "engine-args", "snapshot"])

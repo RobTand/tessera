@@ -317,7 +317,8 @@ def build_receipt(a: argparse.Namespace, planned) -> int:
              for role in ("--eager", "--graph")}
     record, out = planned[0][3], a.build_receipt
     spec = json.loads(record["spec_json"] or "null")
-    # The planned digest, never a new read: a config.json that changed after a launch must not verify.
+    # The planned digest, never a new read. receipt.py refuses a config.json that changed after a
+    # launch; this scope holds the same rule for the receipt that it wrote.
     serve = {"image": a.image, "model_config_sha256": record["model_config_sha256"],
              "tessera_src_sha256": record["src_sha256"],
              "compilation_config": json.loads(next(r["compilation_json"] for _, eager, _, r in planned if not eager)),

@@ -319,7 +319,12 @@ def arm_scope(args: dict[str, str], arm: str, legacy_scripts: dict | None = None
         raise SystemExit(f"{arm}: the arm did not record {missing}; its scope is unknown")
     kernel = json.loads(_flag(argv, "--kernel-config", arm) or args.get("kernel_json") or "{}")
     kernel.pop("ir_op_priority", None)
-    return {"image": image, "model_config_sha256": sha256(config),
+    digest = sha256(config)
+    # An arm that recorded the digest of the config.json it launched with attests those bytes only.
+    if args.get("model_config_sha256", digest) != digest:
+        raise SystemExit(f"{arm}: {config} is not the config.json that the arm launched with "
+                         "(model_config_sha256)")
+    return {"image": image, "model_config_sha256": digest,
             "tessera_src_sha256": args["src_sha256"],
             "speculative_tokens": spec["num_speculative_tokens"] if spec is not None else 0,
             **values,
