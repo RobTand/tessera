@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import json
-from functools import partial
 import os
 import shutil
 import subprocess
@@ -156,7 +155,6 @@ def activation_checkpoint(tmp_path, monkeypatch, grid, rung, operator, routed, o
     plan = tmp_path / "plan.json"
     plan.write_text(json.dumps({target: {"grid": grid, "q256": rung, "activation_contract": operator}}))
     out = tmp_path / "out"
-    monkeypatch.setattr(export, "encode_linear_planes", partial(export.encode_linear_planes, scale_refit=0))
     monkeypatch.setattr(export, "output_partitions", lambda census, name: [256])
     monkeypatch.setattr("sys.argv", ["export", str(tmp_path), str(out), "--plan-json", str(plan),
                                     "--device", "cpu", "--allow-unrouted",

@@ -455,9 +455,12 @@ def test_unbacked_activation_export(tmp_path, monkeypatch, grid, rung, operator,
     path = tmp_path / "runtime-contract.json"
     path.write_text(json.dumps(payload))
     monkeypatch.setattr(contract, "contract_path", lambda: path)
+    encode = export.encode_linear_planes
     module, out = activation_checkpoint(tmp_path, monkeypatch, grid, rung, operator, routed, override)
-    monkeypatch.setattr(export, "encode_linears_planes",
-                        partial(export.encode_linears_planes, scale_refit=0))
+    # The shared helper keeps the default refit for the CUDA loader tests (#2641).
+    assert export.encode_linear_planes is encode
+    for name in ("encode_linear_planes", "encode_linears_planes"):
+        monkeypatch.setattr(export, name, partial(getattr(export, name), scale_refit=0))
     monkeypatch.setattr(sys, "argv", [*sys.argv, "--no-verify"])
     if override:
         def unnecessary(*args, **kwargs):

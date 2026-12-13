@@ -3473,6 +3473,7 @@ ts_py_library(
         "test_projection_import.py",
         "test_projection_smoke.py",
         "test_provenance.py",
+        "test_qualify_native_operator.py",
         "test_qwen4_arm_driver.py",
         "test_qwen4_v81_replay.py",
         "test_qwen4_v83_replay.py",
@@ -11982,6 +11983,7 @@ ts_py_library(
         "test_projection_import.py",
         "test_projection_smoke.py",
         "test_provenance.py",
+        "test_qualify_native_operator.py",
         "test_qwen4_arm_driver.py",
         "test_qwen4_v81_replay.py",
         "test_qwen4_v83_replay.py",
@@ -18542,6 +18544,49 @@ ts_py_library(
         "//src/tessera:__init__",
         "//src/tessera:errors",
         "//src/tessera:provenance",
+    ],
+)
+
+ts_py_test(
+    name = "test_qualify_native_operator",
+    path = "tests/test_qualify_native_operator.py",
+    library = ":test_qualify_native_operator_lib",
+    deps = [
+        "//experiments:bench_native_moe_operator",
+    ],
+    lane = "torch",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_test(
+    name = "test_qualify_native_operator.bytes",
+    path = "tests/test_qualify_native_operator.py",
+    library = ":test_qualify_native_operator_lib",
+    deps = [
+        "//experiments:bench_native_moe_operator",
+    ],
+    lane = "bytes",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_library(
+    name = "test_qualify_native_operator_lib",
+    srcs = [
+        "test_qualify_native_operator.py",
+    ],
+    deps = [
+        "//experiments:bench_native_operator",
+        "//experiments:qualify_native_operator",
+        "//src/tessera:__init__",
+        "//src/tessera:serving/__init__",
+        "//src/tessera:serving/bf16_route",
+        "//src/tessera:serving/lane",
     ],
 )
 

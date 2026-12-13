@@ -12015,6 +12015,10 @@ fail-closed behaviours, both deliberate, and neither one a silent pass.
 
 `tools/tessera_served_kl.py` scores eager RDNA or CUDA batch forwards against FP64
 log-probabilities from a BF16 teacher. Row j predicts prompt token j+1.
+A teacher manifest without a schema stores those FP64 log-probabilities.
+A `prismaquant.pact_teacher_logits.v2` manifest stores raw BF16, FP16 or FP32 head logits
+(BF16 as little-endian `uint16` bits). The reader refuses nonfinite logits and takes the FP64 `log_softmax`.
+It refuses every other schema and `stored_dtype` pair, and a window whose dtype differs from the manifest.
 The teacher manifest or its digest-bound capture receipt supplies the gate and model hashes.
 The scorer projects all scored rows together. Each target's FP32 logprob
 must agree with vLLM's prompt logprob. The scorer projects the final row
