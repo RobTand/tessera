@@ -13929,6 +13929,26 @@ the declared one; and the publish job's tag check reads the same table
 
 ### Mixed historical cached-unit producers
 
+For `--cached-units` and `--cached-expert-units`, the exporter reads the top-level
+manifest once. It requires a regular file and rejects symlinks in every path
+component. Supply `--cached-units-sha256` with 64 lowercase hexadecimal digits
+from an independent trusted source. The exporter checks the SHA-256 of the
+exact file bytes before it parses those bytes or constructs a bundle.
+This check applies to every schema, including v1.
+
+A v2 or v3 bundle can select Python packages to run. The exporter requires
+the caller's digest before it loads those packages. For a trusted campaign
+without a digest, `--allow-manifest-producers` temporarily permits the manifest
+to select code without authenticating the manifest. The two options exclude
+each other. Both modes check each package against its bound source digest.
+Plain v1 bundles can still omit both options.
+
+The `cached_units` or `cached_expert_units` receipt records the file digest in
+`manifest_raw_sha256` and the mode in `manifest_trust` (`pinned`,
+`allow_manifest_producers`, or `unpinned`). The existing `manifest_sha256`
+still covers canonical JSON. Partition identities bind the file digest and
+mode so all parts must agree.
+
 `tessera.cached_units.v3` is a closed composition of independently completed
 v1/v2 cached-unit cohorts. It has exact fields `schema`, `source`, and
 `children`; each child descriptor has `manifest: {path, sha256}` and
@@ -14027,7 +14047,8 @@ directories.
 The GLM CPU campaign launcher (`tools/run_glm_cached_cpu_export.py`) is a
 reuse-only wrapper around this same exporter. It requires digest-bound actual
 assignment, PACT result, export plan, selected-manifest receipt, H reference,
-priced scales and routed selection. It does not interpret or certify PACT:
+priced scales and routed selection. It passes the selected manifest digest
+from the verified bindings to `--cached-units-sha256`. It does not interpret or certify PACT:
 campaign review must accept that result's scope before submission. Durable
 progress is one `tessera.durable_progress.v1` JSON line per unit, printed by
 `tessera._dev.durable_progress.emit` only after the unit's file and directory are
