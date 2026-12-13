@@ -68,7 +68,7 @@ def require_input(x, num_terms):
 
 
 def quantize_nvfp4_multi_term_cuda(x, num_terms):
-    """Read each BF16 element once. Checks finiteness on each launch."""
+    """Encode the BF16 rows in one launch. Check each active element for finiteness."""
     require_input(x, num_terms)
     if not x.is_cuda or x.dtype != torch.bfloat16:
         raise ValueError("x must be CUDA BF16")

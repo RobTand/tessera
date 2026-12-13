@@ -425,14 +425,14 @@ def test_launch_quantize_register_widths_hold_their_static_asserts():
     src = (Path(nvfp4_quant.__file__).resolve().parent / "csrc" / "nvfp4_quant.cuh").read_text()
     body = src[src.index("void launch_quantize("):]
     body = body[:body.index("C10_CUDA_KERNEL_LAUNCH_CHECK();")]
-    branches = re.findall(r"if \(k == (\d+)\) \{(.*?)\}", body, re.S)
+    branches = re.findall(r"if \(k == (\d+)\) \{(.*?)\n    \}", body, re.S)
     widths = {}
     for k, branch in branches:
         k = int(k)
         small, vec8, fallback = (
-            re.search(r"if \(rows <= 32\) run_pairs\.template operator\(\)<(\d+), (\d+)>\(\);", branch),
-            re.search(r"else if \(vec8_ok\) run_vec8\.template operator\(\)<(\d+)>\(\);", branch),
-            re.search(r"else run_pairs\.template operator\(\)<(\d+), (\d+)>\(\);", branch),
+            re.search(r"if \(rows <= 32\) run_pairs\(N<(\d+)>\{\}, N<(\d+)>\{\}\);", branch),
+            re.search(r"else if \(vec8_ok\) run_vec8\(N<(\d+)>\{\}\);", branch),
+            re.search(r"else run_pairs\(N<(\d+)>\{\}, N<(\d+)>\{\}\);", branch),
         )
         assert small and vec8 and fallback, f"K={k}: dispatch is not rows<=32 pairs / vec8 / pairs"
         assert {int(small[1]), int(vec8[1]), int(fallback[1])} == {k}, f"K={k}: a template K differs"

@@ -1047,10 +1047,10 @@ the engine available, a build or packaging step must provide the library and its
 ## Experimental multi-term NVFP4 projection
 
 `tessera.multi_term_nvfp4` packs one to four activation terms into a Blackwell 16-row MMA tile.
-The fused quantizer reads each active BF16 row once. Each term encodes the FP32 residual with E2M1 nibbles and one UE4M3 scale per 16 values.
+The fused quantizer encodes each active BF16 row in one launch. Each term encodes the FP32 residual with E2M1 nibbles and one UE4M3 scale per 16 values.
 Each term and row has its own FP32 quantization multiplier.
 The activation storage per row is `T * (K/2 + K/16 + 4)` bytes.
-At K = 1024, 1792, 2048, 4096 and 7168, full-width CTAs (`512/896/1024` lanes, 8 lanes per 16-element group, 32-bit `bfloat162` loads when 4-byte aligned) handle small batches (`rows <= 32`) in `quantize_pairs`. For larger batches (`rows > 32`), non-SwiGLU 16-byte-aligned inputs dispatch to `quantize_vec8` (`K/8` lanes, `uint4` loads, `uint32_t` packed stores, and lane-pair 4-division E2M1 decode LUT sharing across the 2 lanes per 16-element group), while unaligned non-SwiGLU inputs and larger-batch fused-SwiGLU fallback rows use high-occupancy `quantize_pairs` (`224/256` lanes; `448` at K = 7168, which keeps eight pairs per lane as K = 4096 does). K = 7168 ([issue 3088](https://github.com/RobTand/tessera/issues/3088)) is not yet qualified on GB10; that waits for contract `v89`. Other widths use a shared FP32 residual row.
+At K = 1024, 1792, 2048, 4096 and 7168, full-width CTAs (`512/896/1024` lanes, 8 lanes per 16-element group, 32-bit `bfloat162` loads when 4-byte aligned) handle small batches (`rows <= 32`) in `quantize_pairs`. For larger batches (`rows > 32`), non-SwiGLU 16-byte-aligned inputs dispatch to `quantize_vec8` (`K/8` lanes, `uint4` loads, `uint32_t` packed stores, and lane-pair 4-division E2M1 decode LUT sharing across the 2 lanes per 16-element group), while unaligned non-SwiGLU inputs and larger-batch fused-SwiGLU fallback rows use high-occupancy `quantize_pairs` (`224/256` lanes; `448` at K = 7168, which keeps eight pairs per lane as K = 4096 does). K = 7168 ([issue 3088](https://github.com/RobTand/tessera/issues/3088)) is not yet qualified on GB10; that waits for contract `v89`. Other widths keep the FP32 residual row in shared memory if it fits. Wider rows recompute the residual from earlier terms.
 
 Two terms fit eight routes per expert. Three and four terms fit four routes.
 Larger static buckets in `nvfp4_multi_term_gemm` use term zero. The kernel accepts dense weights and equal-sized expert buckets with row-major scale bytes.
@@ -1103,7 +1103,7 @@ During profiling, the guard copies returned states into the caller's output. Dur
 An observer can enable per-layer counters before capture. The reducer reports calls and token counts.
 The two projection kernels report `[w13_hi, w13_lo, w2_hi, w2_lo]` for active logical routes.
 One output tile counts each active logical route. Its low counter tests the consuming kernel's low-term predicate (`act1 >= 0`).
-The stock T2 serve retains the device assertion on nonfinite active rows in `multi_term_nvfp4.cu`.
+The stock T2 quantizer checks for nonfinite active rows in `nvfp4_quant.cuh`.
 The uninstrumented kernels omit the votes and atomic additions.
 The [GB10 promotion receipt](measurements/2026-12-02-stock-nvfp4-t2-promotion.md) records each layer's counts during eager execution and full graph replay.
 
@@ -9177,15 +9177,18 @@ The loader refuses those cuts. Contract v74 has no qualification cell for either
 
 The WINDOW library implements the T2 projections for dense and routed weights.
 Dense T2 serving quantizes BF16 rows with `tessera_multi_term_nvfp4` through `src/tessera/serving/nvfp4_quant.py`. Routed T2 serving uses the WINDOW quantizer in `routed_fused_e2m1.py`. Both use the FP32 residual for the second term.
-The two quantizers are one code: `serving/csrc/nvfp4_quant.cuh` holds the register-resident row quantizer
+Both use the same implementation. `serving/csrc/nvfp4_quant.cuh` holds the register-resident row quantizer
 (`quantize_pairs`, `quantize_vec8`, `quantize_row`, `launch_quantize`), and `multi_term_nvfp4.cu` and the E2M1
 library of `routed_fused_window.cu` include it. `fp4::quantize_t2` is one launch with `terms = 2`. It has no FP32
 `[M, K]` residual buffer and no second launch. A width with no register-resident case keeps the residual row in
-shared memory, so `quantize_t2` refuses K above the device's opt-in shared-memory capacity, by name. The E2M1
+shared memory (`quantize_row`). A row wider than the opt-in shared memory (4 K bytes above it, for example
+K = 32768 on GB10) runs `quantize_row<SwiGLU, false>`: one launch, 0 B of dynamic shared memory and no global scratch.
+It reads x again for each term and subtracts the terms already written in the same `__fsub_rn` order, so it
+writes the same bits. The E2M1
 library builds without `--fmad=false`, so the header writes each product that feeds a division or a subtraction
 as `__fmul_rn`, and each residual as `__fsub_rn`. Only the `--fmad=false` library instantiates the SwiGLU cases.
 GB10 qualification is pending (Phase-2 v89): `torch.equal` on `q`, `sf` and `a` at each dispatch arm, 0 spills,
-no FFMA in the quantizer SASS, and decode tokens per joule. No compiler has built this header yet.
+no FFMA in the quantizer SASS, and decode tokens per joule. The CPU source checks cannot qualify a serving binary.
 Each term has one FP32 multiplier per input row and one UE4M3 scale per 16 columns.
 The BF16 dense and routed wrappers compute the multipliers over the columns on their rank.
 A caller that quantizes over full logical K passes the same row multipliers to each rank with its slice of codes and group scales.

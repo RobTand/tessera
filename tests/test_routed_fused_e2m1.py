@@ -1580,3 +1580,7 @@ def test_t2_quantizer_is_the_shared_single_pass_launch():
         assert " * " not in arg, arg
     assert divisions
     assert "-=" not in header and "- decode(" not in header and "6.f) *" not in header
+    # A width past opt-in shared memory takes the zero-shared-memory arm, never a refusal, and the
+    # header is C++17: PyTorch builds both libraries with -std=c++17.
+    assert "residual capacity" not in header and "[&]<" not in header and "operator()<" not in header
+    assert "quantize_row<SwiGLU, false><<<rows, THREADS, 0, stream>>>(" in header

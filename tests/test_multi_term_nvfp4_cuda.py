@@ -46,6 +46,15 @@ def test_packed_gemm(m, k, terms):
                        round_fp64_to_bf16(expected))
 
 
+@pytest.mark.parametrize("terms", [1, 2, 3, 4])
+@pytest.mark.parametrize("k", [8192, 32768, 65536])
+def test_row_quantizer_wide_k(terms, k):
+    """tessera#3092: a row wider than opt-in shared memory recomputes its residual and keeps the reference bits."""
+    x = torch.randn(3, k, generator=torch.Generator().manual_seed(k)).bfloat16()
+    gpu = quantize_nvfp4_multi_term_cuda(x.cuda(), terms)
+    assert all(torch.equal(p.cpu(), ref) for p, ref in zip(gpu, quantize_nvfp4_multi_term(x, terms)))
+
+
 @pytest.mark.parametrize('terms', [1, 2, 3, 4])
 @pytest.mark.parametrize("k", [256, 1024, 1792, 2048, 4096, 7168])
 def test_batched_edges(terms, k):
