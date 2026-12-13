@@ -461,6 +461,51 @@ def test_a_wide_default_plan_keeps_its_owned_inputs_in_the_shared_budget(monkeyp
         wv.window_plan_cache_clear()
 
 
+def test_a_worker_that_exits_during_a_budget_scan_does_not_deadlock_it(monkeypatch):
+    """The shared budget registers each thread's plan map by a weak reference, so an
+    exited worker's plans stop counting (tessera#2957). A scan holds each live map
+    while it reads it: a worker that exits mid-scan leaves the scan the map's last
+    reference, and the map dies inside the scan, under the budget lock. A weakref
+    callback that took that lock deadlocked the scan (#2957 Codex R2 P2)."""
+    from types import SimpleNamespace
+    import threading
+    import weakref
+
+    meta, probe = torch.device("meta"), object()
+    wv.window_plan_cache_clear()
+    base = wv._retained_bytes(meta)
+    made, leave = threading.Event(), threading.Event()
+    maps, witness, totals = [], [], []
+
+    def worker():
+        plans, _ = wv._window_maps()
+        plans["probe"] = SimpleNamespace(device=probe, buffer_bytes=5)
+        maps.append(weakref.ref(plans))
+        made.set()
+        assert leave.wait(timeout=60)
+
+    real_key = wv._device_key
+
+    def key(device):
+        if device is not probe:
+            return real_key(device)
+        leave.set()                  # the worker exits while the scan holds its map
+        exiting.join(timeout=60)
+        witness.append(not exiting.is_alive() and maps[0]() is not None)
+        return meta
+
+    exiting = threading.Thread(target=worker)
+    exiting.start()
+    assert made.wait(timeout=60)
+    monkeypatch.setattr(wv, "_device_key", key)
+    scan = threading.Thread(target=lambda: totals.append(wv._retained_bytes(meta)), daemon=True)
+    scan.start()
+    scan.join(timeout=60)
+    assert not scan.is_alive(), "the scan deadlocked when the exited worker's map died inside it"
+    assert witness == [True] and totals == [base + 5] and maps[0]() is None
+    assert wv._retained_bytes(meta) == base
+
+
 @pytest.mark.parametrize("entry", ["encode", "fused"])
 def test_both_entry_points_budget_the_targets_device(monkeypatch, entry):
     """The default chunk is sized from the budget of the device the targets are on."""
