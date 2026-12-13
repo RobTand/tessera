@@ -1,4 +1,5 @@
 """Exercise DFlash graph admission and eager equivalence without a GPU or vLLM."""
+from dataclasses import dataclass
 from types import SimpleNamespace as NS
 
 import pytest
@@ -152,6 +153,7 @@ def test_dflash_refuses_undeclared_active_options(nope, monkeypatch, field, valu
 @pytest.mark.parametrize("options,expected", [
     ({"cudagraph_capture_sizes": [8, 64]}, "target verification and draft prefill: [16, 24, 32, 40, 48, 56]"),
     ({"mode": Mode.VLLM_COMPILE, "custom_ops": ["none"]}, "custom_ops resolves to ['none']"),
+    ({"custom_ops": ["none"]}, "custom_ops resolves to ['none']"),
 ])
 def test_verified_dflash_still_reports_arithmetic_gaps(nope, monkeypatch, options, expected):
     config, receipt = _case(**options)
@@ -159,3 +161,16 @@ def test_verified_dflash_still_reports_arithmetic_gaps(nope, monkeypatch, option
     assert nope._config_reason(config) is None
     gap = nope.eager_equivalence_gap(config)
     assert gap is not None and expected in gap
+
+
+def test_dflash_matches_resolved_pass_config(nope, monkeypatch):
+    @dataclass
+    class PassConfig:
+        fuse_norm_quant: bool
+
+    config, receipt = _case(pass_config={"fuse_norm_quant": True})
+    _compatible(nope, monkeypatch, config, receipt)
+    config.compilation_config.pass_config = PassConfig(True)
+    assert nope._config_reason(config) is None
+    config.compilation_config.pass_config = PassConfig(False)
+    _refuses(nope, config)
