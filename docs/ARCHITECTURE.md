@@ -10158,8 +10158,10 @@ tensor keyed by its sha256 hex, to `tessera_shared_alphabets.safetensors`
 (`shared_alphabet.SIDECAR_NAME`). That file name is reserved. An exported
 shard keeps its source name, and the loader reads that name as the sidecar
 with or without the flag. So the exporter refuses a source shard of that name
-before it encodes, with or without the flag, and a part whose index names it
-as a weight shard is refused. It records
+before it encodes, with or without the flag. It also refuses an indexed shard
+name that is not a bare file name, because `./tessera_shared_alphabets.safetensors`
+names the same path. A part whose index names it as a weight shard is refused,
+and the merge does not hash that file ahead of the refusal. It records
 `shared_alphabets: {file, sha256, tables: {sha256: bytes}}` in
 `tessera_serving_manifest.json`. It
 declares `quantization_config.schema_minor = 9` in every part of the run.
@@ -10172,7 +10174,8 @@ was read from vLLM 0.16.0's `weight_utils`, not from the pinned serve image
 (`vllm>=0.28`).
 
 **A part's sidecar is proved against its wires.** `validate_serving_part`
-and `merge_serving_parts` share one proof (`serving_parts._part_tables`).
+and `merge_serving_parts` share one proof (`serving_parts._part_tables`). Its sidecar check is
+`serving_parts.checkpoint_shared_tables`.
 `_routed_wire_tables` reads every routed wire once, in file order. Each wire
 must be a 1-D `uint8` fused container of Tessera artifacts, and only each
 member's header and manifest are parsed (`container.parse_head`). It collects
@@ -10189,9 +10192,11 @@ minor 7, and minor-9 wires without the flag. A dedup part whose routed wires
 all hold their own tables writes no sidecar and still declares minor 9, as
 every part of the run does. The merge publishes one sidecar that holds each
 distinct table once (`tests/test_serving_parts.py`). `vocab_swap.swap_vocab`
-carries a dedup body's sidecar byte for byte, held to its manifest record,
-and charges it in the totals. It refuses a sidecar that the record does not
-name (`tests/test_tied_vocab_serving.py`).
+carries a dedup body's sidecar byte for byte and charges it in the totals.
+It applies `checkpoint_shared_tables` to the body's routed wires and manifest
+record. So it refuses a minor-9 body whose sidecar and record were both
+deleted, a sidecar that the record does not name, and a table that no wire
+names (`tests/test_tied_vocab_serving.py`).
 
 **At load.** `moe_route.checkpoint_shared_tables` reads the sidecar of the
 local model folder once per file (`shared_alphabet.checkpoint_tables`, which

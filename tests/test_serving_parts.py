@@ -953,6 +953,48 @@ def test_a_part_whose_index_names_the_sidecar_as_a_weight_shard_refuses(tmp_path
     assert not (tmp_path / "merged").exists()
 
 
+def test_a_part_whose_index_names_the_sidecar_never_opens_it_while_hashing_ahead(tmp_path, monkeypatch):
+    """Codex R3 P1-3 on #3086: the merge hashed each indexed shard ahead on a pool before the
+    part's proof refused the reserved name, so a FIFO at the sidecar path blocked a worker
+    and the merge never returned.  The pool never opens the sidecar, and the merge refuses
+    the part by that name."""
+    import errno
+    import os
+    import threading
+
+    from tessera.shared_alphabet import SIDECAR_NAME
+
+    monkeypatch.setattr(checkpoint_identity, "_affinity_cpus", lambda: 4)
+    source, paths, _plan = _moe_plan_parts(tmp_path)
+    fifo = paths[0] / SIDECAR_NAME
+    os.mkfifo(fifo)
+    index_path = paths[0] / "model.safetensors.index.json"
+    index = json.loads(index_path.read_text())
+    index["weight_map"] = dict.fromkeys(index["weight_map"], SIDECAR_NAME)
+    index_path.write_text(json.dumps(index))
+    raised = []
+
+    def merge():
+        try:
+            parts.merge_serving_parts(paths, tmp_path / "merged", source)
+        except ValueError as exc:
+            raised.append(str(exc))
+
+    worker = threading.Thread(target=merge, daemon=True)
+    worker.start()
+    worker.join(timeout=120)
+    if worker.is_alive():
+        os.close(os.open(fifo, os.O_WRONLY | os.O_NONBLOCK))  # release the blocked reader
+        worker.join()
+        pytest.fail(f"the merge opened {SIDECAR_NAME} (a FIFO) and blocked")
+    assert raised == [f"partition 0: the index names {SIDECAR_NAME} as a weight shard; "
+                      "that file name is reserved for the part's shared WINDOW tables"]
+    with pytest.raises(OSError) as no_reader:
+        os.open(fifo, os.O_WRONLY | os.O_NONBLOCK)
+    assert no_reader.value.errno == errno.ENXIO
+    assert not (tmp_path / "merged").exists()
+
+
 def test_a_part_sidecar_that_is_a_symlink_refuses(tmp_path):
     """Codex R1 P1-4 on #3086: a part's sidecar is read as a regular file, never through a
     symlink, by the part's validation and by the merge."""

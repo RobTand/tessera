@@ -207,7 +207,7 @@ from tessera.unit_codec import parse_unit_metadata, served_table_sha256  # noqa:
 from tessera.checkpoint_identity import read_serving_manifest, sha256_files, unique_json_pairs  # noqa: E402
 from tessera.resident_pricing import dense_fused_roles_eligible, pricing_backend  # noqa: E402
 from tessera.serving_parts import (  # noqa: E402
-    BODY_LAYER, RDNA_TILE_ROWS, SCHEMA as PART_SCHEMA, dense_resident_bytes_resident_mode,
+    _leaf, BODY_LAYER, RDNA_TILE_ROWS, SCHEMA as PART_SCHEMA, dense_resident_bytes_resident_mode,
     canonical_required_lanes, export_identity, checkpoint_quant_method, dense_static_scale_bytes, exporter_code_root, git_hash,
     is_rdna_pricing_backend, mtp_draft_duplicates_vocabulary, mtp_draft_embed_head_duplicate_bytes,
     mtp_draft_layers, parse_partition,
@@ -1252,7 +1252,7 @@ def quantizable(src: Path, *, selected=(), config=None, snapshot=None, inspected
         weight_map = read_serving_manifest(index)["weight_map"]
         shards: dict[str, list[str]] = {}
         for tensor, shard in weight_map.items():
-            shards.setdefault(shard, []).append(tensor)
+            shards.setdefault(_leaf(shard), []).append(tensor)
         if snapshot is not None:
             for shard in shards:
                 snapshot.watch(src / shard)

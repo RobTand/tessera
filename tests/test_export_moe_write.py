@@ -1009,6 +1009,37 @@ def test_a_source_shard_named_as_the_sidecar_is_refused_before_any_encode(
     assert not (tmp_path / "out" / "config.json").exists()
 
 
+@pytest.mark.parametrize("extra", [(), ("--dedup-window-tables",)], ids=["self-contained", "dedup"])
+def test_an_indexed_source_shard_that_resolves_to_the_sidecar_is_refused_before_any_encode(
+        tmp_path, monkeypatch, cpu_trellis_patch, extra):
+    """Codex R3 P0-1 on #3086: the index's shard name ``./tessera_shared_alphabets.safetensors``
+    passed the literal ``SIDECAR_NAME in shards`` check, and ``out / name`` is the sidecar's
+    path.  The exporter refuses each indexed shard that is not a bare file name before it
+    encodes or writes a shard."""
+    import export_moe_write_support as support
+    from tessera.shared_alphabet import SIDECAR_NAME
+
+    write = support._write
+
+    def indexed_as_the_sidecar(root, tensors, config=None):
+        src = write(root, tensors, config)
+        (src / "model.safetensors").rename(src / SIDECAR_NAME)
+        (src / "model.safetensors.index.json").write_text(json.dumps(
+            {"weight_map": dict.fromkeys(tensors, "./" + SIDECAR_NAME)}))
+        return src
+
+    monkeypatch.setattr(support, "_write", indexed_as_the_sidecar)
+    monkeypatch.setattr(*cpu_trellis_patch)
+    monkeypatch.setattr(export, "encode_linear_planes", partial(export.encode_linear_planes, scale_refit=0))
+    scales, plan = _nvfp4_scales(experts=2), {STACK: {"grid": "E2M1x2", "q256": 896}}
+    with pytest.raises(ValueError, match=f"shard must be a local filename: '\\./{SIDECAR_NAME}'"):
+        _export(tmp_path, monkeypatch, _nvfp4_stack_tensors(experts=2), plan, "--device", "cpu",
+                "--input-scales", str(_input_scales_file(tmp_path, scales)), *extra,
+                config=_nvfp4_config(experts=2))
+    assert not (tmp_path / "out" / SIDECAR_NAME).exists()
+    assert not (tmp_path / "out" / "config.json").exists()
+
+
 def test_a_minor_9_role_is_cut_from_its_store_spans_and_its_fetched_table():
     """Codex R1 P1-6 on #3086: ``serving.sharding.shard_role_from_spans`` took no
     ``shared_tables``, so the serving seam refused every minor-9 role.  A rank fetches the

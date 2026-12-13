@@ -17,9 +17,10 @@ from .source_digest_cache import SourceDigestCache
 from .checkpoint_files import auxiliary_files
 from .embedding_export import EMBEDDING_WEIGHT, OWNER, encode_embedding, plan_embedding
 from .metadata import SUPPORTED_QUANT_METHODS, requires_input_global_scale
-from .serving_parts import checkpoint_quant_method, git_hash, summarize_modules
+from .serving_parts import (_routed_wire_tables, checkpoint_quant_method, checkpoint_shared_tables, git_hash,
+                            summarize_modules)
 from .serving_plan import validate_serving_plan
-from .shared_alphabet import SIDECAR_NAME, sidecar_bytes
+from .shared_alphabet import SIDECAR_NAME
 from .stock import vllm_fp4_predicate
 from .vocab_geometry import require_vocab_keys
 
@@ -52,12 +53,8 @@ def swap_vocab(src, bf16, out, spec, *, device, input_global_scale=None):
     if set(inventory.values()) != {WEIGHTS}:
         raise ValueError("vocabulary swap requires one monolithic model.safetensors")
     # A dedup body's wires name tables its sidecar holds (tessera#2934): the
-    # body is carried with the bytes its manifest record names, or not at all.
-    sidecar, shared = sidecar_bytes(src / SIDECAR_NAME), manifest.get("shared_alphabets")
-    if (sidecar is None) != (shared is None) or sidecar is not None and (
-            shared.get("file") != SIDECAR_NAME or hashlib.sha256(sidecar).hexdigest() != shared.get("sha256")):
-        raise ValueError(f"{SIDECAR_NAME} is not the file the source manifest's shared_alphabets record names")
-    sidecar = sidecar or b""
+    # body is carried with exactly the tables its wires and its manifest name, or not at all.
+    sidecar = checkpoint_shared_tables("source", src, manifest, _routed_wire_tables("source", src, inventory, modules))[0]
     quant = cfg.get("quantization_config")
     if quant is None and not modules:
         from .export_serving import ignored_modules, serving_quantization_config

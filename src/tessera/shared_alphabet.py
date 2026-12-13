@@ -185,10 +185,13 @@ def _open_sidecar(path):
             raise
         raise SchemaError(f"{path}: {SIDECAR_NAME} is a symlink; a checkpoint keeps its "
                           "shared tables in a regular file") from exc
-    if not stat.S_ISREG(os.fstat(fd).st_mode):
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise SchemaError(f"{path}: {SIDECAR_NAME} is not a regular file")
+        return os.fdopen(fd, "rb")
+    except BaseException:
         os.close(fd)
-        raise SchemaError(f"{path}: {SIDECAR_NAME} is not a regular file")
-    return os.fdopen(fd, "rb")
+        raise
 
 
 def sidecar_bytes(path) -> "bytes | None":

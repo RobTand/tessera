@@ -136,10 +136,12 @@ def _output_payloads(loaded) -> list:
     A part whose index cannot name them contributes nothing here; the merge
     refuses it at its own check.
     """
+    from .shared_alphabet import SIDECAR_NAME
+
     payloads = []
     for _rank, path, _part, _manifest, _config, index in loaded:
         try:
-            payloads.extend([path / _leaf(name) for name in sorted(set(index["weight_map"].values()))])
+            payloads.extend([path / _leaf(name) for name in sorted(set(index["weight_map"].values()) - {SIDECAR_NAME})])
         except Exception:
             continue
     return payloads
@@ -1247,7 +1249,7 @@ def _prove_part_contents(rank, count, path, part, manifest, index, whole, source
     _prove_part_embedding(rank, path, manifest, local_map, schemes, options.get("fit_tp_size"))
     validate_explicit_plan(plan, modules, qconfig["config_groups"], partition=(rank, count))
     tables = _part_tables(rank, path, manifest, options, qconfig,
-                          _routed_wire_tables(rank, path, local_map, modules))
+                          _routed_wire_tables(f"partition {rank}", path, local_map, modules))
 
     field = "research_selected_moe"
     execution = None
@@ -1380,7 +1382,7 @@ def _merged_batch_widths(loaded) -> dict | None:
     return dict(sorted(widths.items(), key=lambda item: int(item[0])))
 
 
-def _routed_wire_tables(rank, path: Path, local_map, modules) -> dict:
+def _routed_wire_tables(label, path: Path, local_map, modules) -> dict:
     """``{sha256 hex: bytes}`` of each shared table the part's routed wires name (tessera#2934).
 
     Every routed wire is read once, in file order, and must be a 1-D uint8
@@ -1405,7 +1407,7 @@ def _routed_wire_tables(rank, path: Path, local_map, modules) -> dict:
             for wire in sorted(wires, key=lambda name: header[name]["data_offsets"][0]):
                 lo, hi = header[wire]["data_offsets"]
                 if header[wire].get("dtype") != "U8" or header[wire].get("shape") != [hi - lo]:
-                    raise ValueError(f"partition {rank}: {wire}: a routed wire is a one-dimensional "
+                    raise ValueError(f"{label}: {wire}: a routed wire is a one-dimensional "
                                      "uint8 tensor")
                 handle.seek(start + lo)
                 try:
@@ -1416,10 +1418,10 @@ def _routed_wire_tables(rank, path: Path, local_map, modules) -> dict:
 
                             key, nbytes = head.shared_alphabet_sha256.hex(), window_table_bytes(head)
                             if referenced.setdefault(key, nbytes) != nbytes:
-                                raise ValueError(f"partition {rank}: {wire}: shared table {key} is "
+                                raise ValueError(f"{label}: {wire}: shared table {key} is "
                                                  f"{nbytes} bytes here and {referenced[key]} elsewhere")
                 except TesseraError as exc:
-                    raise ValueError(f"partition {rank}: {wire}: {exc}") from exc
+                    raise ValueError(f"{label}: {wire}: {exc}") from exc
     return referenced
 
 
@@ -1427,39 +1429,13 @@ def _part_tables(rank, path: Path, manifest, options, qconfig, referenced) -> di
     """A part's shared WINDOW tables, proved against its manifest's record, the tables its
     routed wires name (``referenced``) and its sealed export identity (tessera#2934).
 
-    The sidecar is read once, as a regular file and never through a symlink
-    (``shared_alphabet.sidecar_bytes``), and its digest and tables are taken
-    from those same bytes.  It holds exactly the tables the wires name, each
-    at its unit's length.  A minor-9 wire needs the sealed
+    The sidecar holds exactly the tables the wires name, each at its unit's
+    length (``checkpoint_shared_tables``).  A minor-9 wire needs the sealed
     ``dedup_window_tables``, and a part declares minor 9 exactly when that is
     set.  A dedup part whose wires name no table holds no sidecar.
     """
     from .container import SHARED_ALPHABET_SCHEMA_MINOR
-    from .errors import TesseraError
-    from .shared_alphabet import SIDECAR_NAME, parse_shared_tables, sidecar_bytes
 
-    record = manifest.get("shared_alphabets")
-    try:
-        data = sidecar_bytes(path / SIDECAR_NAME)
-    except TesseraError as exc:
-        raise ValueError(f"partition {rank}: {exc}") from exc
-    if record is None:
-        if data is not None:
-            raise ValueError(f"partition {rank}: {SIDECAR_NAME} is present and the part's "
-                             "manifest declares no shared_alphabets")
-        tables = {}
-    elif (record.get("file") != SIDECAR_NAME or data is None
-            or hashlib.sha256(data).hexdigest() != record.get("sha256")):
-        raise ValueError(f"partition {rank}: {SIDECAR_NAME} is not the file its manifest's "
-                         "shared_alphabets record names")
-    else:
-        try:
-            tables = parse_shared_tables(data, path / SIDECAR_NAME)
-        except TesseraError as exc:
-            raise ValueError(f"partition {rank}: {exc}") from exc
-        if {key: len(table) for key, table in tables.items()} != record.get("tables"):
-            raise ValueError(f"partition {rank}: {SIDECAR_NAME} holds other tables than its "
-                             "manifest's shared_alphabets record lists")
     if "dedup_window_tables" in options and options["dedup_window_tables"] is not True:
         raise ValueError(f"partition {rank}: the sealed dedup_window_tables is "
                          f"{options['dedup_window_tables']!r}; an export seals it only as true")
@@ -1471,15 +1447,52 @@ def _part_tables(rank, path: Path, manifest, options, qconfig, referenced) -> di
     if referenced and not dedup:
         raise ValueError(f"partition {rank}: its routed wires name shared tables, and its sealed "
                          "export identity does not set dedup_window_tables")
+    return checkpoint_shared_tables(f"partition {rank}", path, manifest, referenced)[1]
+
+
+def checkpoint_shared_tables(label, path: Path, manifest, referenced) -> tuple:
+    """``(sidecar bytes, tables)`` of the checkpoint or part in ``path``: its sidecar proved
+    against its manifest's ``shared_alphabets`` record, and holding exactly the tables its
+    routed wires name (``referenced``, from ``_routed_wire_tables``; tessera#2934).
+
+    The sidecar is read once, as a regular file and never through a symlink
+    (``shared_alphabet.sidecar_bytes``), and its digest and tables are taken
+    from those same bytes.
+    """
+    from .errors import TesseraError
+    from .shared_alphabet import SIDECAR_NAME, parse_shared_tables, sidecar_bytes
+
+    record = manifest.get("shared_alphabets")
+    try:
+        data = sidecar_bytes(path / SIDECAR_NAME)
+    except TesseraError as exc:
+        raise ValueError(f"{label}: {exc}") from exc
+    if record is None:
+        if data is not None:
+            raise ValueError(f"{label}: {SIDECAR_NAME} is present and its "
+                             "manifest declares no shared_alphabets")
+        tables = {}
+    elif (record.get("file") != SIDECAR_NAME or data is None
+            or hashlib.sha256(data).hexdigest() != record.get("sha256")):
+        raise ValueError(f"{label}: {SIDECAR_NAME} is not the file its manifest's "
+                         "shared_alphabets record names")
+    else:
+        try:
+            tables = parse_shared_tables(data, path / SIDECAR_NAME)
+        except TesseraError as exc:
+            raise ValueError(f"{label}: {exc}") from exc
+        if {key: len(table) for key, table in tables.items()} != record.get("tables"):
+            raise ValueError(f"{label}: {SIDECAR_NAME} holds other tables than its "
+                             "manifest's shared_alphabets record lists")
     held = {key: len(table) for key, table in tables.items()}
     if held != referenced:
         other = sorted((key, held[key], referenced[key]) for key in held.keys() & referenced.keys()
                        if held[key] != referenced[key])
         raise ValueError(
-            f"partition {rank}: {SIDECAR_NAME} must hold exactly the shared tables its routed wires "
+            f"{label}: {SIDECAR_NAME} must hold exactly the shared tables its routed wires "
             f"name: missing {sorted(referenced.keys() - held.keys())}, unnamed "
             f"{sorted(held.keys() - referenced.keys())}, of another length (held, named) {other}")
-    return tables
+    return data or b"", tables
 
 
 def merge_serving_parts(paths, out: Path, source: Path, *, move=False,
