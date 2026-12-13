@@ -3,9 +3,8 @@
 Arm A quantizes every routed expert's gate/up against the layer's shared
 Hessian.  Arm B quantizes expert ``e`` against ``H_e = (1-eps) H_routed_e +
 eps H_shared`` (``moe_hessian_streaming``).  Both arms run the real LDLQ
-encoder (``export.encode_linears_planes``) at the same rung, so every unit has
-the same exact byte count by construction; the harness checks that and fails
-if the bytes differ.
+encoder (``export.encode_linears_planes``) at the same rung. The harness scores
+the decoded payloads and requires equal bytes for each expert and projection.
 
 The score is **held-out**: tokens the Hessians never saw, routed by the layer's
 own router.  Three numbers per arm and rung:
@@ -49,6 +48,7 @@ from .decode import reconstruct_unit
 from .errors import GrammarError
 from .export import DEFAULT_CODE, DEFAULT_LDLQ_BLOCK, DEFAULT_LDLQ_SIGMA, encode_linears_planes
 from .moe_hessian_streaming import DEFAULT_EPS, _Replay, convex_eps, stream_layers
+from .unit_codec import parse_unit_artifact
 
 SCHEMA = "tessera.moe_hessian_ab.v1"
 #: Rungs of the arity-1 E2M1 grid that land at 2.02 / 2.52 / 2.76 bpp.
@@ -128,17 +128,26 @@ def _factor(H, block):
 
 
 def _encode_expert(layer, expert, factor, rungs, *, block, scale_refit):
-    """gate and up of one expert against ``factor`` at every rung: ``{q256: (recon [2,...], bytes, bpp)}``."""
+    """Decode and verify each gate and up payload once per rung."""
     weights = [layer.gate[expert].bfloat16(), layer.up[expert].bfloat16()]
     out = {}
     for q256 in rungs:
         encoded = encode_linears_planes(
             weights, grid=E2M1_GRID, q256=q256, verify=False, scale_refit=scale_refit,
             ldl=[factor, factor], ldl_block=block)
-        recon = torch.stack([reconstruct_unit(unit, forests, DEFAULT_CODE).float()
-                             for _, unit, forests in encoded])
-        out[q256] = (recon, sum(exported.exact_bytes for exported, _, _ in encoded),
-                     float(encoded[0][0].bpp))
+        recon, sizes = [], {}
+        for name, (exported, unit, forests) in zip(("gate", "up"), encoded, strict=True):
+            parsed = parse_unit_artifact(exported.blob, device=layer.gate.device)
+            decoded = reconstruct_unit(parsed.unit, parsed.forests, parsed.code)
+            if not torch.equal(decoded, reconstruct_unit(unit, forests, DEFAULT_CODE)):
+                raise GrammarError(f"{layer.name} q256 {q256} expert {expert} {name}: "
+                                   "wire and encoder reconstructions differ")
+            recon.append(decoded.float())
+            sizes[name] = parsed.manifest.terminals[0].exact_bytes
+            if sizes[name] != exported.exact_bytes:
+                raise GrammarError(f"{layer.name} q256 {q256} expert {expert} {name}: "
+                                   f"wire and export bytes differ ({sizes[name]} vs {exported.exact_bytes})")
+        out[q256] = (*recon, sizes)
     return out
 
 
@@ -169,9 +178,8 @@ def _run_arm(layer: LayerData, eps, rungs, *, shared_factor, block, scale_refit,
                                  experts=experts, sink=sink, eps=eps, budget_bytes=budget_bytes)
     arm = {}
     for q256 in rungs:
-        arm[q256] = (torch.stack([done[e][q256][0][0] for e in range(experts)]),
-                     torch.stack([done[e][q256][0][1] for e in range(experts)]),
-                     sum(done[e][q256][1] for e in range(experts)), done[0][q256][2])
+        gates, ups, sizes = zip(*(done[e][q256] for e in range(experts)))
+        arm[q256] = gates, ups, sizes
     return arm, receipts[layer.name], attempts
 
 
@@ -179,42 +187,55 @@ def _silu(v):
     return v * torch.sigmoid(v)
 
 
-def _score(layer: LayerData, gate_q, up_q, temperature=None):
+@torch.no_grad()
+def _score(layer: LayerData, gate_q=None, up_q=None, temperature=None):
     """Held-out gate/up output error, layer-output error and the KL proxy."""
     num = den = out_num = out_den = kl = 0.0
-    rows = 0
-    logits_ref = []
+    rows = count = 0
+    mean = m2 = 0.0
+    readout = layer.readout.double().T
     for x, p in layer.heldout():
         x, p = x.double(), p.double()
         y = torch.zeros_like(x)
-        yq = torch.zeros_like(x)
+        yq = torch.zeros_like(x) if temperature is not None else None
         for e in range(layer.gate.shape[0]):
             hit = torch.nonzero(p[:, e] > 0).flatten()
             if hit.numel() == 0:
                 continue
             xe, w = x[hit], p[hit, e:e + 1]
             g, u = xe @ layer.gate[e].double().T, xe @ layer.up[e].double().T
+            down = layer.down[e].double().T
+            y[hit] += w * (_silu(g) * u) @ down
+            if temperature is None:
+                continue
             gq, uq = xe @ gate_q[e].double().T, xe @ up_q[e].double().T
             num += float((w * ((g - gq) ** 2).sum(1, keepdim=True)).sum() +
                          (w * ((u - uq) ** 2).sum(1, keepdim=True)).sum())
             den += float((w * (g ** 2).sum(1, keepdim=True)).sum() +
                          (w * (u ** 2).sum(1, keepdim=True)).sum())
-            y[hit] += w * (_silu(g) * u) @ layer.down[e].double().T
-            yq[hit] += w * (_silu(gq) * uq) @ layer.down[e].double().T
+            yq[hit] += w * (_silu(gq) * uq) @ down
+        rows += x.shape[0]
+        ref = y @ readout
+        if temperature is None:
+            # Merge batch moments with Chan's formula. Apply the sample correction once.
+            if n := ref.numel():
+                variance, batch_mean = torch.var_mean(ref, correction=0)
+                delta = batch_mean.item() - mean
+                m2 += n * variance.item() + delta * delta * count * n / (count + n)
+                count += n
+                mean += delta * n / count
+            continue
         out_num += float(((y - yq) ** 2).sum())
         out_den += float((y ** 2).sum())
-        ref, got = y @ layer.readout.double().T, yq @ layer.readout.double().T
-        if temperature is None:
-            logits_ref.append(ref)
-        else:
-            ref, got = ref * temperature, got * temperature
-            kl += float((torch.softmax(ref, 1) *
-                         (torch.log_softmax(ref, 1) - torch.log_softmax(got, 1))).sum())
-        rows += x.shape[0]
+        ref, got = ref * temperature, (yq @ readout) * temperature
+        kl += float((torch.softmax(ref, 1) *
+                     (torch.log_softmax(ref, 1) - torch.log_softmax(got, 1))).sum())
     if rows == 0:
         raise GrammarError(f"{layer.name}: the held-out source yielded no tokens")
     if temperature is None:
-        return torch.cat(logits_ref).std().item()
+        if count < 2:
+            raise GrammarError(f"{layer.name}: need at least two reference logits")
+        return math.sqrt(m2 / (count - 1))
     for name, norm in (("gate/up", den), ("layer", out_den)):
         if not math.isfinite(norm) or norm <= 0:
             raise GrammarError(f"{layer.name}: {name} reference norm must be finite and positive")
@@ -226,11 +247,13 @@ def _score(layer: LayerData, gate_q, up_q, temperature=None):
 
 def _logit_temperature(layer: LayerData, target_std=2.0):
     """One scalar from the reference alone, so both arms read the same softmax."""
-    zero = torch.zeros_like(layer.gate)
-    std = _score(layer, zero, zero, temperature=None)
-    if not math.isfinite(std) or std <= 0 or not math.isfinite(target_std / std):
+    std = _score(layer)
+    if not math.isfinite(std) or std <= 0:
         raise GrammarError(f"{layer.name}: undefined temperature for reference logit deviation {std}")
-    return target_std / std
+    temperature = target_std / std
+    if not math.isfinite(temperature) or temperature <= 0:
+        raise GrammarError(f"{layer.name}: logit temperature must be finite and positive")
+    return {"target_std": target_std, "ref_logit_std": std, "temperature": temperature}
 
 
 _GUARD_LOCK = threading.Lock()
@@ -313,7 +336,7 @@ def run_layer(layer: LayerData, *, eps=DEFAULT_EPS, rungs=DEFAULT_RUNGS,
     """A against B on one layer at every rung; bytes are checked equal."""
     rungs = _rungs(rungs)
     layer = replace(layer, heldout=_Replay(layer.heldout, layer.gate.shape[2], layer.gate.shape[0]))
-    temperature = _logit_temperature(layer)
+    kl_scale = _logit_temperature(layer)
     ru0 = resource.getrusage(resource.RUSAGE_SELF)
     arms, streams = {}, {}
     for arm, arm_eps in (("A", 1.0), ("B", eps)):
@@ -326,20 +349,25 @@ def run_layer(layer: LayerData, *, eps=DEFAULT_EPS, rungs=DEFAULT_RUNGS,
     ru1 = resource.getrusage(resource.RUSAGE_SELF)
     rows = []
     for q256 in rungs:
+        for expert, (a, b) in enumerate(zip(arms["A"][q256][2], arms["B"][q256][2], strict=True)):
+            for name, size in a.items():
+                if size != b[name]:
+                    raise GrammarError(f"{layer.name} q256 {q256} expert {expert} {name}: "
+                                       f"arm bytes differ ({size} vs {b[name]})")
         row = {"q256": q256}
         for arm in ("A", "B"):
-            gate_q, up_q, nbytes, bpp = arms[arm][q256]
-            row[arm] = _score(layer, gate_q, up_q, temperature)
-            row[arm]["bytes"] = nbytes
-            row["bpp"] = bpp
-        if row["A"]["bytes"] != row["B"]["bytes"]:
-            raise GrammarError(f"{layer.name} q256 {q256}: arm bytes differ "
-                               f"({row['A']['bytes']} vs {row['B']['bytes']}); not a matched-byte A/B")
+            gate_q, up_q, sizes = arms[arm][q256]
+            row[arm] = _score(layer, gate_q, up_q, kl_scale["temperature"])
+            row[arm]["unit_bytes"] = sizes
+            row[arm]["bytes"] = sum(sum(unit.values()) for unit in sizes)
+        row["bpp"] = 8 * row["A"]["bytes"] / (layer.gate.numel() + layer.up.numel())
         row["B_over_A"] = {k: row["B"][k] / row["A"][k] if row["A"][k] else None
                            for k in ("gate_up_err", "layer_err", "kl")}
         rows.append(row)
     return {"layer": layer.name, "eps": eps, "rungs": rows, "stream": streams,
-            "ru_oublock_delta": ru1.ru_oublock - ru0.ru_oublock, "ru_maxrss": ru1.ru_maxrss}
+            "heldout_sha256": layer.heldout.digest, "kl_scale": kl_scale,
+            "ru_oublock_delta": ru1.ru_oublock - ru0.ru_oublock, "ru_maxrss_after_encode": ru1.ru_maxrss,
+            "ru_maxrss": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss}
 
 
 def run_ab(layers: Iterable[LayerData], *, rungs=DEFAULT_RUNGS, **kwargs) -> dict:
