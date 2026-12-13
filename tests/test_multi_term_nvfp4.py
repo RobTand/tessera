@@ -349,6 +349,54 @@ def test_retained_mode_refuses_without_a_build(retained, monkeypatch, tmp_path, 
     assert len(retained.recorded()) == 1
 
 
+@pytest.fixture
+def cached(monkeypatch):
+    """Clear the process cache of the NVFP4 library before and after one test."""
+    nvfp4_quant._load.cache_clear()
+    yield
+    nvfp4_quant._load.cache_clear()
+
+
+@pytest.mark.parametrize("token", E2M1_MMA_PLATFORMS)
+def test_cached_extension_follows_the_retained_configuration(retained, cached, monkeypatch, tmp_path, token):
+    monkeypatch.setattr(nvfp4_quant, "probed_platform_token", lambda device, torch: token)
+    retained.write(retained.rows[token])
+    first = nvfp4_quant.extension()
+    assert nvfp4_quant.extension() is first and len(retained.recorded()) == 1
+    second = tmp_path / "records_b"
+    second.mkdir()
+    monkeypatch.setenv("NATIVE_LIBRARY_RECORD_DIR", str(second))
+    assert nvfp4_quant.extension().token == token
+    assert len((second / f"pid-{os.getpid()}.jsonl").read_text().splitlines()) == 1
+    bank = tmp_path / "bank_b"
+    bank.mkdir()
+    (bank / "build.json").write_text(json.dumps({"libraries": [retained.rows[_OTHER[token]]]}))
+    monkeypatch.setenv("TESSERA_LOAD_BUILT", str(bank))
+    with pytest.raises(RuntimeError, match="build.json must name exactly one retained library"):
+        nvfp4_quant.extension()
+    monkeypatch.setenv("TESSERA_LOAD_BUILT", str(retained.built))
+    monkeypatch.delenv("NATIVE_LIBRARY_RECORD_DIR")
+    with pytest.raises(RuntimeError, match="NATIVE_LIBRARY_RECORD_DIR must name an existing directory"):
+        nvfp4_quant.extension()
+
+
+@pytest.mark.parametrize("token", E2M1_MMA_PLATFORMS)
+def test_cached_jit_extension_does_not_answer_for_a_retained_bank(retained, cached, monkeypatch, tmp_path, token):
+    from types import SimpleNamespace
+
+    from torch.utils import cpp_extension
+
+    monkeypatch.setattr(nvfp4_quant, "probed_platform_token", lambda device, torch: token)
+    monkeypatch.setattr(cpp_extension, "_get_build_directory", lambda name, verbose: str(tmp_path / "jit" / name))
+    monkeypatch.setattr(cpp_extension, "load", lambda *a, **kw: SimpleNamespace(token="jit"))
+    monkeypatch.delenv("TESSERA_LOAD_BUILT")
+    assert nvfp4_quant.extension().token == "jit"
+    retained.write(retained.rows[_OTHER[token]])
+    monkeypatch.setenv("TESSERA_LOAD_BUILT", str(retained.built))
+    with pytest.raises(RuntimeError, match="build.json must name exactly one retained library"):
+        nvfp4_quant.extension()
+
+
 def _load_nvfp4(patch, root, token):
     from tessera.serving.nvfp4_quant import _load
 
