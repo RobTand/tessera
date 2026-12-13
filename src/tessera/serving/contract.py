@@ -105,6 +105,7 @@ import hashlib
 import json
 import os
 import re
+import threading
 from functools import lru_cache
 from operator import is_not
 from pathlib import Path
@@ -3994,15 +3995,16 @@ def _validate_construction_disagreements(entry: Mapping[str, Any], where: str) -
 _PACKAGED_LOADERS = (load_serving_contract, contract_path, validate_serving_contract)
 
 
-@lru_cache(maxsize=1)
-def _packaged_construction(_file_state):
-    """The validated ``construction`` block for one on-disk state of the packaged file."""
-    return load_serving_contract().get("construction")
+_packaged_lock = threading.Lock()
+_packaged = [None, None]  # SHA-256 of the packaged bytes last validated, and their construction block
 
 
 def _construction_entries(architectures, contract=None):
-    """Entries of ``contract``, else of the packaged file, parsed once per file state.
+    """Entries of ``contract``, else of the packaged file, validated once per byte content.
 
+    The packaged bytes are read and hashed on every call, so a rewrite that
+    keeps size and mtime, or a resource with no file behind it, is never
+    served stale.  The lock makes concurrent first callers validate once.
     A replaced loader, path or validator (a test, a producer) reads uncached.
     The cached block is shared, so its entries are yielded as deep copies.
     """
@@ -4011,13 +4013,14 @@ def _construction_entries(architectures, contract=None):
         payload = contract if contract is not None else load_serving_contract()
         block, fresh = payload.get("construction"), lambda entry: entry
     else:
-        path = contract_path()
-        if isinstance(path, os.PathLike):
-            st = os.stat(path)
-            block = _packaged_construction(
-                (os.fspath(path), st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size))
-        else:
-            block = cached_serving_contract().get("construction")
+        raw = contract_path().read_bytes()
+        digest = hashlib.sha256(raw).digest()
+        with _packaged_lock:
+            if _packaged[0] != digest:
+                parsed = json.loads(raw.decode("utf-8"))
+                validate_serving_contract(parsed)
+                _packaged[:] = digest, parsed.get("construction")
+            block = _packaged[1]
         fresh = copy.deepcopy
     if not block:
         return
