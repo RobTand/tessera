@@ -430,6 +430,7 @@ def window(monkeypatch, stubs):
     """A ``_WindowPlan``; ``one_batch`` stands for its kernels."""
     plan = make_plan(monkeypatch, stubs, window_viterbi._WindowPlan, "one_batch", "back").plan
     plan.done, plan.ctl, plan.desc = None, torch.zeros(3, dtype=torch.int32), torch.ones(1, 3, dtype=torch.int32)
+    plan.descs, plan.width, plan.chunk, plan.owns_input = [(1, 1, 1)], 1, 8, True
     yield stubs
     window_viterbi.window_plan_cache_clear()
 
@@ -452,7 +453,7 @@ def test_a_capture_makes_its_streams_and_graph_on_the_plans_device(request, kind
     writes it, so a plan dropped after a failed capture cannot free memory the
     warm stream is still writing."""
     plan = request.getfixturevalue(kind)
-    plan.plan.capture()
+    plan.plan.capture(*(() if kind == "tcq" else (1,)))
     assert {now for _, now, _ in plan.calls} == {plan.plan.device}, plan.calls
     assert [(name, detail) for name, _, detail in plan.calls] == [
         ("current_stream", None), ("Stream", "warm"), ("wait", ("warm", "main")), ("record_stream", "warm"),
