@@ -1,14 +1,16 @@
+import json
+import os
+
 import pytest
 import torch
 
 from tessera.e4m3_operands import E2M1_MMA_PLATFORMS
 from tessera.multi_term_nvfp4 import dequantize_nvfp4_multi_term, quantize_nvfp4_multi_term
+from tessera.serving import nvfp4_quant
 
 
 @pytest.mark.parametrize("token", (*E2M1_MMA_PLATFORMS, "sm_80", "sm_86", "sm_89", "gfx1201", None, ""))
 def test_extension_platform_gate(monkeypatch, token):
-    from tessera.serving import nvfp4_quant
-
     monkeypatch.setattr(nvfp4_quant, "probed_platform_token", lambda device, torch: token)
     loaded = []
     monkeypatch.setattr(nvfp4_quant, "_load", loaded.append)
@@ -209,20 +211,139 @@ def test_routed_moe_reference_and_padding_mask():
         nvfp4_multi_term_routed_moe_reference(x_big, ids_big, w_big, w13, w2, 1, is_padding=pad_big)
 
 
-def test_nvfp4_refuses_to_build_in_retained_mode(monkeypatch, tmp_path):
-    from torch.utils import cpp_extension
-    from tessera.serving import nvfp4_quant
+class _Jit(Exception):
+    """Carries the name and the flags of one JIT call."""
 
-    monkeypatch.setenv("TESSERA_LOAD_BUILT", str(tmp_path))
-    monkeypatch.setenv("TORCH_EXTENSIONS_DIR", str(tmp_path))
+
+@pytest.fixture
+def retained(tmp_path, monkeypatch):
+    """Make one retained row per platform from the flags of the JIT call, then forbid each build."""
+    import hashlib
+    from importlib import util
+    from importlib.machinery import SourceFileLoader
+    from types import SimpleNamespace
+
+    from torch.utils import cpp_extension
+    from tessera import native_identity
+
+    def jit(name, sources, *, extra_cuda_cflags, **kwargs):
+        raise _Jit(name, extra_cuda_cflags)
+
+    built, records, rows = tmp_path / "built", tmp_path / "records", {}
+    records.mkdir()
+    with monkeypatch.context() as patch:
+        patch.delenv("TESSERA_LOAD_BUILT", raising=False)
+        patch.setenv("TORCH_EXTENSIONS_DIR", str(tmp_path / "jit"))
+        patch.setattr(cpp_extension, "load", jit)
+        for token in E2M1_MMA_PLATFORMS:
+            with pytest.raises(_Jit) as call:
+                nvfp4_quant._load.__wrapped__(token)
+            name, flags = call.value.args
+            library = built / name / f"{name}.so"
+            library.parent.mkdir(parents=True)
+            library.write_bytes(f"token = {token!r}".encode())
+            digest = hashlib.sha256(library.read_bytes()).hexdigest()
+            rows[token] = dict(key=f"{name}:{token}", name=name, cflags=flags, library_so_sha256=digest,
+                               library_canonical_code_sha256=digest, cubin_canonical_sha256s=[digest])
+    spec = util.spec_from_file_location
+    monkeypatch.setattr(util, "spec_from_file_location",
+                        lambda name, path: spec(name, path, loader=SourceFileLoader(name, str(path))))
+    monkeypatch.setattr(native_identity, "loaded_native_identity", lambda lib, *a, **kw: {"path": lib.__file__})
     monkeypatch.setattr(cpp_extension, "load", lambda *a, **kw: pytest.fail("NVFP4 started a retained build"))
     monkeypatch.setattr(cpp_extension, "_get_build_directory",
                         lambda *a, **kw: pytest.fail("NVFP4 created a retained build directory"))
-    with pytest.raises(RuntimeError, match="tessera_multi_term_nvfp4: TESSERA_LOAD_BUILT"):
-        nvfp4_quant._load.__wrapped__("sm_121")
-    name = nvfp4_quant.STOCK_NVFP4_MODULE_NAME
-    assert not (tmp_path / f"{name}{nvfp4_quant.ext.GUARDED_BUILD_SUFFIX}").exists()
-    assert not (tmp_path / name).exists()
+    monkeypatch.setenv("TESSERA_LOAD_BUILT", str(built))
+    monkeypatch.setenv("NATIVE_LIBRARY_RECORD_DIR", str(records))
+    monkeypatch.setenv("TORCH_EXTENSIONS_DIR", str(tmp_path / "forbidden"))
+
+    def write(*libraries):
+        (built / "build.json").write_text(json.dumps({"libraries": libraries}))
+
+    def recorded():
+        return [json.loads(line) for line in (records / f"pid-{os.getpid()}.jsonl").read_text().splitlines()]
+
+    yield SimpleNamespace(built=built, rows=rows, write=write, recorded=recorded)
+    assert not (tmp_path / "forbidden").exists()
+
+
+@pytest.mark.parametrize("token,name", [("sm_121", "tessera_multi_term_nvfp4"),
+                                        ("sm_120", "tessera_multi_term_nvfp4_sm120")])
+def test_retained_library_loads_without_a_build(retained, monkeypatch, token, name):
+    monkeypatch.setattr(nvfp4_quant, "probed_platform_token", lambda device, torch: token)
+    monkeypatch.setattr(nvfp4_quant, "_load", nvfp4_quant._load.__wrapped__)
+    retained.write(*retained.rows.values())
+    assert nvfp4_quant.extension().token == token
+    row = retained.rows[token]
+    record, = retained.recorded()
+    assert row["name"] == name
+    assert (record["name"], record["key"], record["sha256"], record["identity_check"]) == (
+        name, row["key"], row["library_so_sha256"], "PASS")
+
+
+def _swap(flags, old, *new):
+    at = flags.index(old)
+    return [*flags[:at], *new, *flags[at + 1:]]
+
+
+def _gencode(token, **kwargs):
+    return nvfp4_quant.offload_flags(token, joined=True, **kwargs)[0]
+
+
+_ROUTES = [f"-DROUTES_T{t}={routes}" for t, routes in enumerate(nvfp4_quant.ROUTE_CAPACITIES, 1)]
+_OTHER = dict(zip(E2M1_MMA_PLATFORMS, reversed(E2M1_MMA_PLATFORMS)))
+_BAD_FLAGS = {
+    "no --fmad=false": lambda flags, token: _swap(flags, "--fmad=false"),
+    "--fmad=true after --fmad=false": lambda flags, token: [*flags, "--fmad=true"],
+    **{f"no {flag}": lambda flags, token, flag=flag: _swap(flags, flag) for flag in _ROUTES},
+    **{f"{flag}0": lambda flags, token, flag=flag: _swap(flags, flag, f"{flag}0") for flag in _ROUTES},
+    "second ROUTES_T1": lambda flags, token: [*flags, f"{_ROUTES[0]}0"],
+    "generic arch": lambda flags, token: _swap(flags, _gencode(token, arch_specific=True), _gencode(token)),
+    "arch of the other platform": lambda flags, token: _swap(
+        flags, _gencode(token, arch_specific=True), _gencode(_OTHER[token], arch_specific=True)),
+    "second arch": lambda flags, token: [*flags, _gencode(_OTHER[token], arch_specific=True)],
+}
+
+
+@pytest.mark.parametrize("fault", _BAD_FLAGS)
+def test_retained_library_needs_the_flags_of_the_jit_build(retained, fault):
+    for accepted, (token, row) in enumerate(retained.rows.items(), 1):
+        retained.write(row)
+        assert nvfp4_quant._load.__wrapped__(token).token == token
+        retained.write(dict(row, cflags=_BAD_FLAGS[fault](row["cflags"], token)))
+        with pytest.raises(RuntimeError, match=f"{row['name']}: retained library platform does not match"):
+            nvfp4_quant._load.__wrapped__(token)
+        assert len(retained.recorded()) == accepted
+
+
+@pytest.mark.parametrize("fault,error,message", [
+    ("no record directory", RuntimeError, "NATIVE_LIBRARY_RECORD_DIR must name an existing directory"),
+    ("record directory in the built tree", RuntimeError, "NATIVE_LIBRARY_RECORD_DIR must name an existing directory"),
+    ("no build.json", FileNotFoundError, "build.json"),
+    ("empty TESSERA_LOAD_BUILT", FileNotFoundError, "build.json"),
+    ("no library row", RuntimeError, "build.json must name exactly one retained library"),
+    ("two library rows", RuntimeError, "build.json must name exactly one retained library"),
+])
+@pytest.mark.parametrize("token", E2M1_MMA_PLATFORMS)
+def test_retained_mode_refuses_without_a_build(retained, monkeypatch, tmp_path, token, fault, error, message):
+    retained.write(retained.rows[token])
+    assert nvfp4_quant._load.__wrapped__(token).token == token
+    if fault == "no record directory":
+        monkeypatch.delenv("NATIVE_LIBRARY_RECORD_DIR")
+    elif fault == "record directory in the built tree":
+        monkeypatch.setenv("NATIVE_LIBRARY_RECORD_DIR", str(retained.built))
+    elif fault == "no build.json":
+        (retained.built / "build.json").unlink()
+    elif fault == "empty TESSERA_LOAD_BUILT":
+        (tmp_path / "empty").mkdir()
+        monkeypatch.chdir(tmp_path / "empty")
+        monkeypatch.setenv("TESSERA_LOAD_BUILT", "")
+    elif fault == "no library row":
+        retained.write(retained.rows[_OTHER[token]])
+    else:
+        retained.write(retained.rows[token], retained.rows[token])
+    with pytest.raises(error, match=message):
+        nvfp4_quant._load.__wrapped__(token)
+    assert len(retained.recorded()) == 1
 
 
 def _load_nvfp4(patch, root, token):
