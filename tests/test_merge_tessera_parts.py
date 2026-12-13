@@ -50,9 +50,10 @@ import torch
 from safetensors import safe_open
 from safetensors.torch import save_file
 
-from tessera.alphabet import E2M1_GRID, tuple_grid
+from _column_precision import cutoff_inputs, square_columns_in_fp32
+from tessera.alphabet import E2M1_GRID, E4M3_GRID, tuple_grid
 from tessera.errors import GrammarError
-from tessera.export import (BLOB_SUFFIX, export_checkpoint,
+from tessera.export import (ActivationSource, BLOB_SUFFIX, export_checkpoint,
                             export_checkpoint_streaming, load_tessera_weight)
 from tessera.serving_parts import (OUTPUT_PART_SCHEMA, SOURCE_PART_SCHEMA,
                                    output_part_identity, sha256_file,
@@ -328,6 +329,36 @@ def test_a_source_whose_shard_changed_since_the_export_refuses(tmp_path):
         _merge([pa, pb], source, out)
     assert "part-1.safetensors" in str(refused.value)
     assert _nothing_published(out)
+
+
+def test_mixed_column_precision_refuses_before_publication(tmp_path, monkeypatch):
+    source, out = tmp_path / "source", tmp_path / "merged"
+    weight, hessian = cutoff_inputs()
+    plan = {FIRST: 640, SECOND: 640}
+    shards = _write_source(source, dict.fromkeys(plan, weight), hidden_size=weight.shape[1])
+    activation = ActivationSource(
+        {name.removesuffix(".weight"): hessian for name in plan},
+        dict(model=str(source), seqlen=weight.shape[1], text_sha256="0" * 64,
+             fit_tokens=weight.shape[1], fit_ids_sha256="1" * 64),
+        refit_objective="plain",
+    )
+
+    def export_part(name, directory):
+        part = tmp_path / directory
+        export_checkpoint_streaming(
+            source, part, plan, grid=E4M3_GRID, device="cpu", copy_aux=False,
+            shard_filter={shards[name]}, activation=activation, scale_refit=0,
+        )
+        return part
+
+    first = export_part(FIRST, "fp64")
+    second = export_part(SECOND, "control")
+    _merge([first, second], source, tmp_path / "control-merged")
+    square_columns_in_fp32(monkeypatch)
+    regressed = export_part(SECOND, "fp32")
+    with pytest.raises(SystemExit, match="parts disagree on 'encoder_fixture_id'"):
+        _merge([first, regressed], source, out)
+    assert not out.exists()
 
 
 def test_valid_disjoint_parts_from_one_source_with_one_fulfilled_plan_merge(tmp_path):
