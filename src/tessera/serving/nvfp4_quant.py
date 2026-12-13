@@ -27,7 +27,10 @@ def cflags(token):
 
 
 def retained_flags_match(token, flags):
-    return flags == cflags(token)
+    if flags != (jit := cflags(token)):
+        raise RuntimeError(f"{STOCK_NVFP4_MODULE_NAME} for {token}: "
+                           f"build.json cflags {flags} are not the JIT flags {jit}")
+    return True
 
 
 @cache
