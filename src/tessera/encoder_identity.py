@@ -296,6 +296,11 @@ _FRACTIONAL_ACTIVATION_BASELINE = (
     "d1b8d03e2dbaa02499fe278f1271a4a8ac0265d21772cbf1356f6597f26fd84c"
 )
 
+# SHA-256 of the q640 contribution with FP64 squares at 8c6fa26cd (#2952).
+_FP64_CUTOFF_BASELINE = (
+    "34a20dd837792ede73488959e53bf0656f3348b209d7aae0962d54764d08d656"
+)
+
 _DOMAIN = b"prismaquant.tessera.v1/encoder_fixture_id"
 
 _LOCK = threading.RLock()
@@ -333,6 +338,21 @@ def _fixture_weight():
     for row in rows:
         weight[row, 0] = OUTLIER_SIGMAS + OUTLIER_SPREAD * rng.random()
     return weight
+
+
+def _fp64_cutoff_fixture():
+    """With H = I, the last half wins by 2 * eps**2 only in FP64.
+
+    FP32 rounds (1 ± eps)**2 to 1 ± 2 * eps. The terms cancel, so the
+    column index breaks the tie and gives the first half the high rate.
+    """
+    import torch
+
+    weight = torch.ones((FIXTURE_ROWS, FIXTURE_COLS), dtype=torch.float32, device="cpu")
+    eps = torch.finfo(weight.dtype).eps
+    weight[0, FIXTURE_COLS // 2:] += eps
+    weight[1, FIXTURE_COLS // 2:] -= eps
+    return weight, torch.eye(FIXTURE_COLS, dtype=weight.dtype, device="cpu")
 
 
 def _refit_cancellation_weight():
@@ -474,9 +494,13 @@ class Fixture:
     shard_rows: "tuple[int, int] | None" = None
     #: Select the same recipe as the serving exporter for this grid and rung.
     served: bool = False
+    #: Distinguish FP64 and FP32 squares at the fractional rate cutoff.
+    fp64_cutoff: bool = False
 
     def inputs(self):
         """Return fresh CPU weights and the optional calibration Hessian."""
+        if self.fp64_cutoff:
+            return _fp64_cutoff_fixture()
         if self.unraised_boundary:
             weight = _unraised_boundary_fixture()[0]
         elif self.refit_cancellation:
@@ -623,6 +647,11 @@ def fixtures() -> "tuple[Fixture, ...]":
             activation=True,
             scale_refit=0,
             compatibility_baseline=_FRACTIONAL_ACTIVATION_BASELINE,
+        ),
+        Fixture(
+            "e4m3-640/channel+activation-fp64-cutoff", "E4M3", 640,
+            activation=True, scale_refit=0, fp64_cutoff=True,
+            compatibility_baseline=_FP64_CUTOFF_BASELINE,
         ),
     )
 

@@ -50,7 +50,8 @@ import torch
 from safetensors import safe_open
 from safetensors.torch import save_file
 
-from _column_precision import cutoff_inputs, square_columns_in_fp32
+from _column_precision import square_columns_in_fp32
+from tessera import encoder_identity
 from tessera.alphabet import E2M1_GRID, E4M3_GRID, tuple_grid
 from tessera.errors import GrammarError
 from tessera.export import (ActivationSource, BLOB_SUFFIX, export_checkpoint,
@@ -333,7 +334,7 @@ def test_a_source_whose_shard_changed_since_the_export_refuses(tmp_path):
 
 def test_mixed_column_precision_refuses_before_publication(tmp_path, monkeypatch):
     source, out = tmp_path / "source", tmp_path / "merged"
-    weight, hessian = cutoff_inputs()
+    weight, hessian = encoder_identity._fp64_cutoff_fixture()
     plan = {FIRST: 640, SECOND: 640}
     shards = _write_source(source, dict.fromkeys(plan, weight), hidden_size=weight.shape[1])
     activation = ActivationSource(

@@ -21,7 +21,7 @@ import hashlib
 import pytest
 import torch
 
-from _column_precision import cutoff_inputs, square_columns_in_fp32
+from _column_precision import square_columns_in_fp32
 from tessera import encoder_identity as ei
 from tessera.alphabet import E4M3_GRID, SERIALISABLE_GRIDS
 from tessera.container import SCHEMA_MINOR, SCHEMA_MINORS_READ, parse
@@ -317,34 +317,32 @@ def test_a_compatibility_witness_contributes_exactly_when_its_bytes_moved(
 
     payload = b"".join(contribution for _, contribution in contributions)
     assert identity == hashlib.sha256(ei._DOMAIN + payload).digest()
+    prior = b"".join(value for case, value in contributions if not case.fp64_cutoff)
+    assert identity == hashlib.sha256(ei._DOMAIN + prior).digest()
 
 
 def test_the_identity_sees_fp32_column_squares(identity, monkeypatch, replay_baseline_solves):
     """A q640 tie in FP32 reverses the two halves of the stored schedule."""
-    weight, hessian = cutoff_inputs()
+    case, = (c for c in ei.fixtures() if c.fp64_cutoff)
+    assert case.activation and case.scale_refit == 0
+    weight, _ = case.inputs()
     half = ei.FIXTURE_COLS // 2
     assert weight.square().sum(0, dtype=torch.float64).unique().tolist() == [ei.FIXTURE_ROWS]
     assert weight.double().square().sum(0).unique().tolist() == [
-        ei.FIXTURE_ROWS, ei.FIXTURE_ROWS + 2 * 2.0**-46,
+        ei.FIXTURE_ROWS, ei.FIXTURE_ROWS + 2 * torch.finfo(torch.float32).eps**2,
     ]
-    case = ei.Fixture("e4m3-640/channel+activation-fp64-cutoff", "E4M3", 640,
-                      activation=True, scale_refit=0)
 
-    def probe(low, high):
-        with monkeypatch.context() as patch, ei._fixture_build():
-            patch.setattr(ei, "_fixture_weight", lambda: weight)
-            patch.setattr(ei, "_fixture_hessian", lambda: hessian)
-            blob = ei._fixture_blob(case)
-            digest = hashlib.sha256(ei._encode_fixture(case)).hexdigest()
-        manifest = parse(blob).manifest
+    def probe(first, last):
+        with ei._fixture_build():
+            manifest = parse(ei._fixture_blob(case)).manifest
+            encoded = ei._encode_fixture(case)
         assert manifest.arrangement is ArrangementMode.STORED
-        assert manifest.rates == (low,) * half + (high,) * half
-        print("cutoff", manifest.arrangement.name, low, high, digest, hashlib.sha256(blob).hexdigest())
-        return digest
+        assert manifest.rates == (first,) * half + (last,) * half
+        return hashlib.sha256(encoded).hexdigest()
 
-    current = probe(2, 3)
+    assert probe(2, 3) == case.compatibility_baseline
     square_columns_in_fp32(monkeypatch)
-    assert probe(3, 2) != current
+    assert probe(3, 2) != case.compatibility_baseline
     moved = ei.encoder_fixture_id()
     print("FP64 and FP32 IDs", identity.hex(), moved.hex())
     assert moved != identity, "FP32 column squares did not move encoder_fixture_id"
