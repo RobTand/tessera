@@ -27317,6 +27317,7 @@ ts_py_library(
         "//src/tessera:decode",
         "//src/tessera:diagonals",
         "//src/tessera:encode",
+        "//src/tessera:encoder_identity",
         "//src/tessera:errors",
         "//src/tessera:export",
         "//src/tessera:fused",
