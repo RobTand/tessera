@@ -1055,7 +1055,7 @@ At K = 7168 it uses 896 lanes. Each group of 16 values uses eight lanes and alig
 For larger batches, aligned inputs without SwiGLU use `quantize_vec8` with `K/8` lanes, `uint4` loads and `uint32_t` stores.
 Inputs without 16-byte alignment and fused SwiGLU use `quantize_pairs` with 224, 256 or 448 lanes.
 The 448 lanes at K = 7168 keep eight pairs per lane, as at K = 4096.
-GB10 qualification at K = 7168 ([issue 3088](https://github.com/RobTand/tessera/issues/3088)) is pending for contract v89.
+The [GB10 kernel tests](measurements/2026-12-13-v89-blackwell-cuda-stack-qualification.md) cover K = 7168 ([issue 3088](https://github.com/RobTand/tessera/issues/3088)).
 Other widths keep the FP32 residual row in shared memory if it fits. Wider rows recompute the residual from earlier terms.
 
 Two terms fit eight routes per expert. Three and four terms fit four routes.
@@ -9205,8 +9205,7 @@ It reads x again for each term and subtracts the terms already written in the sa
 writes the same bits. The E2M1
 library builds without `--fmad=false`, so the header writes each product that feeds a division or a subtraction
 as `__fmul_rn`, and each residual as `__fsub_rn`. Only the `--fmad=false` library instantiates the SwiGLU cases.
-GB10 qualification is pending (Phase-2 v89): `torch.equal` on `q`, `sf` and `a` at each dispatch arm, 0 spills,
-no FFMA in the quantizer SASS, and decode tokens per joule. The CPU source checks cannot qualify a serving binary.
+The [GB10 receipt](measurements/2026-12-13-v89-blackwell-cuda-stack-qualification.md) records row-term parity, linked SASS and work per joule for the quantizer.
 Each term has one FP32 multiplier per input row and one UE4M3 scale per 16 columns.
 The BF16 dense and routed wrappers compute the multipliers over the columns on their rank.
 A caller that quantizes over full logical K passes the same row multipliers to each rank with its slice of codes and group scales.
@@ -9349,8 +9348,7 @@ width. A warp with no live block skips its A and B fragment loads and its
 also at M = 1. The epilogue stores no row at or past `mb`, so the result is
 the same bits. The `BAR_FULL0` waits and `BAR_EMPTY0` arrivals stay outside
 the skip. The skip also removes the B loads of an empty warp in the wide and
-two-term launches. GB10 qualification is pending (Phase-2 v89): bit equality
-at each width, registers and 0 spills, and decode tokens per joule.
+two-term launches. The GB10 routed WINDOW tests passed. The kernel measurements do not establish served decode tokens per joule.
 
 Prefill shapes, whose items fill whole waves or whose partials outweigh the
 idle tail, run the unsplit kernel. Two runs are bitwise equal in both regimes and a captured
