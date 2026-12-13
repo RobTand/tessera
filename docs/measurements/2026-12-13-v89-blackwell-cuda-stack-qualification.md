@@ -35,6 +35,8 @@ Two skipped with `needs two CUDA devices`.
 
 On sparky, `ƒ8AtPM8S8mu` reproduced the packaged vectors before the source pin changed.
 The comparison excluded the library build identifier. All row terms matched bit for bit.
+After updating the source pin and header check at `ee71cafdae8c17e6bf0245e9f68785906a3fc094`,
+sparky `ƒ8B5JWzsugT` passed all 12 cases of unmodified `tests/test_activation_attestation_row_terms_cuda.py --strict-cuda` (0 failed, 0 skipped, 10 CUDA-allocating tests).
 
 | Contract | Matched | Mismatches | Live `kernel_build` |
 | --- | ---: | ---: | --- |
@@ -66,7 +68,7 @@ Ten serving extensions contributed 1,104 kernels. Two encoder extensions contrib
 
 Job `ƒ8AtPM8S8mu` on sparky compared the base with the qualified commit on 27 kernel cases.
 Speed is base time divided by candidate time. Work/J is candidate work per joule divided by base work per joule.
-The tables retain the reported ratios and rounded times. A dash indicates that the receipt supplied no ratio.
+The tables retain the reported ratios and rounded times.
 
 | Kernel | Base (ms) | Candidate (ms) | Speed | Work/J |
 | --- | ---: | ---: | ---: | ---: |
@@ -93,10 +95,10 @@ The candidate preserves representable nonzero SwiGLU tails that the base flushed
 | M | Speed | Work/J |
 | ---: | ---: | ---: |
 | 1 | 0.933x | 1.06x |
-| 4 | 0.978x | — |
-| 16 | 0.983x | — |
-| 64 | 0.993x | — |
-| 128 | 0.994x | — |
-| 512 | 0.908x | — |
+| 4 | 0.978x | 0.99x |
+| 16 | 0.983x | 0.92x |
+| 64 | 0.993x | 0.98x |
+| 128 | 0.994x | 0.99x |
+| 512 | 0.908x | 0.91x |
 
 [RobTand/tessera issue 3107](https://github.com/RobTand/tessera/issues/3107) records the earlier inner-loop FP64 regressions on GB10, where the FP64 to FP32 throughput ratio is 1:64.
