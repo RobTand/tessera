@@ -96,6 +96,9 @@ kind = "long" if os.environ["T702_LONG"] == "1" else "short"
 assert kind == "short" or int(os.environ["T702_MAX_MODEL_LEN"]) == serve["max_model_len"]
 if os.environ.get("FAKE_MODE") == "probe-fails":
     sys.exit(7)
+if os.environ.get("FAKE_MUTATE_AT") == name:  # the same threshold, other bytes
+    (pathlib.Path(serve["argv"][2]) / "config.json").write_text(
+        json.dumps({"text_config": {"indexer_budget": 2048}, "edited_after_launch": True}))
 if os.environ.get("FAKE_KILL_AT") == name:
     os.kill(serve["pid"], signal.SIGUSR1)
     for _ in range(6000):  # a failure bound: the serve is dead when its stat is gone or a zombie
@@ -161,6 +164,11 @@ def _launch(rig, arm):
 def _engine_args(rig, arm):
     lines = (rig.receipts / arm / f"engine-args-{arm}.txt").read_text().splitlines()
     return dict(line.split("=", 1) for line in lines)
+
+
+def graph_threshold(rig):
+    """The threshold of the model config on disk: a mutation test keeps it readable."""
+    return json.loads((rig.model / "config.json").read_text())["text_config"]["indexer_budget"]
 
 
 def _nothing_started(rig, arms=ARMS):
@@ -402,6 +410,22 @@ def test_the_envelope_stops_a_descendant_that_the_serve_left(rig, monkeypatch):
     assert driver.main(_argv(rig, eager="rE1", graph="", compilation_config=None)) == 0
     launch = _launch(rig, "rE1")
     assert type(launch["child"]) is int and not alive(launch["child"]) and not alive(launch["pid"])
+
+
+def test_a_model_config_that_changes_between_arms_stops_the_next_launch(rig, monkeypatch):
+    monkeypatch.setenv("FAKE_MUTATE_AT", "rE1")
+    with pytest.raises(SystemExit, match="rE2: .*config.json changed after the plan"):
+        driver.main(_argv(rig))
+    assert graph_threshold(rig) == 2048 and _nothing_started(rig, ["rE2", "rG1"])
+
+
+def test_a_model_config_that_changes_after_the_last_launch_is_not_attested(rig, monkeypatch):
+    out = rig.root / "receipt.json"
+    monkeypatch.setenv("FAKE_MUTATE_AT", "rG1-long")
+    # receipt.py hashes the new bytes for every arm and says equal; the planned digest does not match.
+    with pytest.raises(SystemExit, match="model_config_sha256"):
+        driver.main(_argv(rig, build_receipt=str(out)))
+    assert graph_threshold(rig) == 2048 and (rig.receipts / "rG1" / "rG1-long.eq.summary.json").exists()
 
 
 def test_no_serve_starts_without_work_time_in_the_window(rig):

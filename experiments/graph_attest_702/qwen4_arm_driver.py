@@ -165,11 +165,12 @@ def plan(a: argparse.Namespace) -> list[tuple[str, bool, list[str], dict[str, st
     if a.equal_script is None or not a.equal_script.is_file():
         raise SystemExit(f"--equal-script: {a.equal_script} is not a file")
     managed_window.positive_time(a.window_seconds, "--window-seconds")
-    try:
-        text = graph_equality.load_json_object(pathlib.Path(a.model) / "config.json")
+    try:  # the bytes that are hashed are the bytes that are read
+        config = (pathlib.Path(a.model) / "config.json").read_bytes()
+        text = graph_equality.parse_json(config.decode())
         threshold = graph_receipt.sparse_threshold(text.get("text_config", text))
-    except (AttributeError, ValueError) as exc:
-        raise SystemExit(f"--model: {exc}") from exc
+    except (AttributeError, OSError, ValueError) as exc:
+        raise SystemExit(f"--model: config.json: {exc}") from exc
     if THRESHOLD_KEY not in threshold:
         raise SystemExit(f"--model: the config names {sorted(threshold)}, not Qwen4's {THRESHOLD_KEY}")
     compilation = _config("--compilation-config", a.compilation_config)
@@ -188,6 +189,7 @@ def plan(a: argparse.Namespace) -> list[tuple[str, bool, list[str], dict[str, st
                          "and its receipts are never merged with another run's")
     shared = {
         "image": a.image, "image_id": a.image_id, "interface": a.interface, "model": a.model,
+        "model_config_sha256": hashlib.sha256(config).hexdigest(),
         "host": socket.gethostname(), "flux_job_id": a.flux_job_id,
         "src_sha256": serving_source_sha256(), "hooks_sha256": sha256(HOOKS),
         "equal_script_sha256": sha256(a.equal_script),
@@ -238,6 +240,9 @@ def run_arm(a: argparse.Namespace, envelope, arm: str, eager: bool, argv: list[s
     """One serve from launch to a stopped process group, with its probes and dispatch evidence."""
     arm_dir, attempt = a.receipts / arm, record["dispatch_attempt"]
     envelope.remaining()  # no work time left: stop before the arm name is used
+    if sha256(pathlib.Path(a.model) / "config.json") != record["model_config_sha256"]:
+        raise SystemExit(f"{arm}: {a.model}/config.json changed after the plan; the receipt's scope is the "
+                         "planned digest")
     arm_dir.mkdir(parents=True)  # exclusive: a second run of this name stops here
     (arm_dir / f"engine-args-{arm}.txt").write_text("".join(f"{k}={v}\n" for k, v in record.items()))
     record_launch(a.receipts, arm, {"flux_job_id": a.flux_job_id, "dispatch_attempt": attempt})
@@ -307,7 +312,8 @@ def build_receipt(a: argparse.Namespace, planned) -> int:
     if done.returncode:
         return done.returncode
     spec = json.loads(record["spec_json"] or "null")
-    serve = {"image": a.image, "model_config_sha256": sha256(pathlib.Path(a.model) / "config.json"),
+    # The planned digest, never a new read: a config.json that changed after a launch must not verify.
+    serve = {"image": a.image, "model_config_sha256": record["model_config_sha256"],
              "tessera_src_sha256": record["src_sha256"],
              "compilation_config": json.loads(next(r["compilation_json"] for _, eager, _, r in planned if not eager)),
              "speculative_tokens": spec["num_speculative_tokens"] if spec else 0,
