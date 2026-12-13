@@ -444,16 +444,25 @@ def test_rust_matches_python_on_syntax_edge_cases(tools, rust, tmp_path, monkeyp
                                 for path, (modules, named) in oracle.scripts.items()}
 
 
+@pytest.mark.parametrize('command, path', [('measure', 'src/tessera/pkg/edge.py'), ('generate', 'tools/bazel/edge.py')])
+def test_rust_refuses_a_relative_importer_name_that_ends_no_module_as_python_does(tools, rust, tmp_path, monkeypatch,
+                                                                                   command, path):
+    """A module's name stops the graph, and a handwritten tool's name stops generation. The Rust refusal is
+    its one error line: a panic's backtrace would push the reason out of the bridge's stderr tail (#2901)."""
+    files = sorted({*_edge_tree(tmp_path), path})
+    (tmp_path / path).parent.mkdir(exist_ok=True)
+    (tmp_path / path).write_text('from importlib import import_module\nimport_module(".no_such_part", __name__)\n')
+    compute = {'measure': tools.graph_impact_tessera.measure_tree, 'generate': tools.build_files.generate}[command]
+    reason = f'{path} imports %s, and no repository module name ends in it (#2591)'
+    monkeypatch.setenv('RUST_BACKTRACE', 'full')
+    with pytest.raises(tools.graph_rs.GraphRsError) as refused:
+        compute(tmp_path, files)
+    assert str(refused.value) == (f'{BINARY}: tessera-graph-rs {command} exited 1: tessera-graph-rs: '
+                                  + reason % '".no_such_part"' + '\n')
+    with pytest.raises(ValueError) as oracle:
+        _python(monkeypatch, lambda: compute(tmp_path, files))
+    assert str(oracle.value) == reason % "'.no_such_part'"
 
-def test_rust_refuses_a_relative_importer_name_that_ends_no_module_as_python_does(tools, rust, tmp_path,
-                                                                                   monkeypatch):
-    files = _edge_tree(tmp_path)
-    (tmp_path / 'src/tessera/pkg/edge.py').write_text('from importlib import import_module\n'
-                                                     'import_module(".no_such_part", __name__)\n')
-    with pytest.raises(tools.graph_rs.GraphRsError, match=r'src/tessera/pkg/edge\.py imports "\.no_such_part"'):
-        tools.graph_rs.run(rust, 'measure', tmp_path, files)
-    with pytest.raises(ValueError, match=r"src/tessera/pkg/edge\.py imports '\.no_such_part'"):
-        _python(monkeypatch, lambda: tools.graph_impact_tessera.measure_tree(tmp_path, files))
 
 def test_rust_parses_this_tree_as_cpython_does(tools, rust):
     files = tools.evidence.repository_files(ROOT)

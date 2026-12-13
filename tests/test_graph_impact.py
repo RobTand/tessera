@@ -275,10 +275,15 @@ def test_fanout_is_judged_as_a_count_of_test_to_source_pairs(tessera):
     assert fanout({'tests/test_a.py': {'tools/old.py'}, 'tests/test_b.py': {'tools/hub.py'}}) == []
     assert 'tools/hub.py +1' in ' '.join(fanout({'tests/test_a.py': {'tools/old.py'}, 'tests/test_b.py': {'tools/hub.py'},
                                                  'tests/test_gone.py': {'tools/hub.py'}}))
-    # A new test counts in the total: a -> old moves to the hub while new test c takes old.
+    # A new test is judged by its reach budget alone (#2745): a -> old moves to the hub while new test c takes old.
     base = graph({'tests/test_a.py': {'tools/old.py'}, 'tests/test_b.py': {'tools/hub.py'}})
-    assert 'tools/hub.py +1' in ' '.join(fanout({'tests/test_a.py': {'tools/hub.py'}, 'tests/test_b.py': {'tools/hub.py'},
-                                                 'tests/test_c.py': {'tools/old.py'}}))
+    moved = {'tests/test_a.py': {'tools/hub.py'}, 'tests/test_b.py': {'tools/hub.py'}}
+    assert core.compare(base, graph({**moved, 'tests/test_c.py': {'tools/old.py'}}), stored) == []
+    over = core.compare(base, graph({**moved, 'tests/test_c.py': {'tools/hub.py', 'tools/old.py'}}), stored)
+    assert [error.split(' (')[0] for error in over] == ['tests/test_c.py reach 2 exceeds budget 1']
+    # The tests that remain still fail on their own growth, with a new test or without one.
+    for new in ({}, {'tests/test_c.py': {'tools/old.py'}}):
+        assert 'tools/hub.py +1' in ' '.join(fanout({**moved, 'tests/test_a.py': {'tools/hub.py', 'tools/old.py'}, **new}))
 
 _PROMOTION = ('serving/route', 'src/staged')
 

@@ -1347,6 +1347,7 @@ When all tables of a layer are equal, a 256-expert layer holds one table instead
 `tests/csrc/check_rdna_regdirect.py` checks 50 single-term and DUMP kernels, 35 paired kernels, eight Split-K reducers and the five gather kernels.
 `check_rdna_regdirect.py`, `check_rdna_regdirect_bf16.py` and `check_rdna_regdirect_a4.py` also audit the three route kernels (`route_pack_kernel`, `topk_route_pack_kernel`, `topk_select_kernel`) through `tests/csrc/rdna_route_isa.py`: each is present once, Wave32, with no static LDS, private bytes or spills.
 Its device mode checks the output on the selected GPU.
+`check_rdna_regdirect.py`, `check_rdna_regdirect_bf16.py`, `check_rdna_regdirect_a4.py` and `rdna_window_isa.py` read `hipcc --version` before they compile and refuse by name a compiler that is not the attested serve compiler (`tests/_rdna_hipcc_version.py`): on `gfx1201` the `compiler` of `docs/measurements/numerics/gfx1201_wmma_arith_receipt.json` (AMD clang 23), on `gfx1151` a HIP release of the same AMD clang major; a host compiler such as Ubuntu clang 21 is refused.
 `tests/csrc/check_rdna_regdirect_two_term.py` checks paired output across tile widths, graph capture, and row placement.
 The checker requires bit parity on `gfx1201` and uses the WMMA probe bound for signed cancellation on `gfx1151`.
 It reports exact and bounded comparisons separately and uses the native two-term quantizer for the routed benchmark.
@@ -7791,6 +7792,13 @@ placement with deterministic 2D Kronecker-Fisher importance placement
   silent reuse of older cached units, and `experiments/audit_byte_baseline.py`
   covers both `e4m3-640-128c/hessian+ldlq` and `e4m3-640-128c/hessian+ldlq+hout`
   in the value matrix (`tests/test_adjimp_fractional_rates.py`).
+  The `e4m3-640/channel+activation-fp64-cutoff` witness ([the FP64 cutoff witness issue](https://github.com/RobTand/tessera/issues/2952)) uses an
+  identity Hessian and zero refits. FP64 squares give the last 64 columns
+  a score advantage of `2^-45`. FP32 squares yield a tie, so the first 64
+  columns get the higher rate. Both schedules use `STORED`. The FP64
+  contribution matches its baseline at `8c6fa26cd` and adds no bytes to
+  the identity hash. FP32 squares change the identity, so the merge guard
+  refuses mixed parts before publication.
 
 What the batch buys is measured, not assumed, and it differs by body. The
 coset trellis (`_TCQPlan`, the E2M1_K2 cap rung) was launch-bound at

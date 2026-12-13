@@ -58,20 +58,14 @@ elif phase in ("pack", "probe-fixture"):
     cases = {case.label: case for case in encoder_identity.fixtures()}
 
     @lru_cache
-    def expected_weight(kind):
-        if kind == "boundary":
-            return encoder_identity._unraised_boundary_fixture()[0]
-        if kind == "cancellation":
-            return encoder_identity._refit_cancellation_weight()
-        return encoder_identity._fixture_weight()
+    def expected_weight(name):
+        return cases[name].inputs()[0]
 
     def fixture_weight(weight, name, grid, q256):
         case = cases.get(name)
         if case is None or grid != case.grid or q256 != case.q256 or weight.device.type != "cpu":
             return False
-        kind = ("boundary" if case.unraised_boundary else
-                "cancellation" if case.refit_cancellation else "ordinary")
-        expected = expected_weight(kind)
+        expected = expected_weight(name)
         return weight.dtype == expected.dtype and torch.equal(weight, expected)
 
     def fixtures_only(encode, *, batch=False):
@@ -89,10 +83,8 @@ elif phase in ("pack", "probe-fixture"):
     if phase == "probe-fixture":
         from tessera.fixture_build import fixture_build
 
-        case = next(case for case in encoder_identity.fixtures() if not (
-            case.unraised_boundary or case.refit_cancellation or case.released_positions
-        ))
-        checkpoint = torch.zeros_like(encoder_identity._fixture_weight())
+        case = next(case for case in cases.values() if case.covers_wire)
+        checkpoint = torch.zeros_like(expected_weight(case.label))
         single = fixtures_only(lambda weight, **kwargs: None)
         batch = fixtures_only(lambda weights, **kwargs: None, batch=True)
         with fixture_build():

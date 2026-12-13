@@ -6,6 +6,7 @@ import subprocess
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from _rdna_hipcc_version import require_serve_hipcc
 from _rdna_sum_routes_isa import sum_routes_failures
 from rdna_route_isa import ROUTE_KERNELS, route_kernel_failures
 
@@ -69,6 +70,7 @@ def main():
     parser.add_argument("out", type=Path)
     parser.add_argument("--run", action="store_true", help="also run the standalone tests on the named device")
     args = parser.parse_args()
+    require_serve_hipcc(args.arch)
     root = Path(__file__).resolve().parents[2]
     args.out.mkdir(exist_ok=True, parents=True)
     print("arch\tfamily\tL\tkernel\tMT\tfolded\tLDS_B\tVGPR\tSGPR\tspills\tWMMA")
