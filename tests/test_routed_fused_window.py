@@ -1354,3 +1354,25 @@ def test_tables_aliased_with_another_shape_are_refused(family):
     ids, rw = _routes(t, TOP_K, 9)
     with pytest.raises(RuntimeError, match="table1 shares table0's storage with another shape"):
         bad.gate_up(x, ids, rw)
+
+
+def test_every_superblock_width_skips_empty_blocks_inside_its_barriers():
+    """tessera#3092: no width runs a consumer block wholly past ``mb``; every barrier stays unconditional."""
+    source = (Path(rf.__file__).with_name("serving") / "csrc" / "routed_fused_window.cu").read_text()
+    kernel = source[source.index("__global__ void __launch_bounds__(THREADS, 1) routed_fused_kernel"):]
+    consumer = kernel[kernel.index("// ------------------------------------------------------------ consumers"):
+                      kernel.index("\nnamespace fp4")]
+    live = consumer[consumer.index("const int live ="):]
+    assert live[:live.index(";")].startswith("const int live = min(MI, max(0, (mb - ")
+    wait = "if (ic > 0) bar_sync(BAR_FULL0 + stage, THREADS);\n"
+    start = consumer.index("{", consumer.index(wait) + len(wait))
+    assert consumer[consumer.index(wait) + len(wait):start].strip() == "if (live > 0)"
+    end, depth = start + 1, 1
+    while depth:
+        depth += (consumer[end] == "{") - (consumer[end] == "}")
+        end += 1
+    guarded = consumer[start:end]
+    assert "bar_" not in guarded
+    assert consumer[end:].lstrip().startswith("bar_arrive(BAR_EMPTY0 + stage, THREADS);")
+    for op in ("mma16832_e4m3(", "mma16816<", "ldmatrix_x4(", "ldmatrix_x4_trans("):
+        assert consumer.count(op) == guarded.count(op) > 0, op

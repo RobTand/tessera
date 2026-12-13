@@ -596,7 +596,7 @@ void bar_arrive(int id, int count) {
     auto& c=*context;
     require(count==THREADS && id==BAR_EMPTY0+(c.q&1),"EMPTY parity/count changed");
     require(!c.released,"more than one EMPTY per quantum");
-    require(c.b_reads==(c.q+1)*c.micros*2,"EMPTY before final accumulator reader");
+    require(c.b_reads==(WROWS*c.mw<c.mb ? (c.q+1)*c.micros*2 : 0),"EMPTY before final accumulator reader");
     for(int mi=0;mi<MI;++mi) for(int nt=0;nt<4;++nt) for(int i=0;i<4;++i) {
         const int expected=(64*c.mw+16*mi<c.mb) ? (c.q+1)*c.micros : 0;
         require(c.traces[mi*16+nt*4+i].size()==unsigned(expected),
@@ -697,7 +697,7 @@ def native_consumer(tmp_path_factory):
     def build(mutation=None):
         if mutation not in binaries:
             text = SOURCE.read_text()
-            start = text.index('const int live = (!T2 && BMT == BM) ? MI')
+            start = text.index('const int live = min(MI, max(0, (mb - (WROWS')
             loop_start = text.index('for (int ic = 0; ic < nkc / L::MICROS;', start)
             loop_end = _function_end(text, text.index('{', loop_start))
             accumulators, loop = text[start:loop_start], text[loop_start:loop_end]

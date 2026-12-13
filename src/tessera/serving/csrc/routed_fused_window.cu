@@ -1725,14 +1725,13 @@ __global__ void __launch_bounds__(THREADS, 1) routed_fused_kernel(const Params p
                 col0 = role_pick(p.roles.col, e);
             }
             // This warp's 16-row MMA blocks (16 routes for T1, 8 paired routes
-            // for T2) that hold a live route.  On the wide T1 superblock and
-            // on both T2 superblocks a block wholly past ``mb`` is padding:
-            // its rows are never written (the epilogue's ``r >= mb``), so its
-            // fragment loads and MMAs are skipped.  ``mb`` is warp-uniform
-            // around ``mma.sync``; every live row sees identical MMAs.  The
-            // 64-route T1 launch keeps its published code (every block live).
-            const int live = (!T2 && BMT == BM) ? MI :
-                min(MI, max(0, (mb - (WROWS / (T2 ? 2 : 1)) * mw + (T2 ? 7 : 15)) >> (T2 ? 3 : 4)));
+            // for T2) that hold a live route.  On every superblock a block
+            // wholly past ``mb`` is padding: its rows are never written (the
+            // epilogue's ``r >= mb``), so its fragment loads and MMAs are
+            // skipped, and a warp with no live block loads no B fragment.
+            // ``mb`` is warp-uniform around ``mma.sync``; every live row sees
+            // identical MMAs.  The barriers stay outside the skip.
+            const int live = min(MI, max(0, (mb - (WROWS / (T2 ? 2 : 1)) * mw + (T2 ? 7 : 15)) >> (T2 ? 3 : 4)));
             float acc[MI][4][4];
             #pragma unroll
             for (int mi = 0; mi < MI; ++mi)
@@ -1743,87 +1742,89 @@ __global__ void __launch_bounds__(THREADS, 1) routed_fused_kernel(const Params p
             for (int ic = 0; ic < nkc / L::MICROS; ++ic, ++gc) {
                 stage = gc & 1;
                 if (ic > 0) bar_sync(BAR_FULL0 + stage, THREADS);
-                #pragma unroll
-                for (int u = 0; u < L::MICROS; ++u) {
-                    const int micro = stage * L::MICROS + u;
-                    const uint8_t* A = As + micro * A_STAGE;
-                    const uint8_t* B = Bs + micro * B_STAGE_BYTES;
-                    if constexpr (FAMILY_MMA8) {
-                        // One k32 step (see E4M3 MMA LAYOUT).  acc[mi][2G + parity]:
-                        // column group G's even-n (0) and odd-n (1) MMA.
-                        uint32_t a[MI][4];
-                        #pragma unroll
-                        for (int mi = 0; mi < MI; ++mi) {
-                            if (mi >= live) break;
-                            const int row = WROWS * mw + 16 * mi + 8 * ((lane >> 3) & 1) + (lane & 7);
-                            ldmatrix_x4(a[mi], A + row * BK + (((lane >> 4) ^ ((row >> 2) & 1)) << 4));
-                        }
-                        auto load_b = [&](int G, uint32_t (&be)[2], uint32_t (&bo)[2]) {
-                            uint32_t X[4];
-                            // lane l addresses row l of matrix l >> 3: k = lane
-                            ldmatrix_x4_trans(X, B + lane * BN + ((((2 * nw + G) ^ b8swz(lane)) & 7) << 4));
-                            be[0] = __byte_perm(X[0], X[1], 0x6420);
-                            be[1] = __byte_perm(X[2], X[3], 0x6420);
-                            bo[0] = __byte_perm(X[0], X[1], 0x7531);
-                            bo[1] = __byte_perm(X[2], X[3], 0x7531);
-                        };
-                        if constexpr (MMA8_GATE_UP_B_PREFETCH && MODE == 0 && !DENSE && !TWO && RL == 4) {
-                            uint32_t be[2][2], bo[2][2];
+                if (live > 0) {
+                    #pragma unroll
+                    for (int u = 0; u < L::MICROS; ++u) {
+                        const int micro = stage * L::MICROS + u;
+                        const uint8_t* A = As + micro * A_STAGE;
+                        const uint8_t* B = Bs + micro * B_STAGE_BYTES;
+                        if constexpr (FAMILY_MMA8) {
+                            // One k32 step (see E4M3 MMA LAYOUT).  acc[mi][2G + parity]:
+                            // column group G's even-n (0) and odd-n (1) MMA.
+                            uint32_t a[MI][4];
                             #pragma unroll
-                            for (int G = 0; G < 2; ++G) load_b(G, be[G], bo[G]);
-                            #pragma unroll
-                            for (int G = 0; G < 2; ++G) {
+                            for (int mi = 0; mi < MI; ++mi) {
+                                if (mi >= live) break;
+                                const int row = WROWS * mw + 16 * mi + 8 * ((lane >> 3) & 1) + (lane & 7);
+                                ldmatrix_x4(a[mi], A + row * BK + (((lane >> 4) ^ ((row >> 2) & 1)) << 4));
+                            }
+                            auto load_b = [&](int G, uint32_t (&be)[2], uint32_t (&bo)[2]) {
+                                uint32_t X[4];
+                                // lane l addresses row l of matrix l >> 3: k = lane
+                                ldmatrix_x4_trans(X, B + lane * BN + ((((2 * nw + G) ^ b8swz(lane)) & 7) << 4));
+                                be[0] = __byte_perm(X[0], X[1], 0x6420);
+                                be[1] = __byte_perm(X[2], X[3], 0x6420);
+                                bo[0] = __byte_perm(X[0], X[1], 0x7531);
+                                bo[1] = __byte_perm(X[2], X[3], 0x7531);
+                            };
+                            if constexpr (MMA8_GATE_UP_B_PREFETCH && MODE == 0 && !DENSE && !TWO && RL == 4) {
+                                uint32_t be[2][2], bo[2][2];
                                 #pragma unroll
-                                for (int mi = 0; mi < MI; ++mi) {
-                                    if (mi >= live) break;
-                                    mma16832_e4m3(acc[mi][2 * G], a[mi], be[G]);
-                                    mma16832_e4m3(acc[mi][2 * G + 1], a[mi], bo[G]);
+                                for (int G = 0; G < 2; ++G) load_b(G, be[G], bo[G]);
+                                #pragma unroll
+                                for (int G = 0; G < 2; ++G) {
+                                    #pragma unroll
+                                    for (int mi = 0; mi < MI; ++mi) {
+                                        if (mi >= live) break;
+                                        mma16832_e4m3(acc[mi][2 * G], a[mi], be[G]);
+                                        mma16832_e4m3(acc[mi][2 * G + 1], a[mi], bo[G]);
+                                    }
+                                }
+                            } else {
+                                #pragma unroll
+                                for (int G = 0; G < 2; ++G) {
+                                    uint32_t be[2], bo[2];
+                                    load_b(G, be, bo);
+                                    #pragma unroll
+                                    for (int mi = 0; mi < MI; ++mi) {
+                                        if (mi >= live) break;
+                                        mma16832_e4m3(acc[mi][2 * G], a[mi], be);
+                                        mma16832_e4m3(acc[mi][2 * G + 1], a[mi], bo);
+                                    }
                                 }
                             }
                         } else {
                             #pragma unroll
-                            for (int G = 0; G < 2; ++G) {
-                                uint32_t be[2], bo[2];
-                                load_b(G, be, bo);
+                            for (int s = 0; s < BK / 16; ++s) {
+                                uint32_t a[MI][4];
+                                const int q = lane >> 3;
                                 #pragma unroll
                                 for (int mi = 0; mi < MI; ++mi) {
                                     if (mi >= live) break;
-                                    mma16832_e4m3(acc[mi][2 * G], a[mi], be);
-                                    mma16832_e4m3(acc[mi][2 * G + 1], a[mi], bo);
+                                    const int row = WROWS * mw + 16 * mi + 8 * (q & 1) + (lane & 7);
+                                    const int kch = 2 * s + (q >> 1);
+                                    ldmatrix_x4(a[mi], A + row * (BK * 2) + (aswz(kch, row) << 4));
+                                }
+                                uint32_t b[4][2];
+                                #pragma unroll
+                                for (int pair = 0; pair < 2; ++pair) {
+                                    const int rk = 16 * s + 8 * (q & 1) + (lane & 7);
+                                    const int ch = 4 * nw + 2 * pair + (q >> 1);
+                                    uint32_t r[4];
+                                    ldmatrix_x4_trans(r, B + rk * (BN * 2) + (bswz(ch, rk) << 4));
+                                    b[2 * pair][0] = r[0]; b[2 * pair][1] = r[1];
+                                    b[2 * pair + 1][0] = r[2]; b[2 * pair + 1][1] = r[3];
+                                }
+                                #pragma unroll
+                                for (int mi = 0; mi < MI; ++mi) {
+                                    if (mi >= live) break;
+                                    #pragma unroll
+                                    for (int nt = 0; nt < 4; ++nt) mma16816<FP8>(acc[mi][nt], a[mi], b[nt]);
                                 }
                             }
                         }
-                    } else {
-                        #pragma unroll
-                        for (int s = 0; s < BK / 16; ++s) {
-                            uint32_t a[MI][4];
-                            const int q = lane >> 3;
-                            #pragma unroll
-                            for (int mi = 0; mi < MI; ++mi) {
-                                if (mi >= live) break;
-                                const int row = WROWS * mw + 16 * mi + 8 * (q & 1) + (lane & 7);
-                                const int kch = 2 * s + (q >> 1);
-                                ldmatrix_x4(a[mi], A + row * (BK * 2) + (aswz(kch, row) << 4));
-                            }
-                            uint32_t b[4][2];
-                            #pragma unroll
-                            for (int pair = 0; pair < 2; ++pair) {
-                                const int rk = 16 * s + 8 * (q & 1) + (lane & 7);
-                                const int ch = 4 * nw + 2 * pair + (q >> 1);
-                                uint32_t r[4];
-                                ldmatrix_x4_trans(r, B + rk * (BN * 2) + (bswz(ch, rk) << 4));
-                                b[2 * pair][0] = r[0]; b[2 * pair][1] = r[1];
-                                b[2 * pair + 1][0] = r[2]; b[2 * pair + 1][1] = r[3];
-                            }
-                            #pragma unroll
-                            for (int mi = 0; mi < MI; ++mi) {
-                                if (mi >= live) break;
-                                #pragma unroll
-                                for (int nt = 0; nt < 4; ++nt) mma16816<FP8>(acc[mi][nt], a[mi], b[nt]);
-                            }
-                        }
-                    }
-                }  // original per-accumulator K32 order: u0, then u1
+                    }  // original per-accumulator K32 order: u0, then u1
+                }
                 bar_arrive(BAR_EMPTY0 + stage, THREADS);
             }
             // ------------------------------------------------------ epilogue
