@@ -916,7 +916,7 @@ impl Evidence {
         path: &str,
         aliases: &FxHashMap<String, Vec<String>>,
         all: &FxHashMap<String, Facts>,
-    ) -> Set {
+    ) -> Result<Set> {
         let facts = &all[path];
         let mut modules = Set::default();
         for name in facts.names.iter().filter(|n| !facts.deferred.contains(*n)) {
@@ -951,10 +951,10 @@ impl Evidence {
             }
         }
         modules.remove(path);
-        modules
+        Ok(modules)
     }
 
-    pub fn edges(&self, path: &str) -> Set {
+    pub fn edges(&self, path: &str) -> Result<Set> {
         self.edges_with(path, &self.aliases, &self.facts)
     }
 
@@ -1022,7 +1022,7 @@ impl Evidence {
 
     pub fn data(&self, path: &str) -> Result<Set> {
         let facts = &self.facts[path];
-        let mut imports = self.edges(path);
+        let mut imports = self.edges(path)?;
         imports.extend(self.programs(path));
         let mut files: Set = facts
             .paths
@@ -1054,7 +1054,7 @@ impl Evidence {
 
     pub fn tree_reads(&self, path: &str) -> Result<Set> {
         let facts = &self.facts[path];
-        let mut imports = self.edges(path);
+        let mut imports = self.edges(path)?;
         imports.extend(self.programs(path));
         let mut found: Set = facts
             .patterns
@@ -1093,10 +1093,10 @@ impl Evidence {
             .collect::<Result<_>>()?;
         let mut facts = self.facts.clone();
         facts.extend(extra.into_iter().cloned().zip(read));
-        Ok(modules
+        modules
             .iter()
-            .map(|path| (path.clone(), self.edges_with(path, &aliases, &facts)))
-            .collect())
+            .map(|path| Ok((path.clone(), self.edges_with(path, &aliases, &facts)?)))
+            .collect()
     }
 }
 
