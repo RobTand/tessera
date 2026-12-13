@@ -46,8 +46,8 @@ print("Initializing a V1 LLM engine (v0.fixture) with config: enforce_eager=%s" 
 marker = state / ("serve.%s.json" % value("--port"))
 child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(600)"]) if mode == "leak" else None
 
-def snapshot(final):
-    record = {"pid": os.getpid(), "rank": 0 if final else None, "final": final,
+def snapshot(final, rank=None):
+    record = {"pid": os.getpid(), "rank": 0 if final else rank, "final": final,
               "attempt": env.get("GA_DISPATCH_ATTEMPT"), "owner_evidence": json.loads(env["FAKE_OWNERS"])}
     path = "%s.%d.json" % (prefix, os.getpid())
     with open(path + ".tmp", "w") as stream:
@@ -56,11 +56,17 @@ def snapshot(final):
 
 def stop(*_):
     marker.unlink(missing_ok=True)
-    if mode != "nofinal":
+    if mode == "provisional":
+        snapshot(False, rank=0)  # names its rank, but the worker never finished its shutdown
+    elif mode != "nofinal":
         snapshot(True)
-    sys.exit(0)
+    if mode == "reraise":  # as uvicorn: shut down, then die by the captured signal
+        signal.signal(signal.SIGTERM, signal.SIG_DFL)
+        os.kill(os.getpid(), signal.SIGTERM)
+    sys.exit(int(mode[5:]) if mode.startswith("exit:") else 0)
 
 signal.signal(signal.SIGTERM, stop)
+signal.signal(signal.SIGUSR1, lambda *_: os._exit(5))  # a crash: the ready marker stays
 snapshot(False)
 record = dict(pid=os.getpid(), argv=argv, child=child and child.pid, served=value("--served-model-name"),
               knobs=sorted(k for k in env if k.startswith(("T508_", "T695_"))),
@@ -79,7 +85,7 @@ while True:
 
 # The probe: it needs a ready serve, and it copies one pass of the protocol under its pass name.
 PROBE = r'''
-import json, os, pathlib, sys
+import json, os, pathlib, signal, sys, time
 port, out, name = sys.argv[1], pathlib.Path(sys.argv[2]), sys.argv[3]
 state = pathlib.Path(os.environ["FAKE_STATE"])
 (state / ("probe.%s.json" % name)).write_text(json.dumps(
@@ -90,6 +96,17 @@ kind = "long" if os.environ["T702_LONG"] == "1" else "short"
 assert kind == "short" or int(os.environ["T702_MAX_MODEL_LEN"]) == serve["max_model_len"]
 if os.environ.get("FAKE_MODE") == "probe-fails":
     sys.exit(7)
+if os.environ.get("FAKE_KILL_AT") == name:
+    os.kill(serve["pid"], signal.SIGUSR1)
+    for _ in range(6000):  # a failure bound: the serve is dead when its stat is gone or a zombie
+        try:
+            if pathlib.Path("/proc/%d/stat" % serve["pid"]).read_text().split()[2] == "Z":
+                break
+        except FileNotFoundError:
+            break
+        time.sleep(.01)
+    else:
+        sys.exit("the serve did not die")
 summary = json.loads((state / kind / "T.eq.summary.json").read_text())
 for case in summary:
     if case != "_admission":
@@ -315,14 +332,44 @@ def test_the_valid_plan_starts_nothing_by_itself(rig, compilation):
     assert _nothing_started(rig)
 
 
-def test_a_graph_arm_without_its_final_snapshot_is_refused_by_name(rig, monkeypatch):
-    monkeypatch.setenv("FAKE_MODE", "nofinal")
+ONE_ARM = {"rE1": dict(eager="rE1", graph="", compilation_config=None), "rG1": dict(eager="")}
+
+
+@pytest.mark.parametrize("arm", ["rE1", "rG1"])
+@pytest.mark.parametrize("mode, refusal", [
     # The live snapshot names no rank: the producer's own reader refuses it.
-    with pytest.raises(SystemExit, match=r"rG1\.dispatch\.[0-9]+\.json: dispatch rank None"):
-        driver.main(_argv(rig, eager=""))
-    launch = _launch(rig, "rG1")
-    snapshot = json.loads((rig.receipts / "rG1" / f"rG1.dispatch.{launch['pid']}.json").read_text())
+    ("nofinal", r"{arm}\.dispatch\.[0-9]+\.json: dispatch rank None"),
+    ("provisional", "{arm}: a dispatch snapshot is not final"),
+])
+def test_an_arm_without_its_final_snapshot_is_refused_by_name(rig, monkeypatch, arm, mode, refusal):
+    monkeypatch.setenv("FAKE_MODE", mode)
+    with pytest.raises(SystemExit, match=refusal.format(arm=arm)):
+        driver.main(_argv(rig, **ONE_ARM[arm]))
+    launch = _launch(rig, arm)
+    snapshot = json.loads((rig.receipts / arm / f"{arm}.dispatch.{launch['pid']}.json").read_text())
     assert snapshot["final"] is False and not alive(launch["pid"])
+
+
+@pytest.mark.parametrize("killed_at", ["rE1", "rE1-long"])
+def test_a_serve_that_dies_under_its_probes_is_refused(rig, monkeypatch, killed_at):
+    # The dead serve leaves its ready marker, so each probe of the fixture still passes.
+    monkeypatch.setenv("FAKE_KILL_AT", killed_at)
+    with pytest.raises(SystemExit, match=r"rE1: the serve exited \(5\) before the driver stopped it"):
+        driver.main(_argv(rig, eager="rE1,rE2", graph="", compilation_config=None))
+    assert _nothing_started(rig, ["rE2"])
+
+
+@pytest.mark.parametrize("mode, clean", [("exit:143", True), ("reraise", True), ("exit:9", False), ("exit:1", False)])
+def test_only_a_clean_stop_status_is_accepted(rig, monkeypatch, mode, clean):
+    monkeypatch.setenv("FAKE_MODE", mode)
+    if clean:
+        assert driver.main(_argv(rig, **ONE_ARM["rE1"])) == 0
+    else:
+        with pytest.raises(SystemExit, match=rf"rE1: the serve exited \({mode[5:]}\) after SIGTERM"):
+            driver.main(_argv(rig, **ONE_ARM["rE1"]))
+    # The final snapshot is on disk in each case: the status alone decides.
+    launch = _launch(rig, "rE1")
+    assert json.loads((rig.receipts / "rE1" / f"rE1.dispatch.{launch['pid']}.json").read_text())["final"] is True
 
 
 def test_a_graph_arm_with_a_captured_graph_it_never_replayed_is_refused_by_name(rig, monkeypatch):
@@ -336,8 +383,8 @@ def test_a_graph_arm_with_a_captured_graph_it_never_replayed_is_refused_by_name(
 
 def test_a_serve_that_exits_before_readiness_is_refused_by_name(rig, monkeypatch):
     monkeypatch.setenv("FAKE_MODE", "dies")
-    with pytest.raises(SystemExit, match=r"rE1: the serve exited \(3\) before its probes completed"):
-        driver.main(_argv(rig, eager="rE1", graph="", compilation_config=None))
+    with pytest.raises(SystemExit, match=r"rE1: the serve exited \(3\) before the driver stopped it"):
+        driver.main(_argv(rig, **ONE_ARM["rE1"]))
     assert not (rig.receipts / "rE1" / "rE1.eq.summary.json").exists()
 
 

@@ -19,7 +19,9 @@ driver:
 5. runs the equality set twice (ARM, ARM-r2) and the long-context screen once (ARM-long),
    each against 127.0.0.1 with no proxy;
 6. sends SIGTERM to the serve, so that the worker publishes its final dispatch snapshot;
-7. refuses the arm if its dispatch history does not satisfy the receipt's own rule.
+7. refuses the arm if the serve exited before that SIGTERM or with an unclean status, if a
+   dispatch snapshot is not this launch's final one, or if a graph arm did not replay every
+   captured graph (the receipt's own rule).
 
 ``receipt.py`` beside this file owns the launch-record grammar, and
 ``tessera.graph_receipt`` owns the verdict. The driver calls them and restates neither.
@@ -76,6 +78,9 @@ NOT_MEASURED = ("tensor_parallel_size above 1", "served KL against a BF16 teache
 #: The observer's research knobs (digests, MoE finalize order, profiler, draft log). A release
 #: serve sets none, and the receipt records none, so the serve inherits none.
 OBSERVER_KNOBS = ("T508_", "T695_")
+#: The exit statuses of a serve that stopped on the driver's SIGTERM: a clean return, death
+#: by the signal that it raised again after its shutdown, and the shell spelling of that death.
+CLEAN_STOP = (0, -signal.SIGTERM, 128 + signal.SIGTERM)
 #: A TP 1 serve listens here; the readiness check and the probes go nowhere else.
 LOCALHOST = "127.0.0.1"
 _IMAGE_ID = re.compile(r"(?:sha256:)?[0-9a-f]{64}")
@@ -249,25 +254,40 @@ def run_arm(a: argparse.Namespace, envelope, arm: str, eager: bool, argv: list[s
     ready = shlex.split(a.ready_command) if a.ready_command else [
         sys.executable, "-c", "import sys, urllib.request; urllib.request.urlopen(sys.argv[1], timeout=5)",
         f"http://{LOCALHOST}:{a.port}/v1/models"]
-    state = {}
+    state, log_path = {}, arm_dir / f"{arm}.engine.log"
+
+    def still_serving(code=None):
+        """The probes measured this serve only if it ran until the driver stopped it."""
+        code = state["server"].poll() if code is None else code
+        if code is not None:
+            raise SystemExit(f"{arm}: the serve exited ({code}) before the driver stopped it; read {log_path}")
 
     def tick():
-        if "stopped" in state or envelope.run(ready, check=False, env=local, limit=math.inf).returncode:
+        if "stopped" in state:
+            return
+        still_serving()
+        if envelope.run(ready, check=False, env=local, limit=math.inf).returncode:
             return
         for name, long in ((arm, "0"), (f"{arm}-r2", "0"), (f"{arm}-long", "1")):
             with (arm_dir / f"{name}.eq.txt").open("w") as out:
                 envelope.run([sys.executable, str(a.equal_script), str(a.port), str(arm_dir), name],
-                             env={**probe_env, "T702_LONG": long}, stdout=out, limit=math.inf)
+                             env={**probe_env, "T702_LONG": long}, stdout=out, tick=still_serving, limit=math.inf)
+            still_serving()  # a pass that ended is evidence only of a serve that outlived it
         state["server"].send_signal(signal.SIGTERM)
         state["stopped"] = True
 
-    with (arm_dir / f"{arm}.engine.log").open("w") as log:
+    with log_path.open("w") as log:
         served = envelope.run(argv, check=False, env=serve_env, stdout=log, tick=tick,
                               started=lambda process: state.update(server=process), limit=math.inf)
     if "stopped" not in state:
-        raise SystemExit(f"{arm}: the serve exited ({served.returncode}) before its probes completed; "
-                         f"read {arm_dir / f'{arm}.engine.log'}")
-    graph = receipt.graph_record(arm_dir, arm, TENSOR_PARALLEL_SIZE, dispatch_attempt=None if eager else attempt)
+        still_serving(served.returncode)
+    if served.returncode not in CLEAN_STOP:
+        raise SystemExit(f"{arm}: the serve exited ({served.returncode}) after SIGTERM; a clean stop exits "
+                         f"with one of {CLEAN_STOP}; read {log_path}")
+    # Both roles: the snapshot is this launch's, and the worker published it at its shutdown.
+    graph = receipt.graph_record(arm_dir, arm, TENSOR_PARALLEL_SIZE, dispatch_attempt=attempt)
+    if any(process["final"] is not True for process in graph["processes"]):
+        raise SystemExit(f"{arm}: a dispatch snapshot is not final: its worker did not shut down cleanly")
     if not eager and not graph_receipt.replayed_everything(graph, TENSOR_PARALLEL_SIZE, attempt):
         raise SystemExit(f"{arm}: the final dispatch snapshot does not show a replay of every captured "
                          "FULL graph (graph_receipt.replayed_everything)")
