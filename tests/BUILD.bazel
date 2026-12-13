@@ -14906,7 +14906,7 @@ ts_py_library(
         "test_multi_term_nvfp4.py",
     ],
     data = [
-        "//src/tessera:serving/csrc/multi_term_nvfp4.cu",
+        "//src/tessera:serving/csrc/nvfp4_quant.cuh",
     ],
     deps = [
         "//src/tessera:__init__",
@@ -27871,6 +27871,7 @@ ts_py_library(
         "//src/tessera:serving/csrc/mhc_fused.cu",
         "//src/tessera:serving/csrc/mla_prefill_mg.cu",
         "//src/tessera:serving/csrc/multi_term_nvfp4.cu",
+        "//src/tessera:serving/csrc/nvfp4_quant.cuh",
         "//src/tessera:serving/csrc/regdirect_routed.cu",
         "//src/tessera:serving/csrc/routed_fused_window.cu",
         "//src/tessera:serving/csrc/sm86_regdirect.cu",
