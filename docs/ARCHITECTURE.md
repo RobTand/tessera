@@ -240,8 +240,9 @@ Re-stamped 2026-11-17T12:42:09Z for retained native library loading.
 `TESSERA_LOAD_BUILT` names a build.json directory. Unset preserves native JIT.
 Set loads native extensions without compilation, locks or directory creation.
 Triton still compiles. This identity record covers native extension libraries only.
-The routed, E2M1, window-GEMV, register-direct and two-term FP8 loaders can load retained libraries.
-The MLA-prefill, mHC, multi-term NVFP4, RDNA quant, RDNA window and sm86 register-direct loaders refuse builds in retained mode.
+The routed, E2M1, window-GEMV, register-direct, two-term FP8 and multi-term NVFP4 loaders can load retained libraries.
+The multi-term NVFP4 loader accepts a retained `tessera_multi_term_nvfp4` (sm_121) or `tessera_multi_term_nvfp4_sm120` (sm_120) only when its recorded flags equal the JIT flags: `-O3`, `--fmad=false`, the four `-DROUTES_T*` capacities and the joined architecture-specific `-gencode` ([issue 2904](https://github.com/RobTand/tessera/issues/2904)).
+The MLA-prefill, mHC, RDNA quant, RDNA window and sm86 register-direct loaders refuse builds in retained mode.
 Missing libraries, wrong platforms and raw SHA-256 mismatches refuse before loading.
 The shipped inode reader checks executable mappings. Retained mode also works from the wheel.
 `NATIVE_LIBRARY_RECORD_DIR` names an existing writable directory outside the build tree.
