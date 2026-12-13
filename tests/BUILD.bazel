@@ -29127,6 +29127,7 @@ ts_py_library(
         "//src/tessera:tp_byte_slices",
         "//src/tessera:trellis",
         "//src/tessera:unit_artifact",
+        ":artifact_fixtures",
     ],
 )
 
