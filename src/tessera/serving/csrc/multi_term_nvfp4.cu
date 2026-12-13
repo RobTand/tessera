@@ -459,6 +459,10 @@ void launch_quantize(const __nv_bfloat16 *input, uint8_t *q, uint8_t *sf, float 
         if (rows <= 32) run_pairs.template operator()<4096, 1024>();
         else if (vec8_ok) run_vec8.template operator()<4096>();
         else run_pairs.template operator()<4096, 256>();
+    } else if (k == 7168) {
+        if (rows <= 32) run_pairs.template operator()<7168, 896>();
+        else if (vec8_ok) run_vec8.template operator()<7168>();
+        else run_pairs.template operator()<7168, 448>();
     } else {
         int max_shared = 0;
         C10_CUDA_CHECK(cudaDeviceGetAttribute(&max_shared, cudaDevAttrMaxSharedMemoryPerBlockOptin, device));

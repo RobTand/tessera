@@ -408,3 +408,33 @@ def test_second_link_preserves_nvfp4_mapping(tmp_path, token):
     from _jit_output_check import check_mapped_output
 
     check_mapped_output(_load_nvfp4, tmp_path, token)
+
+
+def test_launch_quantize_register_widths_hold_their_static_asserts():
+    """#3088 OPT-5: K = 7168 has a register-resident row encoder, and every
+    specialised (K, Lanes) in ``launch_quantize`` meets the kernel static_asserts."""
+    from pathlib import Path
+
+    src = (Path(nvfp4_quant.__file__).resolve().parent / "csrc" / "multi_term_nvfp4.cu").read_text()
+    body = src[src.index("void launch_quantize("):]
+    body = body[:body.index("C10_CUDA_KERNEL_LAUNCH_CHECK();")]
+    branches = re.findall(r"if \(k == (\d+)\) \{(.*?)\}", body, re.S)
+    widths = {}
+    for k, branch in branches:
+        k = int(k)
+        small, vec8, fallback = (
+            re.search(r"if \(rows <= 32\) run_pairs\.template operator\(\)<(\d+), (\d+)>\(\);", branch),
+            re.search(r"else if \(vec8_ok\) run_vec8\.template operator\(\)<(\d+)>\(\);", branch),
+            re.search(r"else run_pairs\.template operator\(\)<(\d+), (\d+)>\(\);", branch),
+        )
+        assert small and vec8 and fallback, f"K={k}: dispatch is not rows<=32 pairs / vec8 / pairs"
+        assert {int(small[1]), int(vec8[1]), int(fallback[1])} == {k}, f"K={k}: a template K differs"
+        for lanes in (int(small[2]), int(fallback[2])):
+            # quantize_pairs: K % (2 * Lanes) == 0, Lanes % 32 == 0 && Lanes <= 1024
+            assert k % (2 * lanes) == 0 and lanes % 32 == 0 and lanes <= 1024, (k, lanes)
+        # quantize_vec8: K % 256 == 0, Lanes = K / 8, Lanes % 32 == 0 && Lanes <= 1024
+        assert k % 256 == 0 and (k // 8) % 32 == 0 and k // 8 <= 1024, k
+        widths[k] = k // (2 * int(fallback[2]))
+    assert 7168 in widths, f"launch_quantize has no K = 7168 encoder: {sorted(widths)}"
+    others = [pairs for k, pairs in widths.items() if k != 7168]
+    assert widths[7168] <= max(others), "the K = 7168 fallback holds more registers than any other width"
