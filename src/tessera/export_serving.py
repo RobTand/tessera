@@ -84,8 +84,8 @@ make the bytes a function of the machine they were built for, and a unit cut
 for 4 ranks could not be re-cut for 8.  Pricing is the one place the rank
 enters: a routed FP8/BF16 stack's ``resident_bytes_resident_mode`` is what
 the sole native class dispatcher retains for the WHOLE stack: packed words,
-weight scales, init, selected composed tables, launch descriptors, inverse
-and class counters. Class aliases are counted once; load-only compact planes
+weight scales, init, selected composed tables, launch descriptors and
+inverse. Class aliases are counted once; load-only compact planes
 are retired.
 ``totals.per_rank`` (``--fit-tp-size``) prices
 each rank's routed stacks, replicated dense activation scales, and MTP
@@ -1822,8 +1822,7 @@ def routed_stack_resident_bytes(family: str, experts: int, layouts, *,
 
     CUDA FP8/BF16: class views alias the global words, scales, init and
     composed tables. Raw compact planes and run offsets have no retained
-    owner after cutover. The one inverse and per-class counters are the only
-    stack-wide tensors. CUDA E2M1 is priced by :func:`_e2m1_stack_resident_bytes`.
+    owner after cutover. The one inverse is the only stack-wide tensor. CUDA E2M1 is priced by :func:`_e2m1_stack_resident_bytes`.
     RDNA (``gfx1151``/``gfx1201``): priced directly from ``rdna_routed_stack_resident_bytes``
     over rank-local cuts, holding the tables ``table_plan.rdna_routed_table_plan`` keeps,
     without vendor-locking portable ``native_library`` metadata.  On every backend the
@@ -1852,7 +1851,7 @@ def routed_stack_resident_bytes(family: str, experts: int, layouts, *,
                                           activation_contract=activation_contract, tp_size=tp_size, tp_rank=tp_rank)
     from tessera.expert_classes import normalize_expert_classes
 
-    classes = normalize_expert_classes(expert_classes, experts)
+    normalize_expert_classes(expert_classes, experts)
     if not layouts:
         return 0, 0
     if native_library is None:
@@ -1863,7 +1862,7 @@ def routed_stack_resident_bytes(family: str, experts: int, layouts, *,
     from tessera.window_geometry import TILE_ROWS
 
     cuts = (routed_unit_rank_cut(layout, tp_size, tp_rank) for layout in layouts)
-    return lut_stack_resident_bytes(family, experts, cuts, class_count=len(classes), tile_rows=TILE_ROWS,
+    return lut_stack_resident_bytes(family, experts, cuts, tile_rows=TILE_ROWS,
                                     table_element_bytes=1 if library_mma8(native_library) else 2,
                                     table_plan=routed_table_plan, backend=backend)
 
@@ -4874,8 +4873,8 @@ def _main(resources):
         stack_record.pop("group_blob_bytes")
         routed_layouts[stack] = stack_record.pop("unit_layouts")
         # FP8/BF16: selected composed tables and launch descriptors are
-        # aliases across class views, charged once per unit; the inverse and
-        # class counters are the only stack-wide persistent tensors. E2M1 adds
+        # aliases across class views, charged once per unit; the inverse is
+        # the only stack-wide persistent tensor. E2M1 adds
         # per-part offsets and its native launch tables once per stack.
         pricing_backend = _pricing_backend(args.target_platform)
         try:

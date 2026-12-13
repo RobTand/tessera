@@ -754,7 +754,7 @@ The byte accountant accepts exact `'cuda'` or a supported RDNA platform token fr
 A routed projection declares its native `table_dtype` and includes composed tables, run pairs and block descriptors.
 The planner charges one table per expert and projection. That is an upper bound: the exporter and the runtime hold equal tables once (tessera#2560).
 Raw grid, permutation and offset planes have no retained native charge.
-Stack inverse maps and class counters use separate inventory allocations, once per stack.
+Stack inverse maps use a separate inventory allocation, once per stack.
 The byte accountant reads scalar entry widths and needs no tensor runtime.
 Native layouts and the compact loader use `window_geometry.TILE_ROWS` for row padding.
 The CUDA E2M1 routed stacks and dense roles are the exception (tessera#2694, #2696). `nvfp4_moe_route` and `nvfp4_route` call `compact_prep.prepare_window_lut_compact` with `tail=routed_fused_e2m1.e2m1_tail(rdna)`: `routed_fused_e2m1.TAIL_TUPLES` (128 tuples, `fp4::TAIL_TUPLES`) on CUDA, whole tiles on RDNA.
@@ -2099,7 +2099,7 @@ Each expert supplies its own permutation.
 
 Class projection views alias retained words, scales and initial-state planes.
 Composed tables, run pairs and descriptors are prepared once.
-The adapter retains two int32 zero seeds per class. Each mixed-class invocation takes private counter storage.
+The adapter retains no class counters (tessera#2587). Each mixed-class invocation allocates private `[classes, 2]` int32 counters.
 For mixed layers, each replay sets its class counters from the live route prefix.
 No host route-count read occurs. `dispatch_class_projection` launches each class, in `issue_order`, on the caller's stream with fixed full-SM grids and a load-time empty scale tensor.
 It creates no stream or event, takes no host lock, adds no device sync and shares no host state between calls; CUDA graph capture records each class launch.
@@ -2180,7 +2180,7 @@ A later single-launch dispatcher can replace this dispatcher only after its spee
 Successful native-owner retirement drops preparation-only offset/rate/code
 metadata. Residency charges actual distinct backing storage: selected table
 dtype, retained rank-local planes, run pairs/descriptors, 4 bytes per expert
-for the inverse and 8 bytes per class for counters. Source approval and CPU
+for the inverse. Source approval and CPU
 export/read/accounting checks are not GPU serving or quality qualification.
 Uniform eager/captured bit parity, changed-routing replay and full-plugin
 loading are device proof obligations. No serving pin, allowable-rung/contract
@@ -2857,7 +2857,7 @@ unchanged.
 Re-stamped 2026-10-02 for successful native routed-owner retirement (#869).
 The selected fused owner retains immutable projection views of the words,
 scale and initial-state planes plus its composed native tables, run pairs,
-descriptors and counters. The resident route replaces its compact preparation
+descriptors. The resident route replaces its compact preparation
 owner only after native selection succeeds. Caller-held compact bundles and views remain intact.
 The required class route refuses an unsupported or unavailable native lane; it has no compact serving fallback.
 Retired projection views refuse compact execution and recomposition. Wire bytes, arithmetic and native dispatch do not change.
@@ -2865,8 +2865,7 @@ CPU lifetime controls establish ownership, not GPU allocator savings or
 served throughput; the fullserve admission bounds remain unchanged pending
 matched before/after device and host measurements.
 Runtime routed-owner accounting charges the backing storage of declared
-planes once, including aliased BF16/native lookup views and the launch
-counters. The selected native table's actual dtype determines its charge;
+planes once, including aliased BF16/native lookup views. The selected native table's actual dtype determines its charge;
 FP8 byte tables and 16-bit tables are not interchangeable byte estimates.
 An externally held slice still owns its whole allocation, so an owner's
 declaration does not establish process-wide reclamation. Export-time
@@ -7102,7 +7101,7 @@ The kernel loads a `[1, 16384]` table once per CTA, and gate and up that read on
 The E2M1 stack holds its code tables by the same rule: `FusedRoutedE2M1MoE.from_bundles` passes the bundles' `codes_all` through `shared_tables`.
 Its unit price (`routed_window_unit_resident_bytes`) no longer includes the 16 KiB code table;
 `resident_pricing.held_table_bytes` charges the held code tables once per stack, as it does the LUT tables.
-The inverse map costs 4 bytes per expert. Class counters cost 8 bytes per class.
+The inverse map costs 4 bytes per expert. A stack retains no class counters (tessera#2587).
 Raw runs, permutations, offsets and grid planes belong to preparation and have no retained native owner.
 The TP1 total and `totals.per_rank` use the same accountant on each actual rank cut.
 The legacy MTP draft embed/head duplicate remains a separate line item.

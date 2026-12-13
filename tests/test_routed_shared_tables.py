@@ -222,7 +222,7 @@ def test_lut_stack_price_charges_each_held_table_once(element_bytes):
     from tessera.resident_pricing import lut_stack_resident_bytes
 
     def price(keys):
-        return sum(lut_stack_resident_bytes("TESSERA_FP8", 4, _layouts(keys), class_count=1, tile_rows=512,
+        return sum(lut_stack_resident_bytes("TESSERA_FP8", 4, _layouts(keys), tile_rows=512,
                                             table_element_bytes=element_bytes, table_plan=rf.routed_table_plan))
 
     table = element_bytes << 14
@@ -234,7 +234,7 @@ def test_lut_stack_price_charges_each_held_table_once(element_bytes):
     with pytest.raises(ValueError, match="table_sha256"):
         lut_stack_resident_bytes("TESSERA_FP8", 4, [{k: v for k, v in part.items() if k != "table_sha256"}
                                                     for part in _layouts([same] * 3)],
-                                 class_count=1, tile_rows=512, table_element_bytes=element_bytes,
+                                 tile_rows=512, table_element_bytes=element_bytes,
                                  table_plan=rf.routed_table_plan)
     layouts = _layouts([same] * 3)
     for broken, why in ((layouts[1:], r"gate_proj has no table key for expert\(s\) \[0\]"),
@@ -243,7 +243,7 @@ def test_lut_stack_price_charges_each_held_table_once(element_bytes):
                         (layouts + [dict(layouts[9], expert=4)], "down_proj expert 4 is outside 0..3"),
                         (layouts + [dict(layouts[0], projection="gate_up_proj")], "'gate_up_proj' is not one of")):
         with pytest.raises(ValueError, match=why):
-            lut_stack_resident_bytes("TESSERA_FP8", 4, broken, class_count=1, tile_rows=512,
+            lut_stack_resident_bytes("TESSERA_FP8", 4, broken, tile_rows=512,
                                      table_element_bytes=element_bytes, table_plan=rf.routed_table_plan)
 
 
