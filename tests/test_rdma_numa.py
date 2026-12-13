@@ -215,6 +215,22 @@ def test_close_refused_by_a_live_view_closes_the_mapping_on_a_retry(monkeypatch)
     slab.close()
 
 
+def test_a_negative_node_is_refused_before_the_mapping_is_made(monkeypatch):
+    made = _modelled_slab_host(monkeypatch, lambda index: 0)
+    with pytest.raises(ValueError, match="NumaSlab: node must be >= 0, got -1"):
+        NumaSlab(mmap.PAGESIZE, -1)
+    assert made == []
+
+
+def test_a_failed_address_setup_closes_the_mapping(monkeypatch):
+    made = _modelled_slab_host(monkeypatch, lambda index: 0)
+    appending = rdma_numa.mmap.mmap
+    monkeypatch.setattr(rdma_numa.mmap, "mmap", lambda fd, nbytes: appending(fd, nbytes, mmap.MAP_SHARED, mmap.PROT_READ))
+    with pytest.raises(TypeError, match="not writable"):
+        NumaSlab(mmap.PAGESIZE, 0)
+    assert [mm.closed for mm in made] == [True]
+
+
 def _live_mbind_or_skip():
     topo = discover()
     if not topo.nodes:

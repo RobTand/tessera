@@ -242,15 +242,16 @@ class NumaSlab:
         mbind, _ = _syscall_numbers()
         page = mmap.PAGESIZE
         self.node = int(node)
+        if self.node < 0:
+            raise ValueError(f"NumaSlab: node must be >= 0, got {self.node}")
         self.nbytes = max(page, -(-int(nbytes) // page) * page)
-        self._mm: mmap.mmap | None = mmap.mmap(-1, self.nbytes)
-        anchor = ctypes.c_char.from_buffer(self._mm)
-        self.address = ctypes.addressof(anchor)
-        del anchor
         mask = (ctypes.c_ulong * (self.node // _ULONG_BITS + 1))()
         mask[self.node // _ULONG_BITS] = 1 << (self.node % _ULONG_BITS)
         self.pages_by_node: dict[int, int] = {}
+        self._mm: mmap.mmap | None = mmap.mmap(-1, self.nbytes)
         try:
+            # The temporary c_char releases its buffer export at the end of this statement.
+            self.address = ctypes.addressof(ctypes.c_char.from_buffer(self._mm))
             # The kernel reads ``maxnode - 1`` bits, so pass one more than the mask holds.
             if _libc().syscall(ctypes.c_long(mbind), ctypes.c_void_p(self.address), ctypes.c_ulong(self.nbytes),
                                ctypes.c_long(MPOL_BIND), mask, ctypes.c_ulong(len(mask) * _ULONG_BITS + 1),
