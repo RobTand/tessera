@@ -1,24 +1,7 @@
-"""The fused LUT swap passes return the reference's table and bytes, not merely a good table.
+"""Check LUT swap costs, decisions and wire bytes against the reference.
 
-``lut_fused.swap_passes_fused`` replaces ``encode._lut_swap_passes_reference``'s
-host loop -- a clone, six kernels and a host sync per trial -- with one host
-sync a pass (tessera#486 stage 2).  The contract between the two is identity:
-the same bytes and the same table floats.  The LUT plane is on the wire, and
-every census row's reseal proof re-encodes against stored wires byte for byte.
-A swap pass is a chain of decisions, so one trial cost a ulp off near the
-accept threshold, or a tie taken by the other trial, changes every decision
-after it.
-
-So these hold that line where it can break:
-
-- Every trial cost against torch's own ``_lut_cost``, bit for bit, at sizes on
-  both sides of each change in torch's reduction layout: the vectorised minimum,
-  tails of 0-3, the warp split and the block split.
-- Whole fits against the reference, with exact ties, dead halves, narrow and wide
-  brackets, short tables and swap caps.
-- A tie the test proves, which must go to the first trial in byte order.
-- The dispatch rules, the refusals by name, the tripwire and the tile knob.
-- The default tile's GB10 code, compiled on CPU: no stack, spill, LDL, STL or FFMA.
+One ulp can change a trial decision and every later swap. Check the reduction
+on CPU and compare each fused cost and complete fit on admitted devices.
 """
 import dataclasses
 import json
@@ -27,7 +10,6 @@ import struct
 import subprocess
 import sys
 import threading
-import types
 from pathlib import Path
 
 import pytest
@@ -39,11 +21,7 @@ from tessera.errors import GrammarError
 from tessera.lut_fused import (SumPlan, fused_available, lut_swap_refusal, position_costs,
                                sum_plan, swap_passes_fused)
 
-#: The swap passes replicate torch's CUDA float32 ``sum``, and ``lut_swap_refusal``
-#: refuses a ROCm torch, whose ``sum`` reduces in another order.
-CUDA_SUM = fused_available() and not getattr(torch.version, "hip", None)
-cuda = pytest.mark.skipif(not CUDA_SUM, reason="the fused LUT swap passes replicate torch's CUDA "
-                          "sum: they need a CUDA torch and triton")
+cuda = pytest.mark.skipif(not fused_available(), reason="fused LUT swaps need a supported GPU and Triton")
 
 FIRST = enc.E4M3_NORMAL_BYTES[0]
 ROOT = Path(__file__).resolve().parents[1]
@@ -101,7 +79,7 @@ def assert_identical(ref, got, what=""):
     assert torch.equal(t0.view(torch.int32), t1.view(torch.int32)), f"{what}: table bits differ"
 
 
-# ---- torch's reduction layout ------------------------------------------------------------
+# ---- GB10 reduction layout ------------------------------------------------------------
 
 @pytest.mark.parametrize("n,lanes,blocks,step,vectors", [
     (128, 32, 1, 32, 1),            # the smallest vectorised reduction
@@ -115,15 +93,59 @@ def assert_identical(ref, got, what=""):
 ])
 def test_the_sum_plan_is_torchs_layout_on_gb10(n, lanes, blocks, step, vectors):
     """``setReduceConfig`` at GB10's properties: 48 multiprocessors, 1536 threads each."""
-    assert sum_plan(n, 48, 1536, 32) == SumPlan(n, lanes, blocks, step, vectors)
+    assert sum_plan(n) == SumPlan(n, lanes, blocks, step, vectors)
 
 
-def test_torch_does_not_vectorise_below_128():
+def test_only_fits_of_at_least_128_use_vector_loads():
     with pytest.raises(ValueError):
-        sum_plan(127, 48, 1536, 32)
+        sum_plan(127)
 
 
-# ---- every trial cost is torch's float ---------------------------------------------------
+def _kernel_sum(terms, lanes, blocks):
+    """Simulate one thread at a time. Round each addition to float32."""
+    def add(a, b):
+        return struct.unpack("f", struct.pack("f", a + b))[0]
+
+    def tree(row):
+        while len(row) > 1:
+            half = len(row) // 2
+            row = [add(row[i], row[i + half]) for i in range(half)]
+        return row[0]
+
+    n = len(terms)
+    if n < 128:
+        return tree(terms + [0.] * (lanes - n))
+    staged = []
+    for block in range(blocks):
+        row = []
+        for lane in range(lanes):
+            acc = [0.] * 4
+            for j in range(block * lanes + lane, n // 4, lanes * blocks):
+                for k in range(4):
+                    acc[k] = add(acc[k], terms[4 * j + k])
+            if block == 0 and lane < n % 4:
+                acc[0] = add(acc[0], terms[n - n % 4 + lane])
+            row.append(add(add(add(*acc[:2]), acc[2]), acc[3]))
+        staged.append(tree(row))
+    return tree(staged + [0.] * (lanes - blocks))
+
+
+def test_cpu_trial_cost_has_the_kernel_bits():
+    generator = torch.Generator().manual_seed(2960)
+    mismatches = []
+    for n, lanes, blocks in [(0, 1, 1), (1, 1, 1), (17, 32, 1), (127, 128, 1),
+                             (128, 32, 1), (129, 32, 1), (130, 32, 1), (131, 32, 1),
+                             (1000, 128, 1), (2051, 512, 1), (130560, 512, 1),
+                             (130561, 512, 16), (229378, 512, 29), (1200003, 512, 144)]:
+        s, w = torch.rand((2, n), generator=generator)
+        table = torch.tensor([0.125, 0.75])
+        gap = torch.minimum((s - table[0]).abs(), (s - table[1]).abs())
+        want = _kernel_sum(((w * gap) * gap).tolist(), lanes, blocks)
+        got = enc._lut_cost(s, w, table).view(torch.int32).item()
+        if got != _bits(want):
+            mismatches.append((n, got, _bits(want)))
+    assert not mismatches
+
 
 TRIAL_SIZES = [128, 129, 130, 131, 1000, 2051, 130560, 130561, 131072, 229375, 229376,
                229377, 524288, 1048577]
@@ -132,7 +154,7 @@ TRIAL_SIZES = [128, 129, 130, 131, 1000, 2051, 130560, 130561, 131072, 229375, 2
 @cuda
 @pytest.mark.parametrize("dist", ["halves", "lattice"])
 @pytest.mark.parametrize("n", TRIAL_SIZES)
-def test_every_trial_cost_is_torchs_sum(n, dist):
+def test_every_trial_cost_matches_lut_cost(n, dist):
     s, w = _unit(n, dist, seed=n)
     grid = enc.e4m3_positive_values("cuda") * _global_scale(s)
     pick = torch.randperm(grid.numel(), generator=torch.Generator().manual_seed(n)).cuda()
@@ -146,7 +168,7 @@ def test_every_trial_cost_is_torchs_sum(n, dist):
             trial[position] = values[u]
             want = enc._lut_cost(s, w, trial)
             assert _bits(got[u]) == _bits(want), (
-                f"position {position} trial {u}: fused {float(got[u])!r} != torch "
+                f"position {position} trial {u}: fused {float(got[u])!r} != _lut_cost "
                 f"{float(want)!r} under {lf._plan(s)}")
             gap = (s[:, None] - trial[None, :]).abs().amin(dim=1)
             sensitive += _bits(torch.cumsum(w * gap * gap, 0)[-1]) != _bits(want)
@@ -347,7 +369,7 @@ def test_a_scripted_cost_drives_the_reference_loop(monkeypatch):
 def test_refusals_name_their_reason():
     cpu = torch.ones(200)
     assert lut_swap_refusal(cpu, cpu, cpu[:16], cpu[:119]) == "targets are on cpu"
-    if not CUDA_SUM:
+    if not fused_available():
         return
     s, w = _unit(4096, "halves", seed=5)
     grid = enc.e4m3_positive_values("cuda")
@@ -357,45 +379,6 @@ def test_refusals_name_their_reason():
     assert "not one [n]" in lut_swap_refusal(s, w[:-1], table, grid)
     assert "grid are on cpu" in lut_swap_refusal(s, w, table, grid.cpu())
     assert lut_swap_refusal(s, w, table, grid) is None
-
-
-def test_a_rocm_torch_keeps_the_reference(monkeypatch):
-    """The replica is ``Reduce.cuh`` without ``USE_ROCM``.  On gfx1201 (torch
-    2.11.0+rocm7.2.4) its trial costs were one or two ulps from torch's ``sum``
-    (tessera#481), so a ROCm torch keeps the reference even on a 2.11 release."""
-    monkeypatch.setattr(lf, "fused_available", lambda device=None: True)
-    monkeypatch.setattr(torch.version, "hip", "7.2.53211", raising=False)
-    monkeypatch.setattr(torch, "__version__", "2.11.0+rocm7.2.4")
-    monkeypatch.setattr(torch.Tensor, "is_cuda", property(lambda self: True))
-    monkeypatch.setattr(torch.cuda, "get_allocator_backend", lambda: "native")
-    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda device=None: types.SimpleNamespace(
-        multi_processor_count=32, max_threads_per_multi_processor=2048, warp_size=32))
-    t = torch.ones(200)
-    refusal = lut_swap_refusal(t, t, t[:16], t[:119])
-    assert refusal is not None and "ROCm" in refusal, refusal
-
-
-@cuda
-def test_another_allocator_backend_is_refused(monkeypatch):
-    """Torch reduces a product's unaligned head apart; the native allocator leaves none."""
-    s, w = _unit(4096, "halves", seed=5)
-    grid = enc.e4m3_positive_values("cuda")
-    assert torch.cuda.get_allocator_backend() == "native"
-    monkeypatch.setattr(torch.cuda, "get_allocator_backend", lambda: "cudaMallocAsync")
-    assert "cudaMallocAsync" in lut_swap_refusal(s, w, grid[40:56], grid)
-
-
-@cuda
-def test_a_torch_release_nobody_checked_keeps_the_reference(monkeypatch):
-    """The replicated order is checked per torch release; a release outside the list is refused."""
-    s, w = _unit(4096, "halves", seed=5)
-    grid = enc.e4m3_positive_values("cuda")
-    table = grid[40:56]
-    monkeypatch.setattr(torch, "__version__", "2.12.0+cu130")
-    assert "torch 2.12.0+cu130" in lut_swap_refusal(s, w, table, grid)
-    for release in ("2.11.0+cu130", "2.13.0+cu130", "2.13.1", "2.14.0+cu130", "2.14.1"):
-        monkeypatch.setattr(torch, "__version__", release)
-        assert lut_swap_refusal(s, w, table, grid) is None, release
 
 
 @cuda
@@ -487,7 +470,7 @@ def test_the_default_tile_spills_at_no_lanes_a_plan_can_take(tmp_path, monkeypat
     # reaches every block width and the block split.
     sizes = [lf._MIN_VECTORISED << k
              for k in range((lf._MAX_TARGETS // lf._MIN_VECTORISED).bit_length())]
-    plans = [sum_plan(n, 48, 1536, 32) for n in sizes]
+    plans = [sum_plan(n) for n in sizes]
     kernels = lf._kernels()
     launches = ({("blocks", p.lanes) for p in plans}
                 | {("stage", p.lanes) for p in plans if p.blocks > 1})

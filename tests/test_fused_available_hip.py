@@ -39,7 +39,7 @@ import pytest
 import torch
 
 from tessera import encode as enc
-from tessera import tcq_fused, window_viterbi
+from tessera import lut_fused, tcq_fused, window_viterbi
 from tessera.alphabet import SERIALISABLE_GRIDS
 from tessera.trellis import ConvCode
 from tessera.window_viterbi import _MUL_ASM_HIP, _MUL_ASM_NVPTX, _mul_asm, fused_available
@@ -75,6 +75,23 @@ def _pretend_device(monkeypatch, hip, devices=(GFX1201,), current=0):
 def test_the_fused_path_is_offered_on_cuda_and_on_a_qualified_hip_device(monkeypatch, hip, devices, offered):
     _pretend_device(monkeypatch, hip, devices)
     assert fused_available() is offered
+
+
+def test_lut_swaps_follow_device_support_across_releases_and_allocators(monkeypatch):
+
+    t = torch.ones(200)
+    monkeypatch.setattr(torch.Tensor, "is_cuda", property(lambda self: True))
+    monkeypatch.setattr(torch.cuda, "get_allocator_backend", lambda: "cudaMallocAsync")
+    for hip, device, release, offered in [
+        ("7.2", GFX1201, "2.11.0+rocm7.2", True),
+        ("7.2", GFX942, "2.11.0+rocm7.2", False),
+        (None, GFX1201, "2.12.0+cu130", True),
+        (None, GFX1201, "2.14.0+cu130", True),
+    ]:
+        _pretend_device(monkeypatch, hip, (device,))
+        monkeypatch.setattr(torch, "__version__", release)
+        reason = lut_fused.lut_swap_refusal(t, t, t[:16], t[:119])
+        assert (reason is None) == offered, reason
 
 
 @pytest.mark.parametrize("current,offered", [(0, True), (1, False)])
@@ -143,7 +160,6 @@ def test_the_cuda_build_keeps_the_nvptx_spelling(monkeypatch):
 
 
 def test_all_encoder_builds_select_the_target_multiply(monkeypatch):
-    from tessera import lut_fused, tcq_fused, window_viterbi
 
     calls = []
     language = types.ModuleType("triton.language")
