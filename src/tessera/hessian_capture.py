@@ -8,7 +8,7 @@ change. Commitments are not reported as verification of unconsumed payloads.
 from __future__ import annotations
 
 from collections.abc import Mapping
-from contextlib import closing
+from contextlib import closing, contextmanager
 import copy
 import hashlib
 import json
@@ -267,8 +267,11 @@ class ReferenceHessians(Mapping):
     def __init__(self, path, *, canonical_capture=None):
         self._held = []
         self._closed = False
-        self._canonical_capture = normalize_canonical_capture(canonical_capture)
+        # Freshness stats run outside ``_lock``; ``close()`` waits for them.
         self._lock = threading.RLock()
+        self._idle = threading.Condition(self._lock)
+        self._readers = 0
+        self._canonical_capture = normalize_canonical_capture(canonical_capture)
         self._verified = set()
         self._identity_unit = None
         self._resident = None
@@ -388,11 +391,25 @@ class ReferenceHessians(Mapping):
         if seen != set(commitments):
             raise GrammarError('Hessian reference row proofs do not cover the exact committed roster')
 
+    @contextmanager
+    def _current(self):
+        """Check freshness outside the lock; ``close()`` waits for the body."""
+        with self._lock:
+            if self._closed:
+                raise GrammarError('Hessian reference owner is closed')
+            self._readers += 1
+        try:
+            for held in self._held:
+                held.check()
+            yield
+        finally:
+            with self._idle:
+                self._readers -= 1
+                self._idle.notify_all()
+
     def require_current(self):
-        if self._closed:
-            raise GrammarError('Hessian reference owner is closed')
-        for held in self._held:
-            held.check()
+        with self._current():
+            pass
 
     @property
     def descriptor(self):
@@ -567,12 +584,14 @@ class ReferenceHessians(Mapping):
         is that the canonical ``.pt`` on disk still matches: the receipt counts
         the unit under ``committed_units_served``, never ``verified_units``,
         because nothing here compared bytes.
+
+        The freshness stats run outside the owner lock, so concurrent intake
+        workers do not queue behind each other's syscalls (tessera#2685).
         """
-        with self._lock:
-            self.require_current()
+        with self._current(), self._lock:
             item = self._checked_commitment(name)
             self._committed_served.add(name)
-            return dict(item, shape=list(item['shape']))
+        return dict(item, shape=list(item['shape']))
 
     def verified_identity(self, name):
         """One unit's tensor identity, established by reading its bytes.
@@ -716,20 +735,23 @@ class ReferenceHessians(Mapping):
         their bytes: identity established from the document, no payload read.
         Three names because they are three claims.
         """
-        return dict(schema='tessera.hessian_reference_consumption.v1',
-            committed_units=len(self._document['hessians']), verified_units=sorted(self._verified),
-            committed_units_served=sorted(self._committed_served),
-            loaded_entries=self._reads, source_read_bytes=self._read_bytes,
-            peak_file_bytes=self._peak_file, peak_hessian_bytes=self._peak_h,
-            live_payloads=self._live_payloads, closed=self._closed,
-            resident_bound=self._resident_was_bound,
-            resident_units_observed=sorted(self._resident_observed))
+        with self._lock:
+            return dict(schema='tessera.hessian_reference_consumption.v1',
+                committed_units=len(self._document['hessians']), verified_units=sorted(self._verified),
+                committed_units_served=sorted(self._committed_served),
+                loaded_entries=self._reads, source_read_bytes=self._read_bytes,
+                peak_file_bytes=self._peak_file, peak_hessian_bytes=self._peak_h,
+                live_payloads=self._live_payloads, closed=self._closed,
+                resident_bound=self._resident_was_bound,
+                resident_units_observed=sorted(self._resident_observed))
 
     def close(self):
-        self._closed = True
-        self._resident = None
-        for held in self._held:
-            held.close()
+        with self._idle:
+            self._closed = True
+            self._resident = None
+            self._idle.wait_for(lambda: not self._readers)
+            for held in self._held:
+                held.close()
 
     def __enter__(self):
         self.require_current()

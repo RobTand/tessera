@@ -1,4 +1,5 @@
 """The public capture reader consumes committed canonical H one unit at a time."""
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import os
@@ -6,6 +7,8 @@ from pathlib import Path
 import struct
 import subprocess
 import sys
+import threading
+import time
 
 import pytest
 import torch
@@ -170,6 +173,61 @@ def test_reference_refuses_oversized_zero_count_width_before_hashing(zero_count,
     with pytest.raises(GrammarError, match='a: zero-count Hessian width exceeds its canonical file size'):
         with hessian_capture.ReferenceHessians(handoff, canonical_capture=CANONICAL_CAPTURE) as owner:
             owner.commitment('a')
+
+
+def test_concurrent_commitments_stat_outside_the_owner_lock(reference):
+    """#2685: intake workers must not queue on the lock across freshness stats."""
+    handoff, payload, *_ = reference
+    owner = ReferenceHessians(handoff, canonical_capture=CANONICAL_CAPTURE)
+    held = owner._held[0]
+    check, barrier = held.check, threading.Barrier(2, timeout=5)
+    held.check = lambda: (barrier.wait(), check())
+    with ThreadPoolExecutor(2) as pool:
+        served = [future.result() for future in
+                  [pool.submit(owner.commitment, name) for name in ('a', 'b')]]
+    del held.check
+    assert served == [payload['hessians']['a'], payload['hessians']['b']]
+    assert owner.receipt()['committed_units_served'] == ['a', 'b']
+    replacement = handoff.with_suffix('.new')
+    replacement.write_bytes(handoff.read_bytes())
+    replacement.replace(handoff)
+    with pytest.raises(GrammarError, match='changed or was replaced'):
+        owner.commitment('a')
+    owner.close()
+
+
+def test_close_waits_for_an_in_flight_commitment_then_refuses(reference, monkeypatch):
+    """#2685: a stat outside the lock must never meet a descriptor close() closed."""
+    handoff, payload, *_ = reference
+    owner = ReferenceHessians(handoff, canonical_capture=CANONICAL_CAPTURE)
+    fds, held = {item.fd for item in owner._held}, owner._held[0]
+    check, entered, release, events = held.check, threading.Event(), threading.Event(), []
+    def parked():
+        assert not entered.is_set(), 'only the in-flight commitment may stat'
+        entered.set()
+        assert release.wait(5)
+        check()
+        events.append('checked')
+    held.check = parked
+    original = os.close
+    monkeypatch.setattr(os, 'close', lambda fd: (fd in fds and events.append('close'), original(fd)))
+    with ThreadPoolExecutor(2) as pool:
+        try:
+            flight = pool.submit(owner.commitment, 'a')
+            assert entered.wait(5)
+            closer = pool.submit(owner.close)
+            deadline = time.monotonic() + 5
+            while not owner.receipt()['closed']:
+                assert time.monotonic() < deadline and not closer.done()
+            with pytest.raises(GrammarError, match='Hessian reference owner is closed'):
+                owner.commitment('b')
+            assert events == [], 'close() released a descriptor under an in-flight stat'
+        finally:
+            release.set()
+        assert flight.result() == payload['hessians']['a']
+        closer.result()
+    assert events == ['checked'] + ['close']*len(fds)
+    assert owner.receipt()['committed_units_served'] == ['a']
 
 
 @pytest.mark.parametrize('H, expected_shapes, expected_weights', [
