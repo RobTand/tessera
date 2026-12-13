@@ -10,7 +10,7 @@ from tessera import kernel_window_gemv as gemv
 from tessera import multi_term_nvfp4 as nv
 from tessera import routed_fused as fp8
 from tessera import routed_fused_e2m1 as fp4
-from tessera.serving import mhc_fusion, mla_prefill
+from tessera.serving import mhc_fusion, mla_prefill, tied_vocab
 
 CSRC = Path(__file__).resolve().parents[1] / "src/tessera/serving/csrc"
 NV = (CSRC / "multi_term_nvfp4.cu").read_text()
@@ -53,9 +53,9 @@ def test_term_order(live, terms):
         assert "(even + odd) + next_even" in NV
 
 
-def _window(k, code):
-    words = torch.zeros(1, k * 64, device="cuda", dtype=torch.int32)
-    table = torch.full((1, 16384), code, device="cuda", dtype=torch.uint8)
+def _window(k, code, device="cuda"):
+    words = torch.zeros(1, k * 64, device=device, dtype=torch.int32)
+    table = torch.full((1, 16384), code, device=device, dtype=torch.uint8)
     runs = words.new_tensor([[4, 0, k, 0, 0, 0, 0, 0]])
     return words, table, words.new_zeros((1, k)), words.new_zeros(1), runs
 
@@ -111,23 +111,24 @@ def test_gemv_partial_order(live, values, table, scale, width):
             assert torch.all(gemv.window_gemv(unit, x) == 1)
 
 
-def _moe(m, experts, terms, tail=False, padded=False):
-    x = torch.zeros(m, 64, device="cuda", dtype=torch.bfloat16)
+def _moe(m, experts, terms, tail=False, padded=False, device="cuda"):
+    x = torch.zeros(m, 64, device=device, dtype=torch.bfloat16)
     x[:, 0] = 1
-    ids = torch.arange(experts, device="cuda", dtype=torch.int32).repeat(m, 1)
+    ids = torch.arange(experts, device=device, dtype=torch.int32).repeat(m, 1)
 
     def weight(rows):
         return (x.new_zeros((experts, rows, 32), dtype=torch.uint8),
                 x.new_full((experts, rows, 4), 0x38, dtype=torch.uint8),
-                torch.ones(experts, rows, device="cuda"))
+                torch.ones(experts, rows, device=device))
 
     gate, down = weight(128), weight(64)
     gate[0][:, 0, 0], gate[0][:, 64, 0] = (10 if tail else 2), 2
     gate[2][:, 0], gate[2][:, 64] = (90, 2.**120) if tail else (32, 1)
     down[0][:, :, 0] = 2
-    return nv.nvfp4_multi_term_routed_moe(
-        x, ids, torch.full(ids.shape, 1 / experts, device="cuda"), gate, down, terms,
-        is_padding=torch.full((m,), padded, device="cuda"))
+    run = nv.nvfp4_multi_term_routed_moe if device == "cuda" else nv.nvfp4_multi_term_routed_moe_reference
+    return run(
+        x, ids, torch.full(ids.shape, 1 / experts, device=device), gate, down, terms,
+        is_padding=torch.full((m,), padded, device=device))
 
 
 def test_route_grid(live):
@@ -199,6 +200,11 @@ def test_embedding_scale(live):
         assert torch.isinf(torch.tensor(2.**127) * 2)
         assert (torch.tensor([.5, 0.]) * 2 * 2.**127).bfloat16().tolist() == [2.**127, 0.]
         assert "__fmul_rn(value, group)" in FUSED
+        words, codes, init, has, runs = _window(64, 0x10, "cpu")
+        y = tied_vocab._fused_gather_e2m1(words.new_tensor([0, 1]), words, codes, init, has,
+                                         codes.new_zeros((1, 4)), codes.new_full((1, 16), 0x40),
+                                         torch.tensor([2.**127]), runs, words.new_zeros((1, 1, 4)), 2, words.numel())
+        assert torch.all(y[0] == 2.**127) and torch.all(y[1] == 0)
         return
     words, codes, init, has, runs = _window(64, 0x10)
     y = torch.empty(2, 64, device="cuda", dtype=torch.bfloat16)
@@ -214,6 +220,7 @@ def test_swiglu_tail(live):
         assert torch.all(_moe(1, 1, 1, tail=True) == expected)
     else:
         assert torch.tensor(-90 * 2**120 / (1 + math.exp(90)), dtype=torch.bfloat16) == expected
+        assert torch.all(_moe(1, 1, 1, tail=True, device="cpu") == expected)
         for source in (NV, FUSED, *DIRECT):
             assert "exp(double(g))" in source
 

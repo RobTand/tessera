@@ -27858,6 +27858,7 @@ ts_py_library(
         "//src/tessera:serving/__init__",
         "//src/tessera:serving/mhc_fusion",
         "//src/tessera:serving/mla_prefill",
+        "//src/tessera:serving/tied_vocab",
     ],
 )
 

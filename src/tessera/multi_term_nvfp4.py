@@ -215,6 +215,11 @@ def nvfp4_multi_term_routed_moe_reference(
             gate, up = gu.chunk(2, dim=-1)
             gf, uf = gate.float(), up.float()
             inter = (gf / (1.0 + torch.exp(-gf)) * uf).bfloat16()
+            # exp(-g) overflows FP32 for BF16 gates at or below -89.
+            tail = (gf <= -89) & gf.isfinite()
+            g = gf[tail].double()
+            e = g.exp()
+            inter[tail] = round_fp64_to_bf16((g * uf[tail]) * e / (1 + e))
             pi = quantize_nvfp4_multi_term(inter, num_terms)
             y = round_fp64_to_bf16(nvfp4_multi_term_oracle(pi, tuple(p[e] for p in w2_norm)))
             acc = acc + weights[row, slot] * y[0].float()

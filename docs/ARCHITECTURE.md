@@ -56,7 +56,9 @@ E2M1. The projection is `tessera::fused_window_dense`
 `tessera::fused_window_gather` or `tessera::fused_window_gather_e2m1`. It reads the
 same words, table, start state, run pair, descriptors and scales, with no Triton
 planes and no decoded copy. Each gather value is the table entry times the row scale. For E2M1 it is e2m1
-times the UE4M3 group scale times the wire's weight global. The value is rounded once to BF16.
+times the product of the UE4M3 group scale and the weight global.
+If that product overflows FP32, the gather multiplies by the group scale first and the global last.
+The gather rounds once to BF16.
 An ID outside the shard writes a zero row and reads no plane. The gather runs in one launch
 that reads IDs only on the device, with no host synchronization and no device assertion, and
 replays under CUDA graph capture. Live NVIDIA GB10 (`sm_121`, `torch 2.13.0+cu130`, `--strict-cuda`)
@@ -1055,7 +1057,9 @@ Larger static buckets in `nvfp4_multi_term_gemm` use term zero. The kernel accep
 `nvfp4_multi_term_routed_moe` adds a zero-sync, CUDA-graph-capturable GPU-routed MoE path (`build_group_worklist`, expert-sorted intermediate activations, single-stream `routed_proj` for decode, `routed_proj_grouped_bk256` / `routed_proj_grouped` for prefill, in-register or quantizer-fused SwiGLU, and deterministic FP32 slot-order `reduce_topk` / `reduce_topk_inv_vec8`) that executes all `T` terms on every active route for `1 <= M <= 65535`, with a direct `M=1` specialization that skips the worklist launch.
 Static host dispatch (zero device-to-host sync) selects `routed_proj_grouped_bk256` when `!fast_m1`, `T <= 2`, `K % 256 == 0`, `N % 256 == 0`, all four weight planes are 16-byte aligned, `T * M * top_k <= INT_MAX`, and `2 * M * top_k >= experts * capacity(T)` (i.e., `M >= 32` for `T=2` and `M >= 64` for `T=1` on LFM `E=32, k=4`): each 8-warp CTA owns a `BN=64` output tile (`MW=4, NW=2, NPW=4`) and up to `12` chunks (`96` `T=2` routes or `192` `T=1` routes) in a single-pass `BK=256` pipeline (`38,400` B SMEM, `2` CTAs/SM, `0` spills on GB10) that overlaps `ld.global.cs.L2::256B` weight streaming into registers with `4x` `ldmatrix.x4` `OMMA.SF.16864` steps while staging L2-resident `A` via 1-stage `cp.async.ca`; `w13` loads matching `HALF_BN=32` gate and up rows, applies bit-exact `silu_mul_bf16_exact` in registers, and writes `[R, N]` BF16 (halving intermediate traffic), while `w2` writes contiguous expert-sorted `route_out[pos]` consumed by `uint4`-vectorized `reduce_topk_inv_vec8` via `inv_routes`. Narrower 128-multiple or 4-byte-scale-aligned shapes with `K % 128 == 0`, `N % 128 == 0`, 16-byte-aligned weight code planes, and `2 * M * top_k > experts * capacity(T)` fall back to Wave 5's `BK=128` 2-stage `routed_proj_grouped` (`39,936` B SMEM, `2` CTAs/SM).
 An optional `[M]` CUDA `is_padding` mask keeps active (`False`) rows fail-closed on nonfinite inputs while skipping and zeroing padded (`True`) capture/replay rows (addressing the uninitialized `causal_conv1d_fn` `NULL_BLOCK_ID=0` capture buffer in [issue 1950](https://github.com/RobTand/tessera/issues/1950)), and an optional `int64[4]` CUDA `call_counter` atomically attests `[active_calls, active_tokens, active_token_terms, all_padded_calls]` inside both eager and full CUDA graph replays.
-The MMA accumulates each term in FP32. `nvfp4_multi_term_gemm` and `T >= 3` routed projections apply global scales and sum terms in FP64 before rounding to BF16; `T <= 2` routed projections use mathematically bounded FP32-fast / FP64-boundary-fallback epilogues (`epilogue_t1_exact`, `epilogue_t2_exact` on decode/`BK=128`, and directed-rounding interval `epilogue_t2_interval` on `BK=256` prefill) that stay bit-for-bit identical to direct FP64 rounding while avoiding SM121's 1/64 FP64 throughput ceiling.
+Each MMA starts at zero and returns one FP32 K64 fragment.
+The kernel adds fragments in K order, applies the global scales and adds terms in FP64 before rounding to BF16.
+For finite BF16 gates at or below −89, SwiGLU uses `exp(gate)` in FP64 to keep the negative tail.
 `nvfp4_multi_term_gemm` leaves activation and clipping to the caller; `nvfp4_multi_term_routed_moe` supports `"silu"` and refuses unsupported activations by name.
 The JIT targets sm_120a or sm_121a according to the input device.
 

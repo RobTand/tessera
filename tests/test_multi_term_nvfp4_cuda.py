@@ -739,8 +739,8 @@ def test_routed_moe_epilogue_exact_boundaries(width, m, terms):
         idx_m89 = silu_vals.index(-89.0)
         assert actual_silu[2 * idx_18, 0].item() == pytest.approx(18.0, rel=0.05)
         assert actual_silu[2 * idx_18 + 1, 0].item() == pytest.approx(-18.0, rel=0.05)
-        assert actual_silu[2 * idx_m89, 0].item() == 0.0
-        assert actual_silu[2 * idx_m89 + 1, 0].item() == 0.0
+        assert actual_silu[2 * idx_m89, 0].item() < 0.0
+        assert actual_silu[2 * idx_m89 + 1, 0].item() == -actual_silu[2 * idx_m89, 0].item()
 
     # Direct synthetic BF16 midpoint tie-flip witness across decode (M=4 with T=1 or width=128)
     # and grouped prefill (M=4 with T=2 & width=256, and M=64 on BK=128 & BK=256):
