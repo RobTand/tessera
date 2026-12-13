@@ -7642,11 +7642,17 @@ a fast path beside a reference (at `B=1`, `_run_pass` uses zero-copy views
 rather than stacking copies). Intermediate scale-refit passes yield
 `_Pass(need_planes=False)` so `_run_pass` skips allocating, scattering,
 casting, and copying back the full output planes (`anchors`, `body_bits`,
-`codes`, and `completion_bits`); mixed-rate ranges still allocate a temporary
+`codes`, and `completion_bits`); mixed-rate TCQ ranges still allocate a temporary
 `block_codes` tensor to gather codes before decoding, final level-0 passes also
 skip `completion_bits` and use `torch.empty` for overwritten planes, and
 uniform level-0 TCQ ranges decode directly via a single composed
-`s.tcq_anchor_vectors(rate)` gather. When the scale block divides `cols`
+`s.tcq_anchor_vectors(rate)` gather. A window body has no code plane: its
+states are int32, and `EncodedUnit.codes` computes `window_codes[anchors]` on
+each read (a release stores the codes it moves). Its epilogue writes states,
+body bits and decoded units a slab of steps at a time through the composed
+`s.window_decoded` table, at most `_WINDOW_EPILOGUE_BYTES` per temporary, and
+a non-LDLQ pass writes straight into `units`
+([issue 2964](https://github.com/RobTand/tessera/issues/2964)). When the scale block divides `cols`
 (`cols % scale_block == 0`), `_encode_unit_steps` passes compact
 `[rows, cols // sr]` block scales (`_Pass.scale_repeat = sr`); `_drive_in_step`
 refuses unequal `scale_repeat` across a batch via `_Pass.same_pass_as`
@@ -8383,9 +8389,11 @@ TCQ tables a plain event, because a ROCm torch refuses
 `Event(external=True)`. Receipts, throughput and power:
 `docs/measurements/tessera-gfx1201-hip-producer-2026-12-11.md`. On the
 real Hessian path (a v88 wire-shard slice with `hout_diags`) the gfx1201 fused
-and reference wires are byte-identical. A whole lm_head-sized encode does not
-fit on a 16 GB board, because the encoder's int64 per-unit planes come first
-([issue 2964](https://github.com/RobTand/tessera/issues/2964)). A
+and reference wires are byte-identical. Before its first Viterbi call a whole
+lm_head-sized window encode now holds 5 bytes a position in its planes (int32
+states and the body byte: 2.54 GB at `[248320, 2048]`), not 17. The window
+Viterbi's own int64 state (4.07 GB there) is unchanged, and no 16 GB board has
+run the whole encode ([issue 2964](https://github.com/RobTand/tessera/issues/2964)). A
 Hessian-aware wire is **not** byte-identical across the two ISAs, for the
 reason upstream of the encoder in
 `docs/measurements/tessera-gfx1201-hessian-divergence-2026-09-13.md`. The
