@@ -652,6 +652,13 @@ def test_dense_rank_fit_admits_what_one_rank_serves_and_refuses_what_it_cannot()
         export.require_dense_rank_fit("in_proj_ba", ba, ba_plan, static, "column", 2)
     with pytest.raises(SystemExit, match=f"{FP8_T2} requires a full-logical-K"):
         export.require_dense_rank_fit("o_proj", o_proj, o_plan, FP8_T2, "row", 2)
+    # BF16 and FP8 ask the mainloop's K multiple of the rank, not the encoder's
+    # whole-unit row tuples: a 16-row BF16 tile is a WINDOW cut the loader serves.
+    bf16_plan = {part.tensor: (export.grid_for("BF16"), 1024, 32, 2048) for part in ba}
+    export.require_dense_rank_fit("in_proj_ba", ba, bf16_plan, BF16_ACTIVATION_CONTRACT, "column", 2)
+    narrow = {"o_proj.weight": (e4m3, 1024, 2048, 48)}
+    with pytest.raises(SystemExit, match=r"rank tile \[2048, 24\]: the TESSERA_FP8 mainloop needs K % 16 == 0"):
+        export.require_dense_rank_fit("o_proj", o_proj, narrow, "fp8_per_token_dynamic", "row", 2)
     export.require_vocab_parallel_axis("lm_head.weight", "column")
     for axis in ("row", "none"):
         with pytest.raises(SystemExit, match=f"its tp_axis is 'column', not '{axis}'"):

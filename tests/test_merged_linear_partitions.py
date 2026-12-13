@@ -488,8 +488,8 @@ def test_qwen4_dense_export_preserves_source_order_and_indexer(tmp_path, monkeyp
         assert torch.equal(handle.get_tensor(indexer + ".weight"), tensors[indexer + ".weight"])
 
 
-#: Qwen4's TP2 layer at fixture size: column owners hold 64-row partitions so a
-#: rank's BF16 tile is still whole tuples, row owners 32 columns of input.
+#: Qwen4's TP2 layer at fixture size: column owners hold 64-row partitions,
+#: row owners 32 columns of input.
 QWEN4_TP_GROUPS = {
     "linear_attn.in_proj_ba": (["in_proj_b", "in_proj_a"], [64, 64], [64, 64]),
     "self_attn.qkv_proj": (["q_proj", "k_proj", "v_proj"], [128, 64, 64], [128, 64, 64]),

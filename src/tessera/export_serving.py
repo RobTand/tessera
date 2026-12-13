@@ -2061,10 +2061,13 @@ def require_vocab_parallel_axis(name, axis):
 def require_dense_rank_fit(module, parts, plan, operator, axis, tp_size):
     """Refuse a dense module that one of ``tp_size`` ranks cannot serve on its ``tp_axis`` (#2406).
 
-    Each role's rank tile is held to the same shape rule as the whole role, and a
-    K-sharded (``row``) module to the loader's full-logical-K activation rule.
+    Each role's rank tile is held to the rule a dense launch asks of a rank
+    (``dense_rank_shape_reason``, as for the LM head), and a K-sharded (``row``)
+    module to the loader's full-logical-K activation rule. The cut granularity
+    of the encoded wire is asked at load (``slicing.can_shard``).
     """
-    from tessera.serving.scheme import e2m1_shape_reason, require_full_activation_k
+    from tessera.serving.dispatch_spec import dense_rank_shape_reason
+    from tessera.serving.scheme import require_full_activation_k
 
     where = f"{module} (tp_axis {axis!r}, --fit-tp-size {tp_size})"
     try:
@@ -2077,9 +2080,7 @@ def require_dense_rank_fit(module, parts, plan, operator, axis, tp_size):
             rows, cols = dense_rank_shape(part.rows, cols, axis, tp_size)
         except ValueError as exc:
             raise SystemExit(f"{where} role {part.role}: {exc}") from exc
-        reason = (e2m1_shape_reason(rows, cols) if family_for(grid) == NVFP4 else
-                  None if not (rows % (grid.arity * 32) or cols % 16) else
-                  f"{grid.name} needs rows in whole tuples of {grid.arity * 32} and columns a multiple of 16")
+        reason = dense_rank_shape_reason(family_for(grid), rows, cols)
         if reason is not None:
             raise SystemExit(f"{where} role {part.role}: rank tile [{rows}, {cols}]: {reason}")
 

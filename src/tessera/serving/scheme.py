@@ -87,8 +87,8 @@ from .dispatch_spec import (
     ROUTES, ROUTE_LAUNCHES, STRUCTURES, STRUCTURE_DENSE, STRUCTURE_ROUTED_MOE, TESSERA_BF16,
     TESSERA_FP8, TESSERA_MODE_ENV, TESSERA_NVFP4, TESSERA_SCHEME_KEY,
     WINDOW_GEMM_SYMBOL, WINDOW_GEMV_SYMBOL, WINDOW_MOE_COMPACT_SYMBOL, _BODIES, _REQUIRED,
-    e2m1_expert_rate_reason, e2m1_shape_reason, eager_regime_problem, experimental_launch_pairs,
-    launch_pairs, mainloop_column_reason, moe_census_symbol_base, parse_eager_shape, qualification_launch_pairs,
+    dense_rank_shape_reason, e2m1_expert_rate_reason, e2m1_shape_reason, eager_regime_problem,
+    experimental_launch_pairs, launch_pairs, mainloop_column_reason, moe_census_symbol_base, parse_eager_shape, qualification_launch_pairs,
     regime_of_m, route_launches, routed_class_launch_pair,
 )
 from ..structure import STRUCTURE_EMBEDDING, STRUCTURE_TIED_VOCAB, VOCAB_OWNER
@@ -960,8 +960,7 @@ def require_head_admission(scheme, prefix, grid, source_shape, *, body, plane, s
         raise ValueError(f"{prefix}: wire source_rows and columns must match the source shape {source_shape}, "
                          f"got {(scheme['source_rows'], scheme['columns'])}")
     family = scheme["family"]
-    reason = (e2m1_shape_reason(local_rows, columns) if family == TESSERA_NVFP4
-              else mainloop_column_reason(family, columns))
+    reason = dense_rank_shape_reason(family, local_rows, columns)
     if reason is not None:
         raise ValueError(f"{prefix}: {reason}")
     q256, operator = scheme["q256"], scheme["activation_contract"]

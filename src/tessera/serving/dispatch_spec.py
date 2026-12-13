@@ -156,6 +156,11 @@ def mainloop_column_reason(family: str, columns: int) -> str | None:
     return None
 
 
+def dense_rank_shape_reason(family: str, rows: int, columns: int) -> str | None:
+    """The dense tile rule on one rank: E2M1 launch geometry, else the mainloop's K multiple."""
+    return e2m1_shape_reason(rows, columns) if family == TESSERA_NVFP4 else mainloop_column_reason(family, columns)
+
+
 def e2m1_expert_rate_reason(rungs) -> "str | None":
     """The native stride rule for a normalized [experts][roles] rate matrix.
 
