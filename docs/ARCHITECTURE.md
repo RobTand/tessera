@@ -5865,7 +5865,7 @@ parallel or compiled configurations refuse. This research lifecycle does not
 establish full-model residency, trained-expert quality or production eligibility.
 
 Re-stamped 2026-09-13 for the opt-in GLM5-next stock-vLLM CUSTOM attention
-backend (Tessera #489, removed in #3093). This change promoted no runtime cell.
+backend (Tessera #489, retired before 1.89.0). This change promoted no runtime cell.
 
 ## 1. Scope
 
