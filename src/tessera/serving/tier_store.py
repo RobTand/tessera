@@ -286,6 +286,9 @@ class RdmaRemoteRamdiskTier:
         if desc.length_bytes > self._staging.nbytes:
             raise ValueError(f"{self.name}: slice of {desc.unit_id} is {desc.length_bytes} B; "
                              f"the staging buffer holds {self._staging.nbytes} B")
+        if desc.length_bytes and out.device.type == "cpu" and out.data_ptr() < self._staged.data_ptr() + \
+                desc.length_bytes and self._staged.data_ptr() < out.data_ptr() + out.nbytes:
+            raise ValueError(f"{self.name}: destination for {desc.unit_id} overlaps the staging buffer")
         with self._staging_owner:
             done = 0
             if want is not None:

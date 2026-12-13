@@ -273,6 +273,33 @@ def test_a_transport_count_that_is_not_the_slice_length_is_refused_before_the_co
         assert out.tolist() == [0xEE] * length
 
 
+def test_a_destination_that_overlaps_staging_is_refused_before_the_transport_reads():
+    from tessera.serving import tier_store
+
+    class _Short(LoopbackRdmaTransport):
+        """Lands seven of the eight bytes and reports seven."""
+
+        calls = 0
+
+        def read(self, unit_id, offset, into):
+            self.calls += 1
+            into[:7] = b"0123456"
+            return 7
+
+    staging = bytearray(b"ABCDEFGHIJKLMNOP")
+    transport = _Short({"u": b"01234567"})
+    tier = RdmaRemoteRamdiskTier(transport, memoryview(staging), bandwidth_bytes_per_s=1.0)
+    span = tier_store.ByteSlice("u", "row", 0, 1, 0, 8)
+    for out in (torch.frombuffer(staging, dtype=torch.uint8)[:8], torch.frombuffer(staging, dtype=torch.uint8)[7:15]):
+        for read_into in (TierStore([tier]).read_into, tier.read_into):
+            with pytest.raises(ValueError, match="rdma_ramdisk: destination for u overlaps the staging buffer"):
+                read_into(span, out)
+    assert staging == bytearray(b"ABCDEFGHIJKLMNOP") and transport.calls == 0
+    with pytest.raises(OSError, match="rdma_ramdisk: read of u completed 7 of 8 B"):
+        tier.read_into(span, torch.frombuffer(staging, dtype=torch.uint8)[8:16])
+    assert staging == bytearray(b"0123456HIJKLMNOP") and transport.calls == 1
+
+
 def test_a_concurrent_read_cannot_overwrite_staging_before_the_first_read_copies_out():
     units = {"expert.a": b"A" * 1024, "expert.b": b"B" * 1024}
     transport = GatedTransport(units, gated="expert.a")
