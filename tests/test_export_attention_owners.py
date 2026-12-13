@@ -9,6 +9,8 @@ import json
 
 import pytest
 
+from _serving_wire import inline_unit
+
 pytest.importorskip("torch", reason="vision export byte fixtures require optional torch")
 from cpu_trellis_memo import _cpu_trellis_memo
 from tessera import export_serving as exporter
@@ -230,25 +232,27 @@ def test_explicit_vision_bytes_roles_and_rank_slices(tmp_path, monkeypatch, patt
     for unit_name, expected in expected_partitions.values():
         assert torch.equal(encoded_units[unit_name][0], expected), unit_name
     blob = written[module + ".wire_bytes"].numpy().tobytes()
+    from tessera.shared_alphabet import checkpoint_tables
+    tables = checkpoint_tables(out)
     assert len(blob) == scheme["wire_bytes"] == manifest["modules"][module]["container_bytes"]
     framed = parse_fused(blob)
     assert [member.name for member in framed] == expected_roles
     for member in framed:
         unit_name, _weight = expected_partitions[member.name]
-        assert member.blob == encoded_units[unit_name][1], (module, member.name, unit_name)
-    compact = parse_compact_blob_for_scheme(blob, scheme, module, device="cpu")
-    parsed = parse_tessera_blob_for_scheme(blob, scheme, module, device="cpu")
+        assert inline_unit(out, member) == encoded_units[unit_name][1], (module, member.name, unit_name)
+    compact = parse_compact_blob_for_scheme(blob, scheme, module, device="cpu", shared_tables=tables)
+    parsed = parse_tessera_blob_for_scheme(blob, scheme, module, device="cpu", shared_tables=tables)
     assert [name for name, _wire in compact] == expected_roles
     assert [name for name, _unit in parsed] == expected_roles
     geometry = [(wire.metadata.rows, wire.metadata.columns) for _name, wire in compact]
     assert geometry == [(size, 32) for size in sizes]
     for reader in (parse_compact_blob_for_scheme, parse_tessera_blob_for_scheme):
         with pytest.raises(ValueError):
-            reader(blob[:-1], scheme, module, device="cpu")
+            reader(blob[:-1], scheme, module, device="cpu", shared_tables=tables)
         if len(expected_roles) > 1:
             wrong_roles = {**scheme, "roles": list(reversed(scheme["roles"]))}
             with pytest.raises(ValueError, match="role"):
-                reader(blob, wrong_roles, module, device="cpu")
+                reader(blob, wrong_roles, module, device="cpu", shared_tables=tables)
     for axis in ("row", "column"):
         for rank in range(2):
             shard_plan = plan_shard(module, roles=scheme["roles"], columns=32,

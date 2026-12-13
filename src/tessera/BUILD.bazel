@@ -3051,6 +3051,7 @@ ts_py_library(
         ":expert_classes",
         ":fused_frame",
         ":kernel_roster",
+        ":manifest",
         ":metadata",
         ":moe_execution",
         ":rdna_regdirect_launch",

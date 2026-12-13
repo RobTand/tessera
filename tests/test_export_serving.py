@@ -37,6 +37,8 @@ from pathlib import Path
 
 import pytest
 
+from _serving_wire import inline_unit
+
 torch = pytest.importorskip("torch")
 safetensors_torch = pytest.importorskip("safetensors.torch")
 
@@ -191,9 +193,7 @@ def test_a_foreign_loaded_submodule_refuses_with_installed_init(tmp_path, monkey
     module, before anything else in the authentication can pass."""
     site = _fixture_install(tmp_path / "site")
     installed_pkg = site / "tessera"
-    payload = {p.relative_to(installed_pkg).as_posix(): p.read_bytes()
-               for p in installed_pkg.rglob("*")
-               if p.is_file() and "__pycache__" not in p.parts}
+    payload = {name: (installed_pkg / name).read_bytes() for name in ("__init__.py", "export_serving.py")}
     fake = types.ModuleType("tessera")
     fake.__file__ = str(installed_pkg / "__init__.py")
     fake.__path__ = [str(installed_pkg)]
@@ -629,12 +629,13 @@ def dense_slice_baseline(tmp_path_factory):
         stop = start + member.rows
         key = f"{tensor}[{start}:{stop}]"
         filename = f"unit-{start}.wire"
-        (tmp_path / filename).write_bytes(member.blob)
+        blob = inline_unit(tmp_path / "fresh", member)
+        (tmp_path / filename).write_bytes(blob)
         inputs = cached_unit.encoding_input_identity(weight[start:stop], tensor, grid, rung, activation=activation)
         role = dict(tensor=tensor, row_offset=start, source_rows=member.rows, rows=member.rows,
                     padding_rows=0)
         identity = dict(inputs, unit=key, dense_slice=role, input_global_scale=2.)
-        records[key] = cached_unit.make_unit_record(member.blob, identity, filename=filename)
+        records[key] = cached_unit.make_unit_record(blob, identity, filename=filename)
     source = parts.source_identity(src)
     manifest = dict(schema=cached_unit.CACHE_SCHEMA, source=source, units=records)
 
@@ -865,8 +866,9 @@ def test_cached_mixed_dense_partitions(tmp_path, monkeypatch):
                                                      1024 if index else 896)
         identity = cached_unit.dense_role_input_identity(inputs, part, len(weight), input_global_scale=None)
         filename = member.name + ".wire"
-        (tmp_path / filename).write_bytes(member.blob)
-        records[identity["unit"]] = cached_unit.make_unit_record(member.blob, identity, filename=filename)
+        blob = inline_unit(out, member)
+        (tmp_path / filename).write_bytes(blob)
+        records[identity["unit"]] = cached_unit.make_unit_record(blob, identity, filename=filename)
     path = tmp_path / "bundle.json"
     path.write_text(json.dumps(dict(schema=cached_unit.CACHE_SCHEMA, units=records,
                                     source=parts.source_identity(tmp_path / "src"))))

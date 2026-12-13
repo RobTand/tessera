@@ -169,7 +169,7 @@ from tessera.cached_unit import (CachedUnitIdentity, HESSIAN_IDENTITY_MODES, den
 from tessera.alphabet import (  # noqa: E402
     BF16_GRID, E2M1_GRID, E4M3_GRID, tuple_grid)
 from tessera.bf16_route import BF16_FAMILY  # noqa: E402
-from tessera.container import SCHEMA_MINOR, SHARED_ALPHABET_SCHEMA_MINOR  # noqa: E402
+from tessera.container import SHARED_ALPHABET_SCHEMA_MINOR  # noqa: E402
 from tessera.e2m1_scales import static_global_ratio
 from tessera.slicing import tp_agnostic_at_minor  # noqa: E402
 from tessera.export import (  # noqa: E402
@@ -1098,12 +1098,8 @@ def module_of(tensor_name: str) -> str:
     return tensor_name[: -len(".weight")]
 
 
-def serving_quantization_config(config_groups, ignore, schema_minor=SCHEMA_MINOR):
-    """Declare the plugin, wire slicing and owners of one exported checkpoint.
-
-    ``schema_minor`` is the highest minor this run may write a wire at: 7, or
-    ``SHARED_ALPHABET_SCHEMA_MINOR`` under ``--dedup-window-tables``, in every
-    part of a partitioned run alike, so the merge sees one declaration."""
+def serving_quantization_config(config_groups, ignore):
+    """Declare the highest serving wire minor in every part, including stock-only parts."""
     return {
         # The field that selects Tessera's own vLLM plugin (entry point
         # ``tessera = tessera.serving:register``).  No serve flag enables it.
@@ -1126,8 +1122,8 @@ def serving_quantization_config(config_groups, ignore, schema_minor=SCHEMA_MINOR
         # separate question with a separate answer (tessera#330: nothing about
         # the replication rule, deliberately); this is the artifact's own
         # statement about its own bytes.
-        "schema_minor": schema_minor,
-        "tp_agnostic": tp_agnostic_at_minor(schema_minor),
+        "schema_minor": SHARED_ALPHABET_SCHEMA_MINOR,
+        "tp_agnostic": tp_agnostic_at_minor(SHARED_ALPHABET_SCHEMA_MINOR),
         "config_groups": config_groups, "ignore": ignore,
     }
 
@@ -1888,7 +1884,7 @@ def routed_stack_resident_bytes(family: str, experts: int, layouts, *,
                                     table_plan=routed_table_plan, backend=backend)
 
 
-def reprice_routed_tables(manifest: dict, read_wire) -> dict:
+def reprice_routed_tables(manifest: dict, read_wire, *, shared_tables=None) -> dict:
     """A copy of ``manifest`` with each routed stack priced by its held tables.
 
     A manifest written before tessera#2560 charges one decode table per expert
@@ -1975,7 +1971,7 @@ def reprice_routed_tables(manifest: dict, read_wire) -> dict:
             }
             # The serving reader's full check: stride, framing, role name, rows, columns, grid, body, plane, rung, span.
             ((_, wire),) = parse_compact_tessera_expert_blob(
-                read_wire(role["wire"]), declared_role, f"{name} {role['wire']}", device="cpu")
+                read_wire(role["wire"]), declared_role, f"{name} {role['wire']}", device="cpu", shared_tables=shared_tables)
             meta = wire.metadata
             if meta.has_diagonals or meta.rotation or meta.release_positions:
                 raise ValueError(f"{name} {role['wire']}: routed WINDOW wires cannot carry post-decode transforms")
@@ -2628,10 +2624,11 @@ def split_by_shared_schedule(prepared, shared=None):
     return list(groups.values())
 
 
-def _frame_expert(unit, exported):
+def _frame_expert(unit, exported, shared_tables):
     """Price the table and layout from the same verified wire."""
     metadata = parse_unit_metadata(exported.blob)
-    blob = pack_fused([(unit["projection"], exported.rows, exported.blob)])
+    member = stored_unit(exported.blob, metadata.manifest.body, shared_tables)
+    blob = pack_fused([(unit["projection"], exported.rows, member)])
     payload = torch.frombuffer(bytearray(blob), dtype=torch.uint8)
     manifest = metadata.manifest
     return (exported, blob, payload, float(manifest.scale_plane.global_scale),
@@ -2639,7 +2636,7 @@ def _frame_expert(unit, exported):
 
 
 def fresh_joined_encode(members, *, stack_plan, activation, device, no_verify,
-                        batch_observed) -> list:
+                        batch_observed, shared_tables=None) -> list:
     """One join key's fresh routed-expert encodes, the exporter's own finish.
 
     ``members`` is ``[(unit, source tensor)]`` of ONE join key; the return is
@@ -2687,7 +2684,7 @@ def fresh_joined_encode(members, *, stack_plan, activation, device, no_verify,
             window_sigma=unit_recipe.window_sigma, channel_sigma=unit_recipe.channel_sigma,
             verify=not no_verify)
         for (unit, _, _), (exported, _, _) in zip(subset, encoded):
-            by_unit[unit["tensor"]] = _frame_expert(unit, exported)
+            by_unit[unit["tensor"]] = _frame_expert(unit, exported, shared_tables)
     # Commit in the members' own order, whatever the schedule splits did.
     return [by_unit[unit["tensor"]] for unit, _weight, _mapping in prepared]
 
@@ -3014,6 +3011,17 @@ def sync_directory(path):
         os.fsync(fd)
     finally:
         os.close(fd)
+
+
+def _replaceable_sidecar(folder, index, shards):
+    """A single-shard export owns its index and the sidecar that its manifest binds."""
+    manifest = folder / WIRE_MANIFEST_NAME
+    sidecar = folder / SIDECAR_NAME
+    if not all(path.is_file() and not path.is_symlink() for path in (index, manifest, sidecar)):
+        return False
+    record = read_serving_manifest(manifest).get("shared_alphabets", {})
+    return (record.get("file") == SIDECAR_NAME and record.get("sha256") == sha256_file(sidecar)
+            and set(read_serving_manifest(index)["weight_map"].values()) == shards)
 
 
 def claim_export_outputs(resources, output, twin=None, *, fresh):
@@ -3346,10 +3354,6 @@ def _main(resources):
     ap.add_argument("--allow-unserveable", action="store_true",
                     help="write research checkpoints with an unsupported wire or activation operator. "
                          "The manifest records each refusal in serving_gate.unserveable_overrides.")
-    ap.add_argument("--dedup-window-tables", action="store_true",
-                    help="write each WINDOW wire at schema minor 9, without its 2^L "
-                         f"table, and each distinct table once in {SIDECAR_NAME} (tessera#2934). "
-                         "Default off: every wire stays a self-contained minor-7 unit.")
     args = ap.parse_args()
     if args.shared_candidate_pricing:
         # No encoder emits replay groups since the dense trellis producer was removed (a5e48082b),
@@ -3515,7 +3519,7 @@ def _main(resources):
         inspected_shapes=inspected_shapes, head_owners=selected_heads)
     if SIDECAR_NAME in shards:
         # An exported shard keeps its source name, and the loader reads this
-        # name as the shared-table sidecar with or without the flag
+        # name as the shared-table sidecar
         # (``scheme.checkpoint_shared_tables``).
         raise SystemExit(f"source shard {SIDECAR_NAME}: that file name is reserved for a Tessera "
                          "checkpoint's shared WINDOW tables (tessera#2934), and an exported shard "
@@ -4195,10 +4199,6 @@ def _main(resources):
                                   # A location, which differs per checkout; its
                                   # content digest is recorded below instead.
                                   "producer_authority"}}
-        if not options["dedup_window_tables"]:
-            # Absent means self-contained wires, as in every part written
-            # before the flag existed; present, it binds the parts to agree.
-            del options["dedup_window_tables"]
         if research_execution is not None:
             options["research_selected_moe"] = research_execution.record()
         if priced_inputs is not None:
@@ -4405,7 +4405,11 @@ def _main(resources):
             # A single shard can replace its own file by atomic rename.
             replaceable = set(shards) if not sharded_source and not args.partition else set()
             index = folder / "model.safetensors.index.json"
-            if (folder.samefile(args.src) or index.exists() or index.is_symlink()
+            if (folder == args.out and replaceable and (modules or stack_plan or embedding)
+                    and _replaceable_sidecar(folder, index, replaceable)):
+                replaceable.add(SIDECAR_NAME)
+            if (folder.samefile(args.src) or index.is_symlink()
+                    or (index.exists() and SIDECAR_NAME not in replaceable)
                     or any(path.name not in replaceable for path in checkpoint_files(folder, "*.safetensors"))):
                 raise SystemExit(f"existing checkpoint in {folder}; use a fresh output directory")
         verified = None
@@ -4505,15 +4509,11 @@ def _main(resources):
             source_weight = packed_expert_weight(handle.get_tensor(name), unit)
             expected = cached_identity(source_weight, unit["tensor"], unit, unit_grid, unit_q256)
             cached_blob, cache_record, observed = cached_units.read_observed(expected["unit"])
-            accepted, blob = pack_cached_expert_unit(cached_blob, cache_record, expected,
-                                                   producer=producer_for(expected["unit"]), observed_wire=observed)
+            accepted = _accept_cached_unit(cached_blob, cache_record, expected, producer_for(expected["unit"]), observed)
             exported = ExportedUnit(unit["tensor"], accepted.blob, unit["rows"], unit["cols"],
                                     unit_q256, accepted.wire_bytes)
-            payload = torch.frombuffer(bytearray(blob), dtype=torch.uint8).clone()
-            # The layout's table digest, taken here so the shard loop parses no wire twice.
-            return (exported, blob, cache_record, payload,
-                    float(accepted.manifest.scale_plane.global_scale), accepted.manifest,
-                    served_table_sha256(parse_unit_metadata(accepted.blob)))
+            tables = {}
+            return _frame_expert(unit, exported, tables), cache_record, tables
 
         def intake_estimate(unit):
             if isinstance(unit, str):
@@ -4551,7 +4551,7 @@ def _main(resources):
         return fresh_joined_encode(
             members, stack_plan=stack_plan, activation=activation,
             device=args.device, no_verify=args.no_verify,
-            batch_observed=encode_batch_observed)
+            batch_observed=encode_batch_observed, shared_tables=shared_tables)
 
     if args.encode_batch > 1:
         print(f"joined expert encode: {args.encode_batch} units per trellis call", flush=True)
@@ -4562,7 +4562,7 @@ def _main(resources):
     # requested knob alone.
     encode_batch_observed: list[int] = []
     # sha256 hex -> table, one entry per distinct table the stripped wires name.
-    shared_tables = {} if args.dedup_window_tables else None
+    shared_tables = {}
     for shard, names in sorted(shards.items()):
         shard_payload: dict[str, torch.Tensor] = {}
         twin_payload: dict[str, torch.Tensor] = {}
@@ -4599,8 +4599,7 @@ def _main(resources):
                             blob, scheme, record, reference = pack_embedding(
                                 exported, embedding, verify_decode=not args.no_verify,
                                 fit_tp=args.fit_tp_size, stock_twin=twin is not None, shared_tables=shared_tables)
-                            if shared_tables is not None:
-                                record["roles"][0]["cached_blob_sha256"] = receipt["blob_sha256"]
+                            record["roles"][0]["cached_blob_sha256"] = receipt["blob_sha256"]
                             del accepted, raw, exported, observed
                         else:
                             blob, scheme, record, reference = encode_embedding(
@@ -4632,8 +4631,9 @@ def _main(resources):
                                                       STRUCTURE_ROUTED_MOE)
                         source_weight = None
                         if intake is not None:
-                            (exported, blob, cache_record, payload, own_global,
-                             unit_manifest, table_sha256) = intake.take(shard, name, unit)
+                            framed, cache_record, tables = intake.take(shard, name, unit)
+                            shared_tables.update(tables)
+                            exported, blob, payload, own_global, unit_manifest, table_sha256 = framed
                         elif joined is not None:
                             (exported, blob, payload, own_global,
                              unit_manifest, table_sha256) = joined.take(name, unit, tensor)
@@ -4654,14 +4654,8 @@ def _main(resources):
                                 name=unit["tensor"], verify=not args.no_verify, **extra)
                             extra.clear()
                             (exported, blob, payload, own_global,
-                             unit_manifest, table_sha256) = _frame_expert(unit, exported)
+                             unit_manifest, table_sha256) = _frame_expert(unit, exported, shared_tables)
                             del weight, unit_artifact_, _forests
-                        if shared_tables is not None:
-                            # Before any record prices the blob: the bytes
-                            # written ARE the stripped container (tessera#2934).
-                            member = stored_unit(exported.blob, unit_manifest.body, shared_tables)
-                            blob = pack_fused([(unit["projection"], exported.rows, member)])
-                            payload = torch.frombuffer(bytearray(blob), dtype=torch.uint8)
                         # ONE container per expert PROJECTION -- the granularity of
                         # the runtime's shard ids and of
                         # ``scheme.expert_role_declarations``.  A packed physical
@@ -5048,9 +5042,7 @@ def _main(resources):
                                if m not in stack_plan}
     config = src_config.copy()
     source_quantization_config = config.get("quantization_config")
-    config["quantization_config"] = serving_quantization_config(
-        config_groups, ignore,
-        SHARED_ALPHABET_SCHEMA_MINOR if args.dedup_window_tables else SCHEMA_MINOR)
+    config["quantization_config"] = serving_quantization_config(config_groups, ignore)
     if research_execution is not None:
         config["quantization_config"]["research_selected_moe"] = research_execution.config.as_checkpoint()
     if not args.partition and not config_groups:

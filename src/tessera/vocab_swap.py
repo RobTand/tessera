@@ -69,10 +69,8 @@ def swap_vocab(src, bf16, out, spec, *, device, input_global_scale=None):
     referenced = (retained if previous is None else
                   _module_wire_tables("source", src, inventory, {OWNER: previous}, retained))
     _, tables = checkpoint_shared_tables("source", src, manifest, referenced)
-    shared = None
-    if "shared_alphabets" in manifest or quant.get("schema_minor") == SHARED_ALPHABET_SCHEMA_MINOR:
-        quant["schema_minor"] = SHARED_ALPHABET_SCHEMA_MINOR
-        shared = {key: tables[key] for key in retained}
+    quant["schema_minor"] = SHARED_ALPHABET_SCHEMA_MINOR
+    shared = {key: tables[key] for key in retained}
     if "lm_head" in modules or any("lm_head" in group["targets"] for group in groups.values()):
         raise ValueError("independent lm_head declaration in fixed body")
     previous_keys = [EMBEDDING_WEIGHT]

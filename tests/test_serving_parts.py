@@ -786,31 +786,34 @@ def _set_routed_wires(path, blobs):
         {"model.safetensors": parts.sha256_file(path / "model.safetensors")}))
 
 
-def _seal_dedup(path, minor=None, dedup=True):
-    """Seal (or unseal) ``dedup_window_tables`` in a part's identity and declare ``minor``."""
-    from tessera.container import SHARED_ALPHABET_SCHEMA_MINOR
-
-    options = lambda m: m["export_partition"]["identity"]["options"]
-    _change(path, lambda m: options(m).update(dedup_window_tables=True) if dedup
-            else options(m).pop("dedup_window_tables", None))
+def _declare_minor(path, minor=9):
     config_path = path / "tessera_part_config.json"
     config = json.loads(config_path.read_text())
-    config["quantization_config"]["schema_minor"] = SHARED_ALPHABET_SCHEMA_MINOR if minor is None else minor
+    config["quantization_config"]["schema_minor"] = minor
     config_path.write_text(json.dumps(config))
 
 
+def test_stock_only_parts_preserve_the_source_config(tmp_path):
+    source, paths = _fixture(tmp_path)
+    for path in paths:
+        _declare_minor(path)
+    merged = tmp_path / "stock"
+    parts.merge_serving_parts(paths, merged, source)
+    assert json.loads((merged / "config.json").read_text()) == json.loads((source / "config.json").read_text())
+
+
 def _dedup_parts(tmp_path):
-    """Two parts as ``--dedup-window-tables`` writes them (tessera#2934).
+    """Two minor-9 parts with one common table.
 
     Every routed wire is a real minor-9 WINDOW unit: part 0's three name table
     0, part 1's name tables 0 and 1.  Each sidecar holds exactly the tables its
-    wires name, each config declares minor 9, and the identity seals the flag.
+    wires name. Each config declares minor 9.
     """
     pytest.importorskip("safetensors.numpy", reason="the sidecar is a numpy-written safetensors file")
     source, paths, _plan = _moe_plan_parts(tmp_path)
     for path, seeds in zip(paths, ((0, 0, 0), (0, 1, 1))):
         _set_routed_wires(path, [_shared_unit(seed)[0] for seed in seeds])
-        _seal_dedup(path)
+        _declare_minor(path)
         _with_tables(path, {_shared_unit(seed)[1]: _shared_unit(seed)[2] for seed in seeds})
     return source, paths
 
@@ -846,16 +849,39 @@ def test_the_merge_publishes_the_union_of_the_tables_the_parts_wires_name(tmp_pa
     assert totals["on_disk_bytes"] == size + sum(m["container_bytes"] for m in manifest["modules"].values())
 
 
-def test_a_dedup_part_whose_wires_name_no_table_holds_no_sidecar(tmp_path):
-    """A dedup run declares minor 9 in every part; a part whose routed wires all hold
-    their own tables writes no sidecar, and merges without one."""
+@pytest.mark.parametrize("minor", [7, 8, 9])
+def test_self_contained_parts_without_window_tables_need_no_sidecar(tmp_path, minor):
+    """The synthetic TCQ wires have no WINDOW tables."""
     from tessera.shared_alphabet import SIDECAR_NAME
 
     source, paths, _plan = _moe_plan_parts(tmp_path)
     for path in paths:
-        _seal_dedup(path)
+        _declare_minor(path, minor)
     parts.merge_serving_parts(paths, tmp_path / "merged", source)
     assert not (tmp_path / "merged" / SIDECAR_NAME).exists()
+
+
+def test_legacy_window_parts_merge_only_under_their_own_schema(tmp_path):
+    from tessera.shared_alphabet import SIDECAR_NAME, hydrate_shared_alphabet
+
+    blob, key, table = _shared_unit(0)
+    from tessera.unit_codec import window_table_bytes
+
+    source, paths, _ = _moe_plan_parts(tmp_path)
+    legacy = hydrate_shared_alphabet(blob, {key: table}, window_table_bytes)
+    assert legacy[10] == 7
+    for path in paths:
+        _set_routed_wires(path, [legacy] * 3)
+        _declare_minor(path, 7)
+    parts.merge_serving_parts(paths, tmp_path / "legacy", source)
+    assert not (tmp_path / "legacy" / SIDECAR_NAME).exists()
+    _declare_minor(paths[0])
+    with pytest.raises(ValueError, match="WINDOW.*shared_alphabet_sha256"):
+        parts.validate_serving_part(paths[0], source, partition=(0, 2))
+    _set_routed_wires(paths[0], [blob] * 3)
+    _with_tables(paths[0], {key: table})
+    with pytest.raises(ValueError, match="schema_minor / tp_agnostic"):
+        parts.merge_serving_parts(paths, tmp_path / "mixed", source)
 
 
 @pytest.mark.parametrize("damage, message", [
@@ -863,8 +889,8 @@ def test_a_dedup_part_whose_wires_name_no_table_holds_no_sidecar(tmp_path):
     ("unnamed", r"missing \[\], unnamed \['"),
     ("missing", r"missing \['"),
     ("length", r"of another length \(held, named\) \[\('"),
-    ("minor-7", "schema_minor is 7, and a part declares minor 9 exactly when"),
-    ("unsealed", "wires name shared tables, and its sealed export identity does not set"),
+    ("minor-7", "schema_minor.*7.*shared tables"),
+    ("minor-8", "schema_minor.*8.*shared tables"),
     ("stray", r"missing \[\], unnamed \['"),
 ])
 def test_a_part_sidecar_its_routed_wires_do_not_name_refuses(tmp_path, damage, message):
@@ -897,10 +923,10 @@ def test_a_part_sidecar_its_routed_wires_do_not_name_refuses(tmp_path, damage, m
         _with_tables(paths[0], {forged.hex(): b"x"})
     elif damage == "minor-7":
         for path in paths:
-            _seal_dedup(path, minor=7)
-    elif damage == "unsealed":
+            _declare_minor(path, minor=7)
+    elif damage == "minor-8":
         for path in paths:
-            _seal_dedup(path, minor=7, dedup=False)
+            _declare_minor(path, minor=8)
     with pytest.raises(ValueError, match="partition 0: .*" + message):
         parts.validate_serving_part(paths[0], source, partition=(0, 2))
     with pytest.raises(ValueError, match="partition 0: .*" + message):

@@ -758,6 +758,8 @@ def test_cpu_class_export_read_roundtrip_preserves_source_wire_bytes(tmp_path, m
     assert record["expert_ids"] == declared["expert_ids"]
     assert record["expert_classes"] == declared["expert_classes"]
     validate_explicit_plan(plan, manifest["modules"], qconfig["config_groups"], source_tensors=set(tensors))
+    from tessera.shared_alphabet import checkpoint_tables, strip_shared_alphabet
+    tables = checkpoint_tables(out)
     served, loaded = set(), {}
     with safetensors_torch.safe_open(str(out / "model.safetensors"), framework="pt") as handle:
         for role in record["roles"]:
@@ -769,11 +771,11 @@ def test_cpu_class_export_read_roundtrip_preserves_source_wire_bytes(tmp_path, m
             group = declared["groups"][role["group"]]
             declaration = next(d for d in expert_role_declarations(group, expert=storage)
                                if d["roles"][0][0] == projection)
-            assert len(parse_tessera_expert_blob(blob, declaration, role["wire"])) == 1
+            assert len(parse_tessera_expert_blob(blob, declaration, role["wire"], shared_tables=tables)) == 1
             from tessera.compact_prep import parse_compact_expert
             from tessera.routed_fused import fused_routed_unit_shape_refusal
 
-            (wire,) = parse_compact_expert(blob, device="cpu")
+            (wire,) = parse_compact_expert(blob, device="cpu", shared_tables=tables)
             meta = wire.metadata
             from tessera.unit_codec import served_table_sha256
             served.add(served_table_sha256(meta))
@@ -788,10 +790,12 @@ def test_cpu_class_export_read_roundtrip_preserves_source_wire_bytes(tmp_path, m
             name = role["tensor"]
             reference = encode_linear(tensors[name].float().contiguous(), grid=export.grid_for("E4M3"),
                                       q256=role["q256"], name=name, verify=True)
-            assert blob == pack_fused([(projection, reference.rows, reference.blob)])
+            stripped, key, table = strip_shared_alphabet(reference.blob)
+            assert tables[key] == table
+            assert blob == pack_fused([(projection, reference.rows, stripped)])
             wrong = dict(declaration, q256=896, role_q256=[896])
             with pytest.raises(ValueError):
-                parse_tessera_expert_blob(blob, wrong, "wrong storage rung")
+                parse_tessera_expert_blob(blob, wrong, "wrong storage rung", shared_tables=tables)
     # Every expert and projection serves one WINDOW table, at both rungs of the
     # mixed stack: the runtime holds it once and the manifest prices it once
     # (tessera#2560).
@@ -927,7 +931,9 @@ def test_mixed_dense_partitions_preserve_source_wire_bytes(tmp_path, monkeypatch
     scheme = written_scheme(out, target)
     with safetensors_torch.safe_open(out / "model.safetensors", framework="pt") as handle:
         blob = handle.get_tensor(target + ".wire_bytes").numpy().tobytes()
-    parsed = parse_tessera_blob_for_scheme(blob, scheme, target)
+    from tessera.shared_alphabet import checkpoint_tables, strip_shared_alphabet
+    tables = checkpoint_tables(out)
+    parsed = parse_tessera_blob_for_scheme(blob, scheme, target, shared_tables=tables)
     expected = []
     for name, weight in tensors.items():
         leaf = name.split(".")[-2]
@@ -936,7 +942,9 @@ def test_mixed_dense_partitions_preserve_source_wire_bytes(tmp_path, monkeypatch
             role = f"{leaf}.{index}" if sliced else leaf
             unit_name = f"{name}[{32 * index}:{32 * (index + 1)}]" if sliced else name
             unit = encode_linear(rows, name=unit_name, grid=export_serving.grid_for("BF16"), q256=1024 if sliced else 896)
-            expected.append((role, 32, unit.blob))
+            stripped, key, table = strip_shared_alphabet(unit.blob)
+            assert tables[key] == table
+            expected.append((role, 32, stripped))
     assert [role for role, _ in parsed] == [role for role, _, _ in expected]
     assert blob == pack_fused(expected)
 

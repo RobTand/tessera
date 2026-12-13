@@ -627,7 +627,7 @@ by the wrong order. Within a minor-7 artifact every plane is read at the
 terminal's count, so a rung the manifest admits is one the reader decodes or
 refuses by name (§3c, item 3).
 
-**Writing.** Every artifact this tree writes is minor 7. Unlike every minor
+**Writing.** Standalone units use minor 7. Unlike every minor
 before it, this one moves the writer for every unit and not only for the
 units that carry the new thing: two orders chosen by content would be a third
 layout, and no reader outside these boxes exists to protect. The encoder is
@@ -655,8 +655,8 @@ Minor 8 adds **no manifest field**. Like minor 3 it is a value of the minor-1
 `scale_plane.kind` record that an earlier reader cannot resolve: `3` = MX,
 the OCP microscaling block plane (tessera#443, bullets 1 and 2). A manifest
 carrying it declares minor 8; every other manifest keeps the minor it had,
-and because no recipe in `export.wire_recipe` selects the plane, every
-artifact the exporter writes is still minor 7 byte for byte
+and because no recipe in `export.wire_recipe` selects the plane, the
+standalone encoder still writes minor 7
 (`container.SCHEMA_MINOR` stays 7; `container.MX_SCHEMA_MINOR` is 8 and
 `SCHEMA_MINORS_READ` reaches it).
 
@@ -775,10 +775,12 @@ a 1-D `uint8` tensor named by that hex, in
 **Identity.** The minor-9 artifact is the minor-7 artifact with the table
 moved: `shared_alphabet.hydrate_shared_alphabet` rebuilds the minor-7 bytes
 exactly, and `strip_shared_alphabet` is its inverse. Their manifests, and so
-their `manifest_digest` and terminal ids, differ. A default writer never
-emits minor 9 (`container.SCHEMA_MINOR` stays 7;
+their `manifest_digest` and terminal ids, differ. Serving exports use minor 9 for every WINDOW
+unit. Standalone units keep the table inline. Readers accept checkpoints
+through minor 8 without a sidecar. `container.SCHEMA_MINOR` stays 7.
+
 `container.SHARED_ALPHABET_SCHEMA_MINOR` is 9 and `SCHEMA_MINORS_READ`
-reaches it).
+reaches it.
 
 ## 2. Decisions this schema makes
 

@@ -9,6 +9,8 @@ import hashlib
 from dataclasses import replace
 from pathlib import Path
 import pytest
+
+from _serving_wire import inline_unit
 import torch
 
 from tessera import container, unit_codec
@@ -539,7 +541,7 @@ def test_export_consumes_complete_bundle_without_encoder(tmp_path, encoded, monk
     with safe_open(str(out / "model.safetensors"), framework="pt") as handle:
         for name in tensors:
             packed = bytes(handle.get_tensor(name.removesuffix(".weight") + ".wire").tolist())
-            assert parse_fused(packed)[0].blob == originals[name]
+            assert inline_unit(out, parse_fused(packed)[0]) == originals[name]
     receipt = json.loads((out / "tessera_serving_manifest.json").read_text())
     assert receipt["cached_expert_units"]["planned_units"] == 3
     assert receipt["cached_expert_units"]["manifest_raw_sha256"] == digest
@@ -632,7 +634,7 @@ def test_complete_cached_export_preserves_dense_and_expert_originals(
         members = [unit for name in handle.keys() if name.endswith((".wire", ".wire_bytes"))
                    for unit in parse_fused(handle.get_tensor(name).numpy().tobytes())]
     assert len(members) == len(tensors)
-    assert sorted(unit.blob for unit in members) == sorted(originals)
+    assert sorted(inline_unit(out, unit) for unit in members) == sorted(originals)
     receipt = json.loads((out / "tessera_serving_manifest.json").read_text())
     assert receipt["cached_units"]["planned_units"] == len(tensors)
     assert all(role["cached_blob_sha256"] for module in receipt["modules"].values()
@@ -964,10 +966,10 @@ def test_calibrated_packed_cached_cli_preserves_originals(tmp_path, calibrated_w
         members = [unit for name in handle.keys() if name.endswith((".wire", ".wire_bytes"))
                    for unit in parse_fused(handle.get_tensor(name).numpy().tobytes())]
         for unit in case["units"]:
-            actual = parse_fused(handle.get_tensor(unit["wire"]).numpy().tobytes())[0].blob
+            actual = inline_unit(case["out"], parse_fused(handle.get_tensor(unit["wire"]).numpy().tobytes())[0])
             assert actual == case["logical"][unit["tensor"].removesuffix(".weight")][2]
     from collections import Counter
-    assert Counter(unit.blob for unit in members) == Counter(v[2] for v in case["logical"].values())
+    assert Counter(inline_unit(case["out"], unit) for unit in members) == Counter(v[2] for v in case["logical"].values())
     receipt = json.loads((case["out"] / "tessera_serving_manifest.json").read_text())
     assert receipt["cached_units"]["planned_units"] == 9
     assert all(role["cached_blob_sha256"] for module in receipt["modules"].values()
@@ -1025,7 +1027,7 @@ def test_calibrated_cached_cli_accepts_exact_reference_collection_and_priced_bin
     assert identity["committed_units_served"] == len(case["logical"])
     with safe_open(str(case["out"] / "model.safetensors"), framework="pt") as handle:
         for unit in case["units"]:
-            actual = parse_fused(handle.get_tensor(unit["wire"]).numpy().tobytes())[0].blob
+            actual = inline_unit(case["out"], parse_fused(handle.get_tensor(unit["wire"]).numpy().tobytes())[0])
             assert actual == case["logical"][unit["tensor"].removesuffix(".weight")][2]
 
 

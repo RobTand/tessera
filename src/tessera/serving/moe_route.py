@@ -203,6 +203,7 @@ class PreparedTesseraPackedBf16MoeExperts:
 
 def _parsed_experts(blobs, declared, group, target, device):
     """One parsing/role-validation seam for resident and research owners."""
+    tables = checkpoint_shared_tables()
     for expert, expert_blobs in enumerate(blobs):
         role_declarations = expert_role_declarations(
             declared["groups"][group], expert=expert, logical=declared["expert_ids"][expert],
@@ -214,7 +215,8 @@ def _parsed_experts(blobs, declared, group, target, device):
                 f"{[r['roles'][0][0] for r in role_declarations]}")
         roles = []
         for blob, role in zip(expert_blobs, role_declarations):
-            roles.extend(parse_tessera_expert_blob(blob, role, f"{target} expert {expert}", device=device))
+            roles.extend(parse_tessera_expert_blob(blob, role, f"{target} expert {expert}",
+                                                   device=device, shared_tables=tables))
         yield roles
 
 

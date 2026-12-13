@@ -7,6 +7,8 @@ import sys
 from types import SimpleNamespace
 
 import pytest
+
+from _serving_wire import inline_unit, legacy_export
 import torch
 from safetensors.torch import load_file, save_file
 
@@ -87,17 +89,18 @@ def make_rank(rank, start, stop, *, tp=2, padded=128):
 
 
 @pytest.mark.parametrize(("grid", "q256"), [("E4M3", 960), ("BF16", 1792), ("E2M1x2", 896)])
-@pytest.mark.parametrize("dedup", [False, True])
-def test_embedding_wire_gather(tmp_path, monkeypatch, grid, q256, resident_config, dedup):
+@pytest.mark.parametrize("minor", [7, 9])
+def test_embedding_wire_gather(tmp_path, monkeypatch, grid, q256, resident_config, minor):
     from vllm import config as live
     from tessera.shared_alphabet import checkpoint_tables
 
-    options = ("--dedup-window-tables",) if dedup else ()
+    if minor == 7:
+        legacy_export(monkeypatch)
     out = export_vocab(tmp_path, monkeypatch, {KEY: {"grid": grid, "q256": q256},
-                                               "lm_head.weight": "PASSTHROUGH"}, options=options)
+                                               "lm_head.weight": "PASSTHROUGH"})
     live.get_current_vllm_config_or_none().model_config.model = str(out)
     tables = checkpoint_tables(out)
-    assert bool(tables) == dedup
+    assert bool(tables) == (minor == 9)
     from tessera.serving.embedding import prepare_embedding
     payload = load_file(out / "model.safetensors")
     assert set(payload) == {TARGET + ".wire_bytes", "lm_head.weight"}
@@ -107,6 +110,7 @@ def test_embedding_wire_gather(tmp_path, monkeypatch, grid, q256, resident_confi
     assert group["targets"] == [TARGET] and scheme["structure"] == "embedding_gather"
     blob = payload[TARGET + ".wire_bytes"].numpy().tobytes()
     member, = parse_fused(blob)
+    assert member.blob[10] == config["schema_minor"] == minor
     reference = read_unit_artifact(member.blob, shared_tables=tables).bfloat16()
     totals = json.loads((out / "tessera_serving_manifest.json").read_text())["totals"]
     assert len(blob) == scheme["wire_bytes"] == totals["on_disk_bytes"] - totals.get("shared_alphabet_bytes", 0)
@@ -182,6 +186,7 @@ def test_refuse_embedding_before_write(tmp_path, monkeypatch, fields, reason):
 @pytest.fixture(scope="module")
 def paired_wire(tmp_path_factory):
     with pytest.MonkeyPatch.context() as patch:
+        legacy_export(patch)
         out = export_vocab(tmp_path_factory.mktemp("paired"), patch, {KEY: {"grid": "E2M1x2", "q256": 896}})
     config = json.loads((out / "config.json").read_text())["quantization_config"]
     return load_file(out / "model.safetensors")[TARGET + ".wire_bytes"], config
@@ -394,9 +399,13 @@ def test_qwen4_nested_embedding_export_mapper_and_shared_mtp_replay(
 
     blob = payload[QWEN4_TARGET + ".wire_bytes"].numpy().tobytes()
     member, = parse_fused(blob)
-    reference = read_unit_artifact(member.blob).bfloat16()
+    from vllm import config as live
+    from tessera.shared_alphabet import checkpoint_tables
+    live.get_current_vllm_config_or_none().model_config.model = str(out)
+    tables = checkpoint_tables(out)
+    reference = read_unit_artifact(member.blob, shared_tables=tables).bfloat16()
     totals = json.loads((out / "tessera_serving_manifest.json").read_text())["totals"]
-    shard = prepare_embedding(blob, scheme, QWEN4_VLLM_TARGET, 0, 96, "cpu", torch.bfloat16)
+    shard = prepare_embedding(blob, scheme, QWEN4_VLLM_TARGET, 0, 96, "cpu", torch.bfloat16, shared_tables=tables)
     actual = sum(t.untyped_storage().nbytes() for t in shard.buffers())
     assert actual == totals["resident_mode_bytes"]
 
@@ -612,6 +621,7 @@ def test_qwen4_embedding_gather_merges_with_cached_experts(tmp_path, monkeypatch
     with monkeypatch.context() as patch:
         patch.setattr(export_serving, "encode_linear_planes",
                       lambda *a, **kw: encode_expert(*a, **dict(kw, scale_refit=0)))
+        legacy_export(patch)
         run_export(baseline)
 
     payload = load_file(baseline / "model.safetensors")
@@ -644,7 +654,7 @@ def test_qwen4_embedding_gather_merges_with_cached_experts(tmp_path, monkeypatch
     whole, merged = tmp_path / "whole", tmp_path / "merged"
     cached = ("--cached-expert-units", cache_manifest)
     if dedup_cache:
-        cached = (dedup_cache, cache_manifest, "--dedup-window-tables")
+        cached = (dedup_cache, cache_manifest)
     run_export(whole, *cached)
     if dedup_cache:
         _check_repack(baseline, whole, payload, records)
@@ -772,9 +782,10 @@ def test_qwen4_embedding_gather_with_cached_units_and_partition(tmp_path, monkey
         module = name.removesuffix(".weight")
         member, = parse_fused(base_payload[module + ".wire_bytes"].numpy().tobytes())
         filename = f"unit-{idx}.wire"
-        (cache_dir / filename).write_bytes(member.blob)
+        blob = inline_unit(baseline, member)
+        (cache_dir / filename).write_bytes(blob)
         inputs = cached_unit.encoding_input_identity(weight, name, grid, 960, activation=None)
-        records[module] = cached_unit.make_unit_record(member.blob, inputs, filename=filename)
+        records[module] = cached_unit.make_unit_record(blob, inputs, filename=filename)
     cache_manifest = cache_dir / "manifest.json"
     cache_manifest.write_text(json.dumps({
         "schema": cached_unit.CACHE_SCHEMA,

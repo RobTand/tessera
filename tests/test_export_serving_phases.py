@@ -9,6 +9,8 @@ import subprocess
 import sys
 
 import pytest
+
+from _serving_wire import inline_unit
 import torch
 from safetensors.torch import load_file, save_file
 
@@ -213,12 +215,13 @@ def test_dense_handoff_across_processes(tmp_path, monkeypatch):
     original = {}
     for index, unit in enumerate(projection["stacks"][stack]["units"]):
         name = unit["tensor"].removesuffix(".weight")
-        blob, = parse_fused(baseline_tensors[unit["wire"]].numpy().tobytes())
+        member, = parse_fused(baseline_tensors[unit["wire"]].numpy().tobytes())
+        blob = inline_unit(baseline, member)
         identity = cached_unit.unit_input_identity(
             tensors[unit["source_tensor"]], unit, E4M3_GRID, 1024, activation=activation)
         filename = f"{index}.tessera"
-        (experts / filename).write_bytes(blob.blob)
-        original[name] = cached_unit.make_unit_record(blob.blob, identity, filename=filename)
+        (experts / filename).write_bytes(blob)
+        original[name] = cached_unit.make_unit_record(blob, identity, filename=filename)
     expert_manifest = experts / "manifest.json"
     expert_manifest.write_text(json.dumps({"schema": cached_unit.CACHE_SCHEMA,
                                            "source": source_identity(src), "units": original}))

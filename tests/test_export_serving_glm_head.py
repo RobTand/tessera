@@ -8,6 +8,8 @@ from types import SimpleNamespace
 
 import pytest
 
+from _serving_wire import inline_unit, legacy_export
+
 torch = pytest.importorskip("torch")
 from safetensors.torch import load_file, save_file
 
@@ -18,6 +20,7 @@ from tessera.compact_prep import require_compact_cut
 from tessera.errors import GrammarError
 from tessera.fused import pack_fused, parse_fused
 from tessera.manifest import RotationState
+from tessera.shared_alphabet import checkpoint_tables
 from tessera.serving import contract as serving_contract
 from tessera.serving.contract import (
     PAYLOAD_FAMILY_BY_ROUTE, construction_entry, validate_serving_contract, vllm_module_name,
@@ -94,12 +97,14 @@ def test_direct_head_export_rejects_duplicate_json_keys(tmp_path, monkeypatch, d
     assert not (tmp_path / "out").exists()
 
 
-def head_part(src, choice, *args, grid="E4M3"):
+def head_part(src, choice, *args, grid="E4M3", legacy=False):
     if choice == T4_CHOICE:
         scales = src.parent / "scales.safetensors"
         save_file({"lm_head.input_global_scale": torch.tensor([0.25])}, str(scales))
         args += ("--input-scales", str(scales))
     with pytest.MonkeyPatch.context() as patch:
+        if legacy:
+            legacy_export(patch)
         return run_export(src, patch, {HEAD: choice}, "--layers", "0", *PART_ARGV, *args, grid=grid)
 
 
@@ -118,7 +123,7 @@ def assert_part_refused(parts, src, merged, reason):
 
 def test_shared_dense_head_partition(tmp_path):
     src = qwen4_source(tmp_path, 64, 32)
-    part = head_part(src, BF16_CHOICE, "--dedup-window-tables")
+    part = head_part(src, BF16_CHOICE)
     sidecar = part / export.SIDECAR_NAME
     assert sidecar.is_file()
     manifest = merge_control(part, src)
@@ -136,7 +141,7 @@ def test_shared_dense_head_partition(tmp_path):
 @pytest.fixture(scope="module")
 def bf16_head_control(tmp_path_factory):
     src = qwen4_source(tmp_path_factory.mktemp("bf16-head"), 64, 32)
-    part = head_part(src, BF16_CHOICE)
+    part = head_part(src, BF16_CHOICE, legacy=True)
     merge_control(part, src)
     target = RUNTIME_HEAD.removesuffix(".weight")
     key = f"{target}.wire_bytes"
@@ -263,7 +268,6 @@ def test_merge_rejects_type_drift_between_parts(tmp_path, monkeypatch, carrier):
         record = json.loads(path.read_text())
         if carrier == "tp_agnostic":
             claim = record["quantization_config"]
-            claim.pop("schema_minor")
         else:
             claim = record["export_partition"]["identity"]["options"]
         claim[carrier] = True
@@ -384,7 +388,7 @@ def test_part_rejects_duplicate_source_index_keys(tmp_path, bf16_head_control):
 @pytest.fixture(scope="module")
 def t4_head_control(tmp_path_factory):
     src = qwen4_source(tmp_path_factory.mktemp("t4-head"), 64, 256)
-    part = head_part(src, T4_CHOICE, "--target-platform", "sm_121")
+    part = head_part(src, T4_CHOICE, "--target-platform", "sm_121", legacy=True)
     control = merge_control(part, src)
     assert control["requires_lanes"] == []
     assert control["totals"]["per_rank"]["ranks"][0]["items"]["dense_static_input_scale_bytes"] == 4
@@ -538,10 +542,10 @@ def test_selected_head_wire_matches_the_plan_and_reader(
     assert scheme["structure"] == "dense" and scheme["family"] == family
     assert scheme["roles"] == [["lm_head", 128]]
     blob = files[index[wire_key]][wire_key].numpy().tobytes()
-    assert [member.blob for member in parse_fused(blob)] == encoded
+    assert [inline_unit(out, member) for member in parse_fused(blob)] == encoded
     require_head_geometry(scheme, prefix, SimpleNamespace(
         org_vocab_size=128, num_embeddings_padded=128, num_embeddings=128))
-    (role, unit), = parse_tessera_blob_for_scheme(blob, scheme, prefix)
+    (role, unit), = parse_tessera_blob_for_scheme(blob, scheme, prefix, shared_tables=checkpoint_tables(out))
     assert (role, unit.grid.name) == ("lm_head", grid)
     assert unit.manifest.branch.root_q256 == q256 * unit.grid.arity
     assert (unit.manifest.geometry.rows, unit.manifest.geometry.columns) == head.shape
@@ -551,7 +555,7 @@ def test_selected_head_wire_matches_the_plan_and_reader(
     assert (member["tensor"], member["grid"], member["q256"]) == (name, grid, q256)
     totals = manifest["totals"]
     assert record["container_bytes"] == scheme["wire_bytes"] == len(blob)
-    assert totals["on_disk_bytes"] == len(blob)
+    assert totals["on_disk_bytes"] == len(blob) + (out / export.SIDECAR_NAME).stat().st_size
     assert totals["quantized_params"] == head.numel()
     assert totals["passthrough_bytes"] == sum(w.nbytes for w in tensors.values())
     rank, = totals["per_rank"]["ranks"]
@@ -1358,7 +1362,7 @@ def test_t16_head_exports_odd_width_and_reads_all_tp4_cuts(tmp_path, monkeypatch
     group, = quant["config_groups"].values()
     assert group["targets"] == [target]
     blob = load_file(str(out / "model.safetensors"))[target + ".wire_bytes"].numpy().tobytes()
-    (role, wire), = parse_compact_blob_for_scheme(blob, group["scheme"], target, device="cpu")
+    (role, wire), = parse_compact_blob_for_scheme(blob, group["scheme"], target, device="cpu", shared_tables=checkpoint_tables(out))
     assert (role, wire.metadata.rows, wire.metadata.columns) == ("lm_head", 64, 31)
     for start in range(0, 64, 16):
         assert require_compact_cut(wire, rows=(start, start + 16)) == ((start, start + 16), (0, 31))
@@ -1400,7 +1404,7 @@ def test_qwen4_head_refuses_fused_value_geometry(tmp_path, monkeypatch, fused_va
 def fused_value_head_part(tmp_path_factory):
     root = tmp_path_factory.mktemp("fused-value-head")
     src = qwen4_source(root, 64, 128)
-    part = head_part(src, BF16_CHOICE, "--target-platform", "sm_121", "--require-lane", FUSED_VALUE_LANE)
+    part = head_part(src, BF16_CHOICE, "--target-platform", "sm_121", "--require-lane", FUSED_VALUE_LANE, legacy=True)
     merged = merge_control(part, src)
     assert merged["requires_lanes"] == [FUSED_VALUE_LANE]
     return src, part
@@ -1435,7 +1439,7 @@ def rotated_head_control(tmp_path_factory, request, fused_value_head_part):
     if tp is None:
         return (*fused_value_head_part, tp)
     src = qwen4_source(tmp_path_factory.mktemp(f"no-lane-tp{tp}"), 64, 128)
-    part = head_part(src, BF16_CHOICE, "--fit-tp-size", str(tp))
+    part = head_part(src, BF16_CHOICE, "--fit-tp-size", str(tp), legacy=True)
     assert merge_control(part, src)["requires_lanes"] == []
     return src, part, tp
 
@@ -1561,7 +1565,7 @@ def test_tp1_part_refuses_unsupported_head_window(tmp_path, bf16_head_control):
 @pytest.fixture(scope="module")
 def t8_release_part(tmp_path_factory):
     src = qwen4_source(tmp_path_factory.mktemp("t8-release"), 64, 128)
-    control = head_part(src, CHOICE, "--fit-tp-size", "2")
+    control = head_part(src, CHOICE, "--fit-tp-size", "2", legacy=True)
     assert merge_control(control, src)["requires_lanes"] == []
     target = RUNTIME_HEAD.removesuffix(".weight")
     group, = json.loads((control / "tessera_part_config.json").read_text())[

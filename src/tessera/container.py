@@ -121,18 +121,12 @@ SCHEMA_MAJOR = 1
 #: value of the minor-1 scale-plane record -- one E8M0 word per 32 weights on
 #: SCALE_BASE and no other scale plane, the OCP MXFP8 block layout -- which a
 #: minor-7 reader cannot resolve, so a manifest carrying it declares the minor
-#: that can.  Unlike minor 7 it moves no writer: no recipe in
-#: ``export.wire_recipe`` selects the plane, so every artifact the exporter
-#: writes stays minor 7 byte for byte, and ``SCHEMA_MINOR`` -- the minor a
-#: fresh artifact of this tree's recipes declares, and the number the
-#: checkpoint config records -- stays 7.  ``MX_SCHEMA_MINOR`` names the minor
-#: an opt-in MX unit declares, and ``SCHEMA_MINORS_READ`` reaches it.
+#: that can. Standalone recipes use minor 7 unless they select MX.
 #: Minor 9 (2026-12-13, tessera#2934) appends ``shared_alphabet_sha256``: a
 #: WINDOW unit whose ``2^L`` table lives once per checkpoint
 #: (``shared_alphabet``) and not in the unit, whose ALPHABET plane is then
-#: empty.  Like minor 8 it moves no default writer: only
-#: ``export_serving --dedup-window-tables`` strips a table, so every default
-#: artifact stays minor 7 byte for byte.
+#: empty. Serving exports share every WINDOW table. Standalone units
+#: keep their own tables and need no checkpoint sidecar.
 SCHEMA_MINOR = 7
 MX_SCHEMA_MINOR = 8
 SHARED_ALPHABET_SCHEMA_MINOR = 9

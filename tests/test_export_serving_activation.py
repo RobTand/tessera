@@ -5,6 +5,8 @@ import json
 import sys
 
 import pytest
+
+from _serving_wire import inline_unit
 torch = pytest.importorskip("torch")
 from safetensors.torch import load_file, save_file
 
@@ -632,7 +634,7 @@ def test_mixed_export_reuses_every_dense_and_routed_wire(tmp_path, monkeypatch):
                 blob = frozen[role["tensor"]]
                 assert role["cached_blob_sha256"] == hashlib.sha256(blob).hexdigest()
                 members = parse_fused(wires[role.get("wire", name + ".wire_bytes")])
-                assert {member.name: member.blob for member in members}[role["role"]] == blob
+                assert {member.name: inline_unit(out, member) for member in members}[role["role"]] == blob
     assert captures[0] == captures[1] == activation.config_block()
     assert digests[0] == digests[1]
     # One rank: a routed T2 stack is refused at --fit-tp-size above one (#2406).
@@ -751,10 +753,11 @@ def test_tp_export_refuses_a_cached_wire_the_loader_cannot_cut(tmp_path, monkeyp
     member, = parse_fused(load_file(one / "model.safetensors")[W2 + ".wire_bytes"].numpy().tobytes())
     weight = load_file(src / "model.safetensors")[W2 + ".weight"]
     identity = export.cached_input_identity(None, weight, W2 + ".weight", None, export.grid_for("E4M3"), q256)
-    (tmp_path / "w2.wire").write_bytes(member.blob)
+    blob = inline_unit(one, member)
+    (tmp_path / "w2.wire").write_bytes(blob)
     cache = tmp_path / "cache.json"
     cache.write_text(json.dumps({"schema": cached_unit.CACHE_SCHEMA, "source": source_identity(src), "units": {
-        identity["unit"]: cached_unit.make_unit_record(member.blob, identity, filename="w2.wire")}}))
+        identity["unit"]: cached_unit.make_unit_record(blob, identity, filename="w2.wire")}}))
     monkeypatch.setattr(export, "encode_dense_role", lambda *a, **kw: pytest.fail("cache encoded a role"))
     out = tmp_path / "cached"
     _expect(refusal, partial(_w2_export, tmp_path, monkeypatch, q256, axis, out,
