@@ -214,8 +214,9 @@ from tessera.serving_parts import (  # noqa: E402
     routed_window_part_resident_bytes, routed_window_unit_resident_bytes, sha256_file,
     source_input_scale_key, static_input_scale_bytes, summarize_modules, validate_explicit_plan,
     wire_input_scale_key, write_serving_manifest)
+from tessera.structure import MOE_TP_AXES, declared_tp_axis
 from tessera.serving_plan import (  # noqa: E402
-    SERVING_PLAN_SCHEMA, TP_AXES, dense_rank_shape, family_for, module_scheme_key, split_serving_plan,
+    SERVING_PLAN_SCHEMA, TP_AXES, dense_rank_shape, dense_tp_axis, family_for, module_scheme_key, split_serving_plan,
     validate_serving_plan)
 
 WIRE_MANIFEST_NAME = "tessera_serving_manifest.json"
@@ -2070,9 +2071,11 @@ def _e2m1_stack_resident_bytes(experts: int, layouts, *, expert_classes, tp_size
 
 def require_vocab_parallel_axis(name, axis):
     """A vocabulary owner (LM head, embedding) is cut on its vocab rows: a stated ``tp_axis`` is ``column``."""
-    if axis not in (None, "column"):
-        raise SystemExit(f"{name}: a vocab-parallel owner cuts its vocabulary rows, so its tp_axis "
-                         f"is 'column', not {axis!r}")
+    if axis is not None:
+        try:
+            declared_tp_axis({"tp_axis": axis}, name, vocab=True)
+        except ValueError as exc:
+            raise SystemExit(str(exc)) from exc
 
 
 def require_dense_rank_fit(module, parts, plan, operator, axis, tp_size, *, target_platform=None,
@@ -3533,7 +3536,6 @@ def _main(resources):
     if embedding_weight is not None:
         choice = plan_snapshot.entries[embedding_weight]
         if isinstance(choice, dict):
-            require_vocab_parallel_axis(embedding_weight, choice.get("tp_axis"))
             if dense_phase:
                 raise SystemExit(f"{embedding_weight}: embedding_gather does not support the dense handoff")
             try:
@@ -3962,6 +3964,7 @@ def _main(resources):
     direct_consumer_costs = {}
     geometry_unattested: list[str] = []
     geometry_passthrough: list[str] = []
+    module_axes = {}
     cut_axes: dict[str, str] = {}
     owner_of = construction_owner(src_config)
     for module, members in list(modules.items()):
@@ -3970,6 +3973,7 @@ def _main(resources):
             raise SystemExit(f"{module}: members {members} state tp_axis {sorted(map(str, axes))}; one "
                              "vLLM Linear cuts one axis, so every member states the same tp_axis or none does")
         axis, = axes
+        module_axes[module] = "column" if module in head_modules else dense_tp_axis(module, axis)
         sizes = attested_partitions(owner_of(module), module, members)
         if sizes is None:
             geometry_unattested.append(module)
@@ -4914,6 +4918,7 @@ def _main(resources):
                 "q256": module_q256, "rows": rows_total, "columns": cols, "wire_bytes": len(blob),
                 "roles": [[r, rows] for r, rows, *_ in roles],
             }
+            record["tp_axis"] = scheme["tp_axis"] = module_axes[module]
             if dense_library is not None:
                 record["native_library"] = scheme["native_library"] = dense_library
             config_groups[f"tessera_{module.replace('.', '_')}"] = {"format": "TESSERA", "targets": [module], "scheme": scheme}
@@ -4960,6 +4965,7 @@ def _main(resources):
                     "(experts x projections). A group whose rows are not all there would be "
                     "served with zero rows for the rest.")
             groups[group] = {
+                "tp_axis": MOE_TP_AXES[group],
                 "q256": expert_group_q256(spec, group), "rows": spec["groups"][group]["rows"],
                 "columns": spec["groups"][group]["columns"],
                 "roles": spec["groups"][group]["roles"], "wire_stride": max(lengths)}
@@ -4977,6 +4983,7 @@ def _main(resources):
         config_groups[f"tessera_{stack.replace('.', '_')}"] = {
             "format": "TESSERA", "targets": [stack], "scheme": scheme}
         stack_record["structure"] = STRUCTURE_ROUTED_MOE
+        stack_record["groups"] = {g: {"tp_axis": groups[g]["tp_axis"]} for g in MOE_GROUPS}
         stack_record["wire_stride"] = {g: groups[g]["wire_stride"] for g in MOE_GROUPS}
         stack_record.pop("group_blob_bytes")
         routed_layouts[stack] = stack_record.pop("unit_layouts")

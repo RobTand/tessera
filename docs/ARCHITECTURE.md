@@ -8925,7 +8925,7 @@ TP1 refusal exists (tessera#2803). The export's `--fit-tp-size` asks the same
 rule of each routed stack in `check_native_class_geometry` and refuses with the loader's
 message, so no export prices a per-rank fit that the loader refuses (tessera#2406).
 
-**Producer-stated dense TP axis (tessera#2406 Option (c)).** A dense entry in
+**Tensor-parallel axes (tessera#2406, tessera#3094).** A dense entry in
 `tessera.serving_plan.v1` can set `tp_axis` to one of `serving_plan.TP_AXES`:
 `column` (ColumnParallelLinear and its merged and QKV forms cut the output rows),
 `row` (RowParallelLinear cuts the input columns) or `none` (ReplicatedLinear).
@@ -8933,6 +8933,16 @@ The producer states the axis because the contract's construction block records
 no layer class for an offered Linear. The field is optional. A routed stack entry
 cannot set it. All members of one fused module must state the same axis, or none
 of them. A vocabulary owner (the LM head and the embedding) can state only `column`.
+
+Every serving export records the axis in the module record and the configuration
+scheme, including at TP1. An explicit dense axis takes precedence. For plans
+without an axis, `serving_plan.dense_tp_axis` uses the vLLM owner name. Unknown
+owners and replicated layers get `none`. Vocabulary owners always get `column`.
+Each routed stack records `groups.w13.tp_axis` as `column` and
+`groups.w2.tp_axis` as `row`. The merger checks both copies. Readers also accept
+older checkpoints that omit these fields. The loader still uses the live
+layer geometry and its KV replication to plan each shard.
+
 When an export with `--fit-tp-size` above 1 has a stated axis, the exporter cuts
 each role with `serving_plan.dense_rank_shape`. It refuses an axis that does not
 divide. It holds each rank tile to `dispatch_spec.dense_rank_shape_reason`, which
@@ -8957,12 +8967,11 @@ loop, before the shard write, the exporter asks `slicing.can_shard` of each fres
 or cached role wire on the loader's axis (`AXIS_ROWS` for `column`, `AXIS_COLUMNS`
 for `row`). Thus an E4M3 `[128, 256]` role at `q256=1025` on `row` is refused at
 TP2: its rate schedule has a 256-column period, and a rank holds 128 columns.
-These are structural refusals, so `--allow-unserveable` does not override them. An
-omitted axis or `--fit-tp-size 1` leaves the export unchanged. When every rank tile
-keeps the lane of the whole module (every Qwen4 TP2 dense module does), the
-`model.safetensors` and `config.json` bytes are those of the unstated plan. A rank
-tile that falls back to Triton drops `native_library` from the `config.json` scheme. `tessera_serving_manifest.json` keeps each `tp_axis` in its
-`plan`, so its `plan_sha256` moves. The rule assumes no KV-head replication
+These are structural refusals, so `--allow-unserveable` does not override them. Only
+an explicit axis at TP above 1 activates the dense rank checks. A rank tile
+that falls back to Triton drops `native_library` from the configuration scheme.
+The manifest keeps the original plan and its digest. Inferred axes do not
+change that plan. The rank checks assume no KV-head replication
 (`sharding.layer_replicas`). Qwen4 at TP2 has none.
 NVFP4 returns packed low-nibble-first
 codes, linear group-16 UE4M3 scales and one FP32 quantization multiplier per term and row.

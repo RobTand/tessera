@@ -26,7 +26,7 @@ from tessera.serving.contract import (
     PAYLOAD_FAMILY_BY_ROUTE, construction_entry, validate_serving_contract, vllm_module_name,
 )
 from tessera.serving.head_route import require_head_geometry
-from tessera.serving.scheme import parse_compact_blob_for_scheme, parse_tessera_blob_for_scheme
+from tessera.serving.scheme import parse_compact_blob_for_scheme, parse_tessera_blob_for_scheme, validate_tessera_scheme
 from tessera.serving_parts import (
     consumed_input_content, merge_serving_parts, sha256_file, source_identity, source_part_identity, validate_serving_part,
     wire_input_scale_key,
@@ -128,6 +128,18 @@ def test_shared_dense_head_partition(tmp_path):
     assert sidecar.is_file()
     manifest = merge_control(part, src)
     assert manifest["totals"]["shared_alphabet_bytes"] == sidecar.stat().st_size
+    config = json.loads((part.parent / "control" / "config.json").read_text())
+    group, = config["quantization_config"]["config_groups"].values()
+    record, = manifest["modules"].values()
+    assert group["scheme"]["tp_axis"] == record["tp_axis"] == "column"
+    config_path = part / "tessera_part_config.json"
+    original = config_path.read_text()
+    part_config = json.loads(original)
+    owner, = part_config["quantization_config"]["config_groups"].values()
+    del owner["scheme"]["tp_axis"]
+    config_path.write_text(json.dumps(part_config))
+    assert_part_refused([part], src, tmp_path / "axis", "tp_axis")
+    config_path.write_text(original)
     sidecar.write_bytes(sidecar.read_bytes() + b"x")
     assert_part_refused([part], src, tmp_path / "corrupt", "shared_alphabets record")
     sidecar.unlink()
@@ -541,6 +553,10 @@ def test_selected_head_wire_matches_the_plan_and_reader(
     scheme = group["scheme"]
     assert scheme["structure"] == "dense" and scheme["family"] == family
     assert scheme["roles"] == [["lm_head", 128]]
+    assert scheme["tp_axis"] == manifest["modules"][target]["tp_axis"] == "column"
+    assert validate_tessera_scheme(scheme, target)["tp_axis"] == "column"
+    with pytest.raises(ValueError, match="tp_axis"):
+        validate_tessera_scheme(dict(scheme, tp_axis="row"), target)
     blob = files[index[wire_key]][wire_key].numpy().tobytes()
     assert [inline_unit(out, member) for member in parse_fused(blob)] == encoded
     require_head_geometry(scheme, prefix, SimpleNamespace(

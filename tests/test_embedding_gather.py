@@ -674,6 +674,10 @@ def test_qwen4_embedding_gather_merges_with_cached_experts(tmp_path, monkeypatch
     assert {role["cached_blob_sha256"] for role in whole_modules[stack]["roles"]} == {
         r["blob_sha256"] for name, r in records.items() if name.startswith(stack + ".")}
     assert merged_modules == whole_modules
+    schemes = {g["targets"][0]: g["scheme"] for g in merged_config["quantization_config"]["config_groups"].values()}
+    assert schemes[QWEN4_TARGET]["tp_axis"] == merged_modules[QWEN4_TARGET]["tp_axis"] == "column"
+    for group, axis in (("w13", "column"), ("w2", "row")):
+        assert schemes[stack]["groups"][group]["tp_axis"] == merged_modules[stack]["groups"][group]["tp_axis"] == axis
     if dedup_cache:
         _check_repack(baseline, merged, payload, records)
         (parts[0] / export_serving.SIDECAR_NAME).unlink()

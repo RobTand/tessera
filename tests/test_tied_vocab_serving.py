@@ -354,6 +354,9 @@ def test_tied_scheme_refuses_conflicting_bindings(runtime_modules, monkeypatch):
                   body="WINDOW", rows=128, columns=64, q256=1024, wire_bytes=512,
                   roles=[["embed_tokens", 128]], activation_contract="bf16_unquantized")
     assert validate_tessera_scheme(scheme, OWNER)["structure"] == "tied_vocab"
+    for invalid in ("row", "none", "columns", None):
+        with pytest.raises(ValueError, match="tp_axis"):
+            validate_tessera_scheme(dict(scheme, tp_axis=invalid), OWNER)
     with pytest.raises(ValueError, match="model.embed_tokens"):
         validate_tessera_scheme(scheme, "lm_head")
     with pytest.raises(ValueError, match="embed_tokens"):
@@ -618,9 +621,11 @@ def test_swap_shared_vocab_replaces_only_its_table(tmp_path, monkeypatch):
     from tessera.shared_alphabet import SIDECAR_NAME, read_shared_tables
     from tessera.vocab_swap import swap_vocab
 
-    src, out = export_checkpoint(tmp_path, monkeypatch, CHOICES[0], "sm_121")
+    src, out = export_checkpoint(tmp_path, monkeypatch, CHOICES[0], "sm_121", options=("--fit-tp-size", "1"))
     swapped = tmp_path / "swapped"
     swap_vocab(out, src / "model.safetensors", swapped, CHOICES[1], device="cpu")
+    with pytest.raises(ValueError, match="tp_axis"):
+        swap_vocab(out, src / "model.safetensors", tmp_path / "wrong", dict(CHOICES[1], tp_axis="row"), device="cpu")
     assert (out / SIDECAR_NAME).is_file()
     assert read_shared_tables(out / SIDECAR_NAME).keys().isdisjoint(read_shared_tables(swapped / SIDECAR_NAME))
     cpu_repack(monkeypatch, "sm_121")
@@ -636,6 +641,7 @@ def test_swap_shared_vocab_replaces_only_its_table(tmp_path, monkeypatch):
                                       shared_tables=tables)
         assert torch.equal(prepared.gather(torch.arange(128)), reference)
         manifest = json.loads((path / "tessera_serving_manifest.json").read_text())
+        assert group["scheme"]["tp_axis"] == manifest["modules"][OWNER]["tp_axis"] == "column"
         assert manifest["shared_alphabets"]["tables"] == {k: len(v) for k, v in tables.items()}
         assert manifest["totals"]["on_disk_bytes"] == wire.nbytes + (path / SIDECAR_NAME).stat().st_size
     (out / SIDECAR_NAME).unlink()

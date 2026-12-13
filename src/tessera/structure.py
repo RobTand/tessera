@@ -21,6 +21,7 @@ STRUCTURE_EMBEDDING = "embedding_gather"
 #: shard vocabulary for each group, in the row order the group stacks; a
 #: producer reads the order off this table instead of restating it.
 MOE_GROUPS = ("w13", "w2")
+MOE_TP_AXES = {"w13": "column", "w2": "row"}
 MOE_GROUP_SHARDS: dict[str, tuple[str, ...]] = {"w13": ("w1", "w3"), "w2": ("w2",)}
 #: How many projection containers each group holds. DERIVED from the shard table,
 #: never a second literal: the members of a group are exactly the shards the
@@ -39,6 +40,27 @@ STRUCTURE_TIED_VOCAB = "tied_vocab"
 VOCAB_OWNER = "model.embed_tokens"
 EMBEDDING_OWNERS = (VOCAB_OWNER, "model.language_model.embed_tokens", "language_model.model.embed_tokens")
 EMBEDDING_WEIGHTS = tuple(owner + ".weight" for owner in EMBEDDING_OWNERS)
+
+
+# Column-parallel layers cut output rows. Row-parallel layers cut input columns.
+TP_AXES = ("column", "row", "none")
+
+
+def declared_tp_axis(record, target, *, group=None, vocab=False):
+    """Return the declared axis. Older checkpoints can omit it."""
+    if "tp_axis" not in record:
+        return None
+    axis = record["tp_axis"]
+    if type(axis) is not str or axis not in TP_AXES:
+        raise ValueError(f"{target}: tp_axis {axis!r} is not one of {TP_AXES}")
+    if group is not None:
+        if axis != MOE_TP_AXES[group]:
+            raise ValueError(f"{target} group {group}: tp_axis must be {MOE_TP_AXES[group]!r}, got {axis!r}")
+    elif (vocab or record.get("structure") in (STRUCTURE_EMBEDDING, STRUCTURE_TIED_VOCAB)
+          or target.split(".")[-1] == "lm_head") and axis != "column":
+        raise ValueError(f"{target}: a vocab-parallel owner cuts its vocabulary rows, so its tp_axis "
+                         f"is 'column', not {axis!r}")
+    return axis
 
 
 def is_embedding_weight(name: str) -> bool:

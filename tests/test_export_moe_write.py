@@ -762,6 +762,8 @@ def test_an_nvfp4_stack_writes_a_static_input_scale_beside_each_wire(tmp_path, m
     manifest = json.loads((after / "tessera_serving_manifest.json").read_text())
     stack_record = manifest["modules"][STACK]
     assert stack_record["family"] == TESSERA_NVFP4
+    for name, axis in (("w13", "column"), ("w2", "row")):
+        assert declared["groups"][name]["tp_axis"] == stack_record["groups"][name]["tp_axis"] == axis
     scale_of = {f"{STACK}.{record['expert']}.{record['role']}.input_global_scale":
                 record["input_global_scale"] for record in stack_record["roles"]}
     assert scale_of == scales

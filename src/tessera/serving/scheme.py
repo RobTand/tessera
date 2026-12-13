@@ -93,7 +93,7 @@ from .dispatch_spec import (
     experimental_launch_pairs, launch_pairs, mainloop_column_reason, moe_census_symbol_base, parse_eager_shape, qualification_launch_pairs,
     regime_of_m, route_launches, routed_class_launch_pair,
 )
-from ..structure import STRUCTURE_EMBEDDING, STRUCTURE_TIED_VOCAB, VOCAB_OWNER
+from ..structure import STRUCTURE_EMBEDDING, STRUCTURE_TIED_VOCAB, VOCAB_OWNER, declared_tp_axis
 
 __all__ = [
     "STRUCTURE_EMBEDDING",
@@ -1033,6 +1033,8 @@ def validate_tessera_scheme(scheme: Mapping, target: str, *, lm_head: bool = Fal
             f"tessera target {target!r}: scheme is missing {missing}; a Tessera scheme "
             "declares its route, grid, body, plane, rate, geometry, byte count and roles")
     declared = _validate_group(scheme, family, target, byte_field="wire_bytes")
+    if "tp_axis" in scheme:
+        declared["tp_axis"] = declared_tp_axis(scheme, target, vocab=lm_head)
     declared["activation_contract"] = module_activation_contract(family, scheme, target)
     if structure == STRUCTURE_DENSE and "native_library" in scheme:
         declared["native_library"] = dense_native_library(family, scheme, target)
@@ -1132,6 +1134,8 @@ def validate_tessera_moe_scheme(scheme: Mapping, target: str) -> dict:
                 f"tessera target {target!r} group 'w13': role rows "
                 f"{[rows for _, rows in declared['roles']]} must be equal halves; "
                 "the runtime splits gate and up at N in its [2N, K] tile")
+        if "tp_axis" in group:
+            declared["tp_axis"] = declared_tp_axis(group, target, group=name)
         declared_groups[name] = declared
     if declared_groups["w13"]["rows"] != 2 * declared_groups["w2"]["columns"]:
         raise ValueError(

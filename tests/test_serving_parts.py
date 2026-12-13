@@ -1695,3 +1695,39 @@ def test_the_publication_gate_accepts_a_stated_tp_axis():
     parts.validate_explicit_plan({name + ".weight": dict(entry, tp_axis="row")}, modules, groups)
     with pytest.raises(ValueError, match="tp_axis 'rows' is not one of"):
         parts.validate_explicit_plan({name + ".weight": dict(entry, tp_axis="rows")}, modules, groups)
+
+
+def test_merge_requires_matching_group_axes(tmp_path):
+    source, paths, _ = _moe_plan_parts(tmp_path, count=1)
+    part, = paths
+    config = part / "tessera_part_config.json"
+    doc = json.loads(config.read_text())
+    group, = doc["quantization_config"]["config_groups"].values()
+    axes = {"w13": "column", "w2": "row"}
+    for name, axis in axes.items():
+        group["scheme"]["groups"][name]["tp_axis"] = axis
+    config.write_text(json.dumps(doc))
+
+    def stamp(manifest):
+        module, = manifest["modules"].values()
+        module["groups"] = {name: {"tp_axis": axis} for name, axis in axes.items()}
+
+    _change(part, stamp)
+    parts.validate_serving_part(part, source, partition=(0, 1))
+    axes["w13"] = "row"
+    _change(part, stamp)
+    with pytest.raises(ValueError, match="tp_axis"):
+        parts.merge_serving_parts(paths, tmp_path / "mixed", source)
+
+
+@pytest.mark.parametrize("group,axis", [("w13", "row"), ("w2", "none")])
+def test_routed_scheme_rejects_a_wrong_axis(tmp_path, group, axis):
+    from tessera.serving.scheme import validate_tessera_moe_scheme
+
+    _, (part,), _ = _moe_plan_parts(tmp_path, count=1)
+    doc = json.loads((part / "tessera_part_config.json").read_text())
+    scheme = doc["quantization_config"]["config_groups"]["stack0"]["scheme"]
+    validate_tessera_moe_scheme(scheme, "stack")
+    scheme["groups"][group]["tp_axis"] = axis
+    with pytest.raises(ValueError, match="tp_axis"):
+        validate_tessera_moe_scheme(scheme, "stack")

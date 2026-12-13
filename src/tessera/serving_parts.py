@@ -653,6 +653,17 @@ def checkpoint_quant_method(config_groups):
     return max(methods, key=SUPPORTED_QUANT_METHODS.index, default=SUPPORTED_QUANT_METHODS[0])
 
 
+def _part_axes(record, target):
+    from .structure import MOE_GROUPS, declared_tp_axis
+
+    if record.get("structure") != "routed_moe":
+        return declared_tp_axis(record, target)
+    groups = record.get("groups", {})
+    if not isinstance(groups, dict) or any(not isinstance(groups.get(g, {}), dict) for g in MOE_GROUPS):
+        raise ValueError(f"{target}: expected routed groups with tp_axis metadata")
+    return tuple(declared_tp_axis(groups.get(g, {}), target, group=g) for g in MOE_GROUPS)
+
+
 def _validate_part_schemes(qconfig, modules, rank, options):
     groups = qconfig["config_groups"]
     method = checkpoint_quant_method(groups)
@@ -673,6 +684,8 @@ def _validate_part_schemes(qconfig, modules, rank, options):
                 module["family"], module, target):
             raise ValueError(f"partition {rank}: {target} activation_contract disagrees with manifest")
         structure = module.get("structure", "dense")
+        if _part_axes(scheme, target) != _part_axes(module, target):
+            raise ValueError(f"partition {rank}: {target} tp_axis disagrees with manifest")
         if structure not in ("dense", "routed_moe"):
             continue
         resolve = routed_native_library if structure == "routed_moe" else dense_native_library

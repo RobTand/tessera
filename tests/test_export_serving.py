@@ -850,6 +850,7 @@ def test_cached_mixed_dense_partitions(tmp_path, monkeypatch):
     monkeypatch.setattr(export, "encode_linear_planes", partial(export.encode_linear_planes, scale_refit=0))
     export.main()
     for record in (_part_manifest(out)["modules"][module], written_scheme(out, module)):
+        assert record["tp_axis"] == "column"
         assert "native_library" not in record  # 32 columns require Triton.
     key = module + ".wire_bytes"
     fresh = safetensors_torch.load_file(out / "model.safetensors")[key]
@@ -968,6 +969,14 @@ def test_whole_export_claims_both_destinations(tmp_path, monkeypatch, contender)
     monkeypatch.setattr(sys, "argv", owner)
     export.main()
     assert attempted == [wire / "model.safetensors"]
+    from tessera.serving.scheme import validate_tessera_scheme
+    from export_serving_support import written_scheme
+    name = tensor.removesuffix(".weight")
+    scheme = written_scheme(wire, name)
+    assert scheme["tp_axis"] == _part_manifest(wire)["modules"][name]["tp_axis"] == "row"
+    assert validate_tessera_scheme(scheme, name)["tp_axis"] == "row"
+    with pytest.raises(ValueError, match="tp_axis"):
+        validate_tessera_scheme(dict(scheme, tp_axis="rows"), name)
     assert note.read_text() == "keep"
     for dest in (wire, twin, other):
         assert not (dest / ".tessera-export.lock").exists()

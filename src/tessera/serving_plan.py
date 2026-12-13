@@ -47,7 +47,8 @@ grid-to-family statement that rule and the exporter share.
 """
 
 from .metadata import TESSERA_BF16, TESSERA_FP8, TESSERA_NVFP4, module_activation_contract
-from .structure import ROUTED_UNIT_ASSIGNMENT as ROUTED_UNIT_ASSIGNMENT, STRUCTURE_DENSE
+from .structure import (ROUTED_UNIT_ASSIGNMENT as ROUTED_UNIT_ASSIGNMENT, STRUCTURE_DENSE,
+                        TP_AXES as TP_AXES, declared_tp_axis)
 
 #: The schema identity a plan object declares, or is validated against.
 SERVING_PLAN_SCHEMA = "tessera.serving_plan.v1"
@@ -66,11 +67,27 @@ STACK_SUFFIX = ".experts"
 _PASSTHROUGH = ("PASSTHROUGH", "BF16")
 _OWNED_FIELDS = ("grid", "q256", "source_layout", "unit_q256", "activation_contract", "tp_axis")
 
-#: The ``tp_axis`` vocabulary: ``column`` cuts output rows (ColumnParallelLinear
-#: and its merged/QKV forms), ``row`` cuts input columns (RowParallelLinear),
-#: ``none`` cuts nothing (ReplicatedLinear).
-TP_AXES = ("column", "row", "none")
 _SOURCE_LAYOUTS = ("unpacked_per_expert", "out_first_chunked", "in_first_interleaved")
+
+
+def dense_tp_axis(module: str, explicit: str | None = None) -> str:
+    """Use the plan axis when given. Otherwise use the vLLM Linear owner."""
+    if explicit is not None:
+        return explicit
+    *parents, leaf = module.split(".")
+    if "hyper_connection_mixer" in parents:
+        return "none"
+    if parents and parents[-1] == "feed_forward" and leaf in ("w1", "w3", "w13", "w2"):
+        return "row" if leaf == "w2" else "column"
+    if leaf == "in_proj" and parents and parents[-1] in ("conv", "short_conv"):
+        return "column"
+    if leaf in ("lm_head", "embed_tokens", "q_proj", "k_proj", "v_proj", "qkv_proj", "qkv",
+                "gate_proj", "up_proj", "gate_up_proj", "in_proj_qkvz", "in_proj_qkv", "in_proj_z",
+                "in_proj_b", "in_proj_a", "in_proj_ba", "in_proj_qkvbfg_a", "kv_proj", "key_proj",
+                "value_proj", "q_b_proj", "kv_b_proj", "fc_embedding", "fc_hidden",
+                "input_mix_weight_down", "block_inject_weight", "input_mix_weight_down_block_inject"):
+        return "column"
+    return "row" if leaf in ("o_proj", "out_proj", "down_proj") else "none"
 
 
 def split_serving_plan(document) -> tuple[str | None, dict]:
@@ -156,10 +173,7 @@ def validate_serving_plan(entries) -> None:
                 raise ValueError(
                     f"has an invalid entry {name!r}: tp_axis is a dense field; a "
                     f"{STACK_SUFFIX} stack cuts each expert on its own fixed axes")
-            if type(spec["tp_axis"]) is not str or spec["tp_axis"] not in TP_AXES:
-                raise ValueError(
-                    f"has an invalid entry {name!r}: tp_axis {spec['tp_axis']!r} "
-                    f"is not one of {TP_AXES}")
+            declared_tp_axis(spec, name)
         unit_rates = spec.get("unit_q256")
         if "unit_q256" in spec:
             if not isinstance(name, str) or not name.endswith(STACK_SUFFIX):

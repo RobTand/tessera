@@ -750,6 +750,8 @@ def test_tp_export_refuses_a_cached_wire_the_loader_cannot_cut(tmp_path, monkeyp
 
     one = tmp_path / "one"
     src = _w2_export(tmp_path, monkeypatch, q256, axis, one)  # TP1 cuts nothing
+    record = json.loads((one / "tessera_serving_manifest.json").read_text())["modules"][W2]
+    assert record["tp_axis"] == written_scheme(one, W2)["tp_axis"] == axis
     member, = parse_fused(load_file(one / "model.safetensors")[W2 + ".wire_bytes"].numpy().tobytes())
     weight = load_file(src / "model.safetensors")[W2 + ".weight"]
     identity = export.cached_input_identity(None, weight, W2 + ".weight", None, export.grid_for("E4M3"), q256)
@@ -783,3 +785,20 @@ def test_tp_export_binds_a_native_library_only_where_each_rank_tile_is_fused(tmp
     rank = SimpleNamespace(family="e4m3", device=torch.device("cuda"), window_bits=WINDOW_BITS,
                            quantizer="native", rows=128, cols=32)
     assert fused_dense_window_supported(rank).startswith("32 columns")
+
+
+def test_tp_axis_inference_and_explicit_override():
+    from tessera.serving_plan import dense_tp_axis
+
+    for owner in ("self_attn.qkv_proj", "attn.qkv", "conv.in_proj", "linear_attn.in_proj_ba",
+                  "mlp.gate_up_proj", "feed_forward.w13", "ple.kv_proj", "self_attn.kv_b_proj",
+                  "self_attn.in_proj_qkvbfg_a", "input_mix_weight_down_block_inject"):
+        assert dense_tp_axis(owner) == "column"
+        assert dense_tp_axis(owner, "none") == "none"
+    for owner in ("mlp.down_proj", "self_attn.o_proj", "conv.out_proj", "feed_forward.w2"):
+        assert dense_tp_axis(owner) == "row"
+        assert dense_tp_axis(owner, "column") == "column"
+    for owner in ("synthetic", "mlp.gate", "hyper_connection_mixer.up_proj", "input_mix_weight_up",
+                  "index_qk_proj", "q_a_proj", "kv_a_proj_with_mqa", "fused_qkv_a_proj"):
+        assert dense_tp_axis(owner) == "none"
+        assert dense_tp_axis(owner, "row") == "row"
