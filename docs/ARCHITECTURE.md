@@ -1111,7 +1111,7 @@ Each warp decodes its own MMA A fragment from the fragment wire and never stages
 The E4M3 kernel uses a 14-bit window and row scales. It supports R2 through R5 and any two-rate k-step mix, but export and serve admit whole-bit rungs only. `tessera.fragment_rates` owns `FRAGMENT_RATES`, `FRAGMENT_WINDOW` and `history_lanes`. R2 uses 12 history lanes. R3 through R5 use eight.
 The resident FP8 routed loader selects this kernel when the checkpoint declares
 `e4m3_per_row_unfloored_t2` on NVIDIA SM121 at TP1. Legacy FP8 and BF16 use their LUT adapters.
-The loader validates the fragment geometry and refuses shared-add folding.
+The loader validates the fragment geometry.
 Its dispatch receipt records the activation ID, `num_terms=2`, the symbol `tessera::routed_regdirect_classes` and the decoder `native_routed_regdirect_e4m3_t2`.
 Contract v76 publishes the fragment and quantizer libraries. The existing E4M3 MMA library supplies token sum.
 Qualification requires G3 v2 and a matched served comparison.
@@ -2452,16 +2452,6 @@ CPU schema/refusal controls are not CUDA numerical/performance/energy authority.
 
 Re-stamped 2026-11-09 (Flux migration 4C-7): the stageprev 793 operative approval scenario (claim contract, prerequisites, preparation, its packets and dedicated tests) moved to [archive/flux-migration/4C-7/](https://github.com/RobTand/tessera/tree/62c88591a92516002cbcc0e3e81918be2c0b22a9/archive/flux-migration/4C-7) and is not executed. The kept `stageprev_probe`, `ab_stageprev_accept` and `stageprev_793_expected.json` with their independent tests keep the numeric acceptance obligations; the PB claim-method introspection is not ported.
 
-Re-stamped 2026-10-04 (`v6/ts696-stock-runner-guard-20261004`, #696):
-the GLM53 NoPE runner-identity owner rejects the known stock V2 runner in
-eager execution as well as CUDA graphs. Its generic slot mapping can read
-past the kpool-tail block table; an eager configuration does not remove that
-read. The already measured vllm-project/vllm#57317 backport and existing nonstock eager/V1
-admission retain their prior boundaries. Compilation, graph, drafter and
-eager-equivalence receipts remain independent. This is a correctness-only
-gate fix: no runtime image, public pin, serving cell, wire, numerical path,
-residency or performance default is promoted.
-
 CPU paired-K32 proofs (#857) execute the production admission expression,
 `pair_of`, `paired_k32_scope`, `launch_pair`, allocation owners, `check_slot`
 and consumer loop extracted from `routed_fused_window.cu`, using host-only
@@ -2594,18 +2584,8 @@ or GPU qualification.
 The native routed and dense window projection launches refuse PyTorch negative
 views on all input, output and workspace tensors. Each refusal names the buffer.
 
-Re-stamped 2026-10-04 for the token-sum output-device input gate (tessera#859).
-Both native bindings require their output on the routed tensor's CUDA device
-before even the zero-token return. The shared-add lever remains default-off;
-native causal controls and its full CUDA/TR3/served gates remain independent.
-
-Re-stamped 2026-10-02 for the shared-add inspected-stock guard. Shared
-
-Re-stamped 2026-10-02 for the empty-RoPE inspected-stock guard. Shared
-`serving.stock_interface` supplies source/signature facts; this lever's source
-pins and expected parameters remain local and unchanged. Unreadable source,
-missing method, signature or import failures decline before rebinding. The
-lever remains opt-in and its CUDA/TR3/served gates remain independent.
+Both native token-sum bindings require an output on the routed tensor's
+CUDA device before the zero-token return (tessera#859).
 
 Re-stamped 2026-10-03 for the controlled PM/T4/T16 common native composition
 (#868/#875/#874; independently scoped source/cohort child #897). The current PM `piece_major` argument stays after the two
@@ -3807,17 +3787,11 @@ requires attestation; generic research encoding is not serving qualification.
 No reader range, family mapping, recipe, wire bytes, default, or runtime gate
 changes. See [the decision](design/e2m1-k1-production-boundary.md).
 
-Re-stamped 2026-09-29 for the NoPE verdict carrier (tessera#698). When route
-tracing is enabled, the existing backend startup report also records its
-compilation mode, resolved CUDA-graph mode, and eager-equivalence verdict in
-`backend_execution_identity`. A later disagreement is exposed in
-`backend_execution_identity_conflict`, without replacing the first identity;
-no report means JSON null, not equivalent. The additive `dispatch_coverage`
-header states that Python dispatches are counted, torch.compile tracing is
-not counted, and CUDA-graph replays are not counted. Python execution during
-startup or graph capture can still contribute counts. An empty histogram is
-therefore not proof that no kernel ran. No backend arithmetic, admission,
-quality claim, runtime-contract cell, or trace schema/version changes.
+The former NoPE backend recorded its startup verdict in `backend_execution_identity`
+(tessera#698). The trace stores the first identity and records a later
+disagreement in `backend_execution_identity_conflict`. Without a report, the
+identity is JSON null. `dispatch_coverage` describes which Python dispatches
+the trace counts, including calls during graph capture.
 
 Re-stamped 2026-09-29 for compiled dense census expectations (tessera#638).
 FP8 and BF16 census helpers derive both eager and compiled expectations from
