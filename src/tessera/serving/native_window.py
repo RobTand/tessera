@@ -50,10 +50,8 @@ N-tail) is served by that kernel's dense case instead:
 the functional custom op ``tessera::fused_window_dense`` launches
 ``routed_fused_kernel<FP8, 2, DENSE>`` into each role's column slice of one
 ``[M, rows]`` output (no concatenation), splitting K at decode shapes so
-every SM has an item -- once per role with a reduce launch after a split by
-default, and under ``TESSERA_DENSE_MODULE_LAUNCH=1`` on the E4M3 libraries
-once per module, every role and the split's reduction in one launch
-(tessera#750 WP2; ``routed_fused.ENV_DENSE_MODULE``) -- and stamps
+every SM has an item -- once per role, with a reduce launch after a split --
+and stamps
 ``native_fused_window_dense`` /
 ``native_fused_window_dense_bf16``.  The lane is decided ONCE at
 preparation for the whole module -- a module stamps one decoder -- and the
@@ -241,7 +239,6 @@ def _run_dense(x, a_scale, words, tables, inits, has_inits, wscales, runs, bdesc
 
     require_resolved(x, "x")
     require_resolved(a_scale, "a_scale")
-    module_launch = rf.dense_module_launch_enabled()
     family = "e4m3" if family_e4m3 else "value"
     m = int(x.shape[0])
     total = int(sum(role_rows))
@@ -255,28 +252,6 @@ def _run_dense(x, a_scale, words, tables, inits, has_inits, wscales, runs, bdesc
         for i, rows in enumerate(role_rows)]
     if two_term:
         x, a_scale = rf.quantize_e4m3_two_term_packed(x.contiguous(), library=roles[0].library)
-    if family == "e4m3" and module_launch:
-        # The E4M3 libraries take the module's roles in one launch and reduce
-        # a K split in-kernel (tessera#750 WP2): one fill and one kernel.
-        # Opt-in until tessera#778's decode measurement: read per call, so a
-        # captured forward keeps the launch it was captured with.
-        # Sibling roles at distinct rungs (tile_words, slot_words) group into
-        # contiguous same-rung launches so mixed-rung modules (e.g. q/k/v)
-        # still run under module launch without weakening dense_forward_roles
-        # (tessera#2941).
-        offset = 0
-        start = 0
-        while start < len(roles):
-            key = (roles[start].tile_words, roles[start].slot_words)
-            end = start + 1
-            while end < len(roles) and (roles[end].tile_words, roles[end].slot_words) == key:
-                end += 1
-            group = roles[start:end]
-            rows = sum(r.rows for r in group)
-            rf._dense_roles(group, x, a_scale, out.narrow(1, offset, rows), fixup=True, two_term=two_term)
-            offset += rows
-            start = end
-        return out
     # One in-stream fill zeroes every role's slot, so the launches add none
     # (``zeroed=True``): at small M this op's host time, not its kernels, sets
     # the eager forward's time.
@@ -285,7 +260,7 @@ def _run_dense(x, a_scale, words, tables, inits, has_inits, wscales, runs, bdesc
     for i, role in enumerate(roles):
         view, slot = out.narrow(1, offset, role.rows), counter[i:i + 1]
         if two_term:
-            rf._dense_roles([role], x, a_scale, view, fixup=False, two_term=True, counter_slot=slot, zeroed=True)
+            rf._dense_roles([role], x, a_scale, view, counter_slot=slot, zeroed=True)
         else:
             rf._dense_forward(role, x, a_scale, view, slot, zeroed=True)
         offset += role.rows

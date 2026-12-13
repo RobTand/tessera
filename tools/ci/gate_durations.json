@@ -444,7 +444,6 @@
       "tests/test_serving_window.py": 0.10300000000000001,
       "tests/test_shipped_checkpoint_minor7.py": 0.004,
       "tests/test_source_dependencies.py": 0.3140000000000002,
-      "tests/test_sp_tile_overlap.py": 0.11700000000000002,
       "tests/test_span_and_lut.py": 13.904999999999998,
       "tests/test_stageprev_acceptance.py": 1.782,
       "tests/test_step4_capture_launch.py": 0.09700000000000004,

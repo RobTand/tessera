@@ -747,13 +747,6 @@ ts_py_library(
 )
 
 ts_py_library(
-    name = "glm53_prefill_support",
-    srcs = [
-        "glm53_prefill_support.py",
-    ],
-)
-
-ts_py_library(
     name = "glm_nightly_cells",
     srcs = [
         "glm_nightly_cells.py",
@@ -3099,7 +3092,6 @@ ts_py_library(
         "fp4_arithmetic_attestation_support.py",
         "fused_bound.py",
         "glm53_graphs_support.py",
-        "glm53_prefill_support.py",
         "glm_nightly_cells.py",
         "gpu_podman_fixtures.py",
         "graph_owner_hooks_support.py",
@@ -3626,7 +3618,6 @@ ts_py_library(
         "test_sm86_regdirect_cuda.py",
         "test_source_dependencies.py",
         "test_source_digest_cache.py",
-        "test_sp_tile_overlap.py",
         "test_span2_start_state.py",
         "test_span_and_lut.py",
         "test_stageprev_acceptance.py",
@@ -5946,7 +5937,6 @@ ts_py_library(
         "//src/tessera:serving/sharding",
         "//src/tessera:serving/short_conv_profile",
         "//src/tessera:serving/source_identity",
-        "//src/tessera:serving/sp_tile_overlap",
         "//src/tessera:serving/stock_interface",
         "//src/tessera:serving/stock_nvfp4_native",
         "//src/tessera:serving/stock_nvfp4_t2",
@@ -9757,7 +9747,6 @@ ts_py_library(
         "//src/tessera:serving/glm53_prefill",
         "//src/tessera:serving/mhc_fusion",
         "//src/tessera:serving/stock_interface",
-        ":glm53_prefill_support",
     ],
 )
 
@@ -11650,7 +11639,6 @@ ts_py_library(
         "fp4_arithmetic_attestation_support.py",
         "fused_bound.py",
         "glm53_graphs_support.py",
-        "glm53_prefill_support.py",
         "glm_nightly_cells.py",
         "gpu_podman_fixtures.py",
         "graph_owner_hooks_support.py",
@@ -12175,7 +12163,6 @@ ts_py_library(
         "test_sm86_regdirect_cuda.py",
         "test_source_dependencies.py",
         "test_source_digest_cache.py",
-        "test_sp_tile_overlap.py",
         "test_span2_start_state.py",
         "test_span_and_lut.py",
         "test_stageprev_acceptance.py",
@@ -12792,7 +12779,6 @@ ts_py_library(
         "//src/tessera:serving/sharding.py",
         "//src/tessera:serving/short_conv_profile.py",
         "//src/tessera:serving/source_identity.py",
-        "//src/tessera:serving/sp_tile_overlap.py",
         "//src/tessera:serving/stock_interface.py",
         "//src/tessera:serving/stock_nvfp4_native.py",
         "//src/tessera:serving/stock_nvfp4_t2.py",
@@ -14666,7 +14652,6 @@ ts_py_library(
         "//src/tessera:serving/ext",
         "//src/tessera:serving/flags",
         "//src/tessera:serving/glm53_interface",
-        "//src/tessera:serving/glm53_prefill",
         "//src/tessera:serving/mhc_fusion",
         ":_jit_output_check",
     ],
@@ -16340,7 +16325,6 @@ ts_py_library(
         "//src/tessera:serving/sharding.py",
         "//src/tessera:serving/short_conv_profile.py",
         "//src/tessera:serving/source_identity.py",
-        "//src/tessera:serving/sp_tile_overlap.py",
         "//src/tessera:serving/stock_interface.py",
         "//src/tessera:serving/stock_nvfp4_native.py",
         "//src/tessera:serving/stock_nvfp4_t2.py",
@@ -26777,7 +26761,6 @@ ts_py_library(
         "//src/tessera:serving/sharding.py",
         "//src/tessera:serving/short_conv_profile.py",
         "//src/tessera:serving/source_identity.py",
-        "//src/tessera:serving/sp_tile_overlap.py",
         "//src/tessera:serving/stock_interface.py",
         "//src/tessera:serving/stock_nvfp4_native.py",
         "//src/tessera:serving/storage.py",
@@ -27598,46 +27581,6 @@ ts_py_library(
         "//src/tessera:checkpoint_identity",
         "//src/tessera:serving_parts",
         "//src/tessera:source_digest_cache",
-    ],
-)
-
-ts_py_test(
-    name = "test_sp_tile_overlap",
-    path = "tests/test_sp_tile_overlap.py",
-    library = ":test_sp_tile_overlap_lib",
-    lane = "torch",
-    args = [
-        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
-    ],
-    timeout = "moderate",
-)
-
-ts_py_test(
-    name = "test_sp_tile_overlap.bytes",
-    path = "tests/test_sp_tile_overlap.py",
-    library = ":test_sp_tile_overlap_lib",
-    lane = "bytes",
-    args = [
-        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
-    ],
-    timeout = "moderate",
-)
-
-ts_py_library(
-    name = "test_sp_tile_overlap_lib",
-    srcs = [
-        "test_sp_tile_overlap.py",
-    ],
-    data = [
-        "fixtures/pynccl_lifecycle_20260929.json",
-    ],
-    deps = [
-        "//experiments:mhc/sp_tile_probe",
-        "//src/tessera:__init__",
-        "//src/tessera:serving/__init__",
-        "//src/tessera:serving/glm53_prefill",
-        "//src/tessera:serving/sp_tile_overlap",
-        ":glm53_prefill_support",
     ],
 )
 

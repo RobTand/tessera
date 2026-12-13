@@ -54,9 +54,9 @@ def test_packed_boundary_rows(library):
 @pytest.mark.parametrize("q256", (896, 1024, 1152))
 def test_dense_term_pairing_and_split_order(monkeypatch, library, q256):
     # Two logical tiles already occupy both SMs. A split adds only workspace traffic.
-    assert rf.dense_k_split(33, 128, 256, 2, fixup=True, two_term=True) == 1
+    assert rf.dense_k_split(33, 128, 256, 2, two_term=True) == 1
     require_cuda()
-    k = 320                      # ten K chunks: S = 3 splits them 3/3/4, inside both launches' bounds
+    k = 320                      # ten K chunks: S = 3 splits them 3/3/4, inside the launch's bound
     gen = torch.Generator().manual_seed(274)
     rates = bresenham_rate_schedule(Fraction(q256, 256), k, cap=8)
     pairs = [_role("e4m3", rows=n, cols=k, init=torch.randint(16384, (k,), generator=gen),
@@ -76,13 +76,10 @@ def test_dense_term_pairing_and_split_order(monkeypatch, library, q256):
             assert executed.tolist() == [m, m]
             for role, (expert, _), result in zip(roles, pairs, out.split([r.rows for r in roles], 1)):
                 external = torch.empty_like(result, memory_format=torch.contiguous_format)
-                for call in (lambda: rf.dense_forward_t2(role, q, scales, external, counter, executed=executed),
-                             lambda: rf.dense_forward_roles_t2([role], q, scales, external, fixup=False,
-                                                               executed=executed)):
-                    executed.zero_()
-                    call()
-                    assert executed.tolist() == [m, m]
-                    assert torch.equal(result.view(torch.int16), external.view(torch.int16))
+                executed.zero_()
+                rf.dense_forward_t2(role, q, scales, external, counter, executed=executed)
+                assert executed.tolist() == [m, m]
+                assert torch.equal(result.view(torch.int16), external.view(torch.int16))
                 if m == 0:
                     continue
                 w = fb.decoded_weight(expert, "e4m3").double().T

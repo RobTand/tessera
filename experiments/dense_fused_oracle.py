@@ -309,7 +309,7 @@ def oracle_case(store, module, m, seed, sigma, mode, tp_rank, tp_size, sms):
     x = make_x(m, cols, seed, sigma)
     # Accumulation steps: K columns plus the split-K partial sum (the largest
     # split any of this rank's prepared roles takes at this M, as dense_forward asks).
-    split = max(rf.dense_k_split(m, r.rows, r.cols, sms, fixup=False, tile_words=r.tile_words,
+    split = max(rf.dense_k_split(m, r.rows, r.cols, sms, tile_words=r.tile_words,
                                  library=r.library) for r in fused_layer.tessera_native.fused_roles)
     case["k_split"] = int(split)
     ref, r, bound = reference_and_bound(fused_info["family"], x, w64, ref_facts["epilogue_mults"],

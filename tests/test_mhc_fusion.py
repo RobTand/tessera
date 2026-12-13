@@ -16,7 +16,7 @@ import pytest
 import torch
 
 from tessera.serving import contract, ext, flags
-from tessera.serving import glm53_interface, glm53_prefill as gp
+from tessera.serving import glm53_interface
 from tessera.serving import mhc_fusion as mf
 
 
@@ -57,10 +57,10 @@ def test_contract_refuses_an_install_that_drifted_from_its_entry():
         loaded_by=mf.__name__, library_prefix=mf.MODULE_PREFIX) is not None
 
 
-def test_interfaces_are_the_sp_table_pins_for_the_same_modules():
-    for interface, sp in zip(mf._interfaces(), gp._INTERFACES):
-        assert interface.name == sp.name
-        assert interface.digests == tuple(sp.digests[gp.SP_MODULES.index(n)] for n in mf.MODULES)
+def test_pinned_interface_names_every_module():
+    for interface in mf._INTERFACES:
+        assert len(interface.digests) == len(mf.MODULES)
+        assert all(len(d) == 64 for d in interface.digests)
 
 
 def test_kernel_constants_and_params_layout_match_the_cuda_source():

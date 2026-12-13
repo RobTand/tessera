@@ -1,17 +1,13 @@
-"""CPU checks for the SP mHC and KDA conv split selectors in issue #1250."""
+"""CPU checks for the KDA conv split selector in issue #1250."""
 import pytest
 
 from tessera.serving import flags
 from tessera.serving import glm53_prefill as gp
 
 
-SP = "TESSERA_GLM53_SP_MHC"
 KDA = "TESSERA_GLM53_KDA_CONV_SPLIT"
 REQUIRED = "TESSERA_TEST_REQUIRED_PREFILL_MODE"
-READERS = {
-    SP: gp.sp_mode,
-    KDA: gp.kda_conv_split_mode,
-}
+READERS = {KDA: gp.kda_conv_split_mode}
 
 
 @pytest.fixture(autouse=True)
@@ -53,11 +49,6 @@ def _required_selector_stays_required(monkeypatch):
 
 
 @pytest.mark.parametrize("flag,raw,want,repeat,changed,changed_want", [
-    pytest.param(SP, None, "off", "off", "auto", "auto", id="sp-unset"),
-    pytest.param(SP, "off", "off", " OFF ", "force", "force", id="sp-off"),
-    pytest.param(SP, "auto", "auto", " AUTO ", "off", "off", id="sp-auto"),
-    pytest.param(SP, "force", "force", " FORCE ", "off", "off", id="sp-force"),
-    pytest.param(SP, " FoRcE ", "force", "force", "auto", "auto", id="sp-normalized"),
     pytest.param(KDA, None, "off", "off", "on", "on", id="kda-unset"),
     pytest.param(KDA, "off", "off", " OFF ", "on", "on", id="kda-off"),
     pytest.param(KDA, "on", "on", " ON ", "off", "off", id="kda-on"),
@@ -84,10 +75,6 @@ def test_accepted_settings_and_default_latch(monkeypatch, flag, raw, want,
 
 
 @pytest.mark.parametrize("flag,invalid,valid,want,changed,accepted", [
-    *[pytest.param(SP, raw, "auto", "auto", "force", ("auto", "off", "force"),
-                   id=f"sp-invalid-{label}")
-      for label, raw in (("empty", ""), ("blank", " \t "), ("true", "true"),
-                         ("boolean", "1"), ("mode", "on"), ("unknown", "sometimes"))],
     *[pytest.param(KDA, raw, "on", "on", "off", ("on", "off"),
                    id=f"kda-invalid-{label}")
       for label, raw in (("empty", ""), ("blank", " \t "), ("true", "true"),
@@ -114,11 +101,8 @@ def test_invalid_diagnostics_do_not_poison_latch(monkeypatch, flag, invalid,
     _requires_restart(reader, flag)
 
 
-@pytest.mark.parametrize("flag,enabled,want", [
-    pytest.param(SP, "force", "force", id="sp"),
-    pytest.param(KDA, "on", "on", id="kda"),
-])
-def test_unsetting_an_enabled_flag_requires_restart(monkeypatch, flag, enabled, want):
+def test_unsetting_an_enabled_flag_requires_restart(monkeypatch):
+    flag, enabled, want = KDA, "on", "on"
     reader = READERS[flag]
     monkeypatch.setenv(flag, enabled)
     assert reader() == want

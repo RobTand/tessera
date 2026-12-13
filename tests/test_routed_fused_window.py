@@ -999,18 +999,18 @@ def test_the_superblock_width_is_a_host_choice_of_the_launch(monkeypatch):
 
 
 def test_the_dense_launch_asks_the_width_with_its_term_rows(monkeypatch):
-    """The module launch gives ``superblock_rows`` its term layout
+    """The dense launch gives ``superblock_rows`` its term layout
     (tessera#2586): unsplit on the E4M3 instruction it widens past ``BM_T2``
     rows of ``x`` with two terms and past ``BM`` with one, and a split keeps
     ``BM``.  The library records the launch, so this runs without a device."""
     seen = []
 
     class Recorder:
-        def dense_forward_roles(self, _fp8, *planes):
+        def dense_forward(self, _fp8, *planes):
             seen.append((planes[12], planes[16]))              # (k_split, bm)
 
-        def dense_forward_roles_t2(self, *args):
-            self.dense_forward_roles(True, *args[:-2])         # the last two: executed, zero_counter
+        def dense_forward_roles_t2(self, *planes):
+            seen.append((planes[12], planes[16]))
 
     monkeypatch.delenv(rf.ENV_WIDE, raising=False)
     monkeypatch.setattr(rf, "_ext", lambda _library: Recorder())
@@ -1025,8 +1025,11 @@ def test_the_dense_launch_asks_the_width_with_its_term_rows(monkeypatch):
             x = torch.zeros((2, m, role.cols) if two_term else (m, role.cols))
             scale = torch.ones((2, m) if two_term else (m,))
             seen.clear()
-            launch = rf.dense_forward_roles_t2 if two_term else rf.dense_forward_roles
-            launch([role], x, scale, torch.empty(m, role.rows))
+            out = torch.empty(m, role.rows)
+            if two_term:
+                rf.dense_forward_roles_t2([role], x, scale, out)
+            else:
+                rf.dense_forward(role, x, scale, out, torch.zeros(1))
             assert seen == [(split, want)], (two_term, split, m)
 
 

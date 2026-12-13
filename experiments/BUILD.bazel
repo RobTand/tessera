@@ -2179,22 +2179,6 @@ ts_py_library(
 )
 
 ts_py_library(
-    name = "mhc/sp_tile_probe",
-    srcs = [
-        "mhc/sp_tile_probe.py",
-    ],
-    deps = [
-        "//src/tessera:__init__",
-        "//src/tessera:serving/__init__",
-        "//src/tessera:serving/glm53_prefill",
-        "//src/tessera:serving/sp_tile_overlap",
-        ":bench_native_moe_operator",
-        ":mhc/mhc_probe",
-        ":routed_pair_oracle",
-    ],
-)
-
-ts_py_library(
     name = "mixed4",
     srcs = [
         "mixed4.py",
