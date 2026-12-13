@@ -456,6 +456,9 @@ def _tcq_plan(key, *, device, rows, cols, dtype, weight_dtype, forest, code,
     if plan is not None:
         plans.move_to_end(key)
         return plan
+    # Release before allocate: a drain that raises leaves no new plan cached.
+    while len(plans) >= _TCQ_PLAN_CACHE:
+        plans.popitem(last=False)[1].drain()
     # Persistent buffers outlive the call that allocates them and are updated
     # in place on cache hits; keep them normal tensors even when first
     # allocated inside ``torch.inference_mode()`` (#2509).
@@ -464,8 +467,6 @@ def _tcq_plan(key, *, device, rows, cols, dtype, weight_dtype, forest, code,
                         weight_dtype=weight_dtype, forest=forest, code=code,
                         completion=completion, span=span, owns_input=True)
     plans[key] = plan
-    while len(plans) > _TCQ_PLAN_CACHE:
-        plans.popitem(last=False)[1].drain()
     return plan
 
 
@@ -474,14 +475,21 @@ def tcq_plan_cache_clear() -> None:
 
     For tests, and for a caller that wants the residency back.  It clears the
     calling thread's maps only, which is the same scope they are built in.
-    Each dropped plan is drained first: a stream may still read its buffers.
+    Each dropped plan is drained: a stream may still read its buffers.  A
+    drain that raises skips no other drain; the first error is raised last.
     """
     plans, seen = _tcq_maps()
     dropped = list(plans.values())
     plans.clear()
     seen.clear()
+    first = None
     for plan in dropped:
-        plan.drain()
+        try:
+            plan.drain()
+        except BaseException as error:
+            first = first or error
+    if first is not None:
+        raise first
 
 
 def viterbi_columns(

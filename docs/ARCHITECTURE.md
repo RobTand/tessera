@@ -7822,8 +7822,10 @@ call records each CUDA buffer of the plan on its stream. After the call copies
 `anchors` and `bits` out, it records `done`. A plan whose capture fails leaves
 the cache and records no `done`. A plan whose `done` cannot be recorded also
 leaves the cache. That error never replaces an error or interrupt that the
-call already raised. LRU eviction and `tcq_plan_cache_clear` drain
-each plan that leaves the cache ([the TCQ plan lifetime issue](https://github.com/RobTand/tessera/issues/3083)).
+call already raised. LRU eviction drains the oldest plan before it
+allocates the new plan, so a drain that raises leaves no new plan in the cache.
+`tcq_plan_cache_clear` drains every plan that leaves the cache, then raises the
+first drain error ([the TCQ plan lifetime issue](https://github.com/RobTand/tessera/issues/3083)).
 The fused window Viterbi computes tile offsets and stride products in signed
 64-bit arithmetic. A column's traceback stride is `steps * low` elements (e.g.
 at `L=16, R=4`, column 256 × 8,388,608 bytes reaches `2^31`).

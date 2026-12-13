@@ -689,15 +689,51 @@ def test_a_tcq_plan_whose_fence_fails_leaves_the_cache(tcq, monkeypatch, raised)
     assert caught.value is (raised or fence) and not enc._tcq_maps()[0]
 
 
-def test_evicted_and_cleared_tcq_plans_are_drained(monkeypatch):
+@pytest.fixture
+def lru(monkeypatch):
+    """The real plan cache over bare plans.  ``drain`` logs each plan it drains,
+    and raises for each plan in ``failing``."""
+    enc.tcq_plan_cache_clear()
+    plan_class, drained, failing = enc._TCQPlan, [], []
+
+    def drain(plan):
+        drained.append(plan)
+        if plan in failing:
+            raise RuntimeError("drain")
+
+    monkeypatch.setattr(plan_class, "drain", drain)
+    monkeypatch.setattr(enc, "_TCQPlan", lambda **kwargs: object.__new__(plan_class))
+    yield types.SimpleNamespace(drained=drained, failing=failing, build=lambda key: enc._tcq_plan(
+        key, device=None, rows=0, cols=0, dtype=None, weight_dtype=None, forest=None, code=None,
+        completion=0, span=1))
+    failing.clear()
+    enc.tcq_plan_cache_clear()
+
+
+def test_evicted_and_cleared_tcq_plans_are_drained(lru):
     """A plan leaves the cache by LRU eviction or by a cache clear.  Either way
     a stream may still read its buffers, so each leaving plan is drained."""
+    built = [lru.build(key) for key in range(enc._TCQ_PLAN_CACHE + 1)]
+    assert lru.drained == built[:1]
     enc.tcq_plan_cache_clear()
-    drained, plan_class = [], enc._TCQPlan
-    monkeypatch.setattr(plan_class, "drain", lambda plan: drained.append(plan), raising=False)
-    monkeypatch.setattr(enc, "_TCQPlan", lambda **kwargs: object.__new__(plan_class))
-    built = [enc._tcq_plan(key, device=None, rows=0, cols=0, dtype=None, weight_dtype=None, forest=None,
-                           code=None, completion=0, span=1) for key in range(enc._TCQ_PLAN_CACHE + 1)]
-    assert drained == built[:1]
-    enc.tcq_plan_cache_clear()
-    assert drained == built and not enc._tcq_maps()[0]
+    assert lru.drained == built and not enc._tcq_maps()[0]
+
+
+def test_an_eviction_whose_drain_fails_caches_no_new_plan(lru):
+    """An eviction drains before it allocates, so a drain that raises leaves no
+    new, unfenced plan in the cache."""
+    built = [lru.build(key) for key in range(enc._TCQ_PLAN_CACHE)]
+    lru.failing.append(built[0])
+    with pytest.raises(RuntimeError, match="drain"):
+        lru.build("new")
+    assert lru.drained == built[:1] and list(enc._tcq_maps()[0].values()) == built[1:]
+
+
+def test_a_cache_clear_drains_every_plan_after_a_drain_fails(lru):
+    """A cache clear drains every plan even after one drain raises, and then
+    raises the first error."""
+    built = [lru.build(key) for key in range(enc._TCQ_PLAN_CACHE)]
+    lru.failing.append(built[0])
+    with pytest.raises(RuntimeError, match="drain"):
+        enc.tcq_plan_cache_clear()
+    assert lru.drained == built and not enc._tcq_maps()[0]
