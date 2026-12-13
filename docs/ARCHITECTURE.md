@@ -10136,7 +10136,10 @@ a table no wire names, a table missing or of another length, a dedup part at
 minor 7, and minor-9 wires without the flag. A dedup part whose routed wires
 all hold their own tables writes no sidecar and still declares minor 9, as
 every part of the run does. The merge publishes one sidecar that holds each
-distinct table once (`tests/test_serving_parts.py`).
+distinct table once (`tests/test_serving_parts.py`). `vocab_swap.swap_vocab`
+carries a dedup body's sidecar byte for byte, held to its manifest record,
+and charges it in the totals. It refuses a sidecar that the record does not
+name (`tests/test_tied_vocab_serving.py`).
 
 **At load.** `moe_route.checkpoint_shared_tables` reads the sidecar of the
 local model folder once per file (`shared_alphabet.checkpoint_tables`, which

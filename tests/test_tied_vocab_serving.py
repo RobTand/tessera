@@ -630,6 +630,30 @@ def test_swap_vocab_accepts_default_cuda_export_without_target_platform(tmp_path
     with pytest.raises(ValueError, match="platform token"):
         swap_vocab(out, src / "model.safetensors", tmp_path / "swapped_bad", CHOICES[1], device="cpu")
 
+    # tessera#2934: a dedup body's shared-table sidecar is part of the body.  A dedup
+    # export always writes the weight index, which does not name the sidecar.  The swap
+    # carries the sidecar byte for byte and charges it to the totals, and refuses a
+    # sidecar that its manifest record does not name.
+    import hashlib
+
+    from tessera.shared_alphabet import SIDECAR_NAME, write_shared_tables
+
+    (out / "model.safetensors.index.json").write_text(json.dumps({"weight_map": dict.fromkeys(
+        load_file(str(out / "model.safetensors")), "model.safetensors")}))
+    tables = {hashlib.sha256(b"t" * 16).hexdigest(): b"t" * 16}
+    write_shared_tables(out / SIDECAR_NAME, tables)
+    sidecar = (out / SIDECAR_NAME).read_bytes()
+    (out / "tessera_serving_manifest.json").write_text(json.dumps(dict(manifest, shared_alphabets={
+        "file": SIDECAR_NAME, "sha256": hashlib.sha256(sidecar).hexdigest(), "tables": {next(iter(tables)): 16}})))
+    swap_vocab(out, src / "model.safetensors", tmp_path / "carried", CHOICES[1], device="cpu")
+    assert (tmp_path / "carried" / SIDECAR_NAME).read_bytes() == sidecar
+    totals = json.loads((tmp_path / "carried" / "tessera_serving_manifest.json").read_text())["totals"]
+    assert totals["shared_alphabet_bytes"] == len(sidecar)
+    assert totals["checkpoint_bytes"] == len(sidecar) + (tmp_path / "carried" / "model.safetensors").stat().st_size
+    (out / SIDECAR_NAME).write_bytes(sidecar + b"\0")
+    with pytest.raises(ValueError, match="is not the file the source manifest's shared_alphabets record names"):
+        swap_vocab(out, src / "model.safetensors", tmp_path / "carried_bad", CHOICES[1], device="cpu")
+
 
 def test_cuda_fp4_registration_runs_before_vllm_stubs(_register_cuda_fp4_op, runtime_modules):
     assert _register_cuda_fp4_op is False

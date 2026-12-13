@@ -3433,6 +3433,7 @@ ts_py_library(
         ":metadata",
         ":serving_parts",
         ":serving_plan",
+        ":shared_alphabet",
         ":source_digest_cache",
         ":stock",
         ":vocab_geometry",

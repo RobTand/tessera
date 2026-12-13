@@ -28945,6 +28945,7 @@ ts_py_library(
         "//src/tessera:serving/storage",
         "//src/tessera:serving/telemetry",
         "//src/tessera:serving/tied_vocab",
+        "//src/tessera:shared_alphabet",
         "//src/tessera:unit_artifact",
         "//src/tessera:vocab_swap",
         "//tools:__init__",
