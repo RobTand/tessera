@@ -45,10 +45,10 @@ The runner still stops each node at its own limit.
 
 ## Running tests
 
-Run Bazel through the approved shared `bbrun.py` client. It keeps credentials in request headers and routes amd64 actions to `selfhosted-amd64` and arm64 actions to BuildBuddy hosted executors, with no fallback. Use a pushed commit on an approved scratch ref that triggers no workflow; delete the ref after the run is terminal.
+Run Bazel through the approved shared `bbrun.py` client. It keeps credentials in request headers and adds the pool headers itself: the `selfhosted-amd64` or `selfhosted-arm64` pool by `--arch`, or BuildBuddy Cloud with `--cloud`, with no fallback. It refuses a command that carries its own routing flag. Use a pushed commit on an approved scratch ref that triggers no workflow; delete the ref after the run is terminal.
 
 ```sh
-python3 -I /home/rob/tmp/bazel-wave2/tools/bbrun.py test \
+python3 -I /home/rob/prismaquant/tools/ci/bbrun.py test \
   --repo https://github.com/RobTand/tessera \
   --commit FULL_COMMIT_SHA --branch bbrun/tessera-tests \
   --arch amd64 --full-history --timeout 15 -- \
@@ -58,7 +58,8 @@ python3 -I /home/rob/tmp/bazel-wave2/tools/bbrun.py test \
 ```
 
 - Prefer targeted tests. Keep development runs at one Tessera invocation in flight with `--jobs=16` after all configs. Full sweeps require the migration lead's slot.
-- For arm64, use `--arch arm64` and `--config=remote-arm64` together. Never use `--cloud`.
+- For arm64, use `--arch arm64` and `--config=remote-arm64` together. Without `--cloud`, BuildBuddy refuses each action while the `selfhosted-arm64` pool has no executor.
+- For BuildBuddy Cloud, which keeps the actions off dl380g10, put `--cloud` before the `--`; this needs coordinator approval. The client then adds `--remote_exec_header=x-buildbuddy-platform.use-self-hosted-executors=false` and `--remote_exec_header=x-buildbuddy-platform.Pool=default`. Do not write these headers in the command. A Cloud test log shows paths below `/buildbuddy-execroot/`; a path below `/bbs/r/` shows the dl380g10 executor.
 - Read the invocation's terminal verdict, logs and final required-key scan. An uncached proof also requires TestRunner execution metadata on dl380g10 for amd64 or sparky/sparklina for arm64. Target summaries alone do not establish execution.
 - Use local Bazel only for short queries, with `--max_idle_secs=300`. Development tests use the approved BuildBuddy route above, admitted Flux jobs or GitHub-hosted CI. Under the recorded migration exception, new Tessera work must not start using PrismaBuild again.
 

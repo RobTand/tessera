@@ -1249,7 +1249,7 @@ is the plumbing and the reader's acceptance; the CUDA encoder and the fused-MoE
 kernel are not in it.
 
 **And loaded and executed, on the GPU, from those same written bytes.**
-`experiments/moe_route_load_probe.sh` (pool `2be23f3a9e9d`, sparky GB10 sm121,
+`experiments/moe_route_load_probe.py` (pool `2be23f3a9e9d`, sparky GB10 sm121,
 the pinned image `prismaquant/glm53-mia-sm121:487ecf187`, `rc=0` in 100.8 s)
 runs two arms in one process differing only in who produced the bytes. The
 EXPORTER's arm loads through `RoutedExperts.load_weights` (12 calls onto

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Follow-ups to gemv_chain.sh, under the serve lock (run through run_gemv_bench.sh):
+# Follow-ups to gemv_chain.sh, under the serve lock:
 #   power   the kernel alone for >= 4 s per shape, power sampled through it
 #   pf      column-prefetch depth A/B: the PF=2 build against the PF=1 build,
 #           Qwen3-4B list at M=1, each run interleaved against the same fp8 arms

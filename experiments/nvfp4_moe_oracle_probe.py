@@ -33,9 +33,8 @@ answer (it did, on the first run of this probe: ``SILU_NO_MUL`` made every
 FlashInfer backend report "does not support ... activation" and the auto path
 fall through to VLLM_CUTLASS).
 
-Run it through ``experiments/nvfp4_moe_oracle_probe.sh``, which takes the serve
-lock -- this creates a CUDA context, and a serve starting beside it would see
-less memory than it asked for.
+Run it under the serve lock -- this creates a CUDA context, and a serve
+starting beside it would see less memory than it asked for.
 """
 from __future__ import annotations
 

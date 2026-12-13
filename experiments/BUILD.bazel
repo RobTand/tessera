@@ -1809,13 +1809,6 @@ ts_py_library(
 )
 
 ts_py_library(
-    name = "hybrid_prefix_cache_probe",
-    srcs = [
-        "hybrid_prefix_cache_probe.py",
-    ],
-)
-
-ts_py_library(
     name = "inductor_determinism_probe",
     srcs = [
         "inductor_determinism_probe.py",
