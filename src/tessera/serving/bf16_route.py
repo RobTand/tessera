@@ -796,7 +796,8 @@ def build_tessera_bf16_method(scheme, prefix: str, mode: str):
             roles = parse_compact_blob_for_scheme(
                 blob.contiguous().numpy().tobytes(), scheme, prefix, device=device)
             prepared = prepare_dense_native_module(
-                roles, layer.tessera_shard_plan, family=TESSERA_BF16, device=device)
+                roles, layer.tessera_shard_plan, family=TESSERA_BF16, device=device,
+                native_library=declared.get("native_library"))
             if prepared.launch_pair not in DENSE_LAUNCHES:
                 # ``apply`` stamps the module's pair; a module on another
                 # arithmetic or a launch this route does not publish would

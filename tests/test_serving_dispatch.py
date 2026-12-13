@@ -98,6 +98,44 @@ def test_a_declared_target_dispatches_to_its_route(monkeypatch):
 BF16_TARGET = "model.layers.2.mlp.down_proj"
 
 
+@pytest.mark.parametrize("scheme,library", [
+    (_fp8_scheme, "e4m3mma"), (_fp8_scheme, "e4m3"), (_bf16_scheme, "value"),
+])
+def test_dense_native_library_scheme(scheme, library):
+    assert "native_library" not in validate_tessera_scheme(scheme(), "legacy")
+    assert validate_tessera_scheme(scheme(native_library=library), "layer")["native_library"] == library
+
+
+@pytest.mark.parametrize("scheme,library", [
+    (_fp8_scheme, "value"), (_bf16_scheme, "e4m3mma"), (_scheme, "e2m1"),
+    (_fp8_scheme, ["e4m3"]), (_bf16_scheme, None), (_fp8_scheme, "unknown"),
+])
+def test_dense_native_library_invalid(scheme, library):
+    validate_tessera_scheme(scheme(), "layer")
+    with pytest.raises(ValueError, match="layer.*native_library"):
+        validate_tessera_scheme(scheme(native_library=library), "layer")
+
+
+@pytest.mark.parametrize("target,scheme,library", [
+    (FP8_TARGET, _fp8_scheme, "e4m3mma"), (BF16_TARGET, _bf16_scheme, "value"),
+])
+def test_dense_native_library_reaches_preparation(monkeypatch, target, scheme, library):
+    monkeypatch.setenv(TESSERA_MODE_ENV, "resident")
+    group = {"format": "TESSERA", "targets": [target], "scheme": scheme(native_library=library)}
+    method = _resolved(_config(extra_groups={"window": group})).get_quant_method(_layer(), target)
+    route = type(method).__module__
+    monkeypatch.setattr(route + ".parse_compact_blob_for_scheme", lambda *a, **kw: ())
+
+    def prepare(*args, **options):
+        assert options.get("native_library") == library
+        raise ValueError("reached preparation")
+
+    monkeypatch.setattr(route + ".prepare_dense_native_module", prepare)
+    layer = types.SimpleNamespace(wire_bytes=torch.zeros(1, dtype=torch.uint8), tessera_shard_plan=None)
+    with pytest.raises(ValueError, match="reached preparation"):
+        method.process_weights_after_loading(layer)
+
+
 def test_all_three_families_dispatch_from_one_checkpoint(monkeypatch):
     """One serve, three routes, chosen module by module by the BYTES.
 

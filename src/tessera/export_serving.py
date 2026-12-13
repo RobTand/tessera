@@ -203,7 +203,7 @@ from tessera.stock import (  # noqa: E402
 from tessera.unit_artifact import parse_unit_artifact  # noqa: E402
 from tessera.unit_codec import parse_unit_metadata, served_table_sha256  # noqa: E402
 from tessera.checkpoint_identity import read_serving_manifest, sha256_files, unique_json_pairs  # noqa: E402
-from tessera.resident_pricing import pricing_backend  # noqa: E402
+from tessera.resident_pricing import dense_fused_roles_eligible, pricing_backend  # noqa: E402
 from tessera.serving_parts import (  # noqa: E402
     BODY_LAYER, RDNA_TILE_ROWS, SCHEMA as PART_SCHEMA, dense_resident_bytes_resident_mode,
     canonical_required_lanes, export_identity, checkpoint_quant_method, dense_static_scale_bytes, exporter_code_root, git_hash,
@@ -1782,6 +1782,14 @@ def _pricing_backend(target_platform: str | None) -> str:
         return pricing_backend(target_platform)
     except ValueError as exc:
         raise SystemExit(str(exc)) from exc
+
+
+def dense_library_for(family, roles, target_platform=None):
+    """Select a library only when the CUDA price includes a fused table."""
+    if is_rdna_pricing_backend(target_platform) or not dense_fused_roles_eligible(family, roles):
+        return None
+    from tessera.routed_fused import library_for
+    return library_for("value" if family == BF16 else "e4m3", token=target_platform)
 
 
 def priced_platforms(target_platform: str | None, contract=None) -> frozenset[str]:
@@ -4724,40 +4732,24 @@ def _main(resources):
             }
             shard_payload[f"{module}.wire_bytes"] = torch.frombuffer(bytearray(blob), dtype=torch.uint8).clone()
             pricing_backend = _pricing_backend(args.target_platform)
-            native_roles = None
-            dense_library = None
-            if family != NVFP4:
+            if family == NVFP4:
+                native_roles = native_a4_roles
+                if module in dense_input_scales:
+                    a_scale = dense_input_scales[module]
+                    shard_payload[wire_input_scale_key(module + ".wire_bytes")] = torch.tensor([a_scale], dtype=torch.float32)
+                    record["input_global_scale"] = a_scale
+            else:
                 from tessera.window_geometry import TILE_ROWS
                 use_rdna_tile = (is_rdna_pricing_backend(pricing_backend)
                                  and (operator == FP8_T2 or rdna_roles_eligible(raw_roles)))
                 role_tile = RDNA_TILE_ROWS if use_rdna_tile else TILE_ROWS
                 native_roles = [{**role, "tile_rows": role_tile} for role in raw_roles]
-                if not is_rdna_pricing_backend(pricing_backend):
-                    from tessera.routed_fused import library_for
-                    try:
-                        dense_library = library_for(
-                            "value" if family == BF16 else "e4m3", token=args.target_platform)
-                    except (ValueError, GrammarError) as exc:
-                        raise SystemExit(f"{module}: {exc}") from exc
             try:
-                if family == NVFP4:
-                    if module in dense_input_scales:
-                        a_scale = dense_input_scales[module]
-                        shard_payload[wire_input_scale_key(module + ".wire_bytes")] = torch.tensor([a_scale], dtype=torch.float32)
-                        record["input_global_scale"] = a_scale
-                    record["resident_bytes_resident_mode"] = dense_resident_bytes_resident_mode(
-                        family, rows_total, cols, native_roles=native_a4_roles,
-                        backend=pricing_backend, activation_contract=operator)
-                elif family == BF16:
-                    record["resident_bytes_resident_mode"] = dense_resident_bytes_resident_mode(
-                        family, rows_total, cols, native_roles=native_roles,
-                        backend=pricing_backend, native_library=dense_library)
-                else:
-                    record["resident_bytes_resident_mode"] = dense_resident_bytes_resident_mode(
-                        family, rows_total, cols, native_roles=native_roles,
-                        backend=pricing_backend, activation_contract=operator,
-                        native_library=dense_library)
-            except ValueError as exc:
+                dense_library = dense_library_for(family, native_roles, args.target_platform)
+                record["resident_bytes_resident_mode"] = dense_resident_bytes_resident_mode(
+                    family, rows_total, cols, native_roles=native_roles, backend=pricing_backend,
+                    activation_contract=operator, native_library=dense_library)
+            except (ValueError, GrammarError) as exc:
                 raise SystemExit(f"{module}: cannot price native retained planes from its wire ({exc})") from exc
             if family == NVFP4:
                 if twin is not None:
@@ -4808,6 +4800,8 @@ def _main(resources):
                 "q256": module_q256, "rows": rows_total, "columns": cols, "wire_bytes": len(blob),
                 "roles": [[r, rows] for r, rows, *_ in roles],
             }
+            if dense_library is not None:
+                record["native_library"] = scheme["native_library"] = dense_library
             config_groups[f"tessera_{module.replace('.', '_')}"] = {"format": "TESSERA", "targets": [module], "scheme": scheme}
             module_records[module] = record
             for r in role_records:

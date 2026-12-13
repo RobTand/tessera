@@ -233,13 +233,24 @@ Partition identities bind the target and each stack's library before workers spl
 The loader checks the device library before decoding the first wire and before building the native tables.
 A mismatch stops the load.
 
-Legacy FP8 schemes without a library require the one-byte `e4m3mma` reader.
+Legacy routed FP8 schemes without a library require the one-byte `e4m3mma` reader.
 Set `TESSERA_FUSED_E4M3_MMA=f16` at export and load to select the two-byte `e4m3` reader explicitly.
+
+### Dense CUDA library selection in v88 ([issue 2760](https://github.com/RobTand/tessera/issues/2760))
+
+For CUDA, export records `native_library` in the dense manifest record and the scheme only when every role qualifies for fused pricing.
+FP8 uses `e4m3mma` or `e4m3`. BF16 uses `value`. Dense NVFP4, RDNA exports and Triton prices omit the field.
+Partition assembly checks that the manifest and scheme agree, including omission.
+
+On CUDA, a declared library requires the fused lane and the same library on the device.
+A mismatch, `TESSERA_DENSE_FUSED=0`, an ineligible shard, insufficient shared memory or a library build failure stops the load.
+Without the field, v88 keeps device selection and the one-term Triton fallback. Two-term FP8 still requires fusion on CUDA.
+RDNA selects its own lane from the wire. The field remains optional through v88.
 
 Re-stamped 2026-12-08 for dense fused-window plane retirement and exact library-width pricing ([issue 2257](https://github.com/RobTand/tessera/issues/2257)).
 
 On CUDA `LANE_FUSED` (`PreparedDenseNativeModule` serving `TESSERA_FP8` T1/T2 and `TESSERA_BF16` via `tessera::fused_window_dense` / `tessera::fused_window_dense_t2`), `PreparedDenseNativeModule` retires the Triton-only `PreparedWindowGemm` planes (`table`, `codes`, `native`, `runs`, `perm`) once `FusedDenseWindowRole` is built and retains only the seven tensors the fused dense kernel consumes per role (`FusedDenseWindowRole.named_tensors()`: `words`, `init`, `wscale`, `fused_table16`, `fused_has_init`, `fused_runs`, `fused_bdesc`; also shared by `serving.tied_vocab.FusedVocabulary`). Load-time decoders (`serving.e4m3_prefill._decode_role` and `serving.projection_routes._window_weight`) decode through `FusedDenseWindowRole.__call__` / `with_unit_scale` on `LANE_FUSED` and through `PreparedWindowGemm` on `LANE_TRITON`.
-`resident_pricing` (`dense_fused_role_refusal`, `dense_fused_role_resident_bytes`, `dense_triton_role_resident_bytes`, `fused_table_element_bytes`) and `serving_parts.dense_resident_bytes_resident_mode` price exact retained dense bytes per lane and library: on `LANE_FUSED`, `rows * 4` (route `row_scale` / `scale_b`) plus per role `words + rows * 4 + cols * 4 + 4 (fused_has_init) + 32 (fused_runs) + 48 * (cols // 32) (fused_bdesc) + element_bytes * 2^14 (fused_table16)`, where `element_bytes` is `1` (`16,384 B`) for `native_library="e4m3mma"` and `2` (`32,768 B`) for `native_library="e4m3"` or `"value"`; missing or invalid `native_library` on a `LANE_FUSED` module fails closed rather than guessing a table width. Ineligible CUDA shapes/rates, explicit `lane="triton"` (`TESSERA_DENSE_FUSED=0`), and RDNA one-term fallback modules price `PreparedWindowGemm` on `LANE_TRITON`. `export_serving` supplies `library_for(..., token=args.target_platform)` for CUDA dense BF16/FP8 modules, `residency_plan` accepts optional `native_library` and `lane` on CUDA `dense_window` allocations (failing closed when `native_library` is omitted on fused-eligible rank-local shards), and `tests/test_audit_byte_baseline.py` proves `0 B` drift between `PreparedDenseNativeModule` residency and `dense_resident_bytes_resident_mode` across `e4m3mma` (T1/T2), `e4m3` (T1/T2), `value` (including rates > 8 and two-run schedules), and `LANE_TRITON` fallbacks.
+`resident_pricing` (`dense_fused_role_refusal`, `dense_fused_role_resident_bytes`, `dense_triton_role_resident_bytes`, `fused_table_element_bytes`) and `serving_parts.dense_resident_bytes_resident_mode` price exact retained dense bytes per lane and library: on `LANE_FUSED`, `rows * 4` (route `row_scale` / `scale_b`) plus per role `words + rows * 4 + cols * 4 + 4 (fused_has_init) + 32 (fused_runs) + 48 * (cols // 32) (fused_bdesc) + element_bytes * 2^14 (fused_table16)`, where `element_bytes` is `1` (`16,384 B`) for `native_library="e4m3mma"` and `2` (`32,768 B`) for `native_library="e4m3"` or `"value"`; missing or invalid `native_library` on a `LANE_FUSED` module fails closed rather than guessing a table width. Ineligible CUDA shapes/rates, explicit `lane="triton"`, and RDNA one-term fallback modules price `PreparedWindowGemm` on `LANE_TRITON`; `TESSERA_DENSE_FUSED=0` keeps that lane only for unpinned modules. `export_serving` supplies `library_for(..., token=args.target_platform)` for fused-eligible CUDA dense BF16/FP8 modules, `residency_plan` accepts optional `native_library` and `lane` on CUDA `dense_window` allocations (failing closed when `native_library` is omitted on fused-eligible rank-local shards), and `tests/test_audit_byte_baseline.py` proves `0 B` drift between `PreparedDenseNativeModule` residency and `dense_resident_bytes_resident_mode` across `e4m3mma` (T1/T2), `e4m3` (T1/T2), `value` (including rates > 8 and two-run schedules), and `LANE_TRITON` fallbacks.
 
 Re-stamped 2026-11-17T12:42:09Z for retained native library loading.
 `TESSERA_LOAD_BUILT` names a build.json directory. Unset preserves native JIT.
@@ -3938,7 +3949,7 @@ the lane once per module (`routed_fused.fused_dense_window_supported`: rate 4
 in every column, rows a multiple of 4 -- a role's last 128-row block may be
 partial since the N-tail, tessera#750 WP2 -- columns a multiple of 32 and at
 least 128, the family's arithmetic, the attested native quantiser) and keeps
-the Triton window GEMM otherwise or under `TESSERA_DENSE_FUSED=0`; the module
+the Triton window GEMM as a fallback for unpinned one-term modules. The module
 answers its own `launch_pair`, which `fp8_route` and `bf16_route` stamp
 (`DENSE_LAUNCHES`, two pairs). The pair rides the existing
 `tessera_routed_fused_{e4m3,value}` lanes in `scheme.ROUTE_LAUNCHES`, so
@@ -9180,9 +9191,9 @@ whole module on the Triton lane), columns a multiple of 32 and at least 128, win
 identity column order, the family-specific table representation, a
 bundle prepared with the native quantizer, and a
 word-stage slot the device's shared memory holds); a refusal names its reason
-(`lane_reason`, logged), `TESSERA_DENSE_FUSED=0` keeps the Triton lane for
-every module, and a build failure of the library after admission keeps the
-Triton lane. The library row's `refused` status applies only to the routed
+(`lane_reason`, logged). Only unpinned one-term CUDA modules keep the
+Triton lane after `TESSERA_DENSE_FUSED=0` or a build failure.
+The library row's `refused` status applies only to the routed
 stack (#2754). For 1 to 16 input rows, the
 Triton dense fallback uses BM 16 and caps BN at 32; larger batches use the
 prepared BM and BN, and both schedules keep the prepared BK (GB10 parity and
