@@ -1,6 +1,6 @@
 //! `tools/bazel/graph.py`: each test file's Bazel input closure.
 
-use crate::evidence::{Evidence, Set, is_test, is_test_side};
+use crate::evidence::{Evidence, Set, is_test, is_test_side, ordered};
 use anyhow::Result;
 use rayon::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
@@ -99,18 +99,9 @@ pub struct Graph<'e> {
 impl<'e> Graph<'e> {
     pub fn new(evidence: &'e Evidence) -> Result<Self> {
         let modules = &evidence.modules;
-        let edges = modules
-            .par_iter()
-            .map(|p| Ok((p.clone(), evidence.edges(p)?)))
-            .collect::<Result<BTreeMap<_, _>>>()?;
-        let data = modules
-            .par_iter()
-            .map(|p| Ok((p.clone(), evidence.data(p)?)))
-            .collect::<Result<BTreeMap<_, _>>>()?;
-        let tree_reads = modules
-            .par_iter()
-            .map(|p| Ok((p.clone(), evidence.tree_reads(p)?)))
-            .collect::<Result<BTreeMap<_, _>>>()?;
+        let edges = ordered(modules, |p| Ok((p.clone(), evidence.edges(p)?)))?;
+        let data = ordered(modules, |p| Ok((p.clone(), evidence.data(p)?)))?;
+        let tree_reads = ordered(modules, |p| Ok((p.clone(), evidence.tree_reads(p)?)))?;
         let programs = modules
             .par_iter()
             .map(|p| (p.clone(), evidence.programs(p)))

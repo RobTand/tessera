@@ -24,9 +24,11 @@ Bazel and hosted xdist keep consumers of a module fixture or an `xdist_group` ma
 A test that uses two fixtures or marks joins their consumers into one component.
 
 The generator requests one shard per 40 seconds of file time, rounded up, with a maximum of eight.
-It caps this count when the source gives an upper bound on independent components.
-It counts test methods and functions, literal parameter lists, shared fixture requests and group marks.
-Dynamic collection and node quarantine keep the duration-based count when the generator cannot prove a bound.
+It caps this count at each upper bound on independent components that it has.
+The source gives one bound. The generator counts test methods and functions, literal parameter lists, shared fixture requests and group marks. Dynamic collection gives no source bound.
+The collector gives the other bound. `component_count` in `gate_durations.json` holds the number of components that the collector counted for that lane and file ([ci_gate.md](ci_gate.md#timing-tables)). Only a positive integer is a bound.
+This bound prevents empty shards for a file that is one component and whose source does not show it, such as a file that imports its module fixture.
+Node quarantine removes the two bounds, because the removal of a node can divide a component.
 
 Each sharded target receives its own scheduling data with its budget argument.
 The collector sums node estimates for each component and assigns the longest component to the least loaded shard first.
@@ -36,8 +38,10 @@ Unmeasured nodes use the median of the available times for that file.
 If only slow-node budgets are available, the collector uses the node limits and the default limit as cost estimates.
 Without node estimates, it assigns components in turn. The runner checks each node against its original budget.
 
-The generator sets the Bazel timeout class of a target from three times the largest of these values: the file time for each shard, the default budget, each slow-node budget of the file, and each measured node time of the file in that lane.
-A node stays in one shard, so more shards do not decrease the largest node time.
+The generator sets the Bazel timeout class of a target from three times the largest of these values: the file time, the default budget, each slow-node budget of the file, and each measured node time of the file in that lane.
+The generator does not divide the file time by the shard count. A Bazel timeout stops one shard. A component stays in one shard, and each shard pays the start cost of the file again, so one shard can take most of the file time.
+The file time is the bound on a shard that does not change with the layout. A file time above 100 seconds gives `long` (900 seconds), and a file time above 300 seconds gives `eternal` (3600 seconds).
+The runner still stops each node at its own limit.
 
 ## Running tests
 

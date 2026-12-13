@@ -13736,10 +13736,11 @@ during CLI downloads.
 
 Bazel and hosted xdist group tests by their module fixture requests and `xdist_group` marks.
 Fixture groups are local to each file. A common mark can join tests across files on hosted xdist.
-The BUILD generator caps each lane's shard count when the source bounds the number of independent components.
+The BUILD generator caps each lane's shard count when the source bounds the number of independent components, or when `gate_durations.json` holds the count that the collector measured.
 Bazel assigns whole components by decreasing estimated node time when the file has node measurements or slow-node budgets.
 The generator sends the target's per-lane JUnit times from `gate_durations.json` in its budget argument.
-The Bazel timeout class of a target is at least three times each of these values: its largest measured node time, the default budget and each of its slow-node budgets.
+The Bazel timeout class of a target is at least three times each of these values: its file time, its largest measured node time, the default budget and each of its slow-node budgets.
+The shard count does not divide the file time, because one shard can hold the component that takes most of it.
 Both runners disable pytest plugin autoload. Bazel loads the collector and timeout plugins. The hosted runner also loads xdist.
 When Bazel requests test outputs, a pytest plugin records the selected nodes for TL3b.
 The runner publishes `test.outputs/tl3b_outcomes.json` before it applies the JUnit and budget rules.
