@@ -387,30 +387,14 @@ class _TCQPlan:
         no mode permits while a capture is open anywhere is a device-wide
         ``torch.cuda.synchronize()``; nothing in this package makes one.
 
-        The plan's device is current throughout (tessera#2965).  ATen runs
-        ``run`` on its tensors' device and that device's current stream, so a
-        capture opened on another device records nothing and every replay
-        returns the captured call's codes.  ``_join`` orders the caller after
-        the warm-up even when the warm-up raises.  ``torch.cuda.graph`` selects
-        the caller's stream again only after ``capture_end`` returns, so the
-        outer ``torch.cuda.stream`` does it when the capture raises.
+        ``_capture_graph`` holds the rest: the plan's device stays current
+        (tessera#2965), each CUDA buffer is recorded on the warm stream, the
+        caller is ordered after the warm-up, and the caller gets its stream
+        back when the capture raises.
         """
-        from .window_viterbi import _CAPTURE_LOCK, _join
+        from .window_viterbi import _capture_graph
 
-        with _CAPTURE_LOCK, torch.cuda.device(self.device):
-            current = torch.cuda.current_stream(self.device)
-            warm = torch.cuda.Stream(device=self.device)
-            warm.wait_stream(current)
-            try:
-                with torch.cuda.stream(warm):
-                    self.run()
-            finally:
-                _join(current, warm)
-            graph = torch.cuda.CUDAGraph()
-            with (torch.cuda.stream(warm),
-                  torch.cuda.graph(graph, stream=warm, capture_error_mode="thread_local")):
-                self.run()
-        self.graph = graph
+        self.graph = _capture_graph(self, self.run)
 
     def replay(self):
         """Run the plan on its device, where its graph was captured."""

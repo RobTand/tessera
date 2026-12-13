@@ -416,7 +416,7 @@ def graph_call(monkeypatch, plan):
     return enc.viterbi_columns(targets, forest, ConvCode(), 0, span=2, impl="graph", want_sse=False)
 
 
-@pytest.mark.parametrize("kind", ["window"])
+@pytest.mark.parametrize("kind", ["tcq", "window"])
 def test_a_capture_makes_its_streams_and_graph_on_the_plans_device(request, kind):
     """With another device current the capture records nothing: ATen runs the
     plan's work on its tensors' device and that device's stream, not on the
