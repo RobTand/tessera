@@ -8313,9 +8313,13 @@ object, which Triton's AMD driver passes to `hipModuleLaunchKernel`. The gate
 stops when that file is missing, because Triton's LDS is one external array
 and the code object alone reads 0 bytes.
 
-On gfx1201 the window, TCQ and LUT-elimination GPU suites passed under
-`--strict-cuda`. The measured weights-only wires matched the CPU reference.
-Those runs used the old reference swap loop on ROCm.
+On gfx1201 the producer runs fused window, TCQ, LUT elimination and LUT swaps.
+`tcq_fused._make_ready_event` uses a plain event because ROCm rejects
+`Event(external=True)`. The [producer measurements](measurements/2026-12-13-gfx1201-gb10-viterbi-parity-bench.md#4-hip-instructions-and-producer-tests)
+give the five-file serial `--strict-cuda` populations and skip reasons.
+GB10 passed 2,184 tests at `846ee3cfc` with no failures or skips.
+After the CPU fixture fix, gfx1201 passed 2,178 with zero failures and six skips.
+GB10 then passed both LUT files. All runs collected every selected module.
 
 **LUT swap costs.** For the same inputs, `_encode_tables._lut_cost` uses
 one addition order on all devices
@@ -8330,25 +8334,27 @@ Above 130,560 targets a second tree combines the block sums.
 
 A near tie can change LUT bytes where the old device sum used another order.
 This includes larger fits on GPUs with a different block count.
-Qualified gfx1201 devices now admit fused swaps. Live comparisons of the
-new reference with both kernels on GB10 and gfx1201 remain pending.
+The [two GPUs](measurements/2026-12-13-gfx1201-gb10-viterbi-parity-bench.md)
+wrote identical bytes for all six Qwen3-0.6B controls (issue 481, criterion 4)
+and all 18 Qwen4 E2M1x2 wires. With four refits, 17 of 39 Qwen4 CHANNEL wires
+differed. Two expert wires differed by one FP16 ULP in one row scale each,
+with identical BODY bytes. [Issue 3104](https://github.com/RobTand/tessera/issues/3104)
+tracks the scale differences and the cases where BODY also changed.
+On gfx1201, fused and reference runs matched on all 25 weights-only controls
+and all 52 Hessian controls with `hout_diags`. Across GPUs, only 395 of 1,664
+[Hessian-aware wires](measurements/tessera-gfx1201-hessian-divergence-2026-09-13.md) matched.
 
-`tcq_fused._make_ready_event` gives the
-TCQ tables a plain event, because a ROCm torch refuses
-`Event(external=True)`. Receipts, throughput and power:
-`docs/measurements/tessera-gfx1201-hip-producer-2026-12-11.md`. On the
-real Hessian path (a v88 wire-shard slice with `hout_diags`) the gfx1201 fused
-and reference wires are byte-identical. Before its first Viterbi call a whole
-lm_head-sized window encode now holds 5 bytes a position in its planes (int32
-states and the body byte: 2.54 GB at `[248320, 2048]`), not 17. The window
-Viterbi's own int64 state (4.07 GB there) is unchanged, and no 16 GB board has
-run the whole encode ([issue 2964](https://github.com/RobTand/tessera/issues/2964)). A
-Hessian-aware wire is **not** byte-identical across the two ISAs, for the
-reason upstream of the encoder in
-`docs/measurements/tessera-gfx1201-hessian-divergence-2026-09-13.md`. The
-2026-09-13 measurement that motivated the port (the reference path at 9.6x
-the GB10 fused wall time on one unit) is
-`docs/measurements/tessera-gfx1201-master-pair-2026-09-13.md`.
+**Placement.** On 64 routed expert projections, celestia encoded 4.976 wires/s
+against 5.256 on sparky (0.9468×). The slice fit with 9.13 GB allocated
+and 15.05 GB reserved at peak on celestia. A separate 16-projection run
+delivered 22.52 wires/kJ of AMD board energy. GB10 power was not sampled.
+
+Keep the full Qwen4 output head on Sparks. Before Viterbi, the window planes
+use five bytes per position (int32 state and one body byte), or 2.54 GB
+at `[248320, 2048]`. Viterbi's full int64 state still needs 4.07 GB.
+After [issue 2964](https://github.com/RobTand/tessera/issues/2964), all three
+rungs ran out of memory on the 16 GB RX 9070 XT. Peak allocations reached
+12.74–15.96 GB and the failed requests were 3.79–3.91 GiB.
 
 ### 3.1d Output-channel Fisher row weight (tessera#2909)
 
