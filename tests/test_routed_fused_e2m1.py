@@ -1584,3 +1584,19 @@ def test_t2_quantizer_is_the_shared_single_pass_launch():
     # header is C++17: PyTorch builds both libraries with -std=c++17.
     assert "residual capacity" not in header and "[&]<" not in header and "operator()<" not in header
     assert "quantize_row<SwiGLU, false><<<rows, THREADS, 0, stream>>>(" in header
+
+
+@gpu
+@pytest.mark.parametrize("k", [32768, 65536])
+def test_window_t2_wide_row_bits(k):
+    # 2688 = 6 * 448. The first term rounds its neighbor 1 to zero.
+    # The second term recovers that 1 with a multiplier of 2688.
+    x = torch.zeros(3, k, dtype=torch.bfloat16, device="cuda")
+    x[0, :2] = x[1, -2:] = x.new_tensor([2688, 1])
+    q, sf, a = fe.quantize_t2(x)
+    codes = x.new_zeros((2, 3, k // 2), dtype=torch.uint8)
+    scales = x.new_zeros((2, 3, k // 16), dtype=torch.uint8)
+    codes[:, 0, 0] = codes[:, 1, -1] = codes.new_tensor([0x07, 0x70])
+    scales[:, 0, 0] = scales[:, 1, -1] = 0x7e
+    assert torch.equal(q, codes) and torch.equal(sf, scales)
+    assert torch.equal(a, a.new_tensor([[1, 1, 1], [2688, 2688, 1]]))
