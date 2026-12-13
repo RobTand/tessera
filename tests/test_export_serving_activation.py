@@ -14,8 +14,27 @@ from tessera.serving import contract, telemetry
 from tessera.serving.dispatch_spec import FUSED_MODULE_FIELDS
 from tessera.serving_parts import dense_resident_bytes_resident_mode, merge_serving_parts, source_identity
 from tessera.serving_plan import module_scheme_key, validate_serving_plan
-from export_serving_support import activation_checkpoint
+from export_serving_support import activation_checkpoint, written_scheme
 from tessera.wire_recipes import _recipe_kwargs, served_recipe
+
+
+@pytest.mark.parametrize("grid,operator,platform,library", [
+    ("BF16", BF16_ACTIVATION_CONTRACT, None, "value"),
+    ("E4M3", "fp8_per_token_dynamic", None, "e4m3mma"),
+    ("E4M3", "fp8_per_token_dynamic", "sm_86", "e4m3"),
+    ("E4M3", FP8_T2, "sm_121", "e4m3mma"),
+    ("E4M3", "fp8_per_token_dynamic", "gfx1201", None),
+    ("E2M1x2", NVFP4_T2, None, None),
+])
+def test_dense_native_library_export(tmp_path, monkeypatch, grid, operator, platform, library):
+    monkeypatch.delenv("TESSERA_FUSED_E4M3_MMA", raising=False)
+    module, out = activation_checkpoint(tmp_path, monkeypatch, grid, 1024, operator, False, True)
+    if platform:
+        monkeypatch.setattr(sys, "argv", [*sys.argv, "--target-platform", platform])
+    export.main()
+    manifest = json.loads((out / "tessera_serving_manifest.json").read_text())
+    for record in (manifest["modules"][module], written_scheme(out, module)):
+        assert record.get("native_library") == library
 
 
 def test_activation_is_shared_and_recordable():
@@ -455,9 +474,12 @@ def test_unbacked_activation_export(tmp_path, monkeypatch, grid, rung, operator,
     path = tmp_path / "runtime-contract.json"
     path.write_text(json.dumps(payload))
     monkeypatch.setattr(contract, "contract_path", lambda: path)
+    encode = export.encode_linear_planes
     module, out = activation_checkpoint(tmp_path, monkeypatch, grid, rung, operator, routed, override)
-    monkeypatch.setattr(export, "encode_linears_planes",
-                        partial(export.encode_linears_planes, scale_refit=0))
+    # The shared helper keeps the default refit for the CUDA loader tests (#2641).
+    assert export.encode_linear_planes is encode
+    for name in ("encode_linear_planes", "encode_linears_planes"):
+        monkeypatch.setattr(export, name, partial(getattr(export, name), scale_refit=0))
     monkeypatch.setattr(sys, "argv", [*sys.argv, "--no-verify"])
     if override:
         def unnecessary(*args, **kwargs):

@@ -568,3 +568,55 @@ def test_rust_holds_the_whole_file_time_and_bounds_shards_by_a_component_count_a
     generated = tools.build_files.generate(tmp_path, files)
     assert generated == _python(monkeypatch, lambda: tools.build_files.generate(tmp_path, files))
     assert f'shard_count = {shards},' in generated['tests'] and generated['tests'].count('timeout = "long"') == 1
+
+
+WORST = {'seconds': 501.3, 'shards': 8}
+REFUSED = "needs 5219.7s, beyond Bazel's maximum timeout"
+DYNAMIC = 'tests/test_dynamic.py'
+
+
+def _dynamic(value):
+    return {'torch': {DYNAMIC: value}}
+
+
+@pytest.mark.parametrize('seconds, counts, quarantined, worst, expected', [
+    (1739.9, _dynamic(79), False, _dynamic(WORST), 'eternal'),
+    # A measurement never lowers the class that the whole file time gives.
+    (1739.9, _dynamic(79), False, _dynamic({'seconds': 0, 'shards': 1}), 'eternal'),
+    (720, _dynamic(8), False, _dynamic({'seconds': 90.0, 'shards': 8}), 'eternal'),
+    (1500, _dynamic(8), False, _dynamic({'seconds': 200.0, 'shards': 8}), 'eternal'),
+    *[(1739.9, counts, False, _dynamic(WORST), REFUSED) for counts in (
+        _dynamic(3), _dynamic(1), _dynamic(None), _dynamic(0), _dynamic(2 ** 64), {'torch': None}, None)],
+    (1739.9, _dynamic(79), True, _dynamic(WORST), REFUSED),
+    *[(1739.9, _dynamic(79), False, worst, REFUSED) for worst in (
+        {}, {'torch': None}, [], _dynamic(None), _dynamic([501.3, 8]),
+        *[_dynamic({**WORST, **change}) for change in (
+            {'shards': 9}, {'shards': 0}, {'shards': True}, {'shards': 8.0}, {'shards': -8}, {'shards': 2 ** 64},
+            {'seconds': -1}, {'seconds': True}, {'seconds': '501.3'}, {'seconds': None})])],
+    (1739.9, _dynamic(79), False, _dynamic({'seconds': 1250, 'shards': 8}),
+     "needs 3750s, beyond Bazel's maximum timeout"),
+])
+def test_rust_lifts_only_a_file_beyond_the_maximum_timeout_by_its_worst_shard_as_python_does(
+        tools, rust, tmp_path, monkeypatch, seconds, counts, quarantined, worst, expected):
+    """#3072: a 1739.9 s file whose worst of 8 shards took 501.3 s gets the maximum timeout class. The
+    worst shard counts only where the whole file time is beyond the maximum, the file splits into its
+    shards, no node is quarantined, and the measurement had at most the target's shards. It never lowers
+    a class, and a malformed table falls back to the whole file time in both engines."""
+    edge = DYNAMIC
+    files = _shard_tree(tmp_path, edge, "@pytest.mark.parametrize('x', cases())\ndef test_a(x):\n    pass\n", {
+        'lanes': {'torch': {edge: seconds}, 'bytes': {}}, 'component_count': counts,
+        'node_seconds': counts if counts == {'torch': None} else {},
+        'worst_shard_seconds': worst})
+    (tmp_path / 'tools/ci/gate_quarantine.json').write_text(json.dumps(
+        {'lanes': {'torch': [edge + '::test_a[a]'] if quarantined else [], 'bytes': []}}))
+
+    def outcome():
+        try:
+            tests = tools.build_files.generate(tmp_path, files)['tests']
+        except tools.build_files.GenerationError as error:
+            return str(error).removeprefix(f'{edge} (torch) ')
+        target = next(block for block in tests.split('ts_py_test(\n') if block.startswith('    name = "test_dynamic",'))
+        return [line.strip() for line in target.splitlines() if line.lstrip().startswith(('shard_count =', 'timeout ='))]
+
+    expected = expected if expected.startswith('needs') else ['shard_count = 8,', f'timeout = "{expected}",']
+    assert outcome() == _python(monkeypatch, outcome) == expected

@@ -1231,7 +1231,7 @@ _PROJECTION_ENCODES: dict = {}  # One source per grid: head and mla share an enc
 def projection_record(case: ProjectionCase) -> dict:
     """Audit padding and direct buffers with the existing wire and resident owners."""
     from tessera.export import encode_linear_planes, served_recipe
-    from tessera.export_serving import family_for
+    from tessera.export_serving import dense_library_for, family_for
     from tessera.serving.dense_ownership import partition_members, source_padding_rows
     from tessera.metadata import direct_consumer_resident_bytes
     from tessera.projection import direct_consumer_weight
@@ -1277,9 +1277,8 @@ def projection_record(case: ProjectionCase) -> dict:
               "window_bits": unit.window_bits, "tile_rows": TILE_ROWS}
     if family == "TESSERA_NVFP4":
         layout.update(arity=parsed.grid.arity, half=unit.half)
-    native_library = {"TESSERA_BF16": "value", "TESSERA_FP8": "e4m3mma"}.get(family)
     native = dense_resident_bytes_resident_mode(family, exported.rows, exported.columns,
-                                               native_roles=[layout], native_library=native_library)
+                                               native_roles=[layout], native_library=dense_library_for(family, [layout]))
     direct = 0
     if case.condition != "nope":
         costs = direct_consumer_resident_bytes(owner, family, exported.rows, exported.columns,

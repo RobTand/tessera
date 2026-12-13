@@ -840,7 +840,7 @@ def test_sliced_donor_policy(scale):
 
 
 def test_cached_mixed_dense_partitions(tmp_path, monkeypatch):
-    from export_serving_support import mixed_dense_checkpoint
+    from export_serving_support import mixed_dense_checkpoint, written_scheme
     from tessera import cached_unit
     from tessera.fused import parse_fused
     from tessera.serving.dense_ownership import Member
@@ -848,6 +848,8 @@ def test_cached_mixed_dense_partitions(tmp_path, monkeypatch):
     out, module, tensors = mixed_dense_checkpoint(tmp_path, monkeypatch)
     monkeypatch.setattr(export, "encode_linear_planes", partial(export.encode_linear_planes, scale_refit=0))
     export.main()
+    for record in (_part_manifest(out)["modules"][module], written_scheme(out, module)):
+        assert "native_library" not in record  # 32 columns require Triton.
     key = module + ".wire_bytes"
     fresh = safetensors_torch.load_file(out / "model.safetensors")[key]
     members = parse_fused(fresh.numpy().tobytes())

@@ -29,8 +29,7 @@ custom op in ``serving.native_window``) with the decoders
 ``native_fused_window_dense`` (E4M3) and
 ``native_fused_window_dense_bf16`` (BF16), lane-bearing rows on the
 same two extensions.  :func:`fused_dense_window_supported` is the per-role
-predicate; the Triton ``tessera::window_gemm_dense`` stays the dispatch for
-every module it refuses and for ``TESSERA_DENSE_FUSED=0``.
+predicate. Only unpinned one-term modules can fall back to Triton.
 
 The kernel is JIT-built through ``torch.utils.cpp_extension`` into three
 libraries, the ``native_extensions`` entries the contract publishes for this
@@ -113,11 +112,7 @@ __all__ = [
 log = logging.getLogger(__name__)
 
 
-#: ``TESSERA_DENSE_FUSED=0`` keeps the Triton ``tessera::window_gemm_dense``
-#: for every dense module; unset or ``1`` takes this kernel's dense identity
-#: wherever :func:`fused_dense_window_supported` admits every role.  Its own
-#: toggle so the two identities can be measured against their predecessors
-#: independently.
+#: Zero disables the fused lane. Modules that require it then refuse to load.
 ENV_TOGGLE_DENSE = "TESSERA_DENSE_FUSED"
 #: Default-off experiment read only by the E4M3 MMA build flags. Separate
 #: retained extension banks must be used for matched original/paired binaries.
@@ -1674,7 +1669,8 @@ class FusedDenseWindowRole:
         yield from self.named_tables()
 
 
-def prepare_dense_role(bundle, *, two_term: bool = False, prequantized: bool = False) -> FusedDenseWindowRole:
+def prepare_dense_role(bundle, *, two_term: bool = False, prequantized: bool = False,
+                       native_library: str | None = None, target: str | None = None) -> FusedDenseWindowRole:
     """The kernel inputs for an admitted role; builds the family's library first.
 
     ``prequantized`` admits a one-term E4M3 role whose caller passes its own E4M3 codes and scales,
@@ -1683,7 +1679,7 @@ def prepare_dense_role(bundle, *, two_term: bool = False, prequantized: bool = F
     reason = fused_dense_window_supported(bundle, **options)
     if reason is not None:
         raise GrammarError(f"the fused dense identity refuses this role: {reason}")
-    library = library_for_device(bundle.family, bundle.device)
+    library = library_for_device(bundle.family, bundle.device, native_library=native_library, target=target)
     device = bundle.device
     load_for_device(device, _ext, library)
     cols = int(bundle.cols)

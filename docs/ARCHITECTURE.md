@@ -233,13 +233,24 @@ Partition identities bind the target and each stack's library before workers spl
 The loader checks the device library before decoding the first wire and before building the native tables.
 A mismatch stops the load.
 
-Legacy FP8 schemes without a library require the one-byte `e4m3mma` reader.
+Legacy routed FP8 schemes without a library require the one-byte `e4m3mma` reader.
 Set `TESSERA_FUSED_E4M3_MMA=f16` at export and load to select the two-byte `e4m3` reader explicitly.
+
+### Dense CUDA library selection in v88 ([issue 2760](https://github.com/RobTand/tessera/issues/2760))
+
+For CUDA, export records `native_library` in the dense manifest record and the scheme only when every role qualifies for fused pricing.
+FP8 uses `e4m3mma` or `e4m3`. BF16 uses `value`. Dense NVFP4, RDNA exports and Triton prices omit the field.
+Partition assembly checks that the manifest and scheme agree, including omission.
+
+On CUDA, a declared library requires the fused lane and the same library on the device.
+A mismatch, `TESSERA_DENSE_FUSED=0`, an ineligible shard, insufficient shared memory or a library build failure stops the load.
+Without the field, v88 keeps device selection and the one-term Triton fallback. Two-term FP8 still requires fusion on CUDA.
+RDNA selects its own lane from the wire. The field remains optional through v88.
 
 Re-stamped 2026-12-08 for dense fused-window plane retirement and exact library-width pricing ([issue 2257](https://github.com/RobTand/tessera/issues/2257)).
 
 On CUDA `LANE_FUSED` (`PreparedDenseNativeModule` serving `TESSERA_FP8` T1/T2 and `TESSERA_BF16` via `tessera::fused_window_dense` / `tessera::fused_window_dense_t2`), `PreparedDenseNativeModule` retires the Triton-only `PreparedWindowGemm` planes (`table`, `codes`, `native`, `runs`, `perm`) once `FusedDenseWindowRole` is built and retains only the seven tensors the fused dense kernel consumes per role (`FusedDenseWindowRole.named_tensors()`: `words`, `init`, `wscale`, `fused_table16`, `fused_has_init`, `fused_runs`, `fused_bdesc`; also shared by `serving.tied_vocab.FusedVocabulary`). Load-time decoders (`serving.e4m3_prefill._decode_role` and `serving.projection_routes._window_weight`) decode through `FusedDenseWindowRole.__call__` / `with_unit_scale` on `LANE_FUSED` and through `PreparedWindowGemm` on `LANE_TRITON`.
-`resident_pricing` (`dense_fused_role_refusal`, `dense_fused_role_resident_bytes`, `dense_triton_role_resident_bytes`, `fused_table_element_bytes`) and `serving_parts.dense_resident_bytes_resident_mode` price exact retained dense bytes per lane and library: on `LANE_FUSED`, `rows * 4` (route `row_scale` / `scale_b`) plus per role `words + rows * 4 + cols * 4 + 4 (fused_has_init) + 32 (fused_runs) + 48 * (cols // 32) (fused_bdesc) + element_bytes * 2^14 (fused_table16)`, where `element_bytes` is `1` (`16,384 B`) for `native_library="e4m3mma"` and `2` (`32,768 B`) for `native_library="e4m3"` or `"value"`; missing or invalid `native_library` on a `LANE_FUSED` module fails closed rather than guessing a table width. Ineligible CUDA shapes/rates, explicit `lane="triton"` (`TESSERA_DENSE_FUSED=0`), and RDNA one-term fallback modules price `PreparedWindowGemm` on `LANE_TRITON`. `export_serving` supplies `library_for(..., token=args.target_platform)` for CUDA dense BF16/FP8 modules, `residency_plan` accepts optional `native_library` and `lane` on CUDA `dense_window` allocations (failing closed when `native_library` is omitted on fused-eligible rank-local shards), and `tests/test_audit_byte_baseline.py` proves `0 B` drift between `PreparedDenseNativeModule` residency and `dense_resident_bytes_resident_mode` across `e4m3mma` (T1/T2), `e4m3` (T1/T2), `value` (including rates > 8 and two-run schedules), and `LANE_TRITON` fallbacks.
+`resident_pricing` (`dense_fused_role_refusal`, `dense_fused_role_resident_bytes`, `dense_triton_role_resident_bytes`, `fused_table_element_bytes`) and `serving_parts.dense_resident_bytes_resident_mode` price exact retained dense bytes per lane and library: on `LANE_FUSED`, `rows * 4` (route `row_scale` / `scale_b`) plus per role `words + rows * 4 + cols * 4 + 4 (fused_has_init) + 32 (fused_runs) + 48 * (cols // 32) (fused_bdesc) + element_bytes * 2^14 (fused_table16)`, where `element_bytes` is `1` (`16,384 B`) for `native_library="e4m3mma"` and `2` (`32,768 B`) for `native_library="e4m3"` or `"value"`; missing or invalid `native_library` on a `LANE_FUSED` module fails closed rather than guessing a table width. Ineligible CUDA shapes/rates, explicit `lane="triton"`, and RDNA one-term fallback modules price `PreparedWindowGemm` on `LANE_TRITON`; `TESSERA_DENSE_FUSED=0` keeps that lane only for unpinned modules. `export_serving` supplies `library_for(..., token=args.target_platform)` for fused-eligible CUDA dense BF16/FP8 modules, `residency_plan` accepts optional `native_library` and `lane` on CUDA `dense_window` allocations (failing closed when `native_library` is omitted on fused-eligible rank-local shards), and `tests/test_audit_byte_baseline.py` proves `0 B` drift between `PreparedDenseNativeModule` residency and `dense_resident_bytes_resident_mode` across `e4m3mma` (T1/T2), `e4m3` (T1/T2), `value` (including rates > 8 and two-run schedules), and `LANE_TRITON` fallbacks.
 
 Re-stamped 2026-11-17T12:42:09Z for retained native library loading.
 `TESSERA_LOAD_BUILT` names a build.json directory. Unset preserves native JIT.
@@ -867,17 +878,17 @@ block before it pins v84. The native-load scanner names a `/proc/self/fd/<fd>` l
 that descriptor, traced in the same function or through one call. It skips `CDLL(None)` and `ctypes.CDLL` calls with a proven `os.RTLD_NOLOAD` mode.
 Only `os.RTLD_LAZY`, `os.RTLD_LOCAL` and `ctypes.RTLD_LOCAL` can accompany that flag in a bitwise OR.
 
-**Routed library rows, contract v85 (tessera#1239).** The rows of `tessera_routed_fused_e4m3`,
-`tessera_routed_fused_mma_e4m3` and `tessera_routed_fused_value` publish what a routed stack does.
-`moe_route` calls `PackedWindowMoeBundles.adapter` with no catch, and `FusedRoutedWindowMoE.from_bundles` builds the
-library at load with no compact substitute, so `when_unavailable` is `refused` in both residencies. `lane.decoder` is
-the decoder the class launch stamps (`native_routed_window_classes`, `_e4m3mma`, `_bf16`), read from
-`tessera.routed_window_launch`, which `dispatch_spec.WINDOW_CLASS_LAUNCHES` and `telemetry` also read. v74-v84
-published `substituted` with the compact decoder and `native_routed_fused_window*` lane names, which no route stamps;
-`ext.native_extensions_for_version` keeps those rows for v74-v84 documents. `tests/test_serving_native_extensions.py`
-derives both fields from the loader with the build failing and succeeding. Limit: a dense module of the same library
-keeps the Triton GEMM when the build fails (`native_window._decide_lane`), and `when_unavailable` has no structure
-axis to say so (tessera#2754).
+**Routed library rows, contract v85 (#1239, #2754).** `when_unavailable` has one key per residency.
+`refused` means this row's lane has no substitute for the structure that `lane.decoder` serves.
+For `tessera_routed_fused_e4m3`, `tessera_routed_fused_mma_e4m3` and `tessera_routed_fused_value`,
+the decoder names the routed MoE class launch. `FusedRoutedWindowMoE.from_bundles` requires
+the library at load in both residencies. `tessera.routed_window_launch` supplies the class
+decoders to the extension rows, dispatch table and telemetry. `ext.native_extensions_for_version`
+keeps the earlier compact substitute rows for v74–v84 documents.
+
+If the library build fails, `native_window._decide_lane` keeps the dense module on the
+lane-free Triton GEMM. The routes table (`dispatch_spec.ROUTE_LAUNCHES`) publishes
+`lane: None` and `when_lane_absent: False` because this launch also runs when the library loads.
 
 The engine serves four ops:
 - the census: the class of all 65,536 S6b words behind `scale_codec.classification_census` and
@@ -3938,7 +3949,7 @@ the lane once per module (`routed_fused.fused_dense_window_supported`: rate 4
 in every column, rows a multiple of 4 -- a role's last 128-row block may be
 partial since the N-tail, tessera#750 WP2 -- columns a multiple of 32 and at
 least 128, the family's arithmetic, the attested native quantiser) and keeps
-the Triton window GEMM otherwise or under `TESSERA_DENSE_FUSED=0`; the module
+the Triton window GEMM as a fallback for unpinned one-term modules. The module
 answers its own `launch_pair`, which `fp8_route` and `bf16_route` stamp
 (`DENSE_LAUNCHES`, two pairs). The pair rides the existing
 `tessera_routed_fused_{e4m3,value}` lanes in `scheme.ROUTE_LAUNCHES`, so
@@ -9180,10 +9191,10 @@ whole module on the Triton lane), columns a multiple of 32 and at least 128, win
 identity column order, the family-specific table representation, a
 bundle prepared with the native quantizer, and a
 word-stage slot the device's shared memory holds); a refusal names its reason
-(`lane_reason`, logged), `TESSERA_DENSE_FUSED=0` keeps the Triton lane for
-every module, and a build failure of the library after admission keeps the
-Triton lane. The library's `when_unavailable` row (v85: `refused`) states the
-routed stack's answer and cannot state this one (tessera#2754). For 1 to 16 input rows, the
+(`lane_reason`, logged). Only unpinned one-term CUDA modules keep the
+Triton lane after `TESSERA_DENSE_FUSED=0` or a build failure.
+The library row's `refused` status applies only to the routed
+stack (#2754). For 1 to 16 input rows, the
 Triton dense fallback uses BM 16 and caps BN at 32; larger batches use the
 prepared BM and BN, and both schedules keep the prepared BK (GB10 parity and
 ABBA timing/power receipt: `docs/measurements/tessera1447-window-gemm-small-m-2026-12-01.md`,
@@ -9751,23 +9762,31 @@ while `max_world_size` names only the world a receipt served, because "these byt
 served receipt covers this world" are the attempted/attested distinction this
 whole section is built on.
 
-**What the contract publishes about a world above one: the receipt that
-covers it, and the replication rule the loader applies there (v29, #330).**
-`runtime_contract.json`'s `tensor_parallel` block publishes `max_world_size`
--- an attestation, the largest world a served receipt covers -- beside
-`loader_axes`, what this build's loader does with each shard axis. Since v29
-every family is at 2, and a unit above 1 must name a
-`world_size_receipts` entry: `contract._validate_tensor_parallel` refuses it
-by name otherwise. The entry is machine-readable where a gate could read it:
-per serve the image, tree, hosts, flags (which must ask for the receipt's
-world) and one route trace per rank; the units those traces executed (the
-unit must be among them, and `tests/test_serving_contract.py` derives the list
-from the committed trace files through `PAYLOAD_FAMILY_BY_ROUTE`); the KL
-against a single-rank arm as three arms -- the Tessera checkpoint TP2 vs TP1,
-a no-Tessera control TP2 vs TP1, a single-rank floor -- with the quantized
-arm's excess over the control derived from the metrics, not typed; and the
-grade, which may only be `route_only`, because every arm compares a
-checkpoint with itself at another world size and never with its reference.
+**World-size receipts and the replication rule (v29, #330, #1194).**
+`tensor_parallel.units[].max_world_size` gives the largest world a serve attests.
+`loader_axes` gives the cuts the loader supports. Each unit above one rank must
+name a `world_size_receipts` entry at that world. Only E4M3 still claims two
+ranks in v88. The historical traces record all three families.
+
+`validate_serving_contract` checks the receipt grammar and the links between
+fields. Each serve names its image, tree, hosts, flags and one trace per rank.
+Each path must be unique across all ranks and serves in that receipt. The
+wheel omits the evidence files. Grammar validation alone cannot verify them.
+
+Call `contract.verify_world_size_receipt_evidence(contract, evidence_root)` to
+check the retained traces. The caller supplies the root. The receipt, KL table
+and traces must resolve to regular files inside it. Each rank needs a distinct
+file. The verifier checks each trace against its own Markdown bullet or the
+receipt's `route_trace_digests` map. That map binds every exact path to
+`sha256` and `size_bytes`. The historical bullets give only SHA-256.
+The verifier maps the `tessera.route_trace/1` policies through
+`PAYLOAD_FAMILY_BY_ROUTE`. The families common to every trace must equal
+`executed_units`.
+
+The KL table compares TP2 with TP1 for Tessera and a control without Tessera.
+Two TP1 serves give the floor. The validator derives the excess over control
+from the metrics. Each arm compares a checkpoint with itself, so the grade
+stays `route_only`.
 The receipt is `docs/measurements/tessera-glm53-a4-stub-tp2-world-size-2026-09-15.md`
 (the A4 excess over the BF16 control is 4.26x at the median shared-id
 |d logprob| and 1.11x at the p99, tessera#514). **Read that excess as a
@@ -12100,6 +12119,10 @@ fail-closed behaviours, both deliberate, and neither one a silent pass.
 
 `tools/tessera_served_kl.py` scores eager RDNA or CUDA batch forwards against FP64
 log-probabilities from a BF16 teacher. Row j predicts prompt token j+1.
+A teacher manifest without a schema stores those FP64 log-probabilities.
+A `prismaquant.pact_teacher_logits.v2` manifest stores raw BF16, FP16 or FP32 head logits
+(BF16 as little-endian `uint16` bits). The reader refuses nonfinite logits and takes the FP64 `log_softmax`.
+It refuses every other schema and `stored_dtype` pair, and a window whose dtype differs from the manifest.
 The teacher manifest or its digest-bound capture receipt supplies the gate and model hashes.
 The scorer projects all scored rows together. Each target's FP32 logprob
 must agree with vLLM's prompt logprob. The scorer projects the final row
@@ -13666,18 +13689,10 @@ every NaN element (and every element of an all-NaN group) encodes to E2M1
 nibble `7` (`+6.0`, matching PTX `cvt.rn.satfinite.e2m1x2.f32`). Both engines
 are tested against the shared `VLLM_SM121_NAN_PROBES` table.
 
-When a build is unavailable the outcome is per extension
-and per residency, and it is a value the route record stamps, never a
-boolean:
-
-- `substituted` -- A named substitute decoder ran. Its arithmetic differs from the native owner.
-  The old resident NVFP4 route allowed a stock substitute; the native WINDOW route does not.
-- `refused` -- No serve exists. The native NVFP4 route requires its extension and fails closed without it.
-
-The decoder that actually ran is the `decoder` field on every route record
-(`telemetry.py`), which is how a fingerprint tells a native serve from a
-fallback one. A census (`tools/tessera_route_census.py`) that reads
-`substituted` on a module is reporting a serve the contract does not attest.
+Each extension row gives the outcome for its lane in each residency.
+`substituted` names the decoder that replaces the lane. `refused` means the
+lane has no substitute for its structure. A different structure can still run
+on a separate launch. The route record's `decoder` field identifies what ran.
 
 ### 5.4 Hosted checks and their populations
 
@@ -13704,6 +13719,7 @@ Bazel assigns whole components by decreasing estimated node time when the file h
 The generator sends the target's per-lane JUnit times from `gate_durations.json` in its budget argument.
 The Bazel timeout class of a target is at least three times each of these values: its file time, its largest measured node time, the default budget and each of its slow-node budgets.
 The shard count does not divide the file time, because one shard can hold the component that takes most of it.
+A measured worst shard sum (`worst_shard_seconds`) never lowers a class. Only where the file time is beyond the maximum class, it can give `eternal` to a sharded target with no quarantined node, a measured `component_count` of at least its shard count, and a measurement of at most its shards ([docs/bazel.md](bazel.md)).
 Both runners disable pytest plugin autoload. Bazel loads the collector and timeout plugins. The hosted runner also loads xdist.
 When Bazel requests test outputs, a pytest plugin records the selected nodes for TL3b.
 The runner publishes `test.outputs/tl3b_outcomes.json` before it applies the JUnit and budget rules.

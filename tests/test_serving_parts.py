@@ -1172,6 +1172,21 @@ def test_partition_merge_refuses_different_native_library_prices(tmp_path, carri
         parts.merge_serving_parts(paths, tmp_path / "merged", source)
 
 
+@pytest.mark.parametrize("changed", ["e4m3", None, "value"])
+def test_dense_native_library_partition_agreement(changed):
+    module = {"family": "TESSERA_FP8", "native_library": "e4m3mma"}
+    scheme = dict(module, structure="dense")
+    groups = {"layer": {"targets": ["layer"], "scheme": scheme}}
+    config = {"config_groups": groups, "quant_method": parts.checkpoint_quant_method(groups)}
+    assert parts._validate_part_schemes(config, {"layer": module}, 0, {}) == {"layer": scheme}
+    if changed is None:
+        del scheme["native_library"]
+    else:
+        scheme["native_library"] = changed
+    with pytest.raises(ValueError, match="layer.*native_library"):
+        parts._validate_part_schemes(config, {"layer": module}, 0, {})
+
+
 def test_rdna_dense_resident_pricing_per_platform():
     from tessera.metadata import FP8_T2
 

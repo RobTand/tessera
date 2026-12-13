@@ -160,6 +160,7 @@ BYTES_UNCOLLECTABLE = {
     "tests/test_profile_reach.py": "imports torch",
     "tests/test_projection.py": "imports torch",
     "tests/test_projection_smoke.py": "imports torch",
+    "tests/test_qualify_native_operator.py": "skips without torch",
     "tests/test_rate_menu.py": "imports torch",
     "tests/test_rdna4_qwen4_roofline.py": "imports torch",
     "tests/test_rdna_index_bounds.py": "skips without torch",
