@@ -867,17 +867,17 @@ block before it pins v84. The native-load scanner names a `/proc/self/fd/<fd>` l
 that descriptor, traced in the same function or through one call. It skips `CDLL(None)` and `ctypes.CDLL` calls with a proven `os.RTLD_NOLOAD` mode.
 Only `os.RTLD_LAZY`, `os.RTLD_LOCAL` and `ctypes.RTLD_LOCAL` can accompany that flag in a bitwise OR.
 
-**Routed library rows, contract v85 (tessera#1239).** The rows of `tessera_routed_fused_e4m3`,
-`tessera_routed_fused_mma_e4m3` and `tessera_routed_fused_value` publish what a routed stack does.
-`moe_route` calls `PackedWindowMoeBundles.adapter` with no catch, and `FusedRoutedWindowMoE.from_bundles` builds the
-library at load with no compact substitute, so `when_unavailable` is `refused` in both residencies. `lane.decoder` is
-the decoder the class launch stamps (`native_routed_window_classes`, `_e4m3mma`, `_bf16`), read from
-`tessera.routed_window_launch`, which `dispatch_spec.WINDOW_CLASS_LAUNCHES` and `telemetry` also read. v74-v84
-published `substituted` with the compact decoder and `native_routed_fused_window*` lane names, which no route stamps;
-`ext.native_extensions_for_version` keeps those rows for v74-v84 documents. `tests/test_serving_native_extensions.py`
-derives both fields from the loader with the build failing and succeeding. Limit: a dense module of the same library
-keeps the Triton GEMM when the build fails (`native_window._decide_lane`), and `when_unavailable` has no structure
-axis to say so (tessera#2754).
+**Routed library rows, contract v85 (#1239, #2754).** `when_unavailable` has one key per residency.
+`refused` means this row's lane has no substitute for the structure that `lane.decoder` serves.
+For `tessera_routed_fused_e4m3`, `tessera_routed_fused_mma_e4m3` and `tessera_routed_fused_value`,
+the decoder names the routed MoE class launch. `FusedRoutedWindowMoE.from_bundles` requires
+the library at load in both residencies. `tessera.routed_window_launch` supplies the class
+decoders to the extension rows, dispatch table and telemetry. `ext.native_extensions_for_version`
+keeps the earlier compact substitute rows for v74–v84 documents.
+
+If the library build fails, `native_window._decide_lane` keeps the dense module on the
+lane-free Triton GEMM. The routes table (`dispatch_spec.ROUTE_LAUNCHES`) publishes
+`lane: None` and `when_lane_absent: False` because this launch also runs when the library loads.
 
 The engine serves four ops:
 - the census: the class of all 65,536 S6b words behind `scale_codec.classification_census` and
@@ -9182,8 +9182,8 @@ bundle prepared with the native quantizer, and a
 word-stage slot the device's shared memory holds); a refusal names its reason
 (`lane_reason`, logged), `TESSERA_DENSE_FUSED=0` keeps the Triton lane for
 every module, and a build failure of the library after admission keeps the
-Triton lane. The library's `when_unavailable` row (v85: `refused`) states the
-routed stack's answer and cannot state this one (tessera#2754). For 1 to 16 input rows, the
+Triton lane. The library row's `refused` status applies only to the routed
+stack (#2754). For 1 to 16 input rows, the
 Triton dense fallback uses BM 16 and caps BN at 32; larger batches use the
 prepared BM and BN, and both schedules keep the prepared BK (GB10 parity and
 ABBA timing/power receipt: `docs/measurements/tessera1447-window-gemm-small-m-2026-12-01.md`,
@@ -9751,23 +9751,31 @@ while `max_world_size` names only the world a receipt served, because "these byt
 served receipt covers this world" are the attempted/attested distinction this
 whole section is built on.
 
-**What the contract publishes about a world above one: the receipt that
-covers it, and the replication rule the loader applies there (v29, #330).**
-`runtime_contract.json`'s `tensor_parallel` block publishes `max_world_size`
--- an attestation, the largest world a served receipt covers -- beside
-`loader_axes`, what this build's loader does with each shard axis. Since v29
-every family is at 2, and a unit above 1 must name a
-`world_size_receipts` entry: `contract._validate_tensor_parallel` refuses it
-by name otherwise. The entry is machine-readable where a gate could read it:
-per serve the image, tree, hosts, flags (which must ask for the receipt's
-world) and one route trace per rank; the units those traces executed (the
-unit must be among them, and `tests/test_serving_contract.py` derives the list
-from the committed trace files through `PAYLOAD_FAMILY_BY_ROUTE`); the KL
-against a single-rank arm as three arms -- the Tessera checkpoint TP2 vs TP1,
-a no-Tessera control TP2 vs TP1, a single-rank floor -- with the quantized
-arm's excess over the control derived from the metrics, not typed; and the
-grade, which may only be `route_only`, because every arm compares a
-checkpoint with itself at another world size and never with its reference.
+**World-size receipts and the replication rule (v29, #330, #1194).**
+`tensor_parallel.units[].max_world_size` gives the largest world a serve attests.
+`loader_axes` gives the cuts the loader supports. Each unit above one rank must
+name a `world_size_receipts` entry at that world. Only E4M3 still claims two
+ranks in v88. The historical traces record all three families.
+
+`validate_serving_contract` checks the receipt grammar and the links between
+fields. Each serve names its image, tree, hosts, flags and one trace per rank.
+Each path must be unique across all ranks and serves in that receipt. The
+wheel omits the evidence files. Grammar validation alone cannot verify them.
+
+Call `contract.verify_world_size_receipt_evidence(contract, evidence_root)` to
+check the retained traces. The caller supplies the root. The receipt, KL table
+and traces must resolve to regular files inside it. Each rank needs a distinct
+file. The verifier checks each trace against its own Markdown bullet or the
+receipt's `route_trace_digests` map. That map binds every exact path to
+`sha256` and `size_bytes`. The historical bullets give only SHA-256.
+The verifier maps the `tessera.route_trace/1` policies through
+`PAYLOAD_FAMILY_BY_ROUTE`. The families common to every trace must equal
+`executed_units`.
+
+The KL table compares TP2 with TP1 for Tessera and a control without Tessera.
+Two TP1 serves give the floor. The validator derives the excess over control
+from the metrics. Each arm compares a checkpoint with itself, so the grade
+stays `route_only`.
 The receipt is `docs/measurements/tessera-glm53-a4-stub-tp2-world-size-2026-09-15.md`
 (the A4 excess over the BF16 control is 4.26x at the median shared-id
 |d logprob| and 1.11x at the p99, tessera#514). **Read that excess as a
@@ -13573,18 +13581,10 @@ every NaN element (and every element of an all-NaN group) encodes to E2M1
 nibble `7` (`+6.0`, matching PTX `cvt.rn.satfinite.e2m1x2.f32`). Both engines
 are tested against the shared `VLLM_SM121_NAN_PROBES` table.
 
-When a build is unavailable the outcome is per extension
-and per residency, and it is a value the route record stamps, never a
-boolean:
-
-- `substituted` -- A named substitute decoder ran. Its arithmetic differs from the native owner.
-  The old resident NVFP4 route allowed a stock substitute; the native WINDOW route does not.
-- `refused` -- No serve exists. The native NVFP4 route requires its extension and fails closed without it.
-
-The decoder that actually ran is the `decoder` field on every route record
-(`telemetry.py`), which is how a fingerprint tells a native serve from a
-fallback one. A census (`tools/tessera_route_census.py`) that reads
-`substituted` on a module is reporting a serve the contract does not attest.
+Each extension row gives the outcome for its lane in each residency.
+`substituted` names the decoder that replaces the lane. `refused` means the
+lane has no substitute for its structure. A different structure can still run
+on a separate launch. The route record's `decoder` field identifies what ran.
 
 ### 5.4 Hosted checks and their populations
 
