@@ -75,6 +75,31 @@ def _repository_modules(root):
     return names, spellings
 
 
+def test_removed_serving_flags_are_absent_from_the_package():
+    removed = (
+        b'TESSERA_GLM53_SKIP_EMPTY_ROPE_CAT',
+        b'TESSERA_GLM53_KDA_CONV_SPLIT',
+        b'TESSERA_GLM53_FOLD_SHARED_ADD',
+        b'TESSERA_MHC_FUSED_CTAS',
+        b'TESSERA_RESEARCH_GLM53_NOPE',
+    )
+    paths = subprocess.check_output(
+        ['git', 'ls-files', '-z', '--', 'src/tessera'], cwd=ROOT).decode().split('\0')[:-1]
+    matches = {}
+    for relative in paths:
+        path = ROOT / relative
+        if path.suffix in ('.py', '.json', '.rs', '.cpp', '.h'):
+            source = path.read_bytes()
+            if relative == 'src/tessera/serving/runtime_contract.json':
+                contract = json.loads(source)
+                del contract['changelog']
+                source = json.dumps(contract).encode()
+            hits = [flag.decode() for flag in removed if flag in source]
+            if hits:
+                matches[relative] = hits
+    assert not matches
+
+
 def _ratcheted_directory_reads(root, listed):
     # Pinned vendored third-party code, not repo code. Both this exact path
     # and the byte-for-byte scanner pin are required; no other exemption.

@@ -2,8 +2,8 @@
 
 THE DEFECT THIS PINS (#704).  ``--compiled`` built ``LLM(enforce_eager=False)``
 with no ``compilation_config``, so vLLM defaulted to VLLM_COMPILE with
-FULL_AND_PIECEWISE graphs, which ``glm53_nope`` refuses for any graph mode but
-FULL_DECODE_ONLY: a compiled GLM-5.3 census stopped at engine start.  The
+FULL_AND_PIECEWISE graphs. A GLM-5.3 census using the former research backend
+stopped at engine start. The
 receipt also said nothing about the limit of a compiled observation: routes
 that ran, with shapes unattested.
 

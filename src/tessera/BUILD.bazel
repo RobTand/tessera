@@ -1987,12 +1987,10 @@ ts_py_library(
         ":serving/compile_identity",
         ":serving/contract",
         ":serving/embedding",
-        ":serving/glm53_empty_rope",
         ":serving/glm53_graphs",
-        ":serving/glm53_prefill",
-        ":serving/glm53_shared_fold",
         ":serving/head_route",
         ":serving/lane",
+        ":serving/mhc_fusion",
         ":serving/moe_route",
         ":serving/mtp_draft_lifetime",
         ":serving/pinned_embedding",
@@ -2237,19 +2235,6 @@ ts_py_library(
 )
 
 ts_py_library(
-    name = "serving/glm53_empty_rope",
-    srcs = [
-        "serving/glm53_empty_rope.py",
-    ],
-    deps = [
-        ":__init__",
-        ":serving/__init__",
-        ":serving/flags",
-        ":serving/stock_interface",
-    ],
-)
-
-ts_py_library(
     name = "serving/glm53_graphs",
     srcs = [
         "serving/glm53_graphs.py",
@@ -2267,50 +2252,6 @@ ts_py_library(
     name = "serving/glm53_interface",
     srcs = [
         "serving/glm53_interface.py",
-    ],
-)
-
-ts_py_library(
-    name = "serving/glm53_nope",
-    srcs = [
-        "serving/glm53_nope.py",
-    ],
-    deps = [
-        ":__init__",
-        ":graph_receipt",
-        ":serving/__init__",
-        ":serving/backend",
-        ":serving/graph_equivalence",
-        ":serving/telemetry",
-    ],
-)
-
-ts_py_library(
-    name = "serving/glm53_prefill",
-    srcs = [
-        "serving/glm53_prefill.py",
-    ],
-    deps = [
-        ":__init__",
-        ":serving/__init__",
-        ":serving/flags",
-        ":serving/glm53_interface",
-        ":serving/method_rebuild",
-        ":serving/mhc_fusion",
-        ":serving/stock_interface",
-    ],
-)
-
-ts_py_library(
-    name = "serving/glm53_shared_fold",
-    srcs = [
-        "serving/glm53_shared_fold.py",
-    ],
-    deps = [
-        ":__init__",
-        ":serving/__init__",
-        ":serving/flags",
-        ":serving/stock_interface",
     ],
 )
 
@@ -2361,13 +2302,6 @@ ts_py_library(
         ":serving/nvfp4_moe_route",
         ":serving/nvfp4_route",
         ":serving/telemetry",
-    ],
-)
-
-ts_py_library(
-    name = "serving/method_rebuild",
-    srcs = [
-        "serving/method_rebuild.py",
     ],
 )
 
@@ -2453,7 +2387,6 @@ ts_py_library(
         ":serving/contract",
         ":serving/flags",
         ":serving/fp8_route",
-        ":serving/glm53_shared_fold",
         ":serving/native_window",
         ":serving/padding_mask",
         ":serving/rdna_routing",

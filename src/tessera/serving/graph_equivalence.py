@@ -1,10 +1,7 @@
 """Which token counts a CUDA-graph serve replays in a larger graph, and which ops it switches.
 
-Two backends ask the same questions of a vLLM configuration: the research GLM53
-NoPE backend (``glm53_nope``, tessera#508) and the serving path on the vLLM
-nightly stack, which runs the image's own GLM5-next attention (tessera#702).
-Both answer whether a graph serve runs eager's arithmetic, and the answer has
-the same two halves on both:
+The stock GLM5-next serving path checks whether CUDA graphs preserve eager
+arithmetic (tessera#702). Three parts of the vLLM configuration affect this:
 
 - the OP IMPLEMENTATIONS a compilation mode selects.  GLM5-next is not
   torch-compiled by vLLM ("does not support torch.compile"), yet any

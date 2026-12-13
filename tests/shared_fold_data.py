@@ -1,7 +1,6 @@
 """Inputs that bite for the shared add fold's bitwise checks.
 
-Used by ``tests/test_glm53_shared_fold_cuda.py`` and
-``experiments/t8r_speed/shared_fold_check.py``. No pytest import: the serving
+Used by ``tests/test_glm53_shared_fold_cuda.py``. No pytest import: the serving
 image ships none, and the check script runs there.
 
 The data mixes normal values at several scales with uniformly random bit

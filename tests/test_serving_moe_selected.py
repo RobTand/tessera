@@ -318,11 +318,11 @@ def test_native_window_constructor_refuses_expert_bias(original_wires, stub_runt
 @pytest.mark.parametrize("field,reason", [
     ("streamed", "resident"), ("tp", "full-logical-K"), ("platform", "sm_121"),
     ("rocm", "sm_121"), ("family", "TESSERA_BF16"), ("rows", "128"),
-    ("library", "native_library"), ("missing_library", "native_library"), ("rate", "rate"), ("fractional", "q256=896: a fractional Bresenham rate"), ("shared_fold", "TESSERA_GLM53_FOLD_SHARED_ADD"),
+    ("library", "native_library"), ("missing_library", "native_library"), ("rate", "rate"), ("fractional", "q256=896: a fractional Bresenham rate"),
 ])
 def test_routed_fp8_t2_admission(stub_runtime, monkeypatch, field, reason):
     from tessera.metadata import FP8_T2
-    from tessera.serving import backend, flags, glm53_shared_fold
+    from tessera.serving import backend
     from tessera.errors import GrammarError
 
     def build(inter=256, q256=1024, native_library="tessera_regdirect_routed", **kwargs):
@@ -333,8 +333,6 @@ def test_routed_fp8_t2_admission(stub_runtime, monkeypatch, field, reason):
     layer, mode = _layer(), "resident"
     platform = "sm_121"
     monkeypatch.setattr(backend, "probed_platform_token", lambda *a, **k: platform)
-    flags.reset_for_tests(glm53_shared_fold.FLAG)
-    monkeypatch.delenv(glm53_shared_fold.FLAG, raising=False)
     method = build()
     assert method.is_monolithic is False
     with pytest.raises(ValueError, match="external top-k"):
@@ -354,14 +352,8 @@ def test_routed_fp8_t2_admission(stub_runtime, monkeypatch, field, reason):
         kwargs["inter"] = 64
     elif field in ("rate", "fractional"):
         kwargs["q256"] = 896 if field == "fractional" else 1536
-    else:
-        flags.reset_for_tests(glm53_shared_fold.FLAG)
-        monkeypatch.setenv(glm53_shared_fold.FLAG, "1")
-    try:
-        with pytest.raises((ValueError, GrammarError), match=reason):
-            build(**kwargs)
-    finally:
-        flags.reset_for_tests(glm53_shared_fold.FLAG)
+    with pytest.raises((ValueError, GrammarError), match=reason):
+        build(**kwargs)
 
 
 @pytest.mark.parametrize("family,grid", [("TESSERA_FP8", "E4M3"), ("TESSERA_BF16", "BF16")])
