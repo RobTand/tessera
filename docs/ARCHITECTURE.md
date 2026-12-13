@@ -10632,8 +10632,10 @@ GEMV and window decode require contiguous, 8-byte aligned int32 words for their 
 Window decode requires a contiguous CUDA int32 permutation vector with one entry per output column.
 Value-unit preparation copies a misaligned table into aligned storage.
 
-The native GEMV adds the FP32 warp results in warp order in FP64.
-When items split the columns, each item writes its own FP64 partial.
+The native GEMV adds warp results in warp order in FP32 ([issue 3107](https://github.com/RobTand/tessera/issues/3107)).
+The reduction uses 64 shared rows at M = 1 and 16 rows per batch element otherwise.
+Each input buffer holds the widest prepared item. At M = 1, a BF16 table and 256 columns use 43,264 bytes in total.
+When items split the columns, each item writes its own FP32 partial.
 A second kernel adds these partials in split order on the same stream.
 Both paths apply the row scale once and store the result in FP32.
 

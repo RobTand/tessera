@@ -82,30 +82,26 @@ def test_the_plan_prices_the_shared_memory_the_kernel_asks_for():
     these two because they are an expression and a constant, not a declaration."""
     text = Path(WINDOW_GEMV_SOURCE).read_text()
     assert f"constexpr int RED_STRIDE = {kg.RED_STRIDE};" in text
-    assert ("const size_t smem = tbl_bytes + (size_t)mt * 16 * RED_STRIDE * 4 + "
-            "2 * (size_t)x_tile_cols(mt, max_cols) * mt * 4;") in text
+    assert ("const size_t smem = tbl_bytes + (size_t)red_rows(mt) * RED_STRIDE * 4 + "
+            "2 * (size_t)max_cols * mt * 4;") in text
     assert "constexpr int max_item_cols(int mt) { return mt <= 2 ? 1024 : 256; }" in text
     for mt in (1, 2, 4, 8):
         assert kg.max_item_cols(mt) == (1024 if mt <= 2 else 256)
 
 
-@pytest.mark.parametrize("mt,bf16,fp32", [(1, 43072, 75840), (2, 53376, 86144),
+@pytest.mark.parametrize("mt,bf16,fp32", [(1, 49408, 82176), (2, 53376, 86144),
                                           (4, 49408, 82176), (8, 66048, 98816)])
 def test_the_launch_asks_for_these_bytes(mt, bf16, fp32):
     assert kg.plan_smem_bytes(mt, table_dtype=BF16) == bf16
     assert kg.plan_smem_bytes(mt, table_dtype=FP32) == fp32
 
 
-def test_hip_uses_the_item_cap_for_both_x_buffers(monkeypatch):
+def test_both_x_buffers_use_the_widest_prepared_item():
     text = Path(WINDOW_GEMV_SOURCE).read_text()
-    assert "xs1 = xs0 + x_tile_cols(MT, p.max_cols) * MT;" in text
-    assert "#if defined(__HIP_PLATFORM_AMD__)\n    return max_cols;\n#else\n    return max_item_cols(mt);" in text
+    assert "xs1 = xs0 + p.max_cols * MT;" in text
     assert "__launch_bounds__(512, (MT >= 8) ? 1 : 2)" in text
-    monkeypatch.setattr(torch.version, "hip", None)
-    assert kg.x_tile_cols(8, 128) == 256
-    monkeypatch.setattr(torch.version, "hip", "7.2")
-    assert kg.x_tile_cols(8, 128) == 128
-    assert kg.x_tile_cols(8, None) == 256
+    assert kg.plan_smem_bytes(1, table_dtype=BF16, item_cols=256) == 43264
+    assert kg.plan_smem_bytes(8, table_dtype=BF16, item_cols=128) == 57856
 
 
 def test_item_ncols_trap_applies_to_both_cuda_and_hip():
@@ -187,7 +183,7 @@ def test_a_host_with_no_device_plans_exactly_as_sm_121_does(monkeypatch, m):
     assert (_as.rpl, _as.blocks, _as.cols_per_item) == (rpl, blocks, cols)
 
 
-@pytest.mark.parametrize("m,cols,tile,smem", [(1, 256, 1024, 43072), (2, 256, 1024, 53376),
+@pytest.mark.parametrize("m,cols,tile,smem", [(1, 256, 1024, 49408), (2, 256, 1024, 53376),
                                              (4, 256, 256, 49408), (8, 128, 128, 57856)])
 def test_a_64_kib_device_keeps_the_small_plans_and_caps_m_8(m, cols, tile, smem):
     """The plan caps its item width at the largest power of two that fits."""
@@ -410,7 +406,7 @@ def test_the_split_launches_cover_the_caller_s_rows_and_buffer(monkeypatch):
 @pytest.mark.parametrize("m", [1, 2, 4, 8])
 def test_an_explicit_fp32_table_plan_is_refused_where_no_tile_fits(monkeypatch, m):
     """The table dtype is a fixed cost the CALLER chose, so there is no smaller
-    tile to route to -- 75,840 B at MT=1 is already over a 64 KiB budget.  §4.2:
+    tile to route to -- 82,176 B at MT=1 is already over a 64 KiB budget.  §4.2:
     "the fp32-table variant is unreachable on any 64 KB device and is refused by
     the plan with a message naming the budget, never attempted".  The dispatch
     says the same at the launch, which is where a hand-built plan
@@ -438,7 +434,7 @@ def test_a_dropped_tile_does_not_smuggle_a_rate_one_column_into_an_eight_row_lan
 
 
 @pytest.mark.parametrize("budget,tile", [(None, 8), (RDNA_LDS, 4), (66048, 8), (66047, 4),
-                                         (53376, 4), (49407, 1)])
+                                         (53376, 4), (49408, 4)])
 def test_the_tile_a_budget_admits(budget, tile):
     """The selector reads the ladder downwards against the bytes the LAUNCH
     asks for -- ``plan_smem_bytes`` at the kernel's own ``max_item_cols`` -- not
@@ -455,9 +451,9 @@ def test_a_budget_never_raises_the_tile_m_asked_for(want):
 
 def test_no_tile_fits_and_the_refusal_names_the_budget():
     with pytest.raises(GrammarError) as raised:
-        kg.tile_for_budget(8, 43071, table_dtype=BF16, window_bits=L14)
+        kg.tile_for_budget(8, 49407, table_dtype=BF16, window_bits=L14)
     said = str(raised.value)
-    assert "43071" in said and str(kg.plan_smem_bytes(1, table_dtype=BF16)) in said
+    assert "49407" in said and str(kg.plan_smem_bytes(1, table_dtype=BF16)) in said
 
 
 @pytest.mark.parametrize("m", [0, 1])

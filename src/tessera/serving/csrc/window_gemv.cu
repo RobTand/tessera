@@ -64,18 +64,9 @@
 namespace {
 
 constexpr int TILE_ROWS = 512;
-constexpr int RED_STRIDE = 33;   // padded [16][33] reduction rows: conflict-free lane writes
-// Columns a block reduces at once: bounded by the x tile in shared memory
-// (x_tile_cols(MT, max_cols) * MT fp32, double-buffered) -- capped at 1024 for
-// M<=2, 256 above.
+constexpr int RED_STRIDE = 33;
+__host__ __device__ constexpr int red_rows(int mt) { return mt == 1 ? 64 : 16 * mt; }
 __host__ __device__ constexpr int max_item_cols(int mt) { return mt <= 2 ? 1024 : 256; }
-__host__ __device__ constexpr int x_tile_cols(int mt, int max_cols) {
-#if defined(__HIP_PLATFORM_AMD__)
-    return max_cols;
-#else
-    return max_item_cols(mt);
-#endif
-}
 // A lane holds RPL codes of R bits and reads them as ONE chunk: a 64-bit pair,
 // a word, or a halfword.  That is the rule the rate roster obeys -- it is
 // asserted by both kernels and it is what the rate dispatch skips an (RPL, R)
@@ -154,7 +145,7 @@ struct Params {
     int rows;
     const float* __restrict__ scale;
     float* __restrict__ out;
-    double* __restrict__ partial;        // [splits, M, rows] for tile-major items
+    float* __restrict__ partial;        // [splits, M, rows] for tile-major items
     int splits;
     const void* __restrict__ table;      // [2^L] bf16 or fp32 values
 };
@@ -293,29 +284,34 @@ __device__ __forceinline__ void run_item(
     }
     if (ABL_FMA) acc[0][0] = __uint_as_float(junk & 0x007fffffu);  // keep the gathers alive
 
-    // One stripe fits in the existing 16 padded rows. The two half tiles
-    // of an 8-row lane use even and odd warps respectively.
+    // Keep t static so the compiler can keep acc in registers. Each group
+    // sums one stripe and batch row in warp order. RPL=8 uses two halves.
     constexpr int halves = 16 / RPL;
+    const int max_batch = red_rows(MT) / (MT * nwarps);
+    int batch = 0;
 #pragma unroll
     for (int t = 0; t < RPL; ++t) {
 #pragma unroll
         for (int m = 0; m < MT; ++m)
-            red[(m * 16 + warp) * RED_STRIDE + lane] = acc[t][m];
+            red[((batch * MT + m) * nwarps + warp) * RED_STRIDE + lane] = acc[t][m];
+        if (++batch < max_batch && t + 1 < RPL) continue;
         __syncthreads();
-        for (int group = warp; group < MT * halves; group += nwarps) {
-            const int m = group / halves, h = group % halves;
-            const int row = it.tile * TILE_ROWS + (h * WARP_LANES + lane) * RPL + t;
+        for (int group = warp; group < batch * MT * halves; group += nwarps) {
+            const int stripe = group / halves, h = group % halves;
+            const int m = stripe % MT, r = t + 1 - batch + stripe / MT;
+            const int row = it.tile * TILE_ROWS + (h * WARP_LANES + lane) * RPL + r;
             if (row < p.rows) {
-                double sum = 0;
+                float sum = 0.f;
                 for (int w = h; w < nwarps; w += halves)
-                    sum += red[(m * 16 + w) * RED_STRIDE + lane];
+                    sum += red[(stripe * nwarps + w) * RED_STRIDE + lane];
                 const int64_t offset = int64_t(m) * p.rows + row;
                 if (p.partial)
                     p.partial[int64_t(item % p.splits) * MT * p.rows + offset] = sum;
                 else
-                    p.out[offset] = float(sum * p.scale[row]);
+                    p.out[offset] = sum * p.scale[row];
             }
         }
+        batch = 0;
         if (t + 1 < RPL) __syncthreads();
     }
 }
@@ -349,9 +345,9 @@ __global__ void __launch_bounds__(512, (MT >= 8) ? 1 : 2) window_gemv_kernel(Par
     constexpr int TABLE_BYTES = (1 << L) * (int)sizeof(TBL);
     extern __shared__ __align__(16) unsigned char smem_raw[];
     TBL* tbl = reinterpret_cast<TBL*>(smem_raw);
-    float* red = reinterpret_cast<float*>(smem_raw + TABLE_BYTES);           // [MT][16*33]
-    float* xs0 = red + MT * 16 * RED_STRIDE;                                 // Two x buffers follow the reduction rows.
-    float* xs1 = xs0 + x_tile_cols(MT, p.max_cols) * MT;
+    float* red = reinterpret_cast<float*>(smem_raw + TABLE_BYTES);
+    float* xs0 = red + red_rows(MT) * RED_STRIDE;
+    float* xs1 = xs0 + p.max_cols * MT;
 
     const int tid = threadIdx.x;
     const int nthreads = blockDim.x;
@@ -597,10 +593,10 @@ __global__ void reduce_items(Params p) {
     const int r = blockIdx.x * blockDim.x + threadIdx.x;
     if (r >= p.rows) return;
     const int64_t offset = int64_t(blockIdx.y) * p.rows + r;
-    double sum = 0;
+    float sum = 0.f;
     for (int i = 0; i < p.splits; ++i)
         sum += p.partial[int64_t(i) * gridDim.y * p.rows + offset];
-    p.out[offset] = float(sum * p.scale[r]);
+    p.out[offset] = sum * p.scale[r];
 }
 
 void require_alignment(const torch::Tensor& t, size_t alignment, const char* name) {
@@ -713,15 +709,15 @@ void window_gemv(
     torch::Tensor partial;
     p.partial = nullptr;
     if (p.splits > 1) {
-        partial = torch::empty({p.splits, M, rows}, out.options().dtype(torch::kFloat64));
-        p.partial = partial.data_ptr<double>();
+        partial = torch::empty({p.splits, M, rows}, out.options());
+        p.partial = partial.data_ptr<float>();
     }
     p.out = out.data_ptr<float>();
     p.table = table.data_ptr();
 
     const int threads = warps * 32;
     const size_t tbl_bytes = (size_t)table.numel() * table.element_size();
-    const size_t smem = tbl_bytes + (size_t)mt * 16 * RED_STRIDE * 4 + 2 * (size_t)x_tile_cols(mt, max_cols) * mt * 4;
+    const size_t smem = tbl_bytes + (size_t)red_rows(mt) * RED_STRIDE * 4 + 2 * (size_t)max_cols * mt * 4;
     auto stream = at::cuda::getCurrentCUDAStream();
     const int grid = std::min(blocks, p.n_items);
     if (table.dtype() == torch::kBFloat16)

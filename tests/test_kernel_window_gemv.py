@@ -1194,19 +1194,20 @@ def test_the_gemv_runs_a_unit_on_a_non_current_device():
 @cuda
 @two_gpus
 def test_the_shared_memory_opt_in_is_granted_per_device():
-    """M=2 over a bf16 table asks for 53,376 bytes of dynamic shared memory,
+    """M=2 with 1024 columns per item needs 53,376 bytes of dynamic shared memory,
     above the 48 KiB default.  After device 0 has been granted it, the same
     launch on device 1 needs ITS OWN ``cudaFuncSetAttribute`` -- pre-#241 a
     per-instantiation static skipped it and the second device's launch
     failed."""
     kg = _kg()
-    rows, cols = 1000, 640
+    rows, cols = 1000, 1024
     rates = (4,) * cols
     for dev in (0, 1):
         device = f"cuda:{dev}"
         body, codes = _synthetic(rows, cols, rates, seed=52 + dev, device=device)
         scale_rows = torch.rand(rows, dtype=torch.float16) + 0.5
-        unit = kg.prepare_from_parsed(_Parsed(body, rates, codes, scale_rows, 0.5), M=2)
+        unit = kg.prepare_from_parsed(_Parsed(body, rates, codes, scale_rows, 0.5), M=2,
+                                      plan=kg.Plan(cols_per_item=cols, balanced=False))
         tile, scale = kg.decode_fp8(unit)
         w = tile.view(torch.float8_e4m3fn).float()
         x = torch.randn(2, cols, device=device).bfloat16()

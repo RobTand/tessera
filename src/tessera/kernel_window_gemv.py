@@ -23,7 +23,7 @@ contract on a layout and a kernel built for bandwidth:
   is one shared-memory lookup (the 2^14 table as bf16, 32 KB, exact for
   E4M3 and for the bf16 value family alike); the product is one FMA per
   batch row. Warps split an item's columns and write FP32 sums to shared
-  memory. The kernel adds them in warp order in FP64.
+  memory. The kernel sums them in FP32 in warp order, then in split order.
 * **Blocks loop over items**, so the table is staged once per resident
   block, not once per tile.
 
@@ -137,20 +137,6 @@ def max_item_cols(mt: int) -> int:
     return 1024 if mt <= 2 else 256
 
 
-def x_tile_cols(mt: int, max_cols: "int | None" = None) -> int:
-    """Width of each shared-memory x buffer in ``window_gemv.cu``.
-
-    Mirrors ``window_gemv.cu::x_tile_cols``: on HIP both buffers are sized to
-    the launch's prepared item cap (``max_cols``), so a 128-column M=8 table
-    asks 57,856 B instead of 66,048 B; on CUDA both keep ``max_item_cols(mt)``.
-    """
-    from .serving.backend import backend
-
-    if max_cols is not None and backend(torch) == "hip":
-        return int(max_cols)
-    return max_item_cols(mt)
-
-
 # --------------------------------------------------------------------------
 # shared memory: the budget the launch has to fit in
 # --------------------------------------------------------------------------
@@ -170,14 +156,15 @@ def plan_smem_bytes(mt: int, *, table_dtype: torch.dtype = torch.bfloat16,
     """Bytes of dynamic shared memory a launch at this M tile asks for.
 
     The table and reduction rows have fixed sizes. The two fp32 input
-    buffers each hold ``item_cols * mt`` values. HIP uses the widest prepared
-    item. CUDA uses the compile-time width, the default here.
+    buffers each hold ``item_cols * mt`` values. Both backends use the widest
+    prepared item. The default gives the maximum size.
     """
     if window_bits is None:
         window_bits = WINDOW_BITS_SUPPORTED[0]
     tbl_bytes = (1 << int(window_bits)) * torch.empty(0, dtype=table_dtype).element_size()
     cols = max_item_cols(mt) if item_cols is None else int(item_cols)
-    return tbl_bytes + mt * 16 * RED_STRIDE * 4 + 2 * cols * mt * 4
+    red_rows = 64 if mt == 1 else 16 * mt
+    return tbl_bytes + red_rows * RED_STRIDE * 4 + 2 * cols * mt * 4
 
 
 def device_shared_mem_per_block(device: "int | None" = None) -> "int | None":
@@ -261,9 +248,9 @@ def tile_for_budget(mt: int, budget: "int | None", *, table_dtype: torch.dtype =
     -- returns ``mt`` unchanged, so this moves no CUDA launch by a byte.
 
     Where a budget binds, the ladder is walked **downwards** from ``mt`` and
-    each rung is priced via :func:`x_tile_cols` because the cost is not
-    monotone in the tile (MT=2 asks 53,376 B where MT=4 asks 49,408 B).  On HIP
-    the kernel sizes both shared x buffers from the prepared item table's cap
+    each rung uses its prepared column count because the cost is not
+    monotone in the tile (MT=2 asks 53,376 B where MT=4 asks 49,408 B).
+    The kernel sizes both shared x buffers from the prepared item table's cap
     (so a 128-column unit planned at M>=5 fits MT=8 at 57,856 B <= 65,536 B,
     while a 256-column unit planned at M=1 asks 66,048 B and splits into two
     MT=4 launches, RobTand/tessera#453/#454/#468).  Without ``item_cols``,
@@ -274,8 +261,7 @@ def tile_for_budget(mt: int, budget: "int | None", *, table_dtype: torch.dtype =
         return mt
 
     def smem(tile, dtype=table_dtype):
-        raw = item_cols[WindowGemvUnit.items_key(tile)] if item_cols is not None else None
-        cols = x_tile_cols(tile, raw)
+        cols = item_cols[WindowGemvUnit.items_key(tile)] if item_cols is not None else None
         return plan_smem_bytes(tile, table_dtype=dtype, window_bits=window_bits, item_cols=cols)
 
     for rung in reversed(M_TILES):
@@ -763,7 +749,7 @@ def default_plan(rows: int, cols: int, M: int = 1, *, sm_count: "int | None" = N
                                    window_bits=window_bits)   # refuses the fp32 table here
         cols_per_item = min(cols_per_item, cap)
         smem = plan_smem_bytes(mt, table_dtype=table_dtype, window_bits=window_bits,
-                               item_cols=x_tile_cols(mt, cols_per_item))
+                               item_cols=cols_per_item)
         per_sm = max(1, int(shared_mem_per_block) // smem)
     return Plan(rpl=rpl, warps=warps, blocks=sm_count * per_sm, cols_per_item=cols_per_item,
                 table_dtype=table_dtype)
@@ -1139,7 +1125,7 @@ def _gemv_concrete(x: torch.Tensor, words: torch.Tensor, items_1: torch.Tensor, 
     below runs this at call time, outside the trace, and the ``out=``
     instrument path calls it eagerly.
 
-    HIP prices each tile at the widest item in its prepared table. On a
+    Each backend prices each tile at the widest item in its prepared table. On a
     64 KiB device, 128-column items fit MT=8. Wider items can require smaller
     tiles. Each launch reads and writes its own slice of the padded batch.
 
@@ -1236,7 +1222,7 @@ def window_gemv(unit: WindowGemvUnit, x: torch.Tensor, *, out: "torch.Tensor | N
 
     Without ``out`` this is the functional custom op ``tessera_window_gemv::gemv``
     that a compiled forward traces. Benchmarks can pass an FP32 ``[M_tile, rows]``
-    output buffer in eager mode. Split launches reduce FP64 partials in
+    output buffer in eager mode. Split launches reduce FP32 partials in
     split order before they apply the scale and write the output.
     ``ablation``: 0 the kernel; 1 no table gather; 2 no wire read; 3 no FMA;
     4 neither read -- the instruments behind the receipt, never a result.
@@ -1286,7 +1272,7 @@ def decode_values(unit: WindowGemvUnit) -> torch.Tensor:
     unchanged: the tile is the table's values, and the per-row fp32
     ``unit.scale`` goes to the GEMM epilogue
     (``y_i = s_i * sum_k t_ik x_k``), exactly as the fused GEMV applies it
-    once to the FP64 sum before the FP32 store.
+    once to the FP32 sum before the FP32 store.
     """
     if unit.family != "value":
         raise GrammarError("decode_values is the value family's tile; use decode_fp8 for E4M3")

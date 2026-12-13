@@ -115,24 +115,26 @@ def _window_dot(split, terms, step):
     ([2.**25, 1, -2.**25], 1., 1., 1),
 ])
 def test_gemv_partial_order(live, values, table, scale, width):
+    # Each column owns one warp or one split. Both reductions visit columns in order.
+    products = torch.tensor(values, dtype=torch.float32) * table
+    expected = sum(products) * scale
     if not live:
         assert math.fsum(v * table for v in values) * scale == 1
-        products = torch.tensor(values) * table
-        if len(values) == 2:
-            assert torch.all((products > 0) & (products < torch.finfo(torch.float32).tiny))
-        else:
-            assert sum(products) == 0 and sum(products[[0, 2, 1]]) == 1
-        assert "atomicAdd(" not in GEMV
-        assert "double sum" in GEMV and "double* __restrict__ partial" in GEMV
+        assert expected == (1 if len(values) == 2 else 0)
+        assert "atomicAdd(" not in GEMV and "float* __restrict__ partial" in GEMV
+        assert GEMV.count("float sum = 0.f") == 2 and "double sum" not in GEMV
+        assert "group < batch * MT * halves" in GEMV
+        assert "w = h; w < nwarps; w += halves" in GEMV and "i = 0; i < p.splits; ++i" in GEMV
         return
-    for rpl, m in ((16, 1), (8, 8)):
+    for rpl, m, warps in ((16, 1, 8), (16, 1, 16), (16, 2, 10), (8, 4, 8), (8, 8, 16)):
         x = torch.tensor([values] * m, device="cuda", dtype=torch.bfloat16)
         unit = gemv.prepare_value_unit(
             x.new_zeros((513, len(values)), dtype=torch.uint8), (4,) * len(values), 14,
             x.new_full((16384,), table), scale=torch.full((513,), scale, device="cuda"),
-            plan=gemv.Plan(cols_per_item=width, balanced=False, rpl=rpl, warps=8, blocks=2))
+            plan=gemv.Plan(cols_per_item=width, balanced=False, rpl=rpl, warps=warps, blocks=2))
         for _ in range(3):
-            assert torch.all(gemv.window_gemv(unit, x) == 1)
+            y = gemv.window_gemv(unit, x)
+            assert torch.all(y.view(torch.int32) == expected.view(torch.int32).item())
 
 
 def _moe(m, experts, terms, tail=False, padded=False, device="cuda"):
