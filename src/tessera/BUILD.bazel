@@ -1894,6 +1894,7 @@ ts_py_library(
         ":serving/__init__",
         ":serving/contract",
         ":serving/ext",
+        ":serving/platform_probe",
     ],
 )
 
@@ -2595,8 +2596,8 @@ ts_py_library(
         ":e4m3_operands",
         ":load_built",
         ":serving/__init__",
-        ":serving/backend",
         ":serving/ext",
+        ":serving/platform_probe",
     ],
 )
 
@@ -2658,6 +2659,17 @@ ts_py_library(
         ":serving/__init__",
         ":serving/host_topology",
         ":serving/telemetry",
+    ],
+)
+
+ts_py_library(
+    name = "serving/platform_probe",
+    srcs = [
+        "serving/platform_probe.py",
+    ],
+    deps = [
+        ":__init__",
+        ":arithmetic_models",
     ],
 )
 

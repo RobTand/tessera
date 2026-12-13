@@ -13503,6 +13503,7 @@ and `src/tessera/serving/backend.py` is the one place that speaks both
 dialects. It is a build and discovery concern only: `device.type` is still
 `"cuda"` on ROCm, so every `!= "cuda"` refusal in the tree keeps meaning what
 it meant, and nothing here is a second serving code path.
+The device probe and the flag spelling (`backend()`, `probed_platform_token()`, `offload_flags()`, `capability_token()`, `gcn_arch_token()`) are in the leaf `src/tessera/serving/platform_probe.py`, which imports no contract and no extension module. `backend.py` passes them on, and a loader that needs only the probe imports the leaf.
 
 - `backend()` is `"hip"` iff `torch.version.hip` is set -- the same fact
   torch's own `IS_HIP_EXTENSION` keys on, so the two cannot disagree.

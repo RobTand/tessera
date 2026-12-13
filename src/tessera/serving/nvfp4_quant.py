@@ -8,7 +8,7 @@ from tessera.load_built import load_built
 from tessera.serving.ext import STOCK_NVFP4_MODULE_NAME, native_source_path
 
 from . import ext
-from .backend import offload_flags, probed_platform_token
+from .platform_probe import offload_flags, probed_platform_token
 
 ROUTE_CAPACITIES = (16, 8, 4, 4)
 
