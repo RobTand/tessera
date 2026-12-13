@@ -400,7 +400,7 @@ __global__ void quantize_vec8(const __nv_bfloat16 *x, uint8_t *q, uint8_t *sf,
 // The specialized row encoders keep their residuals in registers.
 template<bool SwiGLU>
 int checked_width(int64_t k, int device) {
-    if (k == 1024 || k == 1792 || k == 2048 || k == 4096) return int(k);
+    if (k == 1024 || k == 1792 || k == 2048 || k == 4096 || k == 7168) return int(k);
     int max_shared = 0;
     C10_CUDA_CHECK(cudaDeviceGetAttribute(&max_shared, cudaDevAttrMaxSharedMemoryPerBlockOptin, device));
     cudaFuncAttributes attr;

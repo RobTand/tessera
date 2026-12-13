@@ -501,12 +501,15 @@ def test_routed_moe_grouped_prefill_dispatch():
         (64, 128, 128, 2, 4, 2),
         (64, 384, 256, 2, 4, 2),
         (64, 256, 384, 2, 4, 2),
+        (33, 128, 7168, 1, 1, 2),
     ]):
         x, ids, weights, w13, w2 = make_case(m, k, n, experts, top_k, 52500 + idx)
         names = kernel_names(lambda: nvfp4_multi_term_routed_moe(x, ids, weights, w13, w2, terms))
         assert any("routed_proj_grouped<" in name for name in names), (
             f"expected BK=128 routed_proj_grouped fallback for K={k} N={n}, launched={names}"
         )
+        if n == 7168:
+            assert any("quantize_pairs<7168,448,true" in name.replace(" ", "") for name in names), names
         assert not any("routed_proj_grouped_bk256" in name for name in names), (
             f"unexpected bk256 launch for K={k} N={n}, launched={names}"
         )
@@ -797,6 +800,13 @@ def test_quantize_vec8_prefill_parity_and_edges(k, terms):
     cpu = quantize_nvfp4_multi_term(x, terms)
     gpu = quantize_nvfp4_multi_term_cuda(x_cuda, terms)
     assert all(torch.equal(a.cpu(), b) for a, b in zip(gpu, cpu))
+    if k == 7168:
+        for offset in (1, 2):  # Scalar and bfloat162 loads, neither aligned for uint4.
+            storage = x_cuda.new_empty(x.numel() + offset)
+            view = storage[offset:].view_as(x_cuda).copy_(x_cuda)
+            assert view.data_ptr() % 16 == 2 * offset
+            gpu = quantize_nvfp4_multi_term_cuda(view, terms)
+            assert all(torch.equal(a.cpu(), b) for a, b in zip(gpu, cpu))
 
 
 @pytest.mark.parametrize("m", [1, 4])
