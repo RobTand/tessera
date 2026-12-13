@@ -4043,15 +4043,15 @@ def _encode_unit_steps(
         # row scale; under a compact block plane every column in a block
         # shares the block's scale, so normalising the compact table is
         # bit-identical to normalising the expanded ``[rows, cols]`` matrix.
-        weights = ((scale / scale.amax(dim=0, keepdim=True)) ** 2
-                   if trellis_weighting == "scale" else None)
-        if row_weight is not None:
-            # The row factor on the same per-position grid, normalised again
-            # per column: columns share the Viterbi state across rows, so the
-            # factor moves the path, and the column constant moves no argmin.
-            weights = (row_weight32.view(rows, 1).expand_as(scale) if weights is None
-                       else weights * row_weight32.view(rows, 1))
-            weights = weights / weights.amax(dim=0, keepdim=True)
+        if row_weight is None:
+            weights = ((scale / scale.amax(dim=0, keepdim=True)) ** 2
+                       if trellis_weighting == "scale" else None)
+        elif trellis_weighting == "scale":
+            combined = row_weight32[:, None] * scale.double().square()
+            weights = (combined / combined.amax(dim=0)).float()
+            weights.clamp_min_(torch.finfo(torch.float32).tiny)
+        else:
+            weights = row_weight32[:, None].expand_as(scale)
         # The pass writes ``planes`` on the final pass only; earlier passes
         # are immediately overwritten after the scale refit and need only
         # ``units`` (and ``ldlq_target`` under a reach floor).

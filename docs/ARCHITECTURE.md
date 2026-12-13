@@ -7552,6 +7552,10 @@ When verification is active, the writer compares the decoded bytes with
 the producer’s final codes and compact scales. A valid body word that
 selects a different weight fails this check.
 
+The trellis multiplies the bounded Fisher factor by the squared scale in
+FP64. It divides each column by its maximum before conversion to FP32.
+CHANNEL retains the original masses for its weighted median.
+
 The encoder checks the LDL feedback blocks in FP32 before use. The TCQ
 reference, graph, CUDA and Triton paths report invalid branch metrics and
 final costs. The encoder reads the batch flag with the final error and
