@@ -78,7 +78,6 @@ def test_the_fused_path_is_offered_on_cuda_and_on_a_qualified_hip_device(monkeyp
 
 
 def test_lut_swaps_follow_device_support_across_releases_and_allocators(monkeypatch):
-
     t = torch.ones(200)
     monkeypatch.setattr(torch.Tensor, "is_cuda", property(lambda self: True))
     monkeypatch.setattr(torch.cuda, "get_allocator_backend", lambda: "cudaMallocAsync")
@@ -160,7 +159,6 @@ def test_the_cuda_build_keeps_the_nvptx_spelling(monkeypatch):
 
 
 def test_all_encoder_builds_select_the_target_multiply(monkeypatch):
-
     calls = []
     language = types.ModuleType("triton.language")
     language.constexpr = object()

@@ -292,10 +292,93 @@ def _canonical_release_order(
     return torch.cat(chosen)
 
 
+def _last_pow2(v: int) -> int:
+    return 1 << (v.bit_length() - 1)
+
+
+def _div_up(a: int, b: int) -> int:
+    return -(-a // b)
+
+
+@dataclass(frozen=True)
+class SumPlan:
+    """The vector loads and block layout for one LUT cost."""
+
+    n: int
+    lanes: int      # block width: the threads of one block, a power of two
+    blocks: int     # ctas_per_output: the blocks the input is split across (1: none)
+    step: int       # the vectors between one thread's successive loads
+    vectors: int    # the most loads any thread makes
+
+    @property
+    def tail(self) -> int:
+        """Elements past the last whole four-element load."""
+        return self.n % 4
+
+    @property
+    def rows(self) -> int:
+        """The most staged block values one lane sums when ``blocks > 1``."""
+        return _div_up(self.blocks, self.lanes)
+
+
+_MIN_VECTORISED = 128
+
+
+@functools.lru_cache(maxsize=512)
+def sum_plan(n: int) -> SumPlan:
+    """Fix the CUDA Reduce.cuh layout to GB10 for all devices.
+
+    One output needs one row of threads. A block splits only at 256
+    values per thread, where its width is already 512. GB10 has 48 SMs
+    with 1536 threads each. These constants define the arithmetic order.
+    """
+    if n < _MIN_VECTORISED:
+        raise ValueError(f"vector loads need at least {_MIN_VECTORISED} targets, got {n}")
+    lanes = min(512, _last_pow2(n // 4))
+    values = _div_up(n, lanes)
+    blocks = 1
+    if values >= 256:
+        grid = 48 * (1536 // lanes)
+        blocks = max(min(grid, _div_up(values, 16)), _div_up(values, 256))
+    step = lanes * blocks
+    return SumPlan(n, lanes, blocks, step, _div_up(n // 4, step))
+
+
+def _sum_rows(values: torch.Tensor, width: int) -> torch.Tensor:
+    """Add successive rows to the same lanes. The last row can be short."""
+    acc = values.new_zeros((width, *values.shape[1:]))
+    for row in values.split(width):
+        acc[:len(row)].add_(row)
+    return acc
+
+
+def _lane_tree(lanes: torch.Tensor) -> torch.Tensor:
+    """Combine the two halves of each row until only lane zero remains."""
+    while lanes.shape[-1] > 1:
+        low, high = lanes.chunk(2, dim=-1)
+        lanes = low + high
+    return lanes.squeeze(-1)
+
+
 def _lut_cost(targets: torch.Tensor, weights: torch.Tensor, table: torch.Tensor) -> torch.Tensor:
-    """``sum_h A_h (s_h - nearest(table, s_h))^2`` -- the plane's weighted error."""
+    """Weighted error in the same order as the native and Triton swap kernels."""
     gap = (targets[:, None] - table[None, :]).abs().amin(dim=1)
-    return (weights * gap * gap).sum()
+    terms = (weights * gap) * gap
+    n = terms.numel()
+    if n < _MIN_VECTORISED:
+        return _lane_tree(_sum_rows(terms, _last_pow2(max(n, 1))))
+
+    plan = sum_plan(n)
+    end = n - plan.tail
+    acc = _sum_rows(terms[:end].reshape(-1, 4), plan.step)
+    if plan.tail:
+        acc[:plan.tail, 0].add_(terms[end:])
+    a, b, c, d = acc.unbind(1)
+    lanes = a + b + c + d
+    blocks = _lane_tree(lanes.view(plan.blocks, plan.lanes))
+    if plan.blocks == 1:
+        return blocks[0]
+    return _lane_tree(_sum_rows(blocks, plan.lanes))
 
 
 @functools.lru_cache(maxsize=32)

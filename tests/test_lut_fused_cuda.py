@@ -388,7 +388,7 @@ def test_run_lut_fits_mixed_device_deferred_scale_and_batched_tripwire(monkeypat
     monkeypatch.setattr(lf, "_plan", _bad_plan_for_u1)
     monkeypatch.setitem(lf.STATS, "tripped", 0)
     fused_before = lf.STATS["fused"]
-    with pytest.warns(RuntimeWarning, match="differed from torch"):
+    with pytest.warns(RuntimeWarning, match="differed from _lut_cost"):
         got = enc._run_lut_fits(reqs)
     assert lf.STATS["tripped"] == 1
     assert lf.STATS["fused"] == fused_before + 2
@@ -521,7 +521,7 @@ def test_duplicate_candidate_bytes_sets_deterministic_first_cost_and_falls_back(
     cands_dup[1] = cands_dup[0]
     monkeypatch.delenv("TESSERA_LUT_FUSED_TILE", raising=False)
     monkeypatch.setitem(lf.STATS, "tripped", 0)
-    with pytest.warns(RuntimeWarning, match="differed from torch"):
+    with pytest.warns(RuntimeWarning, match="differed from _lut_cost"):
         solo = lf.swap_passes_fused(s, w, tab, cands_dup, gv, 0, bracket, 4)
     assert solo is None
     assert lf.STATS["tripped"] == 1

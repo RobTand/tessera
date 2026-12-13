@@ -125,7 +125,7 @@ def _kernel_sum(terms, lanes, blocks):
                     acc[k] = add(acc[k], terms[4 * j + k])
             if block == 0 and lane < n % 4:
                 acc[0] = add(acc[0], terms[n - n % 4 + lane])
-            row.append(add(add(add(*acc[:2]), acc[2]), acc[3]))
+            row.append(add(add(add(acc[0], acc[1]), acc[2]), acc[3]))
         staged.append(tree(row))
     return tree(staged + [0.] * (lanes - blocks))
 
@@ -396,7 +396,7 @@ def test_the_tripwire_hands_a_wrong_replica_back_to_the_reference(monkeypatch):
     monkeypatch.setitem(lf.STATS, "tripped", 0)
     monkeypatch.setenv("TESSERA_LUT_FUSED", "1")
     fused_before = lf.STATS["fused"]
-    with pytest.warns(RuntimeWarning, match="differed from torch"):
+    with pytest.warns(RuntimeWarning, match="differed from _lut_cost"):
         got = enc._fit_lut(t, w, gs)
     assert_identical(ref, got, "after the tripwire")
     assert lf.STATS["tripped"] == 1 and lf.STATS["fused"] == fused_before
