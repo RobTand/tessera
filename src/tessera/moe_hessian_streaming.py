@@ -196,14 +196,9 @@ def _plan_layer(width, experts, budget_bytes):
     minimum = output + 2 * pair * ACCUMULATOR_BYTES
     if budget_bytes < minimum:
         raise GrammarError(f"budget_bytes {budget_bytes} at width {width} needs at least {minimum} bytes")
-    available = (budget_bytes - output) // ACCUMULATOR_BYTES
-    if available >= 2 * area:
-        return _Plan("resident", 1, area, output + 2 * square)
-    if available >= area + pair:
-        cells = available - area
-        return _Plan("routed", 1, cells, output + square + cells * ACCUMULATOR_BYTES)
-    cells = available // 2
-    return _Plan("both", 1, cells, output + 2 * cells * ACCUMULATOR_BYTES)
+    cells = min(area, (budget_bytes - output) // (2 * ACCUMULATOR_BYTES))
+    mode = "resident" if cells == area else "both"
+    return _Plan(mode, 1, cells, output + 2 * cells * ACCUMULATOR_BYTES)
 
 
 def _tiles(width, capacity):
@@ -223,7 +218,9 @@ def _tiles(width, capacity):
             group, free = [], capacity
             pending.append((r, c))
         elif r == c:
-            mid = r.start + h // 2
+            # Keep odd remainders last. Only a 2x2 split emits two adjacent singletons.
+            half = h // 2
+            mid = r.start + half + (half % 2 if h > 2 else 0)
             a, b = slice(r.start, mid), slice(mid, r.stop)
             pending.extend(((b, b), (a, a), (a, b)))
         else:
@@ -249,7 +246,13 @@ def _blocks(group, buffer):
         yield r, c, forward, reverse
 
 
-def _gram(group, buffer, left, right):
+def _gram(group, buffer, left, right, ledger):
+    if buffer.ndim == 2:
+        # Untiled callers round each batch product before the addition.
+        ledger.hold(buffer.nbytes)
+        buffer += left.T @ right
+        ledger.release(buffer.nbytes)
+        return
     for r, c, forward, reverse in _blocks(group, buffer):
         forward.addmm_(left[:, r].T, right[:, c])
         if r != c:
@@ -266,10 +269,7 @@ def _pass(batches, lo, hi, shared, routed, mass, count, device, ledger, group, f
         ledger.hold(batch_bytes, batch=True)
         tokens += x64.shape[0]
         if shared is not None:
-            if shared.ndim == 2:
-                shared.addmm_(x64.T, x64)
-            else:
-                _gram(group, shared, x64, x64)
+            _gram(group, shared, x64, x64, ledger)
         for e in range(lo, hi):
             rows = torch.nonzero(r64[:, e - lo] > 0).flatten()
             if rows.numel() == 0:
@@ -290,7 +290,7 @@ def _pass(batches, lo, hi, shared, routed, mass, count, device, ledger, group, f
             del w
             xs = x64.index_select(0, rows)
             ledger.hold(xs.nbytes, batch=True)
-            _gram(group, routed[e - lo], weighted, xs)
+            _gram(group, routed[e - lo], weighted, xs, ledger)
             ledger.release(weighted.nbytes + xs.nbytes, batch=True)
             del weighted, xs
         ledger.release(batch_bytes, batch=True)
@@ -332,17 +332,11 @@ def _diagonal(out, blend):
 
 
 def _write_tiles(out, group, shared, routed, mass, eps):
-    local = shared.ndim == 1
-    if local:
-        _blend(shared, routed, mass, eps)
+    _blend(shared, routed, mass, eps)
     for r, c, forward, reverse in _blocks(group, routed):
-        if not local:
-            _blend(shared[r, c], forward, mass, eps)
         if r == c:
             _diagonal(out[r, c], forward)
         else:
-            if not local:
-                _blend(shared[c, r], reverse, mass, eps)
             _mirror(out, r, c, forward, reverse)
 
 
@@ -366,14 +360,14 @@ def stream_layer(batches: Callable[[], Iterable[tuple[torch.Tensor, torch.Tensor
     chunk = plan.chunk
     batches = _Replay(batches, width, experts)
     ledger = _Ledger()
-    shape = (plan.cells,) if plan.mode == "both" else (width, width)
+    shape = (width, width) if plan.mode == "chunk" else (plan.cells,)
     shared = torch.empty(shape, dtype=torch.float64, device=device)
     ledger.hold(shared.nbytes)
     mass, count = [0.0] * experts, [0] * experts
     tokens = passes = 0
     for lo in range(0, experts, chunk):
         hi = min(lo + chunk, experts)
-        routed = shared.new_empty((hi - lo, plan.cells))
+        routed = shared.new_empty((hi - lo, *shape))
         ledger.hold(routed.nbytes)
         for index, group in enumerate(_tiles(width, plan.cells)):
             accumulate = plan.mode == "both" or passes == 0
@@ -395,7 +389,7 @@ def stream_layer(batches: Callable[[], Iterable[tuple[torch.Tensor, torch.Tensor
             if plan.mode == "chunk":
                 out = torch.empty(width, width, dtype=torch.float32, device=device)
                 ledger.hold(out.nbytes + 2 * shared.nbytes)
-                out.copy_(_finalize(shared, routed[e - lo].view_as(shared), mass[e], eps))
+                out.copy_(_finalize(shared, routed[e - lo], mass[e], eps))
                 ledger.release(2 * shared.nbytes)
             if e == hi - 1:
                 ledger.release(routed.nbytes)

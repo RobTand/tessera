@@ -209,7 +209,7 @@ def test_a_budget_that_holds_no_expert_is_refused_by_name():
                          sink=lambda *_: None, budget_bytes=budget)
 
 
-@pytest.mark.parametrize("width,mode", [(7168, "resident"), (8192, "routed")])
+@pytest.mark.parametrize("width,mode", [(7168, "resident"), (8192, "both")])
 def test_wide_layer_plans_without_allocating_the_grams(width, mode):
     area = width ** 2
     minimum = 4 * area + 32
@@ -225,6 +225,42 @@ def test_wide_layer_plans_without_allocating_the_grams(width, mode):
             assert plan.peak_bytes == 36 * area
     with pytest.raises(GrammarError, match=rf"budget_bytes.*width {width}.*{minimum} bytes"):
         streaming._plan_layer(width, E, minimum - 1)
+
+
+@pytest.mark.parametrize("width", [29, 32, 7168, 8192])
+def test_more_memory_never_increases_tile_passes(width):
+    area = width ** 2
+    budgets = (range(4 * area + 32, 40 * area + 1) if width <= 32 else
+               sorted((12 * area, 12 * area + 16, 13 * area, 1 << 30, 20 * area, 36 * area)))
+    previous = (area + 1) // 2
+    cells = None
+    for budget in budgets:
+        plan = streaming._plan_layer(width, E, budget)
+        if plan.cells == cells:
+            continue
+        cells = plan.cells
+        for passes, _ in enumerate(streaming._tiles(width, plan.cells), 1):
+            assert passes <= previous, (width, budget, plan.cells)
+        if budget == 4 * area + 32:
+            assert passes == (area + 1) // 2
+        if width >= 7168 and budget in (12 * area, 12 * area + 16, 13 * area):
+            assert passes == 2
+        previous = passes
+
+
+def test_untiled_gram_rounds_each_batch_product_before_addition(monkeypatch):
+    def refuse_fusion(*args, **kwargs):
+        pytest.fail("untiled addmm_ can fuse the batch product with the previous sum")
+
+    monkeypatch.setattr(torch.Tensor, "addmm_", refuse_fusion)
+    delta = 2.0 ** -27
+    x = torch.tensor([[1., -1.], [1. + delta, 1. - delta]], dtype=torch.float64)
+    p = torch.tensor([[1., 0.], [1., 0.]])
+    outputs = []
+    stream_layer(_batches(x, p, 1), width=2, experts=2, eps=0.,
+                 sink=lambda e, H: outputs.append(H))
+    # The second product rounds to 1 in FP64. A fused add retains -delta².
+    assert [H[0, 1].item() for H in outputs] == [0., 0.]
 
 
 @pytest.mark.parametrize("width", [16, 29, 32])
