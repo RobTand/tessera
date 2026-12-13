@@ -56,6 +56,7 @@ import torch
 
 from .window_cost import (
     WindowCost,
+    _front_refusal,
     require_float32_default_dtype,
     require_window_chunk,
     traceback_dtype,
@@ -1015,7 +1016,7 @@ def _select_cuda_kind(device, window_bits: int, rate: int, arity: int,
     """Return the CUDA C++ kernel variant for this shape, or ``None`` for Triton."""
     kind = "a1" if arity == 1 else "a2_u8" if arity == 2 and has_u8_table else None
     if (kind is None or window_bits != 14 or rate not in _CUDA_RATES[kind]
-            or _triton_override_active()):
+            or _front_refusal() or _triton_override_active()):
         return None
     if _cuda_ext(device) is None:
         return None

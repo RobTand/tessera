@@ -51,12 +51,17 @@ def require_window_chunk(chunk: int) -> int:
     return chunk
 
 
+def _front_refusal() -> str | None:
+    dtype = torch.get_default_dtype()
+    if dtype != torch.float32:
+        return f"fused window Viterbi requires a float32 default dtype, got {dtype}"
+    return None
+
+
 def require_float32_default_dtype() -> None:
     """Refuse non-float32 default dtypes before launching fp32 fused kernels."""
-    if torch.get_default_dtype() != torch.float32:
-        raise GrammarError(
-            f"fused window Viterbi accumulates in float32, not default dtype {torch.get_default_dtype()}"
-        )
+    if refusal := _front_refusal():
+        raise GrammarError(refusal)
 
 
 def window_chunk_bytes(device=None) -> int:

@@ -421,6 +421,9 @@ def tcq(monkeypatch, stubs):
     monkeypatch.setattr(enc._TCQPlan, "bind", lambda plan, targets, weights: stubs.log("bind", stubs.stream()))
     plan = make_plan(monkeypatch, stubs, enc._TCQPlan, "run", "cost_a").plan
     plan.anchors = plan.bits = torch.zeros(4, 3, dtype=torch.long)
+    plan.cost = torch.zeros(3, 1)
+    plan.end = torch.zeros(3, dtype=torch.long)
+    plan.invalid = torch.zeros(3, dtype=torch.bool)
     yield stubs
     enc.tcq_plan_cache_clear()
 
@@ -647,7 +650,8 @@ def with_planes(tcq, monkeypatch):
     buffers = [name for name in type(plan).__slots__ if name not in ("device", "graph", "done")]
     for name in buffers:
         setattr(plan, name, Plane(tcq.log, name))
-    monkeypatch.setattr(enc._TCQPlan, "sse", lambda plan: tcq.log("sse") or 0.0)
+    monkeypatch.setattr(enc._TCQPlan, "finish_cost",
+                        lambda plan, bits, want_sse, flag: (tcq.log("sse") or 0.0) if want_sse else None)
     return lambda stream, run, want_sse=False: [
         *[("record_stream", (stream, name)) for name in buffers], ("bind", stream), (run, stream),
         ("clone", "anchors"), ("clone", "bits"), *[("sse", None)] * want_sse, ("record", stream)]
