@@ -17,6 +17,7 @@ front of ``2^L``. The CUDA tests run only on a GPU box.
 """
 from __future__ import annotations
 
+import contextlib
 from contextlib import nullcontext
 
 import pytest
@@ -519,7 +520,7 @@ def test_a_worker_that_exits_during_a_budget_scan_does_not_deadlock_it(monkeypat
         plans["probe"] = SimpleNamespace(device=probe, buffer_bytes=5)
         maps.append(weakref.ref(plans))
         made.set()
-        assert leave.wait(timeout=60)
+        assert leave.wait(timeout=30)
 
     real_key = wv._device_key
 
@@ -527,18 +528,26 @@ def test_a_worker_that_exits_during_a_budget_scan_does_not_deadlock_it(monkeypat
         if device is not probe:
             return real_key(device)
         leave.set()                  # the worker exits while the scan holds its map
-        exiting.join(timeout=60)
+        exiting.join(timeout=30)
         witness.append(not exiting.is_alive() and maps[0]() is not None)
         return meta
 
-    exiting = threading.Thread(target=worker)
-    exiting.start()
-    assert made.wait(timeout=60)
-    monkeypatch.setattr(wv, "_device_key", key)
+    exiting = threading.Thread(target=worker, daemon=True)
     scan = threading.Thread(target=lambda: totals.append(wv._retained_bytes(meta)), daemon=True)
-    scan.start()
-    scan.join(timeout=60)
-    assert not scan.is_alive(), "the scan deadlocked when the exited worker's map died inside it"
+    try:
+        exiting.start()
+        assert made.wait(timeout=30)
+        monkeypatch.setattr(wv, "_device_key", key)
+        scan.start()
+        scan.join(timeout=30)
+        assert not scan.is_alive(), "the scan deadlocked when the exited worker's map died inside it"
+    finally:
+        leave.set()
+        if scan.is_alive():
+            # A deadlocked scan holds the budget lock, and interpreter exit would wait on it.
+            # A plain lock is released from any thread; the reentrant one refuses.
+            with contextlib.suppress(RuntimeError):
+                wv._PLAN_BUDGET_LOCK.release()
     assert witness == [True] and totals == [base + 5] and maps[0]() is None
     assert wv._retained_bytes(meta) == base
 
