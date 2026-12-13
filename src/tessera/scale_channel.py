@@ -578,25 +578,25 @@ def _land_refit(A, B, A_euc, B_euc, stored, floor, global_scale, bump):
     return stored_out, stored_out.float() * global_scale
 
 
-def _land_batch(inputs, globals_, land):
+def _land_batch(inputs, options, land):
     # A Python scalar divisor and a tensor divisor can take different CUDA
     # division kernels. Group equal globals to retain the single-unit op.
     groups = {}
-    for i, g in enumerate(globals_):
-        groups.setdefault((g, tuple(x is None for x in inputs[i])), []).append(i)
+    for i, scalars in enumerate(options):
+        groups.setdefault((scalars, tuple(x is None for x in inputs[i])), []).append(i)
     failures = []
     bump = partial(_bump_below_floor, failures=failures)
     results = [None] * len(inputs)
-    for (g, _), indices in groups.items():
+    for (scalars, _), indices in groups.items():
         fields = zip(*(inputs[i] for i in indices))
         args = [None if col[0] is None else torch.stack(col) for col in fields]
-        stored, effective = land(*args, g, bump)
+        stored, effective = land(*args, *scalars, bump)
         for i, result in zip(indices, zip(stored.unbind(), effective.unbind())):
             results[i] = result
     if failures and bool(torch.stack(failures).any()):
         # Recreate the first refusal with its own row count, floor and global.
-        for args, g in zip(inputs, globals_):
-            land(*args, g, _bump_below_floor)
+        for args, scalars in zip(inputs, options):
+            land(*args, *scalars, _bump_below_floor)
     return results
 
 
@@ -604,12 +604,13 @@ def _run_channel_inits(reqs):
     inputs = [_initial_targets(r.work, r.sigma, r.reach) for r in reqs]
     globals_ = _channel_globals(torch.stack([scale for scale, _, _ in inputs]),
                                 [r.row_weight for r in reqs])
-    return [(*pair, g) for pair, g in zip(_land_batch(inputs, globals_, _land_initial), globals_)]
+    landed = _land_batch(inputs, [(g,) for g in globals_], _land_initial)
+    return [(*pair, g) for pair, g in zip(landed, globals_)]
 
 
 def _run_channel_refits(reqs):
     inputs = [(*_refit_quadratic(r.work, r.units, r.metric), r.stored, r.floor) for r in reqs]
-    return _land_batch(inputs, [r.global_scale for r in reqs], _land_refit)
+    return _land_batch(inputs, [(r.global_scale,) for r in reqs], _land_refit)
 
 
 def channel_scale_field(
