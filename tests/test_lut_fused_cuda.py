@@ -35,13 +35,12 @@ def _bits(x) -> int:
 
 
 def _unit(n: int, seed: int, dead_frac: float = 0.0):
-    g = torch.Generator(device="cuda").manual_seed(seed)
-    t = torch.exp(torch.randn(n, device="cuda", generator=g) * 0.7)
-    w = torch.exp(torch.randn(n, device="cuda", generator=g) * 1.2)
+    g = torch.Generator(device="cpu").manual_seed(seed)
+    t = torch.exp(torch.randn(n, device=g.device, generator=g) * 0.7)
+    w = torch.exp(torch.randn(n, device=g.device, generator=g) * 1.2)
     if dead_frac > 0.0:
-        w = torch.where(torch.rand(n, device="cuda", generator=g) < dead_frac,
-                        torch.zeros_like(w), w)
-    return t.contiguous(), w.contiguous()
+        w = torch.where(torch.rand(n, device=g.device, generator=g) < dead_frac, torch.zeros_like(w), w)
+    return t.to(device="cuda").contiguous(), w.to(device="cuda").contiguous()
 
 
 def _global_scale(t: torch.Tensor) -> float:
