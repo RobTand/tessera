@@ -438,7 +438,7 @@ if __name__=='__main__': unittest.main()
 
 
 def _rd_widths(q):
-    """The run widths a k-step rung q256 mixes: one whole rate, or the two that bracket it."""
+    """The run widths a table rung q256 mixes: one whole rate, or the two that bracket it."""
     low, remainder = divmod(q, 256)
     return [low, low + 1] if remainder else [low]
 

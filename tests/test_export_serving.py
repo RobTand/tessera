@@ -548,6 +548,23 @@ def test_an_encode_batch_the_exporter_cannot_honour_is_refused(tmp_path, monkeyp
                 *extra, config=_config(1))
 
 
+@pytest.mark.parametrize("options,reason", [
+    (["--cached-units", "cache", "--cached-units-sha256", digest], "64 lowercase hexadecimal")
+    for digest in ("a" * 63, "A" * 64, "g" * 64, "a" * 64 + "\n")
+] + [
+    (["--cached-units-sha256", "0" * 64], "requires --cached-units or --cached-expert-units"),
+    (["--allow-manifest-producers"], "requires --cached-units or --cached-expert-units"),
+    (["--cached-expert-units", "cache", "--cached-units-sha256", "0" * 64,
+      "--allow-manifest-producers"], "not allowed with argument --cached-units-sha256"),
+])
+def test_cached_manifest_options_refuse_before_export(monkeypatch, capsys, options, reason):
+    monkeypatch.setattr(sys, "argv", ["export", "src", "out", *options])
+    with pytest.raises(SystemExit) as error:
+        export.main()
+    assert error.value.code == 2
+    assert reason in capsys.readouterr().err.split("error: ")[-1]
+
+
 # --------------------------------------------------------------------------
 # The packaging projection: what a wheel ships of a tracked tree
 # --------------------------------------------------------------------------
@@ -666,7 +683,9 @@ def cached_slice(dense_slice_baseline, tmp_path, monkeypatch):
     root, run, fresh = dense_slice_baseline
     monkeypatch.setattr(export, "encode_dense_role", lambda *a, **kw: pytest.fail("cache encoded a role"))
 
-    def adopt(bundle, *options):
+    def adopt(bundle, *options, pin=True):
+        if pin:
+            options += ("--cached-units-sha256", hashlib.sha256((root / bundle).read_bytes()).hexdigest())
         return run(tmp_path / "cached", "--cached-units", root / bundle,
                    "--producer-authority", authority.PATH, *options)
 
@@ -677,6 +696,39 @@ def cached_slice(dense_slice_baseline, tmp_path, monkeypatch):
 def test_cached_dense_slice_export(cached_slice, schema):
     root, adopt, fresh = cached_slice
     assert adopt(schema, "--input-scales", root / "scales.safetensors") == fresh
+
+
+@pytest.mark.parametrize("schema", ["rooted", "composed"])
+def test_unpinned_manifest_cannot_load_producers(cached_slice, monkeypatch, schema):
+    root, adopt, _ = cached_slice
+    monkeypatch.setattr("tessera.historical_producer.load_historical_producer",
+                        lambda *a, **kw: pytest.fail("loaded an untrusted manifest producer"))
+    with pytest.raises(SystemExit, match="--cached-units-sha256.*--allow-manifest-producers"):
+        adopt(schema, "--input-scales", root / "scales.safetensors", pin=False)
+
+
+@pytest.mark.parametrize("schema", ["flat", "composed"])
+def test_manifest_digest_mismatch_precedes_bundle(cached_slice, monkeypatch, schema):
+    root, adopt, _ = cached_slice
+    path = root / schema
+    raw = path.read_bytes()
+    expected, actual = (hashlib.sha256(data).hexdigest() for data in (raw + b"\n", raw))
+    monkeypatch.setattr("tessera.cached_unit.CachedUnitBundle",
+                        lambda *a, **kw: pytest.fail("constructed a bundle before authentication"))
+    monkeypatch.setattr("tessera.historical_producer.load_historical_producer",
+                        lambda *a, **kw: pytest.fail("loaded a producer before authentication"))
+    with pytest.raises(ValueError, match="--cached-units-sha256") as error:
+        adopt(schema, "--input-scales", root / "scales.safetensors", "--cached-units-sha256", expected, pin=False)
+    assert all(field in str(error.value) for field in (str(path), expected, actual))
+
+
+def test_explicit_manifest_producer_opt_in(cached_slice, tmp_path):
+    root, adopt, fresh = cached_slice
+    assert adopt("composed", "--input-scales", root / "scales.safetensors",
+                 "--allow-manifest-producers", pin=False) == fresh
+    receipt = _part_manifest(tmp_path / "cached")["cached_units"]
+    assert receipt["manifest_trust"] == "allow_manifest_producers"
+    assert receipt["manifest_raw_sha256"] == hashlib.sha256((root / "composed").read_bytes()).hexdigest()
 
 
 def _produce_dense_slice(root, window):

@@ -79,8 +79,8 @@ def _geometry_v1(geom):
 
 def _geometry_register_direct(geom):
     """The register-direct decoder (``tessera.regdirect_routed``): each warp decodes its own MMA
-    A fragment from fragment-order units (``tessera.fragment_wire``), one rate per 32-column
-    k-step, at most two adjacent rates per unit, and prefetches words into registers."""
+    A fragment from fragment-order units (``tessera.fragment_wire``), one rate per 32-column k-step.
+    A cell states measured kernel geometry; ``fragment_geometry.require_routed_stack`` admits whole-bit rungs only."""
     decode,alignment,sm,reg,bits=(geom[k] for k in ('decode_width','alignment','shared_memory','register_pressure','bits_per_256_weight_tile'))
     rates=decode.get('run_widths')
     _require(isinstance(rates,list) and rates and all(_integer(r) and r in FRAGMENT_RATES for r in rates) and len(rates)<=2
@@ -230,8 +230,7 @@ def validate_table(table):
     _require(isinstance(required, list) and required, "required cells missing")
     keys = [_cell(c) for c in required]
     _require(len(keys) == len(set(keys)) and len({k[0] for k in keys}) == len(keys), "duplicate required cell")
-    # A shape may carry its own rung grid (k-step rungs: 2 q256 at K=4096, 16 per TP2 rank
-    # of a K=1024 down).  A rung owes exactly the cells whose shape grid it lies on.
+    # A shape may carry its own rung grid.  A rung owes exactly the cells whose shape grid it lies on.
     shape_steps = scope.get("grid_steps_q256")
     if shape_steps is not None:
         _require(table["schema"] != "fleet.rung_allowability.v1", "per-shape rung grids need table schema v2 or later")

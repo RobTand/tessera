@@ -78,7 +78,8 @@ def test_cached_embedding_checkpoint(tmp_path, monkeypatch, owner, architecture,
                 "manifest": {"path": str(child), "sha256": hashlib.sha256(child.read_bytes()).hexdigest()},
                 "producer_package": {"path": str(package), "sha256": seal}}]}
         cache.write_text(json.dumps(doc))
-        run_export(monkeypatch, src, destination, plan, "--cached-units", cache, *capture_options, *extra)
+        pin = ["--cached-units-sha256", hashlib.sha256(cache.read_bytes()).hexdigest()] if historical else []
+        run_export(monkeypatch, src, destination, plan, "--cached-units", cache, *pin, *capture_options, *extra)
 
     monkeypatch.setattr(embedding_export, "encode_linear", lambda *a, **kw: pytest.fail("embedding re-encoded"))
     adopt(out, "--stock-twin", twin)
@@ -221,22 +222,29 @@ def test_partition_cached_manifest_uses_one_snapshot(tmp_path, monkeypatch):
     cache.write_bytes(raw_v1)
     manifest_v2 = {"schema": cached_unit.CACHE_SCHEMA, "source": source_identity(src), "units": {}}
     swapped = []
-    real_export_identity = export_serving.export_identity
+    real_open = os.open
 
-    def swap_manifest(*args, **kwargs):
-        replacement = tmp_path / "manifest.replacement.json"
-        replacement.write_text(json.dumps(manifest_v2))
-        replacement.replace(cache)
-        swapped.append(True)
-        return real_export_identity(*args, **kwargs)
+    def swap_manifest(path, *args, **kwargs):
+        fd = real_open(path, *args, **kwargs)
+        if os.path.samestat(os.fstat(fd), cache.stat()):
+            replacement = tmp_path / "manifest.replacement.json"
+            replacement.write_text(json.dumps(manifest_v2))
+            replacement.replace(cache)
+            swapped.append(True)
+        return fd
 
-    monkeypatch.setattr(export_serving, "export_identity", swap_manifest)
+    monkeypatch.setattr(os, "open", swap_manifest)
     run_export(monkeypatch, src, part_out, plan, "--cached-units", cache,
+               "--cached-units-sha256", expected_raw_sha256,
                "--partition", "0/1", "--partition-runtime-image", "tessera/test@sha256:" + "0" * 64)
     assert swapped == [True]
     part_manifest = json.loads((part_out / export_serving.WIRE_MANIFEST_NAME).read_text())
-    assert part_manifest["export_partition"]["identity"]["options"]["cached_units_sha256"] == expected_raw_sha256
+    options = part_manifest["export_partition"]["identity"]["options"]
+    assert options["cached_units_sha256"] == expected_raw_sha256
+    assert options["cached_units_trust"] == "pinned"
     assert part_manifest["cached_units"]["manifest_sha256"] == expected_canonical_sha256
+    assert part_manifest["cached_units"]["manifest_raw_sha256"] == expected_raw_sha256
+    assert part_manifest["cached_units"]["manifest_trust"] == "pinned"
 
     fifo = tmp_path / "manifest.fifo"
     os.mkfifo(fifo)

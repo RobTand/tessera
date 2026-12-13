@@ -71,6 +71,7 @@ from tessera.slicing import (
     slice_unit,
 )
 from tessera.container import SCHEMA_MINOR
+from tessera.encoder_identity import _gaussian_stream, encoder_fixture_id
 from tessera.manifest import BodyKind, ScalePlaneKind, ShardOrigin
 from tessera.planes import (
     CANONICAL_PLANE_ORDER,
@@ -86,21 +87,19 @@ from tessera.unit_artifact import build_unit_artifact, parse_unit_artifact
 CODE = ConvCode(memory=6)
 GRIDS = {g.name: g for g in SERIALISABLE_GRIDS.values()}
 
-#: The bytes the encoder writes for three small units, one per shipping wire
-#: recipe, in the minor-7 envelope (tessera#144): the COMPLETION descriptor
-#: moved behind SCALE_REFINE, the header minor byte is 7, and the
-#: behaviour-derived encoder identity moved with them.  Their payload and
-#: envelope are pinned together because those are the bytes served. Issue #360
-#: updates the CHANNEL refit and derived identity; the two LUT payloads stay
-#: identical under their old stamp. The CHANNEL unit changes two scale words
-#: and seven body choices. Receipts: channel-refit-cancellation-2026-09-06.md.
-CURRENT_ENCODER_UNIT_DIGESTS = {
+#: The payload the encoder writes for three small units, one per shipping wire
+#: recipe, from the portable draw: ``payload_digest`` and blob length.  The
+#: stamp is held to the rule ``encoder_fixture_id()``, because whole-blob pins
+#: move with each intended identity change and rotted unseen (tessera#2916).
+#: Other manifest bytes are held only by the length; ``LAYOUT_DIGESTS`` pins
+#: them for the encoder-free artifact.
+ENCODER_UNIT_PAYLOADS = {
     "e4m3-window-channel": (
-        "482e1ae55bac89f68513bfab0a3ce613d28180bfe9ff9d65ec38956a6be6724c", 21192),
+        "7146a915142b3e64274820d184d465225693071f649c0c1466c9cbdaf0131b72", 21192),
     "e2m1-tcq-lut-release": (
-        "a7dccfb6bcbcaf20373b849609089306acf34e22f0911c208964ac84e0aa89a0", 8431),
+        "130c18c7acffc232361dad5fd3ad3fa609343fc3d01cf47cd8f654ecb442f28c", 8431),
     "e2m1x2-subcap-window-lut": (
-        "bddea472944c748065b7ce17095ef7f59e46fed318814b73b4c4b3b7284bcea1", 8092),
+        "e48a27dc608aa7cfb79791dae82872b09c53be4d985b5c81289e9d2a3c481846", 8092),
 }
 
 #: The same, for the encoder-free artifact ``artifact_fixtures.make_artifact`` builds --
@@ -134,10 +133,15 @@ needs_cuda = pytest.mark.skipif(
 
 
 def _encode(label, grid, q256, released=0, rows=32, cols=256, seed=7,
-            device=DEVICE):
-    """One unit at its grid's shipping recipe, plus the forests it needs."""
+            device=DEVICE, portable=False):
+    """One unit at its grid's shipping recipe, plus the forests it needs.
+
+    ``portable`` draws the same weight bits on each ISA; ``torch.randn`` does not.
+    """
     torch.manual_seed(seed)
-    weight = (torch.randn(rows, cols) * 0.02).to(device)
+    draw = (torch.tensor(_gaussian_stream(seed, rows * cols)).reshape(rows, cols)
+            if portable else torch.randn(rows, cols))
+    weight = (draw * 0.02).to(device)
     recipe = wire_recipe(grid, q256)
     sigma = (recipe.channel_sigma
              if recipe.scale_plane is ScalePlaneKind.CHANNEL else None)
@@ -168,7 +172,7 @@ CASES = [
 ]
 
 
-def _case(label):
+def _case(label, **encode):
     entry = next(c for c in CASES if c[0] == label)
     _label, name, q256, released, cols = entry
     grid = GRIDS[name]
@@ -176,7 +180,7 @@ def _case(label):
         q256 = tcq_cap_q256(grid)
     elif q256 < 0:
         q256 = tcq_cap_q256(grid) + q256
-    return _encode(label, grid, q256, released, cols=cols)
+    return _encode(label, grid, q256, released, cols=cols, **encode)
 
 
 @pytest.fixture(scope="module")
@@ -230,13 +234,15 @@ def test_layout_bytes_are_what_each_layout_writes(key, digest):
     assert hashlib.sha256(blob).hexdigest() == digest
 
 
-@needs_cuda
-@pytest.mark.parametrize("label", sorted(CURRENT_ENCODER_UNIT_DIGESTS))
-def test_encoded_unit_bytes_match_encoder_identity_baseline(label):
-    """A real unit pins payload bytes together with its encoder identity."""
-    digest, size = CURRENT_ENCODER_UNIT_DIGESTS[label]
-    _unit, _forests, _grid, blob = _case(label)
-    assert (len(blob), hashlib.sha256(blob).hexdigest()) == (size, digest)
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=needs_cuda)])
+@pytest.mark.parametrize("label", sorted(ENCODER_UNIT_PAYLOADS))
+def test_encoded_unit_bytes_match_encoder_identity_baseline(label, device):
+    """A unit's payload is pinned on CPU on every lane, and on CUDA if present."""
+    digest, size = ENCODER_UNIT_PAYLOADS[label]
+    blob = _case(label, device=device, portable=True)[3]
+    manifest = parse_unit_artifact(blob, device="cpu").manifest
+    assert (len(blob), manifest.payload_digest.hex()) == (size, digest)
+    assert manifest.encoder_fixture_id == encoder_fixture_id()
 
 
 @needs_cuda

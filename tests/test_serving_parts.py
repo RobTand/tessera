@@ -6,6 +6,7 @@ import json
 import stat
 import sys
 from collections import UserString
+from functools import partial
 from importlib import import_module
 from pathlib import Path
 
@@ -16,6 +17,7 @@ from tessera import serving_parts as parts
 from tessera.metadata import FP8_T2, NVFP4_T2
 
 
+from cpu_trellis_memo import _cpu_trellis_memo
 from serving_parts_support import _fixture, _tensor_file, SHARD_A, SHARD_B
 
 
@@ -489,26 +491,9 @@ def test_partitioned_expert_wires_equal_one_process_export(tmp_path, monkeypatch
     plan.write_text(json.dumps({"schema": schema, **{stack: {"grid": "E4M3", "q256": 896} for stack in stacks}}))
     monkeypatch.delenv("TESSERA_FUSED_E4M3_MMA", raising=False)
     common = ["--target-platform", "sm_86", "--grid", "E4M3", "--q256", "1024", "--device", "cpu", "--plan-json", str(plan)]
-    encode = import_module("tessera.encode")
-    building = import_module("tessera.fixture_build").building
-    solve = encode._viterbi_window_cpu
-    solutions = {}
-
-    def solve_once(tuples, wrows, table, window_bits, rate, cols, chunk, want_sse=True, nonfinite=None):
-        args = (tuples, wrows, table, window_bits, rate, cols, chunk, want_sse)
-        if building():
-            return solve(*args, nonfinite)
-        inputs = tuple(None if t is None else (t.shape, t.stride(), t.dtype, t.numpy().tobytes())
-                       for t in (tuples, wrows, table))
-        key = (inputs, window_bits, rate, cols, chunk, want_sse)
-        if key not in solutions:
-            solutions[key] = solve(*args, nonfinite)
-        elif nonfinite is not None:
-            nonfinite.logical_or_(solutions[key][0].lt(0).any())
-        states, sse = solutions[key]
-        return states.clone(), sse
-
-    monkeypatch.setattr(encode, "_viterbi_window_cpu", solve_once)
+    monkeypatch.setattr(*_cpu_trellis_memo())
+    if not torch.cuda.is_available():  # The partition merge is the subject. A CUDA host keeps the default refit.
+        monkeypatch.setattr(exporter, "encode_linear_planes", partial(exporter.encode_linear_planes, scale_refit=0))
     paths = []
     for rank in range(2):
         out = tmp_path / f"export{rank}"

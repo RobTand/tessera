@@ -482,8 +482,8 @@ def test_cached_packaging_never_calls_encoder(encoded, monkeypatch):
     assert accepted.blob == encoded[1]
 
 
-@pytest.mark.parametrize("historical", [False, True])
-def test_export_consumes_complete_bundle_without_encoder(tmp_path, encoded, monkeypatch, historical):
+@pytest.mark.parametrize("historical,pinned", [(False, False), (True, False), (False, True)])
+def test_export_consumes_complete_bundle_without_encoder(tmp_path, encoded, monkeypatch, historical, pinned):
     from safetensors import safe_open
     from safetensors.torch import save_file
     from tessera.serving_parts import source_identity
@@ -523,6 +523,9 @@ def test_export_consumes_complete_bundle_without_encoder(tmp_path, encoded, monk
     manifest = {"schema": _api().CACHE_SCHEMA, "source": source_identity(src), "units": records}
     manifest_path = cache / "manifest.json"
     manifest_path.write_text(json.dumps(manifest))
+    digest = hashlib.sha256(manifest_path.read_bytes()).hexdigest()
+    if pinned:
+        old_flags.extend(["--cached-units-sha256", digest])
     plan_path = tmp_path / "plan.json"
     plan_path.write_text(json.dumps(choices))
     def forbidden(*args, **kwargs):
@@ -539,6 +542,8 @@ def test_export_consumes_complete_bundle_without_encoder(tmp_path, encoded, monk
             assert parse_fused(packed)[0].blob == originals[name]
     receipt = json.loads((out / "tessera_serving_manifest.json").read_text())
     assert receipt["cached_expert_units"]["planned_units"] == 3
+    assert receipt["cached_expert_units"]["manifest_raw_sha256"] == digest
+    assert receipt["cached_expert_units"]["manifest_trust"] == ("pinned" if pinned else "unpinned")
     if historical:
         assert receipt["cached_expert_units"]["historical_producer"]["source_sha256"] == source_sha256
     assert len(receipt["modules"][STACK]["roles"]) == 3
@@ -676,6 +681,17 @@ def test_cache_manifest_rejects_duplicate_json_keys(tmp_path):
     path.write_text('{"units": {"same": 1, "same": 2}}')
     with pytest.raises(ValueError, match="duplicate"):
         api.read_manifest(path)
+
+
+@pytest.mark.parametrize("linked", ["file", "directory"])
+def test_cache_manifest_refuses_symlinks(tmp_path, monkeypatch, linked):
+    monkeypatch.chdir(tmp_path)
+    Path("cache").mkdir()
+    path = Path("cache/manifest.json")
+    path.write_text("{}")
+    Path("link").symlink_to(path if linked == "file" else path.parent)
+    with pytest.raises(ValueError, match="regular file"):
+        _api().read_manifest(Path("link" if linked == "file" else "link/manifest.json"))
 
 
 def test_encoding_identity_is_shared_by_dense_and_projected_callers():

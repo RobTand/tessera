@@ -358,6 +358,65 @@ def _producible_name(expr: ast.expr | None, tree: ast.AST, lineno: int,
     return None
 
 
+def _fixed_imports(tree: ast.Module, site: ast.Call) -> dict[str, str]:
+    """Accept only unconditional module imports with no other binding anywhere in the file."""
+    imports = {}
+    blocked = set()
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            for alias in node.names:
+                name = alias.asname or alias.name.split(".")[0]
+                if name == "*":
+                    return {}
+                if (name in imports or node not in tree.body or node.lineno > site.lineno
+                        or getattr(node, "level", 0) or "." in alias.name):
+                    blocked.add(name)
+                elif isinstance(node, ast.ImportFrom):
+                    imports[name] = f"{node.module}.{alias.name}"
+                else:
+                    imports[name] = alias.name
+        elif isinstance(node, (ast.Global, ast.Nonlocal)):
+            blocked.update(node.names)
+        elif isinstance(node, ast.Name) and not isinstance(node.ctx, ast.Load):
+            blocked.add(node.id)
+        elif isinstance(node, ast.arg):
+            blocked.add(node.arg)
+        elif isinstance(node, ast.Attribute) and not isinstance(node.ctx, ast.Load):
+            if node.attr == "CDLL" or node.attr.startswith("RTLD_"):
+                return {}
+        elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in ("setattr", "delattr"):
+            if node.args and isinstance(node.args[0], ast.Name):
+                blocked.add(node.args[0].id)
+        elif not isinstance(node, ast.alias):
+            # Definitions, except targets, pattern captures and type parameters.
+            blocked.update((getattr(node, "name", None), getattr(node, "rest", None)))
+    return {name: origin for name, origin in imports.items() if name not in blocked}
+
+
+def _is_noload_cdll(call: ast.Call, tree: ast.Module) -> bool:
+    modes = call.args[1:] + [k.value for k in call.keywords if k.arg == "mode"]
+    if (len(modes) != 1 or len(call.args) + len(call.keywords) != 2
+            or any(isinstance(a, ast.Starred) for a in call.args)
+            or any(k.arg not in ("name", "mode") for k in call.keywords)):
+        return False
+    imports = _fixed_imports(tree, call)
+
+    def symbol(expr):
+        if isinstance(expr, ast.Name):
+            return imports.get(expr.id)
+        if isinstance(expr, ast.Attribute) and isinstance(expr.value, ast.Name):
+            return f"{imports.get(expr.value.id)}.{expr.attr}"
+        return None
+
+    def flags(expr):
+        if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.BitOr):
+            return flags(expr.left) | flags(expr.right)
+        return {symbol(expr)}
+
+    allowed = {"os.RTLD_NOLOAD", "os.RTLD_LAZY", "os.RTLD_LOCAL", "ctypes.RTLD_LOCAL"}
+    return symbol(call.func) == "ctypes.CDLL" and {"os.RTLD_NOLOAD"} <= flags(modes[0]) <= allowed
+
+
 def scan_jit_extension_loads(src: Path, roots: list[str]) -> list[dict[str, object]]:
     """Every native-load site reachable from ``roots``, as ``{module, line, name}``.
 
@@ -378,28 +437,28 @@ def scan_jit_extension_loads(src: Path, roots: list[str]) -> list[dict[str, obje
             continue
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
         queue.extend(_imports(tree, module) - seen)
-        aliased = {
-            alias.asname or alias.name
-            for node in ast.walk(tree) if isinstance(node, ast.ImportFrom)
-            and (node.module or "").endswith("cpp_extension")
-            for alias in node.names if alias.name in _CPP_EXTENSION_NAMES
-        }
+        builders, loaders = set(), set(_LOADER_ATTRS)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom):
+                for alias in node.names:
+                    if alias.name in _LOADER_ATTRS:
+                        loaders.add(alias.asname or alias.name)
+                    if (node.module or "").endswith("cpp_extension") and alias.name in _CPP_EXTENSION_NAMES:
+                        builders.add(alias.asname or alias.name)
         for node in ast.walk(tree):
             if not isinstance(node, ast.Call):
                 continue
             func = node.func
-            hit = (isinstance(func, ast.Name) and func.id in aliased) or (
-                isinstance(func, ast.Attribute)
-                and (func.attr in _LOADER_ATTRS
-                     or (func.attr in _CPP_EXTENSION_NAMES
-                         and isinstance(func.value, ast.Name)
-                         and func.value.id.endswith("cpp_extension"))))
-            if not hit:
+            loader = (isinstance(func, ast.Name) and func.id in loaders
+                      or isinstance(func, ast.Attribute) and func.attr in _LOADER_ATTRS)
+            builder = (isinstance(func, ast.Name) and func.id in builders
+                       or isinstance(func, ast.Attribute) and func.attr in _CPP_EXTENSION_NAMES
+                       and isinstance(func.value, ast.Name) and func.value.id.endswith("cpp_extension"))
+            if not (loader or builder):
                 continue
             argument = _name_argument(node)
-            loader = isinstance(func, ast.Attribute) and func.attr in _LOADER_ATTRS
-            if loader and isinstance(argument, ast.Constant) and argument.value is None:
-                # ``CDLL(None)`` opens the process's own namespace: it maps nothing new.
+            if loader and ((isinstance(argument, ast.Constant) and argument.value is None)
+                           or _is_noload_cdll(node, tree)):
                 continue
             reads_fd = (isinstance(argument, ast.JoinedStr) and len(argument.values) == 2
                         and isinstance(argument.values[0], ast.Constant)
@@ -667,6 +726,34 @@ def test_an_undeclared_ctypes_loader_reachable_from_serving_is_still_undeclared(
                  "filename_glob": "tessera_smuggled_*.so",
                  "match": ext.MATCH_BASENAME_FNMATCH, "source": "csrc/window_gemv.cu"}
     assert _undeclared(sites, [*_declared_libraries(), published]) == []
+
+
+def test_only_proven_noload_cdll_calls_leave_the_inventory(tmp_path):
+    def scan(body):
+        (tmp_path / "loader.py").write_text("import ctypes, os\nfrom os import RTLD_NOLOAD\n" + body)
+        return [s["name"] for s in scan_jit_extension_loads(tmp_path, ["loader"])]
+
+    lookup = 'ctypes.CDLL("libamdhip64.so", mode=os.RTLD_NOLOAD | os.RTLD_LAZY)'
+    direct = 'ctypes.CDLL("libamdhip64.so", RTLD_NOLOAD | os.RTLD_LOCAL | ctypes.RTLD_LOCAL)'
+    assert scan(lookup) == []
+    assert scan(direct) == []
+    assert scan('from ctypes import CDLL\nCDLL("libamdhip64.so", mode=os.RTLD_NOLOAD)') == []
+    for mode in ("os.RTLD_LAZY", "os.RTLD_NOLOAD | os.RTLD_GLOBAL", "os.RTLD_NOLOAD | os.RTLD_NOW",
+                 "flags", "4", "os.RTLD_NOLOAD & os.RTLD_LAZY"):
+        assert scan(f'ctypes.CDLL("libamdhip64.so", mode={mode})') == ["libamdhip64"], mode
+    for site in (
+        'ctypes.CDLL("libamdhip64.so")', 'ctypes.cdll.LoadLibrary("libamdhip64.so")',
+        'from ctypes import CDLL as open_lib\nopen_lib("libamdhip64.so")',
+        'setattr(os, "RTLD_NOLOAD", 0)\n' + lookup,
+        lookup.replace("CDLL", "LoadLibrary"), lookup.replace("ctypes.CDLL", "torch.ops.load_library"),
+        lookup.replace("ctypes", "other"), "os.RTLD_NOLOAD = 0\n" + lookup,
+        "def f(os):\n    " + lookup, "def f(ctypes):\n    " + lookup,
+        "from other import *\n" + lookup, "from other import os\n" + lookup,
+        "def f():\n    RTLD_NOLOAD = 0\n    " + direct,
+        "def f():\n    global os\n    os = other\n" + lookup,
+        "[(os := other) for i in items]\n" + lookup,
+    ):
+        assert scan(site) == ["libamdhip64"], site
 
 
 def _memfd_loader(tmp_path, body: str):

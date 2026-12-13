@@ -496,7 +496,7 @@ def test_mixed_export_reuses_every_dense_and_routed_wire(tmp_path, monkeypatch):
 
     dense = "model.layers.0.feed_forward"
     stack = "model.layers.2.feed_forward.experts"
-    hidden, inter, rung = 256, 512, 896
+    hidden, inter, rung = 256, 384, 896
     grid = export.grid_for("E2M1x2")
     recipe = {"grid": grid.name, "q256": rung}
     choices = {f"{dense}.{key}.weight": recipe.copy() for key in ("w1", "w2", "w3")}
