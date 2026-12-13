@@ -301,6 +301,10 @@ _FP64_CUTOFF_BASELINE = (
     "34a20dd837792ede73488959e53bf0656f3348b209d7aae0962d54764d08d656"
 )
 
+# SHA-256 of the row-weighted contributions at 30dccb581 (#2914).
+_HOUT_CHANNEL_BASELINE = "11fc5cc15c9d0550cf339bf4a3b88a542ec51863dcf826807b9cec5638786c95"
+_HOUT_LUT_BASELINE = "795d2103bb885d0a510d5b2964b26ebdbf47624bc192c96ec0d5c17a95d23dae"
+
 _DOMAIN = b"prismaquant.tessera.v1/encoder_fixture_id"
 
 _LOCK = threading.RLock()
@@ -433,6 +437,19 @@ def _unraised_boundary_fixture():
     return weight, sigma, reach
 
 
+def _fixture_hout_diag():
+    """Give the first outlier more mass than all other rows together.
+
+    It sets the CHANNEL median and changes the shared LUT fit.
+    """
+    import torch
+
+    rng = random.Random(FIXTURE_SEED + 3)
+    mass = [1.0 + rng.random() for _ in range(FIXTURE_ROWS)]
+    mass[0] = 2 * FIXTURE_ROWS
+    return torch.tensor(mass, dtype=torch.float64, device="cpu")
+
+
 def _fixture_hessian():
     """A deterministic PSD Hessian for the fixture's columns.
 
@@ -496,6 +513,8 @@ class Fixture:
     served: bool = False
     #: Distinguish FP64 and FP32 squares at the fractional rate cutoff.
     fp64_cutoff: bool = False
+    #: Weight the output rows through ActivationSource.
+    hout_diag: bool = False
 
     def inputs(self):
         """Return fresh CPU weights and the optional calibration Hessian."""
@@ -653,6 +672,16 @@ def fixtures() -> "tuple[Fixture, ...]":
             activation=True, scale_refit=0, fp64_cutoff=True,
             compatibility_baseline=_FP64_CUTOFF_BASELINE,
         ),
+        Fixture(
+            "e4m3-1024/channel+hout-diag", "E4M3", 1024,
+            activation=True, scale_refit=0, hout_diag=True,
+            compatibility_baseline=_HOUT_CHANNEL_BASELINE,
+        ),
+        Fixture(
+            "e2m1x2-768/lut+hout-diag", "E2M1x2", 768,
+            activation=True, scale_refit=1, hout_diag=True,
+            compatibility_baseline=_HOUT_LUT_BASELINE,
+        ),
     )
 
 
@@ -727,8 +756,10 @@ def _fixture_blob(case: Fixture) -> bytes:
                 plane is ScalePlaneKind.CHANNEL and case.scale_refit != 0
             ),
         }
-        if case.scale_refit == 0:
+        if case.scale_refit == 0 or case.hout_diag:
             source_kwargs["refit_objective"] = "plain"
+        if case.hout_diag:
+            source_kwargs.update(ldlq_sigma=None, hout_diags={"fixture": _fixture_hout_diag()})
         source = ActivationSource(
             {"fixture": hessian},
             {"text_sha256": "fixture", "fit_tokens": 0, "fit_ids_sha256": "fixture"},

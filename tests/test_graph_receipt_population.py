@@ -14,7 +14,7 @@ import pytest
 from tessera import graph_receipt as gr
 
 from graph_receipt_population_support import (
-    _arm, _cases, _digest, _dispatch, _new_inputs, _produce, _serve, _valid, _write,
+    _arm, _cases, _digest, _dispatch, _new_inputs, _produce, _serve, _valid, _verifier_receipt, _write,
     inputs as inputs, ATTEMPT, RUNNER,
 )
 
@@ -483,8 +483,6 @@ def test_producer_refuses_conflicting_equality_basenames_in_either_order(attack_
 def test_verify_rejects_forged_population_and_independence_claims(attack):
     # Keep this public test node, but not its former producer dependency. A
     # producer that misses its failure bound must not mask verifier policy.
-    from graph_receipt_population_support import _verifier_receipt
-
     positive = _verifier_receipt()
     assert gr.verify(positive, _serve(positive)) is None
     receipt = copy.deepcopy(positive)
@@ -537,3 +535,28 @@ def test_verify_rejects_forged_population_and_independence_claims(attack):
     assert isinstance(why, str) and why, f"verify accepted forged {attack} receipt"
     if attack == "extra-pass":
         assert "malformed population for arm g" in why, why
+
+
+@pytest.mark.parametrize("role", ["eager_pool", "arms"])
+@pytest.mark.parametrize("field,other", [
+    ("model_config_sha256", "e" * 64), ("fabric", "roce"), ("tessera_src_sha256", "f" * 64),
+])
+def test_arm_cannot_override_header_scope(role, field, other):
+    receipt = _verifier_receipt()
+    serve = _serve(receipt)
+    arm = receipt[role][0]
+    arm[field] = serve[field]
+    assert gr.verify(receipt, serve) is None
+    arm[field] = other
+    why = gr.verify(receipt, serve)
+    assert (gr.finish(receipt)["verdict"], why and field in why) == ("not_equal", True)
+
+
+@pytest.mark.parametrize("block,key", [("model", "config_sha256"), ("runtime", "fabric")])
+def test_v2_requires_model_and_fabric_at_finish_and_verify(block, key):
+    receipt = _verifier_receipt()
+    serve = _serve(receipt)
+    assert gr.verify(receipt, serve) is None
+    receipt[block][key] = None
+    assert gr.finish(copy.deepcopy(receipt))["verdict"] == "not_equal"
+    assert key in gr.verify(receipt, serve)
