@@ -225,8 +225,8 @@ def test_gpu_renderer_refuses_unbounded_walltime(walltime):
     (dict(cores=11, memory_gib=48, walltime="45m"), ["11 cores", "48 GiB", "walltime 45m"])])
 def test_gpu_renderer_requires_named_approval_above_each_bound(over, named):
     spec = load("flux_gpu_jobspec", ROOT / "tools/_flux_gpu_jobspec.py")
-    kwargs = dict(cores=spec.MAX_UNAPPROVED_CORES, memory_gib=spec.MAX_UNAPPROVED_MEMORY_GIB,
-                  walltime=f"{spec.MAX_UNAPPROVED_WALLTIME_S}s", directory=str(FLUX_RENDER_ROOT / "render-fixture"))
+    # The approved bounds are the decision, so the test states them and does not read the launcher's constants.
+    kwargs = dict(cores=10, memory_gib=32, walltime="10m", directory=str(FLUX_RENDER_ROOT / "render-fixture"))
     assert spec.render(["true"], **kwargs)[1] == "submit", "a request at each bound needs no approval"
     kwargs.update(over)
     for absent in (None, "", "   "):
