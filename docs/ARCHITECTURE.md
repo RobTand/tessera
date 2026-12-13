@@ -9809,23 +9809,31 @@ while `max_world_size` names only the world a receipt served, because "these byt
 served receipt covers this world" are the attempted/attested distinction this
 whole section is built on.
 
-**What the contract publishes about a world above one: the receipt that
-covers it, and the replication rule the loader applies there (v29, #330).**
-`runtime_contract.json`'s `tensor_parallel` block publishes `max_world_size`
--- an attestation, the largest world a served receipt covers -- beside
-`loader_axes`, what this build's loader does with each shard axis. Since v29
-every family is at 2, and a unit above 1 must name a
-`world_size_receipts` entry: `contract._validate_tensor_parallel` refuses it
-by name otherwise. The entry is machine-readable where a gate could read it:
-per serve the image, tree, hosts, flags (which must ask for the receipt's
-world) and one route trace per rank; the units those traces executed (the
-unit must be among them, and `tests/test_serving_contract.py` derives the list
-from the committed trace files through `PAYLOAD_FAMILY_BY_ROUTE`); the KL
-against a single-rank arm as three arms -- the Tessera checkpoint TP2 vs TP1,
-a no-Tessera control TP2 vs TP1, a single-rank floor -- with the quantized
-arm's excess over the control derived from the metrics, not typed; and the
-grade, which may only be `route_only`, because every arm compares a
-checkpoint with itself at another world size and never with its reference.
+**World-size receipts and the replication rule (v29, #330, #1194).**
+`tensor_parallel.units[].max_world_size` gives the largest world a serve attests.
+`loader_axes` gives the cuts the loader supports. Each unit above one rank must
+name a `world_size_receipts` entry at that world. Only E4M3 still claims two
+ranks in v88. The historical traces record all three families.
+
+`validate_serving_contract` checks the receipt grammar and the links between
+fields. Each serve names its image, tree, hosts, flags and one trace per rank.
+Each path must be unique across all ranks and serves in that receipt. The
+wheel omits the evidence files. Grammar validation alone cannot verify them.
+
+Call `contract.verify_world_size_receipt_evidence(contract, evidence_root)` to
+check the retained traces. The caller supplies the root. The receipt, KL table
+and traces must resolve to regular files inside it. Each rank needs a distinct
+file. The verifier checks each trace against its own Markdown bullet or the
+receipt's `route_trace_digests` map. That map binds every exact path to
+`sha256` and `size_bytes`. The historical bullets give only SHA-256.
+The verifier maps the `tessera.route_trace/1` policies through
+`PAYLOAD_FAMILY_BY_ROUTE`. The families common to every trace must equal
+`executed_units`.
+
+The KL table compares TP2 with TP1 for Tessera and a control without Tessera.
+Two TP1 serves give the floor. The validator derives the excess over control
+from the metrics. Each arm compares a checkpoint with itself, so the grade
+stays `route_only`.
 The receipt is `docs/measurements/tessera-glm53-a4-stub-tp2-world-size-2026-09-15.md`
 (the A4 excess over the BF16 control is 4.26x at the median shared-id
 |d logprob| and 1.11x at the p99, tessera#514). **Read that excess as a
