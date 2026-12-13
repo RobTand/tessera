@@ -1,0 +1,121 @@
+"""Exercise DFlash graph admission and eager equivalence without a GPU or vLLM."""
+from types import SimpleNamespace as NS
+
+import pytest
+
+from tessera import graph_receipt as gr
+from _glm53_nope import Graph, Mode, check_mtp, nope  # noqa: F401
+from graph_receipt_population_support import _verifier_receipt
+
+
+def _case(graph=Graph.FULL_DECODE_ONLY):
+    receipt = _verifier_receipt()
+    cc = dict(mode="NONE", cudagraph_mode=graph.name)
+    receipt["arms"][0]["compilation_config"] = cc
+    for arm in receipt["arms"] + receipt["eager_pool"]:
+        arm["speculative_tokens"] = 7
+    receipt["attests"][0].update(compilation_config=cc, speculative_tokens=7)
+    scope = dict(image="example.invalid/fixture/vllm@sha256:" + "a" * 64,
+                 model_config_sha256="d" * 64, tessera_src_sha256="b" * 64,
+                 compilation_config=cc.copy(), fabric="none")
+    serve = dict(scope, speculative_tokens=7, max_model_len=8448, max_num_seqs=8, tensor_parallel_size=1)
+    assert set(serve) == set(gr.SCOPE_FIELDS)
+    assert gr.verify(receipt, serve) is None
+    hf = NS(model_type="glm5_next_text", kv_lora_rank=512, qk_nope_head_dim=256,
+            qk_rope_head_dim=0, index_topk=2048, index_kpool=4)
+    config = NS(model_config=NS(max_model_len=8448, hf_text_config=hf),
+                parallel_config=NS(tensor_parallel_size=1), scheduler_config=NS(max_num_seqs=8),
+                kernel_config=NS(enable_flashinfer_autotune=False), use_v2_model_runner=True,
+                compilation_config=NS(mode=Mode.NONE, cudagraph_mode=graph, cudagraph_capture_sizes=list(range(1, 9)),
+                                      splitting_ops_contain_attention=lambda: False),
+                speculative_config=NS(method="dflash", num_speculative_tokens=7),
+                additional_config={"tessera_graph_scope": scope})
+    return config, receipt
+
+
+def _compatible(nope, monkeypatch, config, receipt):
+    monkeypatch.setattr(nope, "_drafter_reason", lambda config: None)
+    monkeypatch.setitem(nope._SPECULATIVE_GRAPH_RECEIPTS, nope._speculative_key(config), receipt)
+
+
+def _refuses(nope, config):
+    for check in (nope._config_reason, nope.eager_equivalence_gap):
+        why = check(config)
+        assert isinstance(why, str) and "dflash" in why, (check.__name__, why)
+
+
+@pytest.mark.parametrize("graph", [g for g in Graph if g != Graph.NONE], ids=lambda g: g.name)
+def test_only_a_matching_receipt_admits_dflash_graphs(nope, monkeypatch, graph):
+    config, receipt = _case(graph)
+    key = nope._speculative_key(config)
+    monkeypatch.setitem(nope._SPECULATIVE_GRAPH_RECEIPTS, key, receipt)
+    assert "cannot load a DFlash" in nope._config_reason(config)
+    monkeypatch.setattr(nope, "_drafter_reason", lambda config: None)
+    assert nope._config_reason(config) is None
+    assert nope.eager_equivalence_gap(config) is None
+    del nope._SPECULATIVE_GRAPH_RECEIPTS[key]
+    _refuses(nope, config)
+    config.compilation_config.cudagraph_mode = Graph.NONE
+    assert nope._config_reason(config) is None
+    assert nope.eager_equivalence_gap(config) is None
+
+
+@pytest.mark.parametrize("field", gr.SCOPE_FIELDS)
+def test_receipt_must_match_the_live_serve(nope, monkeypatch, field):
+    config, receipt = _case()
+    scope = config.additional_config["tessera_graph_scope"]
+    if field == "speculative_tokens":
+        config.speculative_config.num_speculative_tokens = 1
+    elif field == "max_model_len":
+        config.model_config.max_model_len = 4096
+    elif field == "max_num_seqs":
+        config.scheduler_config.max_num_seqs = 4
+    elif field == "tensor_parallel_size":
+        config.parallel_config.tensor_parallel_size = 2
+    elif field == "compilation_config":
+        config.compilation_config.cudagraph_mode = Graph.PIECEWISE
+    else:
+        scope[field] = "socket" if field == "fabric" else "c" * 64
+    _compatible(nope, monkeypatch, config, receipt)
+    _refuses(nope, config)
+
+
+@pytest.mark.parametrize("damage", [
+    "schema", "malformed", "forged", "mixed", "fabric", "missing scope", "extra option", "dynamic",
+])
+def test_invalid_receipt_cannot_claim_admission_or_equivalence(nope, monkeypatch, damage):
+    config, receipt = _case()
+    if damage == "schema":
+        receipt["schema"] = gr.SCHEMA_V1
+    elif damage == "malformed":
+        receipt["arms"] = 1
+    elif damage == "forged":
+        receipt["arms"][0]["graph"]["processes"].clear()
+    elif damage == "mixed":
+        receipt["eager_pool"][1]["max_num_seqs"] = 4
+    elif damage == "fabric":
+        receipt["eager_pool"][0]["fabric"] = "roce"
+    elif damage == "missing scope":
+        config.additional_config.clear()
+    elif damage == "extra option":
+        config.additional_config["tessera_graph_scope"]["compilation_config"]["custom_ops"] = ["none"]
+    else:
+        config.speculative_config.num_speculative_tokens_per_batch_size = [(1, 4, 2)]
+    _compatible(nope, monkeypatch, config, receipt)
+    _refuses(nope, config)
+
+
+def test_legacy_receipt_keys_still_work_for_mtp_only(nope, monkeypatch, capsys):
+    with capsys.disabled():
+        assert check_mtp() == pytest.ExitCode.OK
+    config, _ = _case()
+    _compatible(nope, monkeypatch, config, None)
+    _refuses(nope, config)
+
+
+def test_runner_refusal_names_dflash_even_with_valid_receipt(nope, monkeypatch):
+    config, receipt = _case()
+    _compatible(nope, monkeypatch, config, receipt)
+    config.use_v2_model_runner = False
+    reason = nope._config_reason(config)
+    assert "dflash" in reason and "V2 model runner" in reason
