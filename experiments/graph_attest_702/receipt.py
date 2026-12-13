@@ -358,6 +358,8 @@ def arm_record(receipts, manifest, runs, screens, arm, pool, legacy_scripts=None
                for key, launch in launches.items()}
     comp = configs.get("serve_rank0", configs.get("serve_args"))
     submission = manifest.get(arm, {})
+    if not isinstance(submission.get("flux_job_id"), str) or not submission["flux_job_id"]:
+        raise SystemExit(f"{arm}: the manifest names no flux_job_id for this arm")
     attempt = None if eager else submission.get("dispatch_attempt")
     if not eager and (not graph_receipt.valid_dispatch_attempt(attempt) or args.get("dispatch_attempt") != attempt):
         raise SystemExit(f"{arm}: dispatch_attempt must match the current launch manifest")

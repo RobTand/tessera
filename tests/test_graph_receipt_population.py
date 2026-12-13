@@ -162,6 +162,15 @@ def test_producer_refuses_the_previous_launchs_final_snapshot(inputs):
     _refused(inputs)
 
 
+@pytest.mark.parametrize("arm", ["e1", "g"])
+def test_producer_requires_each_arm_to_name_its_flux_job(inputs, arm):
+    _valid(inputs)
+    manifest = json.loads(inputs[1].read_text())
+    del manifest[arm]["flux_job_id"]
+    _write(inputs[1], manifest)
+    _refused(inputs)
+
+
 def test_producer_requires_case_files_in_the_measured_arms_directory(inputs):
     _valid(inputs)
     case = next(iter(_cases()))
