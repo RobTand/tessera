@@ -625,6 +625,26 @@ def test_an_interrupt_while_releasing_a_reader_cannot_strand_close(kind, fixture
     assert owner.receipt()['closed']
 
 
+@pytest.mark.parametrize('kind, fixture', [(ReferenceHessians, 'reference'),
+                                           (ReferenceHessianCollection, 'collection')])
+def test_an_interrupt_inside_a_partial_release_cannot_strand_close(kind, fixture, request):
+    """#3084 R1: an interrupt between the count restore and its removal must still release."""
+    owner = kind(request.getfixturevalue(fixture)[0], canonical_capture=CANONICAL_CAPTURE)
+    class Interrupting(dict):
+        armed = True
+        def __delitem__(self, key):
+            if self.armed:
+                self.armed = False
+                raise KeyboardInterrupt
+            super().__delitem__(key)
+    owner._gate._readers = Interrupting()
+    with pytest.raises(KeyboardInterrupt):
+        owner.require_current()
+    assert not owner._gate._readers.armed
+    _returns(owner.close)
+    assert owner.receipt()['closed']
+
+
 def test_collection_close_waits_for_an_in_flight_check_then_refuses(collection, monkeypatch):
     """#3077: the collection's own stat must never meet a descriptor close() closed."""
     owner = ReferenceHessianCollection(collection[0], canonical_capture=CANONICAL_CAPTURE)

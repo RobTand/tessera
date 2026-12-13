@@ -196,7 +196,7 @@ class _ReaderGate:
 
     One gate per owner of held descriptors (tessera#2685, tessera#3077).  The
     count is registered and released inside one ``try``, and the release
-    compares against the count before registration, so an interrupt at any
+    restores the count from before registration, so an interrupt at any
     point between them cannot strand a reader.
     """
     def __init__(self, owner):
@@ -218,14 +218,15 @@ class _ReaderGate:
                 item.check()
             yield
         finally:
-            # An interrupt while the release waits for the lock must not
-            # strand close(): retry until the count is restored, then raise
-            # it.  The ``> before`` compare makes a repeated pass a no-op.
+            # An interrupt anywhere in the release must not strand close():
+            # retry until the count is restored and waiters are woken, then
+            # raise it.  The restore is unconditional, so a repeated pass
+            # completes a partial one.
             interrupted = None
             while True:
                 try:
                     with self._idle:
-                        if before is not None and self._readers.get(tid, 0) > before:
+                        if before is not None:
                             self._readers[tid] = before
                             if not before:
                                 del self._readers[tid]
