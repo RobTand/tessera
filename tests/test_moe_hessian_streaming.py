@@ -214,6 +214,26 @@ def test_a_one_shot_iterator_cannot_feed_a_second_pass():
                      budget_bytes=3 * 8 * D * D + 4 * D * D + 8 * D * D)
 
 
+@pytest.mark.parametrize("change", ["dtype", "boundaries", "order", "stride"])
+def test_replay_binds_batch_metadata_and_order_but_ignores_storage(change):
+    x = torch.arange(8.0).reshape(4, 2)[:, ::2]
+    p = torch.ones(4, 4)[:, ::2]
+    first = list(_batches(x, p, 2)())
+    second = {"dtype": _batches(x, p.double(), 2)(), "boundaries": _batches(x, p, 3)(),
+              "order": reversed(first), "stride": _batches(x.contiguous(), p.contiguous(), 2)()}
+    passes = iter((first, second[change]))
+
+    def run():
+        return stream_layer(lambda: next(passes), width=1, experts=2, budget_bytes=36,
+                            sink=lambda *_: None)
+
+    if change == "stride":
+        assert len(bytes.fromhex(run().calibration_sha256)) == 32
+    else:
+        with pytest.raises(GrammarError, match="not replayable"):
+            run()
+
+
 def test_experts_reach_the_sink_in_ascending_order_each_exactly_once():
     x, p = _tokens()
     seen = []
@@ -309,3 +329,16 @@ def test_a_routed_mass_that_overflows_float64_is_refused_by_field():
     p = torch.full((N, E), 1e307, dtype=torch.float64)     # each finite; their sum is not
     with pytest.raises(GrammarError, match="routing_weights: the routed mass"):
         _run(x, p)
+
+
+@pytest.mark.parametrize("changed", ["inputs", "routing_weights"])
+def test_equal_token_counts_do_not_prove_replay(changed):
+    def batches():
+        x, p = torch.ones(1, 2)[:, ::2], torch.full((1, 2), 0.5)
+        if next(replay):
+            (x if changed == "inputs" else p)[0, 0] = 3
+        yield x, p
+
+    replay = iter((False, True))
+    with pytest.raises(GrammarError, match="not replayable"):
+        stream_layer(batches, width=1, experts=2, budget_bytes=36, sink=lambda *_: None)

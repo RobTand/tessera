@@ -6458,6 +6458,7 @@ ts_py_library(
         "//src/tessera:serving/scheme",
         "//src/tessera:serving_parts",
         "//src/tessera:unit_artifact",
+        ":cpu_trellis_memo",
         ":serving_dispatch_support",
     ],
 )
@@ -16562,6 +16563,7 @@ ts_py_library(
     ],
     deps = [
         "//src/tessera:__init__",
+        "//src/tessera:errors",
         "//src/tessera:lane_planes",
     ],
 )
@@ -26607,9 +26609,7 @@ ts_py_library(
     deps = [
         "//src/tessera:__init__",
         "//src/tessera:checkpoint_identity",
-        "//src/tessera:encode",
         "//src/tessera:export_serving",
-        "//src/tessera:fixture_build",
         "//src/tessera:kernel_roster",
         "//src/tessera:metadata",
         "//src/tessera:resident_pricing",
@@ -26619,6 +26619,7 @@ ts_py_library(
         "//src/tessera:serving_parts",
         "//src/tessera:window_geometry",
         "//src/tessera:window_layout",
+        ":cpu_trellis_memo",
         ":reuse_authority_fixture",
         ":serving_parts_support",
     ],

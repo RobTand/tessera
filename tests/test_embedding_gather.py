@@ -10,6 +10,7 @@ import pytest
 import torch
 from safetensors.torch import load_file, save_file
 
+from cpu_trellis_memo import _cpu_trellis_memo
 from serving_dispatch_support import TESSERA_MODE_ENV, runtime_modules
 from tessera.serving import lane
 from tessera import export_serving
@@ -23,6 +24,13 @@ from tessera.unit_artifact import read_unit_artifact
 
 TARGET = "model.embed_tokens"
 KEY = TARGET + ".weight"
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _memoized_cpu_trellis():
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(*_cpu_trellis_memo())
+        yield
 
 
 def export_vocab(path, monkeypatch, plan, *, options=(), head_rows=96, **fields):

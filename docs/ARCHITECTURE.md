@@ -9902,18 +9902,30 @@ DIAG_SU (DIAG_SV, or a CHANNEL row scale) is one span on the axis it indexes
 and is read whole on the other. `header`, `alphabet` and `descendant` are read
 whole by every rank (`tp_byte_slices.SHARED_PLANES`).
 
-**A row cut reads a halo.** A whole unit stores no trellis state at any row.
+**A row cut reads a halo, and the halo is a locked decision (tessera#2918).**
+A whole unit stores no trellis state at any row.
 The state at `r0 > 0` is a function of the last rows of each column's stream,
 so a row cut also reads those rows (`plane == "body_halo"`): `ceil(window_bits
 / rate)` steps of a WINDOW column, `memory + 1` super-symbols of a TCQ column
 at the largest memory order a reader resolves (`trellis.replayable_codes`;
 the manifest does not name the code). The halo is the only span on which a
 rank reads bytes that another rank holds exclusively
-(`tests/test_tp_byte_slices.py`). Storing the boundary states instead would
-be a wire change, and it misses the issue's 0.1% target on the census
-shapes: by arithmetic, 7 boundaries x 14 state bits per column against
-`rows x 4.25` body bits is 1.1% of a 2048-row FP8 unit and 36% of a 64-row
-one.
+(`tests/test_tp_byte_slices.py`), so tessera#2912's rule that a rank never
+reads another rank's exclusive bytes holds on every span but the halo. The
+halo moves no wire byte. `tests/test_tp_byte_slice_overhead.py` (BuildBuddy
+`d77897e9-90b4-49ee-bfb6-815eaa375ed1`) measures a 4096 B halo in the largest
+rank read of the 12288x2048 and 1024x2048 row cuts (rank 0 reads no halo).
+At TP=8, over the four census recipes, that is 0.24-0.27% and 2.4-2.8% of
+that rank's read. The tables that every rank reads whole (17-33 KB) cost more
+than the halo. The rejected option stores the 7 tile-boundary states of a
+TP=8 cut in the whole unit. That is a new plane: a schema minor, a writer
+change and moved bytes. By arithmetic, 7 boundaries x 14 state bits x 2048
+columns is 25088 B. Against the unit's wire bytes in the same receipt, over
+the four recipes, that adds 0.19-0.21% to a 12288-row unit, 2.2-2.5% to a
+1024-row expert and 25-32% to a 64-row unit. So it misses tessera#2912's
+target (under 0.1% of wire bytes) on every census shape. The halo
+percentages are of the largest rank's read; the stored-state percentages are
+of the unit's wire bytes. A change to this decision is a wire change.
 
 **The column period of a mixed schedule is derived, not the superblock.**
 `shard_geometry.column_period` is the one home. A RELEASE plane keeps the
@@ -14411,12 +14423,17 @@ Still open:
 
 ## Routing-weighted per-expert MoE Hessians (tessera#2910)
 
-Re-stamped 2026-12-10. Two leaf modules add a producer for per-expert input Hessians. Nothing reads them yet: no wire, kernel, plugin contract, `ActivationSource`, `hessian_capture` or exporter code changed, and no recipe, gate or default moved. The line in `hessian_capture.py` that says the tensors are "shared" (`bind_resident`) is about resident binding of one owner. It does not decide how experts share an H.
+The synthetic A/B screen uses the per-expert Hessians. The production exporter and serving paths do not use them.
+In `hessian_capture.py`, `bind_resident` shares a resident owner. It does not decide how experts share a Hessian.
 
-- `moe_hessian_streaming` (imports only `torch` and `errors`). For one MoE layer it builds, in float64, `H_shared = (1/N) sum_t x x^T` and, per expert `e` with routing weights `p_te` (zero when unrouted), `H_routed_e = sum_t p_te x x^T / sum_t p_te`. It yields `H_e = (1 - eps) H_routed_e + eps H_shared` as a symmetrised float32 mean (the scale of `H_shared`). Default `eps = 0.01`.
+- For one MoE layer, `moe_hessian_streaming` builds, in float64, `H_shared = (1/N) sum_t x x^T` and, per expert `e` with routing weights `p_te` (zero when unrouted), `H_routed_e = sum_t p_te x x^T / sum_t p_te`. It yields `H_e = (1 - eps) H_routed_e + eps H_shared` as a symmetrised float32 mean (the scale of `H_shared`). Default `eps = 0.01`.
   - ExLlamaV3's `--moe_affinity_eps a` weights token `t` by `a + p_te / mean_t p_te` (the mean runs over all `N` tokens). That is the same `H_e` at `eps = a / (1 + a)` (`convex_eps`), so there is one object and two spellings.
   - `eps = 1` gives `H_shared` and `eps = 0` gives `H_routed_e`, each exact. An expert with no routed mass has no `H_routed_e` and returns `H_shared`. A `NaN`, `Inf` or negative routing weight, a non-finite input, a wrong shape, a dtype that is not real floating (complex, bool and integer are refused before any cast), a routed mass that overflows float64, a Hessian that is not finite in float32 (checked before the sink) or an `eps` outside `[0, 1]` is refused by field name. `require_batch` is the one rule for a batch of tokens and routing weights; the stream runs under `no_grad` and casts only its chunk's routing columns.
   - `stream_layer` takes a replayable source of the layer's cached inputs and calls `sink(expert, H_e)` in ascending order. It writes nothing. `budget_bytes` bounds the accumulator and finalize bytes (`3 d^2 * 8 + 4 d^2` fixed, plus `8 d^2` per expert in a chunk). If every expert does not fit, the experts run in index-ordered chunks, one pass over the cached inputs per chunk, and no output bit depends on the budget. `stream_layers` runs layers one after another, so the peak is one layer's.
-- `moe_hessian_ab` is the two-arm gate (CLI `python -m tessera.moe_hessian_ab` and `run_ab`): A is `H_shared` for every expert, B is `H_e`. Both arms run the real LDLQ encoder (`encode_linears_planes`) at one rung per row, so the bytes match, and the gate refuses a row whose bytes differ. It encodes each expert inside the stream's sink, so one LDL factor is alive at a time (arm A factors `H_shared` once). It refuses no layers, no rungs, an empty token source and a malformed held-out batch, so `B_wins` is never true over no rows. It scores held-out tokens on routed gate/up output error, layer output error and a logit-KL proxy. This is a screen (AGENTS rule 7), not served KL against a BF16 teacher. `LayerData` is the seam for a real model's weights and replayable inputs; the shipped builder is a synthetic layer whose experts own distinct input subspaces, with uniform-routing and isotropic null controls.
+  - `_Replay` checks each batch with `require_batch`. It hashes the dtype, shape and logical bytes of each input and routing tensor in order. All calibration passes and both arms must match `calibration_sha256`. All held-out passes must match the scale pass's `heldout_sha256` (tessera#2917).
+- `moe_hessian_ab` runs a synthetic screen through `run_ab` or `python -m tessera.moe_hessian_ab`. Arm A uses `H_shared` for every expert. Arm B uses `H_e`. Both use the LDLQ encoder in the stream's sink. Only one LDL factor is live at a time. A factors the shared Hessian once.
+  - The screen checks the wire reconstruction against the encoder and scores the decoded weights. At each rung, both arms must match the payload bytes of each expert's gate and up projections separately. Each arm records `unit_bytes` in expert order.
+  - `kl_scale` records the target standard deviation, the reference logit sample standard deviation and their ratio. The screen combines float64 batch moments and multiplies both logits by this ratio before softmax. It samples process peak RSS after encoding and again after all scores.
+  - Each layer and rung reports routed gate/up error, layer output error and a KL proxy. `B_wins` requires strictly lower finite gate/up error and KL on every row. A zero denominator gives a null ratio. Empty layers, rungs or token sources cannot give a verdict. `LayerData` accepts replayable inputs and weights. The synthetic builder includes uniform and isotropic controls.
 
 Not done: the `wire-shard` consumer hook, a capture of any real model, and the served-KL gate that the issue's Phase 1 requires before Phase 2.
