@@ -2531,8 +2531,9 @@ void check_run_tables(const torch::Tensor& runs, const torch::Tensor& bdesc, int
 // at the layer's static global ``gs`` (E2M1 codes plus one UE4M3 scale per 16
 // columns, linear layout), so the block-scaled FP4 instruction
 //   mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::4X.m16n8k64
-// returns one FP32 fragment per K64. Add these fragments in FP64. T1
-// multiplies the sum by ``ratio = global / gs`` in FP32 before BF16 rounding.
+// forms sum_k e2m1(a) sfa e2m1(w) sfb exactly per 16-column group and
+// accumulates in fp32, and the epilogue multiplies by the per-(expert, part)
+// ``ratio = global / gs`` once in fp32 before the family's bf16 boundary.
 //
 // GEOMETRY.  A chunk is BK = 64 columns, one instruction's K.  A half is 64
 // tuples (128 weight rows), 2 * rate words per column -- the other families'
@@ -2642,18 +2643,15 @@ __device__ __forceinline__ void cp_async4(void* smem, const void* gmem) {
 //   D  d[j]:          row g + 8 (j >> 1), col 2t + (j & 1)
 //   SFA byte b of lane (g, 0): row g, group b; of lane (g, 1): row g + 8
 //   SFB byte b of lane (g, 0): col g, group b
-__device__ __forceinline__ void mma_fp4(double (&dot)[4], const uint32_t (&a)[4], const uint32_t (&b)[2],
+__device__ __forceinline__ void mma_fp4(float (&d)[4], const uint32_t (&a)[4], const uint32_t (&b)[2],
                                         uint32_t sfa, uint32_t sfb) {
-    float frag[4] = {};
     const uint16_t z = 0;
     asm volatile(
         "mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::4X.m16n8k64.row.col.f32.e2m1.e2m1.f32.ue4m3 "
         "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3},{%10},{%11,%12},{%13},{%14,%15};"
-        : "+f"(frag[0]), "+f"(frag[1]), "+f"(frag[2]), "+f"(frag[3])
+        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
         : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]),
           "r"(sfa), "h"(z), "h"(z), "r"(sfb), "h"(z), "h"(z));
-    #pragma unroll
-    for (int i = 0; i < 4; ++i) dot[i] += frag[i];
 }
 // The B tile: row n (one weight row's 64 codes, k in nibble order, k even in
 // the low nibble) is 32 bytes.  Rows sit four to a 128-byte line; a row's
@@ -2835,10 +2833,7 @@ __global__ void __launch_bounds__(THREADS, 1) routed_fused_fp4_kernel(const Para
     constexpr int T1_OFF = L::OFF_W + WSTAGES * W_STAGE * 4;
     static_assert(MODE == 2 || T1_OFF + TABLE_BYTES == smem_bytes(MODE, SW), "the up table ends the layout");
     static_assert(T1_OFF % 16 == 0, "the up table takes 16-byte copies");
-    // A 512-thread block has 128 registers per thread. One 16-row tile
-    // needs 64 registers for FP64 sums. Keep the original work claims
-    // and process the second half of a full superblock in a separate pass.
-    constexpr int WROWS = 16;
+    constexpr int WROWS = BM / 2;                  // rows per consumer warp row
     constexpr int MI = WROWS / 16;
     extern __shared__ __align__(128) uint8_t smem[];
     uint8_t* Bs = smem + L::OFF_B;
@@ -2872,12 +2867,10 @@ __global__ void __launch_bounds__(THREADS, 1) routed_fused_fp4_kernel(const Para
         const int ih = tid >> 7;
         const int icol = (tid >> 1) & (BK - 1);
         const int iq = tid & 1;
-        constexpr int pass_rows = 2 * WROWS / (T2 ? 2 : 1);
-        int offset = 0;
         int last_e = -1;
         for (;;) {
             bar_sync(BAR_PROD, PRODUCER_THREADS);   // every producer is done with the last item's smem
-            if (tid == 0 && offset == 0) claim[0] = atomicAdd(p.counter, 1);
+            if (tid == 0) claim[0] = atomicAdd(p.counter, 1);
             bar_sync(BAR_PROD, PRODUCER_THREADS);
             const int item = claim[0];
             const int slot = item_idx & 1;
@@ -2930,10 +2923,6 @@ __global__ void __launch_bounds__(THREADS, 1) routed_fused_fp4_kernel(const Para
                 nkc = nk;
                 ks = 0;
             }
-            pos0 += offset;
-            mb -= offset;
-            offset = mb > pass_rows ? pass_rows : 0;
-            mb = min(mb, pass_rows);
             if (tid == 0) {
                 desc[slot * 8 + 0] = e;
                 desc[slot * 8 + 1] = nb;
@@ -3275,7 +3264,7 @@ __global__ void __launch_bounds__(THREADS, 1) routed_fused_fp4_kernel(const Para
         }
     } else {
         // ------------------------------------------------------------ consumers
-        // Warp (mw, nw): A rows 16 mw .. + 15 of this pass, B rows 64 nw
+        // Warp (mw, nw): A rows 32 mw .. + 31 of the superblock, B rows 64 nw
         // .. + 63 of the item (gate/up: 32 gate rows then the same 32 up rows).
         const int cw = (tid - PRODUCER_THREADS) >> 5;
         const int mw = cw >> 2;
@@ -3295,7 +3284,7 @@ __global__ void __launch_bounds__(THREADS, 1) routed_fused_fp4_kernel(const Para
             // ``mb`` is never stored, so its loads and MMAs are skipped (the
             // branch is warp-uniform, and a live row sees the same MMAs).
             const int live = min(MI, max(0, ((T2 ? 2 * mb : mb) - WROWS * mw + 15) >> 4));
-            double acc[MI][8][4] = {};
+            float acc[MI][8][4] = {};
             for (int ic = 0; ic < nkc; ++ic, ++gc) {
                 stage = gc & 1;
                 if (ic > 0) bar_sync(BAR_FULL0 + stage, THREADS);
@@ -3335,7 +3324,7 @@ __global__ void __launch_bounds__(THREADS, 1) routed_fused_fp4_kernel(const Para
                 bar_arrive(BAR_EMPTY0 + stage, THREADS);
             }
             // ------------------------------------------------------ epilogue
-            // acc[mi][t][2 hr + c]: A row WROWS mw + 16 mi + 8 hr + (lane >> 2),
+            // acc[mi][t][2 hr + c]: A row 32 mw + 16 mi + 8 hr + (lane >> 2),
             // B row 64 nw + 8 t + 2 (lane & 3) + c.  Gate/up: tile t < 4 is gate
             // row 32 nw + 8 t + ..., tile t + 4 the same up row.
             const int q4 = lane & 3;
@@ -3370,14 +3359,15 @@ __global__ void __launch_bounds__(THREADS, 1) routed_fused_fp4_kernel(const Para
                         // Select one register fragment at a time. Unrolling its FP64 epilogue spills on SM121.
                         #pragma unroll 1
                         for (int t = 0; t < (MODE == 0 ? 4 : 8); ++t) {
-                            double dots[4]{}, up[4]{};
+                            float4 dots{}, up{};
                             #pragma unroll
                             for (int tile = 0; tile < (MODE == 0 ? 4 : 8); ++tile) {
-                                if (t != tile) continue;
-                                #pragma unroll
-                                for (int j = 0; j < 4; ++j) {
-                                    dots[j] = acc[mi][tile][j];
-                                    if constexpr (MODE == 0) up[j] = acc[mi][tile + 4][j];
+                                if (t == tile) {
+                                    dots = make_float4(acc[mi][tile][0], acc[mi][tile][1],
+                                                       acc[mi][tile][2], acc[mi][tile][3]);
+                                    if constexpr (MODE == 0)
+                                        up = make_float4(acc[mi][tile + 4][0], acc[mi][tile + 4][1],
+                                                         acc[mi][tile + 4][2], acc[mi][tile + 4][3]);
                                 }
                             }
                             long col = MODE == 2 ? (long)nb * BN + 64 * nw + 8 * t + 2 * q4
@@ -3386,10 +3376,10 @@ __global__ void __launch_bounds__(THREADS, 1) routed_fused_fp4_kernel(const Para
                             uint32_t pair = 0;
                             #pragma unroll
                             for (int c = 0; c < 2; ++c) {
-                                uint16_t y = paired_bits(dots[c], dots[2 + c],
+                                uint16_t y = paired_bits(c ? dots.y : dots.x, c ? dots.w : dots.z,
                                     t < 4 ? rat0 : rat1, inv0, inv1, rw, p.executed, col == 0 && c == 0);
                                 if constexpr (MODE == 0) {
-                                    uint16_t u = paired_bits(up[c], up[2 + c],
+                                    uint16_t u = paired_bits(c ? up.y : up.x, c ? up.w : up.z,
                                                              rat1, inv0, inv1, 1., nullptr, false);
                                     y = swiglu_bits(bf16_bits_to_f32(y), bf16_bits_to_f32(u), p.limit);
                                 }

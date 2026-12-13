@@ -76,9 +76,10 @@ def test_window_k64_cancellation(live):
     if not live:
         chunks = torch.tensor([2**20, 2**-10, -(2**20)])
         assert sum(chunks) == 0 and sum(chunks.double()) == 2**-10
-        assert "double acc[MI][8][4]" in FUSED
-        mma = FUSED.split("void mma_fp4(")[1].split("\n}")[0]
-        assert "float frag[4] = {}" in mma and "dot[i] += frag[i]" in mma
+        kernel = FUSED.split("void __launch_bounds__(THREADS, 1) routed_fused_fp4_kernel(")[1]
+        assert "constexpr int WROWS = BM / 2;" in kernel and "constexpr int BM = 64;" in FUSED
+        assert "pass_rows" not in kernel and "float acc[MI][8][4] = {}" in kernel
+        assert "void mma_fp4(float (&d)[4]" in FUSED
         return
     for terms in (1, 2):
         for split in (1, 2):
@@ -98,6 +99,8 @@ def _window_dot(split, terms, step):
     x[0, 1::2, 8 * step] = 10
     sf = codes.new_full((2, rows, 24), 0x78)
     sf[0, :, step] = 0x08
+    if rows > 1:
+        sf[0, -1, step] = 0x78  # The last row keeps a nonzero middle product.
     y = torch.empty(rows, 32, device="cuda", dtype=torch.bfloat16)
     args = (words, codes, init, has, plane.flatten(1), lut, torch.ones(1, device="cuda"), runs,
             words.new_zeros((1, 6, 4)), 32, words.numel(), 8, words.new_zeros(1), split,
@@ -106,7 +109,14 @@ def _window_dot(split, terms, step):
         fp4._ext().dense_forward_fp4(x[0], sf[0], *args)
     else:
         fp4._ext().dense_forward_fp4_t2(x, sf, *args, torch.ones(2, rows, device="cuda"), None)
-    assert torch.all(y[::2] == 2**-10) and torch.all(y[1::2] == -(2**-10))
+    if split == 3:
+        assert torch.all(y == 2**-10)
+    else:
+        middle = torch.full((rows,), 2**-10)
+        middle[1::2] *= -1
+        middle[-1] = 16
+        expected = ((2**20 + middle) - 2**20).bfloat16()
+        assert torch.equal(y.cpu(), expected[:, None].expand_as(y))
 
 
 @pytest.mark.parametrize("values,table,scale,width", [

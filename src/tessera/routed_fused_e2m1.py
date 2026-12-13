@@ -13,9 +13,8 @@ window stream into a packed E2M1 B tile and its LUT16 nibbles into the
 instruction's UE4M3 group scales. When ``two_term_act=False`` (T1), the static
 activation uses the NVFP4 route's ``scaled_fp4_quant`` at the layer's static
 global ``gs`` (E2M1 codes and UE4M3 group-16 scales;
-``kernel_a4.a4_quantize_activation``). Each K64 MMA starts at zero. Both modes
-sum its FP32 fragments in FP64 within a split. T1 converts the sum to FP32
-and multiplies by the per-expert ratio ``global / gs``
+``kernel_a4.a4_quantize_activation``). Both modes chain K64 MMAs in hardware FP32.
+T1 multiplies the result in FP32 by the per-expert ratio ``global / gs``
 before the bf16 boundary -- the activation contract ``e2m1_group16_ue4m3_static``
 the NVFP4 routes execute. When ``two_term_act=True`` (T2), the activation
 contract is ``e2m1_group16_ue4m3_dynamic_t2``.
@@ -566,7 +565,7 @@ class FusedRoutedE2M1MoE:
     construction so a forward reads no host scalar), and the activation
     contract is ``e2m1_group16_ue4m3_static``: the kernel multiplies E2M1
     activations with their UE4M3 group scales by the E2M1 weights with theirs
-    on the block-scaled FP4 instruction, with FP64 summation and one FP32
+    on the block-scaled FP4 instruction, with hardware FP32 accumulation and one FP32
     multiply by the ratio before the bf16 boundary. When ``two_term_act=True``
     (T2), the activation contract is ``e2m1_group16_ue4m3_dynamic_t2``: both
     partners use per-row dynamic multipliers and gate, up, and down use the

@@ -9146,9 +9146,7 @@ The validator checks for filename collisions across all three library registries
 The required library is `tessera_routed_fused_e2m1`, built from
 `serving/csrc/routed_fused_window.cu` for sm_121a. It uses the block-scaled
 FP4 instruction `mma.sync.kind::mxf4nvf4.block_scale.scale_vec::4X`
-with E2M1 operands and UE4M3 group scales. Each K64 instruction starts at zero and returns an FP32 fragment.
-For dense and routed T1 and T2, the consumer adds the fragments in K order in FP64 within each split.
-T1 converts the sum to FP32 for its ratio multiply. Split launches keep the FP32 partial buffers.
+with E2M1 operands and UE4M3 group scales. Dense and routed T1 and T2 chain K64 MMAs in hardware FP32 within each split.
 T1 preparation copies the activation global and checks that each FP32 weight global / activation global ratio is finite and positive.
 Each routed E2M1 launch creates its own zero counter on the caller's stream; the adapter retains no persistent counter table.
 The BF16, E4M3 and E2M1 SwiGLU clamps preserve NaN in either projection.
@@ -9212,10 +9210,10 @@ Both partners use the same decoded weight tile and the existing activation ring.
 A 64-row superblock holds 32 logical routes. A partial superblock executes both terms for each active row.
 The rate-8 gate/up launch still requests 93,648 bytes of dynamic shared memory.
 
-The consumer multiplies each FP64 dot by its role's weight global and the reciprocal of its term's row multiplier in FP64.
+The consumer multiplies each FP32 dot by its role's weight global and the reciprocal of its term's row multiplier in FP64.
 It processes one accumulator fragment at a time to keep the FP64 epilogue in registers.
 It adds the terms before direct BF16 rounding. Weighted down applies the route weight before rounding the route.
-Split-K stores an FP32 pair per output and reduces both partners in split order before scaling.
+Split-K stores an FP32 pair per output and adds both partners in split order in FP64 before scaling.
 Routed T2 quantizes the BF16 SwiGLU output again before down. Token reduction keeps its fixed route order.
 Optional INT64 counters record the high and low terms consumed by the epilogue in `scaled_term`.
 Dense counts each logical row. Routed counts each route once at the gate write and once at down.
@@ -9239,8 +9237,7 @@ Old TCQ cells and T4 attestations remain withdrawn. Contract v68 adds one new IM
 Dispatch support does not prove a serving cell, D41 eligibility, performance,
 or end-to-end quality. The shared qualification harness owns independent
 numerical references, required populations, raw timings, and graph checks.
-Each work claim covers 64 physical activation rows. The consumer holds one 16-row tile per warp in registers.
-The producers decode weights for up to 32 physical rows per pass. A second pass handles any remaining rows.
+A work claim covers 64 physical activation rows in one pass. Each consumer warp holds two 16-row tiles.
 
 The graph helper copies each eager output before warmup, capture and replay.
 The reference snapshot must remain independent of any persistent output buffer.
