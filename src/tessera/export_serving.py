@@ -3441,9 +3441,9 @@ def _main(resources):
                                            platform=args.target_platform, weight_name=embedding_weight)
             except (ValueError, GrammarError) as exc:
                 raise SystemExit(f"{embedding_weight}: {exc}") from exc
-            if embedding.structure == "tied_vocab" and (args.partition or args.cached_units or required_lanes):
+            if embedding.structure == "tied_vocab" and (args.partition or cached_export or required_lanes):
                 raise SystemExit(f"{embedding_weight}: tied_vocab does not support --partition, "
-                                 "--cached-units or --require-lane")
+                                 "--cached-units, --cached-expert-units or --require-lane")
             if embedding.structure != "tied_vocab" and required_lanes:
                 raise SystemExit(f"{embedding_weight}: embedding_gather does not support --require-lane")
     if not (shapes or expert_shapes or routed_shapes or selected_names):

@@ -34,6 +34,8 @@ For LFM2 MoE with `tie_word_embeddings: true`, an object plan entry for
 `model.embed_tokens` sidecar declares the projection activation contract.
 The checkpoint stores one `wire_bytes` tensor. W4A4 also stores its calibrated
 FP32 `trellis_input_global_scale`.
+The exporter refuses `--partition`, `--cached-units`, `--cached-expert-units`
+and `--require-lane` for `tied_vocab`.
 
 The pinned vLLM constructor offers the output head to the quantizer and calls
 its `tie_weights` method. That method removes the input embedding's initial
@@ -243,8 +245,9 @@ Re-stamped 2026-11-17T12:42:09Z for retained native library loading.
 `TESSERA_LOAD_BUILT` names a build.json directory. Unset preserves native JIT.
 Set loads native extensions without compilation, locks or directory creation.
 Triton still compiles. This identity record covers native extension libraries only.
-The routed, E2M1, window-GEMV, register-direct and two-term FP8 loaders can load retained libraries.
-The MLA-prefill, mHC, multi-term NVFP4, RDNA quant, RDNA window and sm86 register-direct loaders refuse builds in retained mode.
+The routed, E2M1, window-GEMV, register-direct, two-term FP8 and multi-term NVFP4 loaders can load retained libraries.
+The multi-term NVFP4 loader accepts a retained `tessera_multi_term_nvfp4` (sm_121) or `tessera_multi_term_nvfp4_sm120` (sm_120) only when its recorded flags equal the JIT flags: `-O3`, `--fmad=false`, the four `-DROUTES_T*` capacities and the joined architecture-specific `-gencode`. The refusal gives the recorded list and the JIT list ([issue 2904](https://github.com/RobTand/tessera/issues/2904)).
+The MLA-prefill, mHC, RDNA quant, RDNA window and sm86 register-direct loaders refuse builds in retained mode.
 Missing libraries, wrong platforms and raw SHA-256 mismatches refuse before loading.
 The shipped inode reader checks executable mappings. Retained mode also works from the wheel.
 `NATIVE_LIBRARY_RECORD_DIR` names an existing writable directory outside the build tree.
@@ -340,9 +343,11 @@ precedes the library arguments. An empty library selection fails before the
 native-build record is written. `FLUX_SCRATCH` overrides `/tmp/flux-vanilla`.
 Single-thread build duration is unmeasured. Size its admitted walltime from
 measurement before use.
-`serve_lock.sh`, `run_gemv_bench.sh` and `graph_attest_nightly/census-nightly.sh`
-only query Docker. `t16_census/census_stub.sh` delegates container lifetime to
-the Podman launcher. Its TP2-window check is before launch.
+`graph_attest_nightly/census-nightly.sh` only queries Docker. `serve_lock.sh`
+also stops and removes the container that `SERVE_LOCK_REAP_CONTAINER` names,
+for a dead lock owner, when no other container runs. `t16_census/census_stub.sh`
+delegates container lifetime to the Podman launcher. Its TP2-window check is
+before launch.
 
 Re-stamped 2026-11-10 for the owned GPU container launcher. The `run` entry
 in `tools/_flux_gpu_jobspec.py` accepts a digest-pinned container request
@@ -10632,7 +10637,7 @@ parse, `unpack_moe_wires`, `prepare_tessera_moe_experts` -- and it is where the
 stride stops being an argument: at one shape and one rung the blobs of a group
 differ in length, because the manifest's `global_scale` is an exact varint
 ratio whose width follows its value. On the GPU,
-`experiments/moe_route_load_probe.sh` takes the same bytes further: its
+`experiments/moe_route_load_probe.py` takes the same bytes further: its
 `positive_exported` arm loads what the exporter wrote through
 `RoutedExperts.load_weights` and executes it through vLLM's own fused-MoE
 kernel, matching the arm the probe encoded itself digit for digit while the
@@ -13398,6 +13403,7 @@ and `src/tessera/serving/backend.py` is the one place that speaks both
 dialects. It is a build and discovery concern only: `device.type` is still
 `"cuda"` on ROCm, so every `!= "cuda"` refusal in the tree keeps meaning what
 it meant, and nothing here is a second serving code path.
+The device probe and the flag spelling (`backend()`, `probed_platform_token()`, `offload_flags()`, `capability_token()`, `gcn_arch_token()`) are in the leaf `src/tessera/serving/platform_probe.py`, which imports no contract and no extension module. `backend.py` passes them on, and a loader that needs only the probe imports the leaf.
 
 - `backend()` is `"hip"` iff `torch.version.hip` is set -- the same fact
   torch's own `IS_HIP_EXTENSION` keys on, so the two cannot disagree.
@@ -13475,7 +13481,8 @@ launches.
 
 The retained loader checks HIP targets against the exact `--offload-arch=<token>`
 argument and CUDA targets against a whole `code=<token>[a]` token through
-`backend.retained_flags_match`. When system ROCm lives under a root whose
+`backend.retained_flags_match`. The multi-term NVFP4 loader is the exception: its own
+check needs the recorded flags to equal its JIT flags, and it refuses with both lists. When system ROCm lives under a root whose
 `include/` contains `math.h` (such as `/usr` on Debian/Ubuntu),
 `ensure_toolchain_on_path` points `cpp_extension.ROCM_HOME` at a small private
 shim linking `bin/hipcc` and only the ROCm header subdirectories (leaving

@@ -67,8 +67,15 @@ def export_checkpoint(tmp_path, monkeypatch, spec, platform, scale=1.0, weight_s
     ("--require-lane", "unused"),
 ])
 def test_tied_vocab_refuses_split_and_cached_exports(tmp_path, monkeypatch, options):
-    with pytest.raises(SystemExit, match="tied_vocab does not support --partition, --cached-units or --require-lane"):
+    with pytest.raises(SystemExit, match=f"tied_vocab does not support .*{options[0]}"):
         export_checkpoint(tmp_path, monkeypatch, CHOICES[0], "gfx1201", options=options)
+    assert not (tmp_path / "out").exists()
+
+
+def test_tied_vocab_refuses_cached_expert_units(tmp_path, monkeypatch):
+    with pytest.raises(SystemExit, match="tied_vocab does not support .*--cached-expert-units"):
+        export_checkpoint(tmp_path, monkeypatch, CHOICES[0], "gfx1201",
+                          options=("--cached-expert-units", "unused/manifest.json"))
     assert not (tmp_path / "out").exists()
 
 
