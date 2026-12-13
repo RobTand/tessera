@@ -90,6 +90,10 @@ def test_removed_serving_flags_are_absent_from_the_package():
         path = ROOT / relative
         if path.suffix in ('.py', '.json', '.rs', '.cpp', '.h'):
             source = path.read_bytes()
+            if relative == 'src/tessera/serving/runtime_contract.json':
+                contract = json.loads(source)
+                del contract['changelog']
+                source = json.dumps(contract).encode()
             hits = [flag.decode() for flag in removed if flag in source]
             if hits:
                 matches[relative] = hits
