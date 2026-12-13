@@ -7,7 +7,7 @@ from types import SimpleNamespace as NS
 
 import pytest
 
-from tessera import serving
+import tessera.serving as serving
 
 Graph = Enum("CUDAGraphMode", "NONE PIECEWISE FULL FULL_DECODE_ONLY FULL_AND_PIECEWISE")
 Mode = Enum("CompilationMode", "NONE STOCK_TORCH_COMPILE DYNAMO_TRACE_ONCE VLLM_COMPILE")
@@ -39,5 +39,11 @@ def nope(monkeypatch):
 def check_mtp():
     """Exercise the unchanged #695 policy cases with the same CPU imports."""
     path = Path(__file__).with_name("test_serving_glm53_nope.py")
-    return pytest.main([str(path), "--noconftest", "-p", "no:cacheprovider", "-v", "-k",
-                        "drafter or speculative or test_a_receipt_does_not_speak_for_another_max_model_len or dflash_is_refused"])
+    with pytest.MonkeyPatch.context() as patch:
+        patch.delitem(sys.modules, path.stem, raising=False)
+        try:
+            return pytest.main([str(path), "--noconftest", "-p", "no:cacheprovider", "-v", "-k",
+                                "drafter or speculative or test_a_receipt_does_not_speak_for_another_max_model_len "
+                                "or dflash_is_refused"])
+        finally:
+            sys.modules.pop(path.stem, None)

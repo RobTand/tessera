@@ -51,8 +51,13 @@ def test_only_a_matching_receipt_admits_dflash_graphs(nope, monkeypatch, graph):
     monkeypatch.setitem(nope._SPECULATIVE_GRAPH_RECEIPTS, key, receipt)
     assert "cannot load a DFlash" in nope._config_reason(config)
     monkeypatch.setattr(nope, "_drafter_reason", lambda config: None)
+    nope._SPECULATIVE_GRAPH_RECEIPTS[key] = None
+    _refuses(nope, config)
+    nope._SPECULATIVE_GRAPH_RECEIPTS[key] = receipt
     assert nope._config_reason(config) is None
     assert nope.eager_equivalence_gap(config) is None
+    receipt["arms"][0]["passes"][1]["members"] -= 1
+    _refuses(nope, config)
     del nope._SPECULATIVE_GRAPH_RECEIPTS[key]
     _refuses(nope, config)
     config.compilation_config.cudagraph_mode = Graph.NONE
@@ -81,7 +86,8 @@ def test_receipt_must_match_the_live_serve(nope, monkeypatch, field):
 
 
 @pytest.mark.parametrize("damage", [
-    "schema", "malformed", "forged", "mixed", "fabric", "missing scope", "extra option", "dynamic",
+    "schema", "malformed", "forged", "mixed", "fabric", "missing scope", "extra option",
+    "stale sizes", "dynamic",
 ])
 def test_invalid_receipt_cannot_claim_admission_or_equivalence(nope, monkeypatch, damage):
     config, receipt = _case()
@@ -99,6 +105,9 @@ def test_invalid_receipt_cannot_claim_admission_or_equivalence(nope, monkeypatch
         config.additional_config.clear()
     elif damage == "extra option":
         config.additional_config["tessera_graph_scope"]["compilation_config"]["custom_ops"] = ["none"]
+    elif damage == "stale sizes":
+        receipt["arms"][0]["compilation_config"]["cudagraph_capture_sizes"] = [8]
+        config.additional_config["tessera_graph_scope"]["compilation_config"]["cudagraph_capture_sizes"] = [8]
     else:
         config.speculative_config.num_speculative_tokens_per_batch_size = [(1, 4, 2)]
     _compatible(nope, monkeypatch, config, receipt)
