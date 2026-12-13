@@ -5,13 +5,19 @@ The manifest names, for each test.xml, the tested commit, the BuildBuddy
 invocation, the Bazel test label and the [index, total] shard that wrote it:
 
     {"runs": [{"commit": "<40 hex>", "invocation": "<id>", "label": "//tests:test_a.bytes",
-               "shard": [1, 2], "junit": "<path to test.xml>"}]}
+               "shard": [1, 2], "junit": "<path to test.xml>", "inventory": "<path to inventory.json>"}]}
 
 A refreshed file's lane time is the largest summed JUnit time over its runs;
 its node times are the largest per node. Each refreshed file replaces its old
 entries. A run that is missing a shard, failed, timed out or crashed, holds
 another file's cases or a time that is not finite nonnegative seconds is
 refused: it is not a timing. So is an invocation whose runs name two commits.
+
+"inventory" is optional. It names the test.outputs/inventory.json of the same
+run, and gives the file's count of fixture components: the largest over its
+invocations. Each shard counts the whole file, so one inventory of an
+invocation is sufficient. An inventory of another file or lane, a count that is
+not a positive integer and two counts in one invocation are refused.
 """
 from collections import defaultdict
 import argparse
@@ -27,7 +33,8 @@ from gate_junit import test_name
 DURATIONS = 'tools/ci/gate_durations.json'
 QUARANTINE = 'tools/ci/gate_quarantine.json'
 ESTIMATOR = ('Bazel test.xml: the largest summed JUnit time of a file over its runs, every shard included; '
-             'node_seconds holds the largest time of each node')
+             'node_seconds holds the largest time of each node; '
+             'component_count holds the largest inventory.json count of fixture components')
 
 
 def target(label):
@@ -84,7 +91,7 @@ def refresh(durations, quarantine, manifest):
     seconds = defaultdict(float)
     nodes = defaultdict(lambda: defaultdict(float))
     sources = defaultdict(list)
-    commits = {}
+    commits, counts = {}, {}
     for run in manifest['runs']:
         lane, path = target(run['label'])
         if not re.fullmatch(r'[0-9a-f]{40}', run.get('commit', '')):
@@ -104,8 +111,19 @@ def refresh(durations, quarantine, manifest):
                 seconds[key] += elapsed
                 if name is not None:
                     nodes[key][name] += elapsed
-        sources[lane, path].append({'commit': run['commit'], 'invocation': run['invocation'], 'shard': shard,
-                                    'junit_sha256': hashlib.sha256(Path(run['junit']).read_bytes()).hexdigest()})
+        source = {'commit': run['commit'], 'invocation': run['invocation'], 'shard': shard,
+                  'junit_sha256': hashlib.sha256(Path(run['junit']).read_bytes()).hexdigest()}
+        if 'inventory' in run:
+            content = Path(run['inventory']).read_bytes()
+            inventory = json.loads(content)
+            count = inventory.get('component_count')
+            if (inventory.get('file'), inventory.get('lane')) != (path, lane) or type(count) is not int or count < 1:
+                raise ValueError(f'{run["inventory"]} gives no positive component_count of {lane} {path}')
+            if counts.setdefault(key, count) != count:
+                raise ValueError(f'{run["label"]}: invocation {run["invocation"]} counts {counts[key]} and {count} '
+                                 'components')
+            source['inventory_sha256'] = hashlib.sha256(content).hexdigest()
+        sources[lane, path].append(source)
     for (invocation, lane, path), seen in shards.items():
         total = next(iter(seen))[1]
         if seen != {(index, total) for index in range(1, total + 1)}:
@@ -122,6 +140,9 @@ def refresh(durations, quarantine, manifest):
                 own[name] = max(own[name], round(value, 3))
         if own:
             measured.setdefault(lane, {})[path] = dict(sorted(own.items()))
+        durations.get('component_count', {}).get(lane, {}).pop(path, None)
+        if counted := [counts[key] for key in keys if key in counts]:
+            durations.setdefault('component_count', {}).setdefault(lane, {})[path] = max(counted)
         durations.setdefault('bazel_source', {}).setdefault(lane, {})[path] = sources[lane, path]
     durations['bazel_estimator'] = ESTIMATOR
     return durations, refreshed

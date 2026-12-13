@@ -190,6 +190,7 @@ struct Tables<'a> {
     quarantine: &'a Value,
     budget: &'a Value,
     node_seconds: &'a Value,
+    component_count: &'a Value,
 }
 
 fn test_attributes(
@@ -203,6 +204,7 @@ fn test_attributes(
         quarantine,
         budget,
         node_seconds,
+        component_count,
     } = *tables;
     let mut attributes = vec![("lane", Attr::Str(lane.into()))];
     let deselect: Vec<String> = quarantine
@@ -238,7 +240,7 @@ fn test_attributes(
         args.extend(deselect.iter().map(|node| format!("--deselect={node}")));
     }
     let mut shard_count = None;
-    let mut file_seconds = durations
+    let file_seconds = durations
         .get(lane)
         .and_then(|d| d.get(path))
         .filter(|v| !v.is_null())
@@ -252,18 +254,22 @@ fn test_attributes(
     if let Some(value) = file_seconds
         && value > SHARD_SECONDS
     {
-        // Removing a bridge node can split its fixture component.
-        let limit = if deselect.is_empty() {
-            shard::component_limit(&root.join(path), root)?
-        } else {
-            None
-        };
-        let limit = limit
-            .filter(|l| *l > 0)
-            .map_or(MAX_SHARDS, |l| (l.min(1 << 52)) as f64);
-        let shards = MAX_SHARDS.min((value / SHARD_SECONDS).ceil()).min(limit);
+        // The source bounds the fixture components, or the collector counted them.
+        // Removing a bridge node can split a component, so a quarantined node lifts both bounds.
+        let mut shards = MAX_SHARDS.min((value / SHARD_SECONDS).ceil());
+        if deselect.is_empty() {
+            let counted = component_count
+                .get(lane)
+                .and_then(|counts| counts.get(path))
+                .and_then(Value::as_u64);
+            let fixed = shard::component_limit(&root.join(path), root)?;
+            for bound in [fixed, counted.map(u128::from)] {
+                if let Some(bound) = bound.filter(|b| *b > 0) {
+                    shards = shards.min(bound.min(1 << 52) as f64);
+                }
+            }
+        }
         shard_count = Some(shards as i64);
-        file_seconds = Some(value / shards);
         if let Some(measured) = measured
             && shards > 1.0
         {
@@ -431,10 +437,8 @@ pub fn generate(evidence: &Evidence, graph: &Graph) -> Result<BTreeMap<String, S
     };
     let timings = json_file(root, DURATIONS)?;
     let durations = timings.get("lanes").cloned().context("durations lanes")?;
-    let node_seconds = timings
-        .get("node_seconds")
-        .cloned()
-        .unwrap_or_else(|| Value::Object(Default::default()));
+    let table = |name: &str| timings.get(name).cloned().unwrap_or(Value::Null);
+    let (node_seconds, component_count) = (table("node_seconds"), table("component_count"));
     let quarantine = json_file(root, QUARANTINE)?
         .get("lanes")
         .cloned()
@@ -445,6 +449,7 @@ pub fn generate(evidence: &Evidence, graph: &Graph) -> Result<BTreeMap<String, S
         quarantine: &quarantine,
         budget: &budget,
         node_seconds: &node_seconds,
+        component_count: &component_count,
     };
     let mut trees = Trees::new(&evidence.files);
     let tree_label = Regex::new(r#""//([\w/]*):files(/[\w./-]+)?""#).expect("static regex");

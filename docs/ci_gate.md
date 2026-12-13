@@ -108,8 +108,8 @@ consumers of module-scoped fixtures (within each file) and explicit
 it gives whole components to the target's Bazel shards ([bazel.md](bazel.md)).
 
 Every target writes its `--surface-json` population outside the checkout to
-keep the measured source clean, and records each node's outcome and skip
-reasons in `test.outputs/inventory.json`.
+keep the measured source clean, and records each node's outcome, the skip
+reasons and the file's count of fixture components in `test.outputs/inventory.json`.
 The population reports device presence, CUDA allocations, uncollected modules,
 and verbatim skip reasons. CUDA-gated tests skip on these runners. A CPU pass
 does not prove the CUDA population. The Flux GPU arm described above is not yet
@@ -117,10 +117,13 @@ qualified. Until it is, the CUDA-gated surface has no qualified route.
 
 ## Timing tables
 
-`tools/ci/gate_durations.json` gives each test file's time in each lane, and node times for refreshed files. The generator reads them to set shard counts, timeout classes and shard balance ([bazel.md](bazel.md)).
+`tools/ci/gate_durations.json` gives each test file's time in each lane. For refreshed files it also gives node times and, where a refresh supplied an inventory, the count of fixture components. The generator reads them to set shard counts, timeout classes and shard balance ([bazel.md](bazel.md)).
 `tools/ci/gate_refresh.py --manifest MANIFEST.json` refreshes the files that a manifest names from Bazel `test.xml` files. The manifest gives, for each `test.xml`, its tested commit, BuildBuddy invocation, test label and shard, so one refresh can take runs of more than one commit.
 A file's lane time is its largest summed JUnit time over the runs, with every shard included. Quarantined nodes are left out. A node time is the largest time of that node over the runs. A file that ran in one shard keeps its node times: its new file time can give it more shards, and a slow node must then hold the timeout class.
 The tool refuses a run that is missing a shard, that failed, timed out or crashed, that holds another file's cases, or that has a time that is not finite nonnegative seconds. It refuses an invocation whose runs name two tested commits. It records the commit, invocations, shards and `test.xml` digests under `bazel_source`.
+A run in the manifest can also name the `test.outputs/inventory.json` of the same run as `inventory`. The collector counts the fixture components of the whole file before it removes the nodes of other shards, and the runner records the count there. Thus each shard of an invocation gives the same count, and one inventory of an invocation is sufficient.
+A file's `component_count` is the largest count over its invocations. The tool refuses an inventory of another file or lane, a count that is not a positive integer, and two different counts in one invocation. A file that collects no test has no positive count: give its run without `inventory`.
+A refresh replaces the entries of a file. Thus a refresh without an inventory removes the old count of that file. The tool records the digest of each inventory under `bazel_source`.
 Files that no manifest names keep their earlier hosted estimates and the provenance of those estimates.
 The tool does not change budgets: `tools/ci/gate_policy.py` refuses budget growth.
 The loaded runs of 2026-12-12 showed a node time move by a factor of 1.7 between two runs, so a refresh takes more than one loaded run.
