@@ -6457,6 +6457,7 @@ ts_py_library(
         "//src/tessera:serving/scheme",
         "//src/tessera:serving_parts",
         "//src/tessera:unit_artifact",
+        ":cpu_trellis_memo",
         ":serving_dispatch_support",
     ],
 )
