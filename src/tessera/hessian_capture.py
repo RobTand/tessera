@@ -8,7 +8,7 @@ change. Commitments are not reported as verification of unconsumed payloads.
 from __future__ import annotations
 
 from collections.abc import Mapping
-from contextlib import closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 import copy
 import hashlib
 import json
@@ -236,12 +236,17 @@ class _ReaderGate:
             if interrupted is not None:
                 raise interrupted
 
+    def reading_here(self):
+        """Whether this thread has a reader window open on this gate."""
+        with self.lock:
+            return bool(self._readers.get(threading.get_ident()))
+
     @contextmanager
     def closing(self):
         """Refuse new readers, wait for open ones, then run the body under ``lock``."""
         with self._idle:
             # This thread's own reader window would wait for itself forever.
-            if self._readers.get(threading.get_ident()):
+            if self.reading_here():
                 raise RuntimeError(f'cannot close the {self.owner} from inside its own reader window')
             self.closed = True
             self._idle.wait_for(lambda: not self._readers)
@@ -950,13 +955,18 @@ class ReferenceHessianCollection(Mapping):
                     closed=self._gate.closed)
 
     def close(self):
-        with self._gate.closing():
-            if self._held is not None:
-                self._held.close()
-        # Outside the gate: a child reader that re-enters close() must not
-        # wait on this lock while this close waits on that child.
-        for child in self._children:
-            child.close()
+        # Refuse before anything closes: a reader window this thread holds on
+        # the collection or on a child would otherwise wait for itself.
+        if any(gate.reading_here() for gate in (self._gate, *(child._gate for child in self._children))):
+            raise RuntimeError('cannot close the Hessian reference collection from inside its own reader window')
+        # Every child closes even if the document or another child raises.
+        # Children close outside the gate, after its readers drained.
+        with ExitStack() as stack:
+            for child in reversed(self._children):  # callbacks run last-in first-out
+                stack.callback(child.close)
+            with self._gate.closing():
+                if self._held is not None:
+                    self._held.close()
 
     def __enter__(self):
         self.require_current()

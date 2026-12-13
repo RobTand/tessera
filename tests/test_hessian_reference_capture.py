@@ -720,6 +720,41 @@ def test_collection_close_from_inside_its_reader_window_is_refused_not_deadlocke
     assert all(item['closed'] for item in owner.receipt()['references'])
 
 
+def test_collection_close_from_inside_a_child_reader_closes_nothing(collection):
+    """#3084 R1: a refused close() must leave the collection and every child open."""
+    owner = ReferenceHessianCollection(collection[0], canonical_capture=CANONICAL_CAPTURE)
+    held = owner._children[0]._held[0]
+    check = held.check
+    held.check = lambda: (owner.close(), check())
+    def reenter():
+        with pytest.raises(RuntimeError, match='from inside its own reader window'):
+            owner._children[0].require_current()
+    _returns(reenter)
+    del held.check
+    receipt = owner.receipt()
+    assert not receipt['closed'] and not any(item['closed'] for item in receipt['references'])
+    owner.require_current()
+    _returns(owner.close)
+    assert all(item['closed'] for item in owner.receipt()['references'])
+
+
+@pytest.mark.parametrize('failing', ['document', 'first child'])
+def test_a_failing_close_still_closes_every_other_collection_descriptor(collection, failing):
+    """#3084 R1: one raising close() must not leave the remaining children open."""
+    owner = ReferenceHessianCollection(collection[0], canonical_capture=CANONICAL_CAPTURE)
+    target = owner if failing == 'document' else owner._children[0]
+    held = target._held if failing == 'document' else target._held[0]
+    def refused():
+        del held.close
+        raise OSError('injected close failure')
+    held.close = refused
+    with pytest.raises(OSError, match='injected close failure'):
+        owner.close()
+    assert all(child.receipt()['closed'] for child in owner._children[1:])
+    owner.close()
+    assert held.fd is None
+
+
 def test_collection_preserves_per_unit_cached_identity_and_lazy_uncached_read(collection, monkeypatch):
     document, paths, hessians, _ = collection
     original = torch.load
