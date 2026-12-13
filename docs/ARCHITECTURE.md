@@ -6081,7 +6081,10 @@ seeds HOME and the suite thread limits, and prints `RENDERED, NOT SUBMITTED`
 on stderr. A request above 10 cores, 32 GiB or 10 minutes requires
 `--fleet-master-approved <approval reference>`. `require_approved_limits` is
 the one owner of this rule. Render and `--submit` both call it, and a refusal
-exits 2 with the exceeded bound. `submission.json` and `receipt.json` record
+exits 2 with the exceeded bound. Submission also refuses an argv that is not
+a render line for the checked request: it accepts only the options that
+render emits, with one `--resources-shape` and one `-t` equal to the checked
+values. `submission.json` and `receipt.json` record
 the approval reference, or `null`. GPU placement has no implicit
 host pin. The renderer never submits or changes a caller's declared size.
 

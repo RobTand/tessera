@@ -10458,6 +10458,7 @@ ts_py_library(
         "//experiments:t4_code/run_in_image.sh",
     ],
     deps = [
+        ":box_artifacts",
         ":gpu_podman_fixtures",
     ],
 )

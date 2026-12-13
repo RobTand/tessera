@@ -8,6 +8,7 @@ import time
 
 import pytest
 
+from box_artifacts import FLUX_RENDER_ROOT
 from gpu_podman_fixtures import controlled_runtime, controlled_submission, IMAGE, ROOT, LAUNCHER
 
 
@@ -217,8 +218,9 @@ elif args[:2]==['job','info']: print(json.dumps({'execution':{'R_lite':[{'rank':
     ({'walltime': '45m'}, '10 minutes'), ({'walltime': '60m'}, '10 minutes')])
 @pytest.mark.parametrize('absent', [None, '', '   '])
 def test_render_and_submit_refuse_one_unapproved_request_with_one_message(tmp_path, monkeypatch, over, named, absent):
-    module, argv, out = controlled_submission(tmp_path, monkeypatch)
-    request = {'cores': 1, 'memory_gib': 8, 'walltime': '10m', **over, 'fleet_master_approved': absent}
+    request = {'cores': 1, 'memory_gib': 8, 'walltime': '10m', **over}
+    module, argv, out = controlled_submission(tmp_path, monkeypatch, **request)
+    request['fleet_master_approved'] = absent
     refusals = []
     # The limit refusal comes before each path reads its directory.
     for entry in (lambda: module['render'](['true'], directory=str(out), **request),
@@ -230,20 +232,63 @@ def test_render_and_submit_refuse_one_unapproved_request_with_one_message(tmp_pa
     assert not out.exists() and not (tmp_path / 'flux-calls').exists()
 
 
-@pytest.mark.parametrize('over,evidence,code', [
-    ({'memory_gib': 48}, 'ok', 0), ({'walltime': '45m'}, 'ok', 0), ({'walltime': '60m'}, 'ok', 0),
+@pytest.mark.parametrize('over,shape,evidence,code', [
+    ({'memory_gib': 48}, 'slot/[core=1;memory=48;gpu=1]', 'ok', 0),
+    ({'walltime': '45m'}, 'slot/[core=1;memory=8;gpu=1]', 'ok', 0),
+    ({'walltime': '60m'}, 'slot/[core=1;memory=8;gpu=1]', 'ok', 0),
     # The controlled allocation holds one core, so an approval does not hide the core-count evidence error.
-    ({'cores': 11}, 'ok', 2),
-    ({'walltime': '45m'}, 'unknown', 2)])
-def test_approved_request_submits_once_and_receipts_attest_the_approval(tmp_path, monkeypatch, over, evidence, code):
-    module, argv, out = controlled_submission(tmp_path, monkeypatch, evidence=evidence)
-    request = {'cores': 1, 'memory_gib': 8, 'walltime': '10m', **over}
-    assert module['submit_and_collect'](argv, out, **request,
-                                        fleet_master_approved='  fleet-master decision 2026-12-13/fixture  ') == code
+    ({'cores': 11}, 'slot/[core=11;memory=8;gpu=1]', 'ok', 2),
+    ({'walltime': '45m'}, 'slot/[core=1;memory=8;gpu=1]', 'unknown', 2)])
+def test_approved_request_submits_once_and_receipts_attest_the_approval(tmp_path, monkeypatch, over, shape, evidence, code):
+    module, _, out = controlled_submission(tmp_path, monkeypatch, evidence=evidence)
+    request = {'cores': 1, 'memory_gib': 8, 'walltime': '10m', **over,
+               'fleet_master_approved': '  fleet-master decision 2026-12-13/fixture  '}
+    # The submitted argv is a real render() line for the same oversized or long request.
+    argv = module['render'](['/bin/true'], directory=str(FLUX_RENDER_ROOT / 'approved-fixture'),
+                            env=['PROFILE=0'], hosts='sparky', **request)
+    assert module['submit_and_collect'](argv, out, **request) == code
     calls = [json.loads(line) for line in (tmp_path / 'flux-calls').read_text().splitlines()]
-    assert sum(call[0] == 'submit' for call in calls) == 1
+    (submit,) = [call for call in calls if call[0] == 'submit']
+    assert [arg for arg in submit if arg.startswith('--resources-shape')] == ['--resources-shape=' + shape]
+    assert [submit[at + 1] for at, arg in enumerate(submit) if arg == '-t'] == [request['walltime']]
     for name in ('submission.json', 'receipt.json'):
         assert json.loads((out / name).read_text())['fleet_master_approved'] == 'fleet-master decision 2026-12-13/fixture'
+
+
+DISAGREEMENTS = [(declared, [], dropped, 'first') for declared, dropped in (
+    # The declared request is smaller than the request that the argv carries.
+    ({'memory_gib': 8}, []), ({'walltime': '10m'}, []), ({'cores': 2}, []),
+    ({'memory_gib': 8, 'walltime': '10m', 'fleet_master_approved': None}, []),
+    # A missing option or delimiter.
+    ({}, ['--resources-shape=slot/[core=1;memory=48;gpu=1]']), ({}, ['-t', '45m']), ({}, ['--']))]
+# A second or conflicting resource or time option, before and after the rendered options.
+DISAGREEMENTS += [({}, added, [], place) for place in ('first', 'last') for added in (
+    ['--resources-shape=slot/[core=64;memory=512;gpu=1]'], ['--resources-shape=slot/[core=1;memory=48;gpu=1]'],
+    ['-t', '2h'], ['-t', '45m'], ['-t2h'], ['--time-limit=2h'], ['--time=2h'], ['--resources=core=64'],
+    ['-n2'], ['-c8'], ['--setattr=system.duration=7200'])]
+# An early -- that an option takes as its value. Submission splits at the first --, so the rendered
+# shape and -t would go to the payload and not to Flux.
+DISAGREEMENTS += [({}, added, [], 'first') for added in (['--cwd', '--'], ['-t', '--'], ['--'])]
+
+
+@pytest.mark.parametrize('declared,added,dropped,place', DISAGREEMENTS)
+def test_submit_refuses_an_argv_that_does_not_carry_the_checked_request(tmp_path, monkeypatch, declared, added, dropped, place):
+    request = {'cores': 1, 'memory_gib': 48, 'walltime': '45m',
+               'fleet_master_approved': 'fleet-master decision 2026-12-13/fixture'}
+    positive = tmp_path / 'positive'
+    positive.mkdir()
+    module, _, out = controlled_submission(positive, monkeypatch)
+    rendered = module['render'](['/bin/true'], directory=str(FLUX_RENDER_ROOT / 'agreement-fixture'), **request)
+    assert module['submit_and_collect'](list(rendered), out, **request) == 0
+    negative = tmp_path / 'negative'
+    negative.mkdir()
+    module, _, out = controlled_submission(negative, monkeypatch)
+    argv = [arg for arg in rendered if arg not in dropped]
+    at = 2 if place == 'first' else argv.index('--') if '--' in argv else len(argv)
+    argv[at:at] = added
+    with pytest.raises(ValueError, match='submit argv'):
+        module['submit_and_collect'](argv, out, **{**request, **declared})
+    assert not out.exists() and not (negative / 'flux-calls').exists()
 
 
 def test_launcher_converts_the_native_job_id_at_one_boundary(tmp_path):

@@ -40,6 +40,28 @@ def require_approved_limits(*, cores, memory_gib, walltime, fleet_master_approve
     return approval
 
 
+def require_rendered_request(argv, *, cores, memory_gib, walltime):
+    """Return the index of the first --. Refuse an argv that is not a render() line for this checked request."""
+    if "--" not in argv:
+        raise ValueError("submit argv has no -- before its command; not submitted")
+    split = argv.index("--")
+    shapes, times, options = [], [], iter(argv[2:split])
+    for option in options:
+        if option == "-t":
+            times.append(next(options, None))
+        elif option.startswith("--resources-shape="):
+            shapes.append(option)
+        elif option == "--cwd":
+            if next(options, None) is None:
+                raise ValueError("submit argv option --cwd has no value before the first --; not submitted")
+        elif option != "-n1" and not option.startswith(("--env=", "--requires=host:", "--job-name=", "--input=", "--output=", "--error=")):
+            raise ValueError(f"submit argv option {option!r} is not one that render() emits; not submitted")
+    shape = f"--resources-shape={resource_shape(cores, memory_gib, 1)}"
+    if argv[:2] != ["flux", "submit"] or shapes != [shape] or times != [walltime]:
+        raise ValueError(f"submit argv carries {shapes} and -t {times}, not the one checked {shape} and -t {walltime}; not submitted")
+    return split
+
+
 def render(command, *, cores, memory_gib, walltime, env=(), hosts=None, directory=None, cwd=None, fleet_master_approved=None):
     """Return the flux submit argv for ``command``. Nothing is executed."""
     require_approved_limits(cores=cores, memory_gib=memory_gib, walltime=walltime,
@@ -134,6 +156,7 @@ def submit_and_collect(argv, directory, *, cores, memory_gib, walltime, fleet_ma
     """Submit one request and wait for its native terminal records, never retry."""
     approval = {'fleet_master_approved': require_approved_limits(
         cores=cores, memory_gib=memory_gib, walltime=walltime, fleet_master_approved=fleet_master_approved)}
+    split = require_rendered_request(argv, cores=cores, memory_gib=memory_gib, walltime=walltime)
     directory = Path(directory)
     directory.mkdir(parents=True, exist_ok=False)
     client, client_environment = flux_client()
@@ -166,7 +189,6 @@ trap finish EXIT
 export FLUX_MEMORY_GIB=$memory
 "$@"
 ''')
-    split = argv.index('--')
     args = [*argv[2:split], f'--env=XDG_RUNTIME_DIR=/run/user/{os.getuid()}',
             '--', '/bin/bash', str(payload), str(directory), str(memory_gib), str(Path(__file__).resolve()),
             *argv[split + 1:]]
