@@ -24,7 +24,6 @@ from ..errors import GrammarError
 from ..expert_classes import storage_expert_ids
 from ..moe_execution import ResearchSelectedMoeConfig
 from ..moe_layout import W13_PROJECTIONS, validate_moe_wire_lengths
-from .glm53_shared_fold import native_call
 from .padding_mask import local_routed_inputs, require_routing_shape
 from .rdna_routing import RdnaRoutingMethod, ResidentRdnaMoE, routing_model_config
 from .residency import named_resident_tensors
@@ -771,14 +770,10 @@ def _require_rdna_routed_t2_stack(hidden, intermediate, classes):
 def _require_regdirect_stack(declared, prefix, mode, moe, research_selected):
     from ..fragment_geometry import require_routed_stack
     from .backend import backend
-    from .flags import latched_bool
-    from .glm53_shared_fold import FLAG
 
     if mode != MODE_RESIDENT or research_selected is not None:
         raise ValueError(f"{prefix}: {FP8_T2} requires resident routed weights")
     _require_regdirect_device(getattr(moe, "device", None), prefix)
-    if latched_bool(FLAG, meaning="folding the shared-expert add"):
-        raise ValueError(f"{prefix}: {FP8_T2} does not support {FLAG}")
     if _piece_major_requested():
         raise ValueError(f"{prefix}: {FP8_T2} cannot retain {ENV_PIECE_MAJOR} weights")
     parallel = moe.moe_parallel_config
@@ -1032,9 +1027,8 @@ def build_tessera_moe_method(scheme: Mapping, prefix: str, mode: str, layer, *,
             stored_ids = (topk_ids if isinstance(self._native, ResidentRdnaMoE) and self._identity_inverse
                           else storage_expert_ids(self._expert_inverse, topk_ids))
             with torch.profiler.record_function(_profiler_label(self._native)):
-                out = native_call(
-                    self._native, x.contiguous(), stored_ids, topk_weights,
-                    shared_experts=shared_experts, shared_experts_input=shared_experts_input,
+                out = self._native(
+                    x.contiguous(), stored_ids, topk_weights,
                     swiglu_limit=limit,
                     apply_router_weight_on_input=bool(getattr(layer, 'apply_router_weight_on_input', False)))
             self._record(layer, x)

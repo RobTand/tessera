@@ -3878,60 +3878,9 @@ The fixture names the four E4M3 window ids as re-measured at v45. E2M1 stays on
 `a4_span2`. See §3.3 "Mixed rates" and
 `docs/measurements/2026-09-28-mixed-rate-fused-window.md`.
 
-Re-stamped 2026-09-28 for drafters in the research GLM53 NoPE backend
-(tessera#695). Speculative method `dflash` is refused by name in every
-execution mode: the pinned vLLM cannot load a DFlash drafter for GLM5-next. Its
-V2 runner calls `set_eagle3_aux_hidden_state_layers` for dflash, and neither
-GLM5-next class implements `SupportsEagle3`; and `_get_kv_cache_groups_glm5_next`
-returns None for the DFlash2 drafter's sliding-window layers. An in-image test
-reads both facts off the runtime. For a compatible runtime, DFlash graph
-admission also requires a verified v2 receipt (tessera#1226, §5.1.1).
-`glm53_nope._SPECULATIVE_GRAPH_RECEIPTS` selects evidence by method, draft
-tokens, sparse index reuse (`index_share_for_mtp_iteration`), compilation
-mode, CUDA-graph mode and `max_model_len`. The captured indexer branch
-depends on `max_model_len`. The table is empty.
-For MTP, `eager_equivalence_gap` checks the drafter's graph families for
-padding: target verification and the drafter's first step, at whole requests
-of 1 + k tokens; the drafter's later steps, at one token per request; and
-mixed batches. With a drafter, the reference is an eager serve of the same
-speculative configuration. Eager drafters other than dflash keep their
-admission on any runner. See §5.1.1. The step-1 measurements on the
-four-layer stub add no receipt
-(`docs/measurements/2026-09-28-glm53-drafter-graphs-695.md`); admission is
-measured on the release artifact.
-
-Re-stamped 2026-09-28 for CUDA graphs in the research GLM53 NoPE backend
-(tessera#508). `glm53_nope._config_reason` no longer requires
-`--enforce-eager`. Under compilation mode NONE it admits CUDA-graph modes
-FULL_DECODE_ONLY, PIECEWISE and FULL_AND_PIECEWISE, and under VLLM_COMPILE it
-admits FULL_DECODE_ONLY, on one measured V2 model runner: the pinned image's
-`v1/worker/gpu/model_runner.py` with vllm-project/vllm#57317 backported (sha256
-`1c30b8c0...`, image
-`localhost/prismaquant/spark-vllm-nccl230@sha256:c2e75e03cfc52c15489b40fe58e65acb7347f6fa3ddf2e81afda86760698147b`,
-whose vLLM differs from the stock image `f8dbe1a0...` in that file alone). The
-stock runner is refused by name: its generic slot mapping reads the kpool
-tail's block-table row by absolute position, and past the table in a long
-prefill. In a stock eager serve with PyTorch's caching allocator off,
-compute-sanitizer counts 128 invalid reads at `block_table.py:344` on one
-3649-token prompt and the engine dies; on the backport it counts none. Also
-refused by name: STOCK_TORCH_COMPILE, graphs under DYNAMO_TRACE_ONCE,
-piecewise graphs under VLLM_COMPILE, the V1 runner, and any graph mode with a
-speculative config. Admission and the eager-equivalence claim are now separate
-verdicts: `glm53_nope.eager_equivalence_gap` says whether an admitted
-configuration runs eager's arithmetic, and every serving process prints the
-verdict once on stderr. A capture list that pads some batch sizes withholds
-the claim (vLLM's mHC TileLang op picks its split-K by token count; a batch of
-5 replayed in the 8-token graph moved top-20 logprobs by up to 0.98081 nats on
-an identical prefix), and so does a compilation mode whose default op settings
-replace eager's (custom_ops `none`, IR ops `native`; vLLM's GLM5-next model
-has no `@support_torch_compile`, so VLLM_COMPILE and DYNAMO_TRACE_ONCE compile
-nothing). Capturing every size from 1 to the largest restores the claim for
-about 0.02 s of capture and no graph-pool bytes per added size on the
-four-layer stub. Not attested: the full model at TP2, a drafter, the quality
-of a serve without the claim (it needs its own served KL), and any contract
-cell under compiled execution. The contract version and its cells are
-unchanged. See §5.1.1 and
-`docs/measurements/2026-09-28-glm53-nope-graphs-508.md`.
+The removed GLM-5.3 NoPE backend has historical graph and drafter results in the
+[graph measurement](measurements/2026-09-28-glm53-nope-graphs-508.md) and
+[drafter measurement](measurements/2026-09-28-glm53-drafter-graphs-695.md).
 
 Re-stamped 2026-09-28 for the fused window kernel's DENSE identity (contract
 v43, the dense follow-up to tessera#640). The q256 1024 dense and shared-expert
@@ -5942,7 +5891,7 @@ parallel or compiled configurations refuse. This research lifecycle does not
 establish full-model residency, trained-expert quality or production eligibility.
 
 Re-stamped 2026-09-13 for the opt-in GLM5-next stock-vLLM CUSTOM attention
-backend (Tessera #489, §5.1.1); no runtime cell is promoted.
+backend (Tessera #489, removed in #3093). This change promoted no runtime cell.
 
 ## 1. Scope
 
@@ -12877,110 +12826,13 @@ names the method, and the residency knob is `TESSERA_SERVE_MODE`
 has to resolve without vLLM present, because the producer imports the same
 package on a box that has none; `tests/test_packaging.py` holds it to that.
 
-### 5.1.1 Research GLM5-next NoPE attention on stock SM121
+### 5.1.1 Stock GLM-5.3 attention
 
-`TESSERA_RESEARCH_GLM53_NOPE=1` asks the same entry point to register
-`TesseraGLM53NoPEBackend` as vLLM's public `AttentionBackendEnum.CUSTOM`.
-Selection additionally requires `--attention-backend CUSTOM --kv-cache-dtype
-fp8_ds_mla --kernel-config '{"enable_flashinfer_autotune":false}'`.
-This experimental attention extension is separate from checkpoint quantization
-selection and changes no stock backend registration. Another plugin's CUSTOM
-registration is refused. The flag is parsed and latched inside `register()` by
-`flags.latched_bool`: unset/empty and `0` keep it disabled, `1` enables it, and
-surrounding whitespace is stripped. Other spellings raise; changing the latched
-setting requires a process restart. Without the environment setting, normal
-plugin loading is unchanged.
-
-**Execution modes are admitted by receipt** (`glm53_nope._execution_reason`,
-tessera#508). Eager, and compilation modes NONE, VLLM_COMPILE and
-DYNAMO_TRACE_ONCE without CUDA graphs, run on any runner except the known
-stock V2 runner (`_STOCK_RUNNER_SHA256`), which is refused in every mode.
-CUDA graphs run on
-vLLM's V2 model runner, and only on the runner source they were measured on: `v1/worker/gpu/model_runner.py` with vllm-project/vllm#57317
-backported (`_GRAPH_RUNNER_SHA256`, image
-`localhost/prismaquant/spark-vllm-nccl230@sha256:c2e75e03...`). Under mode
-NONE that admits FULL_DECODE_ONLY, PIECEWISE and FULL_AND_PIECEWISE; under
-VLLM_COMPILE, FULL_DECODE_ONLY. The gate judges the graph mode vLLM will run
-(`_graph_mode`): this backend's metadata builder supports uniform batches
-only, so a FULL request becomes FULL_DECODE_ONLY, or FULL_AND_PIECEWISE when
-attention is a splitting op. Every other combination is refused with its
-reason: the known stock V2 runner in every mode, including eager (its generic
-slot mapping reads the kpool tail's
-block-table row by absolute position, and past the table in a long prefill),
-STOCK_TORCH_COMPILE (it fails to start), graphs under DYNAMO_TRACE_ONCE
-(measured without graphs only), piecewise graphs under VLLM_COMPILE (they need
-vLLM's breakable graph, which forces mode NONE), the V1 runner, and a
-drafter graph path without a receipt (tessera#695). The pinned vLLM cannot
-load `dflash` for GLM5-next in any mode, including eager. Neither GLM5-next
-class implements `SupportsEagle3`. KV cache grouping also fails for the
-drafter's sliding-window layers.
-
-On a compatible runtime, DFlash graph admission and `eager_equivalence_gap`
-both call `graph_receipt.verify` (tessera#1226). The drafter key selects a
-full v2 receipt from `_SPECULATIVE_GRAPH_RECEIPTS`. A key alone cannot admit
-DFlash. A compatible launcher must supply the image, model config digest, Tessera source
-digest, original compilation config and fabric in
-`additional_config["tessera_graph_scope"]`. Every declared option must match
-vLLM. The launch must also name every active compilation option that controls
-graph selection, operators or replay, including defaults that vLLM resolved.
-The gate reads speculative tokens, model length, sequence limit and TP size
-from the active configuration. Even with a valid receipt, `eager_equivalence_gap`
-checks DFlash graphs for operator changes and padded replay. This includes
-explicit operator overrides in compilation mode NONE. Eager execution needs no
-graph receipt. Other drafters retain their existing verdicts. The table is
-empty and no DFlash graph path has qualified.
-`docs/measurements/2026-09-28-glm53-drafter-graphs-695.md` has the step-1
-drafter measurements on the four-layer stub, which add no receipt.
-
-**Admission does not claim equality with eager.**
-`glm53_nope.eager_equivalence_gap` answers that separately, and every serving
-process prints the answer once on stderr. Eager itself is not repeat-exact on
-this model (FlashInfer's fused MoE finalize reduces with atomics), so "equal"
-means that every completion of the equality suite is one an eager serve also
-produced. With a drafter, that eager serve runs the same speculative
-configuration: verification runs 1 + k query tokens per request, so a serve
-without the drafter is a different computation. The claim is withheld, with the measured figure, for two reasons.
-The first is a capture list that pads batch sizes: the V2 runner replays a
-batch of n tokens in the smallest captured graph of at least n, and vLLM's mHC
-TileLang op picks its split-K by token count (`mhc_fused_post_pre_tilelang`),
-so a padded replay runs another valid reduction order. Capturing every size
-from 1 to the largest removes it, at about 0.02 s of capture and no graph-pool
-bytes per added size on the four-layer stub. The second is a compilation mode
-whose default op settings differ from eager's: VLLM_COMPILE compiles nothing
-for this model (it has no `@support_torch_compile`) but switches `custom_ops`
-to `none` and the RMSNorm IR ops to `native`. A configuration without the
-claim runs correctly, but its quality needs its own served KL-vs-BF16 instead
-of inheriting eager's. The claim is a log line, not a contract field, and no
-contract cell attests compiled execution.
-`docs/measurements/2026-09-28-glm53-nope-graphs-508.md` has the receipts.
-
-The extension requires SM121 and GLM5-next text geometry: latent rank512,
-NoPE256, RoPE0, index_topk2048 and index_kpool4. Context parallelism is refused.
-It pins vLLM `0.28.1rc1.dev397+gfd4a15126.d20260904`, FlashInfer0.6.18 and the
-SHA256 of the reused stock source files from image
-`eugr/spark-vllm@sha256:0afec8d4f79f44685a1ddf758659d33aef3b0f3ec9068e5a7cd1108d30e5581c`.
-Runtime source guards are compatibility checks, not device qualification.
-
-Stock vLLM still constructs metadata, maps sparse indices, writes the packed
-656-byte FP8 KV records, and loads the model. Tessera supplies the writer's
-required zero64-wide RoPE field, which the native FlashInfer NoPE reader ignores.
-Its forward path preserves physical cache page strides through a zero-copy
-64-token native page view, supplies compacted valid counts and actual kpool
-capacity, and explicitly zeroes empty-query outputs. Padding invalid indices to
-4096 before stock compaction selects its deterministic single-program row path;
-truncating the compacted output back to2176 retains every valid candidate.
-The underlying FlashInfer kernel remains stock. Both autotune paths are disabled
-through stock `kernel_config`, without warmup or platform source edits.
-
-`experiments/glm53_nope_check.py --stock` reproduces the original cache-write
-refusal. The default arm compares native attention against FP32 softmax over identically
-decoded FP8 cache and query values, including empty, sparse-hole,2048 and
-expanded2049 candidate rows, and checks repeat/capture equality. Stock split-K
-and MG query quantization uses power-of-two scales; SWAPAB prefill uses arbitrary
-FP32 scales. The check records the selected variant and separately reports
-deviation from unquantized BF16 queries. `--heads 32 --repeat 13 --padded` covers
-the TP2-shaped prefill kernel and hybrid page strides. This does not
-measure full-model quality or qualify routed MoE, TP2, or a runtime contract cell.
+The supported vLLM image selects its stock GLM-5.3 attention backend.
+Stock checkpoints require no Tessera environment variables. Registration still
+installs NVFP4 T2 when the stock method matches the inspected interface.
+Tessera checkpoints select their quantization method in the checkpoint and
+declare residency with `TESSERA_SERVE_MODE`.
 
 ### 5.1.2 The GLM-5.3 release serve's compilation config
 
@@ -13333,37 +13185,13 @@ D32 remains unchanged; byte-integrity and runtime correctness checks refuse in e
 Input manifests, aliases, leases, launch arguments, and publication receipts alone qualify nothing.
 
 
-### 5.1.3 GLM-5.3 prefill overrides
+### 5.1.3 GLM-5.3 prefill
 
-`src/tessera/serving/glm53_prefill.py` changes the pinned vLLM's stock
-GLM-5.3 (Glm5Next) prefill at serve time. `TesseraConfig.get_quant_method`
-installs it (`src/tessera/serving/config.py`). No vLLM or FlashInfer source
-file is edited. Each change checks the sha256 of every module it reads against
-an inspected interface (image `5be13705`, vLLM
-`0.30.1rc1.dev336+gaf5b4857e`). On any mismatch it declines to the stock code
-with one warning. These
-interface declines do not suppress configuration errors: invalid flag
-values raise `ValueError`, and changing a latched setting raises `RuntimeError`
-requiring a process restart.
-
-| Variable | Default | What it changes |
-|---|---|---|
-| `TESSERA_GLM53_MHC_FUSED` | unset | `glm53_interface` supplies the model check. `1` installs `mhc_fusion` (contract `stock_kernel_overrides`, kind `model_method`): `Glm5NextDecoderLayer.hc_fused_post_pre` runs one fused post/GEMM/pre kernel per mHC site that stock runs at split 1, the split read at call time. It must be bitwise to stock, and it stays default-off until the GPU gate and a served A/B land (#783). Unlike the row below, an install whose contract entry has drifted raises instead of declining. |
-| `TESSERA_GLM53_KDA_CONV_SPLIT` | `off` | `on` rebinds `Glm5NextLinearAttention._forward` to run the KDA prefill's short conv once per q/k/v slice, so FlashKDA's three `.contiguous()` copies become no-ops. The rebind compiles the stock method's own source with one block replaced, and only when that block occurs exactly once. `glm53_prefill.py` reads and digest-checks the file; `src/tessera/serving/method_rebuild.py` compiles the text and reads no file. The #808 selector follows that helper call, so the generic source parameter remains unknown. The frozen `202d1f07` receipt established a static predecessor path through layout's lazy slicing import; the guarded-re-export analyzer now distinguishes direct layout names from slicing demands. Runtime callable reachability and source origin remain unproved. |
-
-The KDA conv split uses `serving.flags` to latch the first valid setting.
-This latch operates independently of the installation cache.
-The selector accepts `on` and `off`, ignores case and trims surrounding whitespace.
-It defaults to `off` only when its environment variable is absent.
-An empty or whitespace-only value is invalid.
-An invalid read raises `ValueError` and leaves the latch unchanged.
-A change to the normalized mode requires a process restart.
-This includes unsetting an enabled flag.
-Callers of `latched_mode` that omit the default must supply an explicit selector.
-
-Every flag that rebinds a stock method or changes a stock default stays off by default until a served
-TR3 A/B against stock, on the same pin and in the same window, shows identical
-KL. For the conv split that A/B is the VAL787 window.
+`TesseraConfig.get_quant_method` passes the current vLLM config to `mhc_fusion`.
+`TESSERA_GLM53_MHC_FUSED=1` lets the installer rebind the inspected stock
+`Glm5NextDecoderLayer.hc_fused_post_pre` method. The fused kernel runs one
+persistent CTA per SM. The override is off by default. The installer requires a
+matching `stock_kernel_overrides` contract entry.
 
 `experiments/mhc/mhc_probe.py --parts kdaptx --numerics-only` is the
 convolution reference screen for potential future FlashKDA fusion. It is
@@ -13412,137 +13240,6 @@ The measured T512/T2048 H32 stock baseline is recorded in
 [the stock profile](measurements/2026-10-02-kda-stock-native-profile.md);
 it does not admit a serving change or substitute for recurrent-quality
 validation of a future fused candidate.
-
-### 5.1.4 Opt-in: fold the MoE shared-expert add into the token sum (tessera#799)
-
-Each stock MoE layer ends with `result = shared_output + fused_output`
-(`MoERunner.forward`), a bf16 `[T, H]` add. On a 2048-token GLM-5.3 prefill
-chunk at TP 2 it is 42 adds of about 195 us. The fused routed window's last
-kernel, `token_sum`, already stores the routed output, so it can add the shared
-output as it stores.
-
-With `TESSERA_GLM53_FOLD_SHARED_ADD=1`, `TesseraConfig.get_quant_method`
-installs `serving.glm53_shared_fold`:
-
-- Both `token_sum` and `token_sum_shared` require an output on the routed
-  tensor's CUDA device and refuse a negative-view output, even for zero tokens.
-  They check the output for overlap with each original input. They resolve
-  negative views on routed and shared inputs before reading their values.
-- `token_sum_shared` (`routed_fused_window.cu`) stores
-  `bf16(f32(shared) + f32(bf16(sum_j f32(routed_j))))`. That is the stock
-  path's two roundings in the same order, with the same `cvt.rn.bf16.f32`
-  instruction ATen's bf16 store uses, so the output is bitwise equal.
-  `token_sum` and every other kernel are unchanged.
-  `FusedRoutedWindowMoE.__call__` takes a keyword-only `shared=`.
-- The routed method's `_apply_native` calls the adapter through
-  `native_call`. It passes `shared=` only when the shared experts ran on the
-  current stream before the routed call (`NO_OVERLAP`), the routed input is
-  unpadded, and the shared output is a contiguous, 16-byte-aligned bf16
-  `[T, H]` tensor. It records the fold.
-- The rebound `MoERunner._maybe_apply_routed_scale_to_output`, called once just
-  before the add, consumes the record and returns `(None, fused)`, so the
-  runner takes its no-shared branch. A record that does not match the tensors
-  the runner holds raises rather than add the shared output twice.
-
-The install declines unless both stock sources (`runner/moe_runner.py`,
-`runner/shared_experts.py`) have an inspected sha256 (image `5be13705`) and
-the serve runs compilation mode `NONE`. Each runner is checked on its first
-forward and keeps the stock add on a routed scale other than 1.0, a reducing
-routed kernel, a routed transform, unpadded output, naive dispatch/combine,
-prefill context parallelism or dual-batch overlap. Each process logs one
-install line (`installed`, `declined` with the reason, or `off`), plus one line
-for the first folded call and one for the first kept call.
-
-The flag is off by default. No route, contract or artifact changes.
-
-`experiments/t8r_speed/shared_fold_check.py --out DIR --base-source PATH`
-qualifies the fold against the retained original pre-fold
-`routed_fused_window.cu`; it does not infer a baseline from this checkout's
-parent. Missing or unreadable `--base-source` produces a named refusal,
-a failed receipt and a nonzero exit before GPU execution. The harness and
-CPU controls use the same numeric and SASS decision functions.
-
-Numeric qualification requires exactly one case per `routed_fused.LIBRARIES`
-entry, T in `{1, 2, 3, 4, 5, 6, 7, 8, 512, 2048, 2049}`, and data form
-`served_scale` or `adversarial`, at H=4096 and top-k=8. Every case executes
-stock/fold/stock/fold, compares int16 views exactly to the first stock output,
-and checks the targeted answers on every adversarial execution. Missing,
-duplicate, unexpected or errored cases fail. The CUDA unit matrix covers
-every routed library at T in `{1, 2, 4, 2048}` with both data forms.
-
-SASS qualification uses `experiments/t4_code/sass_dump.py`'s kernel-name
-normalization and comparison report for every library it declares, including
-E2M1. Every original kernel must be classified `identical`: equal ordered
-instruction sequences after addresses and encodings are stripped. Multiset
-agreement, changed or removed kernels, absent libraries, empty original
-coverage, failed commands and malformed reports fail. Each library must add
-exactly one kernel whose demangled unqualified function name is exactly
-`token_sum_shared_kernel`; other additions fail. This stricter decision is
-local to the shared-fold harness.
-
-`DIR/shared_fold_check.json` retains numeric runs, SASS command results,
-provenance and timing screens, records both source SHA-256 digests, and adds
-`qualification.passed` and `qualification.failure_reasons`. Exit zero requires
-complete numeric coverage and successful SASS qualification; omitted evidence
-fails. The `sass-before/`, `sass-after/` dumps and `sass-compare.json` are
-retained beside the receipt. Profiler and CUDA-event timing remain `[S]`
-screens and establish no served saving or energy benefit. Matched TP2 served
-arms must still establish baseline-identical TR3 KL, removal of eligible
-separate adds in per-rank profiler traces, and measured latency and work per
-joule on both hosts. Default-on adoption remains Rob's separate decision.
-
-### 5.1.3 Opt-in: skip the zero-width RoPE query cat (tessera#796)
-
-GLM-5.3 attention has `qk_rope_head_dim == 0`. The stock
-`FlashInferMLASparseSM120Impl.forward_mqa` still joins `(q_nope, q_pe)` with
-`torch.cat`, which copies all of `q_nope`.
-
-With `TESSERA_GLM53_SKIP_EMPTY_ROPE_CAT=1`, `TesseraConfig.get_quant_method`
-rebinds that method (`serving.glm53_empty_rope`). The rebind passes `q_nope`
-itself exactly when the query satisfies `isinstance(q, tuple)` and has length
-two, both parts satisfy `isinstance(part, torch.Tensor)`, their ranks are equal
-and positive, the second part's final dimension is zero, and their leading
-shapes, dtypes and devices match. `q_nope` must also be contiguous and its data
-pointer divisible by 512. Every other query reaches the stock code by identity.
-
-The only permitted rebind is
-`vllm.v1.attention.backends.mla.flashinfer_mla_sparse_sm120.FlashInferMLASparseSM120Impl.forward_mqa`,
-on stock module source SHA-256
-`102ca08793d567f95598eefeb34c3f6ec50b3b9d704f162d1402b97b12b5777b`
-(inspected image `5be13705`) with parameter sequence
-`self, q, kv_c_and_k_pe_cache, attn_metadata, layer`. Unavailable imports,
-classes or methods, unreadable or unknown sources, and uninspectable or changed
-signatures decline without rebinding. Installation is idempotent; the wrapper
-retains `__wrapped_stock__` and calls stock exactly once, preserving the other
-arguments, result and exceptions.
-
-Each process logs one installation line: `installed`, `declined` (with the
-reason) or `off`, retaining source/image provenance on installation. The first
-tuple query reports `cat skipped` or `cat kept (reason)` once; earlier
-non-tuple queries do not consume that report.
-
-The flag is off by default. It uses `latched_bool`: after whitespace stripping,
-`1` enables it; unset, empty and `0` disable it. Other spellings raise
-`ValueError` naming the flag; changing its normalized value after latching
-raises `RuntimeError`. No route, contract or artifact changes.
-
-The GPU qualification probe `experiments/t8r_speed/empty_rope_cat_check.py`
-requires the stock `concat_and_cache_mla` producer and successful CUDA
-completion before recording cache provenance. Import, writer and completion
-failures propagate; synthetic cache bytes never replace a failed stock writer
-(tessera#887). Its five cases are prefill positions 0–2047 and 6144–8191, and
-decode batches 1, 2 and 4 at position 8191, with 32 heads and latent width 512.
-Each runs cat/direct/cat/direct against the same stock-produced cache and
-compares every output through an `int16` view to the first cat output. The
-helper must return `q_nope` itself on every call. Each case and `all_bitwise`
-are recorded in JSON; any case failure makes the exit status nonzero.
-
-CPU controls verify eligibility, propagation and receipt refusal/aggregation;
-they do not establish GPU arithmetic or the matched served TR3/cat-trace gate
-required by #796. Those need the qualified GPU receipt and matched TP2 served
-arms against the same BF16 teacher and artifact bytes. Timing must be measured
-before and after on the delivered source; this unit guarantees no saving.
-Default-on promotion requires a separate decision after served evidence.
 
 ### 5.2 What the wheel ships besides Python
 

@@ -36,7 +36,6 @@ from __future__ import annotations
 import ctypes
 import hashlib
 import logging
-import os
 from pathlib import Path
 import subprocess
 import threading
@@ -195,13 +194,7 @@ def library() -> MhcFusedLibrary:
 
 
 def default_grid(torch: Any, device: Any) -> int:
-    """One persistent CTA per SM: the kernel's register use admits one 256-thread CTA per SM.
-
-    ``TESSERA_MHC_FUSED_CTAS`` overrides it for measurement only.
-    """
-    override = os.environ.get("TESSERA_MHC_FUSED_CTAS")
-    if override:
-        return max(1, int(override))
+    """Use one persistent 256-thread CTA per SM, as allowed by the register count."""
     return torch.cuda.get_device_properties(device).multi_processor_count
 
 
@@ -358,6 +351,7 @@ def make_hc_fused_post_pre(stock: Callable, op_cls: Any, lib_getter: Callable[[]
 
 
 _DECIDED: dict = {}
+_INSTALL_LOCK = threading.Lock()
 
 
 def install_mhc_fusion(config: Any) -> bool:
@@ -372,7 +366,8 @@ def install_mhc_fusion(config: Any) -> bool:
         raise RuntimeError(refusal)
     from .glm53_interface import cached_install
 
-    return cached_install(_DECIDED, id(config), config, _install_mhc_fusion)
+    with _INSTALL_LOCK:
+        return cached_install(_DECIDED, id(config), config, _install_mhc_fusion)
 
 
 def _install_mhc_fusion(config: Any) -> bool:

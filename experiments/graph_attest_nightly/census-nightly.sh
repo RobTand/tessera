@@ -7,7 +7,7 @@
 #   census-nightly.sh NAME CHECKOUT MODEL [census args...]
 #
 # The nightly stack's serve settings: the image's native attention (no
-# --attention-backend), the GLM53 NoPE plugin off, breakable CUDA graphs off,
+# --attention-backend), breakable CUDA graphs off,
 # fp8_ds_mla KV, triton MoE, FlashInfer autotune off. A compiled census adds
 # --compiled --compilation-config JSON to the census args.
 set -uo pipefail
@@ -31,7 +31,7 @@ trap serve_lock_release EXIT
 { echo "name=$NAME"; echo "checkout=$CHECKOUT"; echo "head=$(git -C "$CHECKOUT" rev-parse HEAD)"
   echo "src_tree=$(git -C "$CHECKOUT" rev-parse HEAD:src)"; echo "dirty=$(git -C "$CHECKOUT" status --porcelain | wc -l)"
   echo "image=$IMG"; echo "model=$MODEL"; echo "args=$*"; echo "started=$(date -u +%FT%TZ)"; } > "$OUT/census-args.txt"
-ORACLE_IMAGE="$IMG" TESSERA_SERVE_MODE=resident TESSERA_RESEARCH_GLM53_NOPE=0 \
+ORACLE_IMAGE="$IMG" TESSERA_SERVE_MODE=resident \
   TESSERA_ROUTED_ENV=VLLM_USE_BREAKABLE_CUDAGRAPH=0 \
   "$CHECKOUT/experiments/routed_fused_census.sh" "$CHECKOUT" "$OUT" "$MODEL" \
   --kv-cache-dtype fp8_ds_mla --moe-backend triton \

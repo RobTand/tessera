@@ -89,7 +89,8 @@ def test_removed_serving_flags_are_absent_from_the_package():
     for relative in paths:
         path = ROOT / relative
         if path.suffix in ('.py', '.json', '.rs', '.cpp', '.h'):
-            hits = [flag.decode() for flag in removed if flag in path.read_bytes()]
+            source = path.read_bytes()
+            hits = [flag.decode() for flag in removed if flag in source]
             if hits:
                 matches[relative] = hits
     assert not matches

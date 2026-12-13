@@ -1327,7 +1327,7 @@ def test_the_install_path_is_held_to_its_published_entry(monkeypatch):
         stock_kernel_override_refusal("TESSERA_OTHER", **asking))
     for field, value in (("kind", "unquantized_linear"),
                          ("overrides", {**entry["overrides"], "kernel": "another_kernel"}),
-                         ("loaded_by", "tessera.serving.glm53_nope"),
+                         ("loaded_by", "tessera.serving.other_backend"),
                          ("library_prefix", "tessera_other_")):
         reason = stock_kernel_override_refusal("TESSERA_SYNTHETIC_OVERRIDE",
                                                **{**asking, field: value})

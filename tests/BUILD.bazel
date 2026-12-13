@@ -55,27 +55,6 @@ ts_py_library(
 )
 
 ts_py_library(
-    name = "_glm53_nope",
-    srcs = [
-        "_glm53_nope.py",
-    ],
-    deps = [
-        "//src/tessera:__init__",
-        "//src/tessera:serving/__init__",
-        "//src/tessera:serving/config",
-        "//src/tessera:serving/endpoint_runtime",
-        "//src/tessera:serving/flags",
-        "//src/tessera:serving/glm53_graphs",
-        "//src/tessera:serving/glm53_nope",
-        "//src/tessera:serving/mla_sparse_sm120",
-        "//src/tessera:serving/pinned_embedding",
-        "//src/tessera:serving/projection_routes",
-        "//src/tessera:serving/stock_nvfp4_t2",
-        ":test_serving_glm53_nope_lib",
-    ],
-)
-
-ts_py_library(
     name = "_jit_output_check",
     srcs = [
         "_jit_output_check.py",
@@ -2672,7 +2651,6 @@ ts_py_library(
         "//experiments:t8r_speed/d41_recorded_routing_inputs.json",
         "//experiments:t8r_speed/declared_inputs.py",
         "//experiments:t8r_speed/e4m3_prefill_action.sh",
-        "//experiments:t8r_speed/empty_rope_cat_check.py",
         "//experiments:t8r_speed/finalize_native_build.py",
         "//experiments:t8r_speed/fp8_roofline.py",
         "//experiments:t8r_speed/memory_guard.py",
@@ -2685,7 +2663,6 @@ ts_py_library(
         "//experiments:t8r_speed/routed_gate_netdata.py",
         "//experiments:t8r_speed/rung_allowability_table.py",
         "//experiments:t8r_speed/rung_quality.py",
-        "//experiments:t8r_speed/shared_fold_check.py",
         "//experiments:t8r_speed/stageprev_probe.py",
         "//experiments:t8r_speed/structure_spec_glm53_tp2.json",
         "//experiments:t8r_speed/t16_scale_check.py",
@@ -2819,7 +2796,6 @@ ts_py_library(
         "//experiments:t8r_speed/bench_uniform_production_arm",
         "//experiments:t8r_speed/class_dispatch_inputs",
         "//experiments:t8r_speed/declared_inputs",
-        "//experiments:t8r_speed/empty_rope_cat_check",
         "//experiments:t8r_speed/finalize_native_build",
         "//experiments:t8r_speed/fp8_roofline",
         "//experiments:t8r_speed/memory_guard",
@@ -2832,7 +2808,6 @@ ts_py_library(
         "//experiments:t8r_speed/routed_gate_netdata",
         "//experiments:t8r_speed/rung_allowability_table",
         "//experiments:t8r_speed/rung_quality",
-        "//experiments:t8r_speed/shared_fold_check",
         "//experiments:t8r_speed/stageprev_probe",
         "//experiments:t8r_speed/t16_scale_check",
         "//experiments:t8r_speed/value_prefetch_numeric",
@@ -3057,7 +3032,6 @@ ts_py_library(
         "_endpoint_fixture.py",
         "_endpoint_runtime_fixture.py",
         "_gated_transport.py",
-        "_glm53_nope.py",
         "_jit_output_check.py",
         "_metal_fixtures.py",
         "_metal_synth.py",
@@ -3297,13 +3271,7 @@ ts_py_library(
         "test_gate_refresh.py",
         "test_gfx1201_v82_census.py",
         "test_glm53_allocate_l1_warning.py",
-        "test_glm53_dflash_graph_receipts.py",
-        "test_glm53_empty_rope.py",
         "test_glm53_graphs.py",
-        "test_glm53_prefill.py",
-        "test_glm53_prefill_flag_latches.py",
-        "test_glm53_shared_fold.py",
-        "test_glm53_shared_fold_check.py",
         "test_glm53_shared_fold_cuda.py",
         "test_glm_cpu_export_progress.py",
         "test_glm_nightly_census_cells.py",
@@ -3577,7 +3545,6 @@ ts_py_library(
         "test_serving_export_gate.py",
         "test_serving_fp8_gemv.py",
         "test_serving_fp8_route.py",
-        "test_serving_glm53_nope.py",
         "test_serving_head_route.py",
         "test_serving_identity_1095.py",
         "test_serving_image_definition.py",
@@ -5883,17 +5850,12 @@ ts_py_library(
         "//src/tessera:serving/flags",
         "//src/tessera:serving/fp8_gemv",
         "//src/tessera:serving/fp8_route",
-        "//src/tessera:serving/glm53_empty_rope",
         "//src/tessera:serving/glm53_graphs",
         "//src/tessera:serving/glm53_interface",
-        "//src/tessera:serving/glm53_nope",
-        "//src/tessera:serving/glm53_prefill",
-        "//src/tessera:serving/glm53_shared_fold",
         "//src/tessera:serving/graph_equivalence",
         "//src/tessera:serving/head_route",
         "//src/tessera:serving/host_topology",
         "//src/tessera:serving/lane",
-        "//src/tessera:serving/method_rebuild",
         "//src/tessera:serving/mhc_fusion",
         "//src/tessera:serving/mla_prefill",
         "//src/tessera:serving/mla_sparse_sm120",
@@ -9541,85 +9503,6 @@ ts_py_library(
 )
 
 ts_py_test(
-    name = "test_glm53_dflash_graph_receipts",
-    path = "tests/test_glm53_dflash_graph_receipts.py",
-    library = ":test_glm53_dflash_graph_receipts_lib",
-    deps = [
-        "//experiments:glm53_508_graph_qual/eq-member-508",
-    ],
-    lane = "torch",
-    args = [
-        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
-    ],
-    timeout = "moderate",
-)
-
-ts_py_test(
-    name = "test_glm53_dflash_graph_receipts.bytes",
-    path = "tests/test_glm53_dflash_graph_receipts.py",
-    library = ":test_glm53_dflash_graph_receipts_lib",
-    deps = [
-        "//experiments:glm53_508_graph_qual/eq-member-508",
-    ],
-    lane = "bytes",
-    args = [
-        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
-    ],
-    timeout = "moderate",
-)
-
-ts_py_library(
-    name = "test_glm53_dflash_graph_receipts_lib",
-    srcs = [
-        "test_glm53_dflash_graph_receipts.py",
-    ],
-    deps = [
-        "//src/tessera:__init__",
-        "//src/tessera:graph_receipt",
-        ":_glm53_nope",
-        ":graph_receipt_population_support",
-    ],
-)
-
-ts_py_test(
-    name = "test_glm53_empty_rope",
-    path = "tests/test_glm53_empty_rope.py",
-    library = ":test_glm53_empty_rope_lib",
-    lane = "torch",
-    args = [
-        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
-    ],
-    timeout = "moderate",
-)
-
-ts_py_test(
-    name = "test_glm53_empty_rope.bytes",
-    path = "tests/test_glm53_empty_rope.py",
-    library = ":test_glm53_empty_rope_lib",
-    lane = "bytes",
-    args = [
-        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
-    ],
-    timeout = "moderate",
-)
-
-ts_py_library(
-    name = "test_glm53_empty_rope_lib",
-    srcs = [
-        "test_glm53_empty_rope.py",
-    ],
-    deps = [
-        "//experiments:t8r_speed/empty_rope_cat_check",
-        "//src/tessera:__init__",
-        "//src/tessera:serving/__init__",
-        "//src/tessera:serving/config",
-        "//src/tessera:serving/flags",
-        "//src/tessera:serving/glm53_empty_rope",
-        ":serving_dispatch_support",
-    ],
-)
-
-ts_py_test(
     name = "test_glm53_graphs",
     path = "tests/test_glm53_graphs.py",
     library = ":test_glm53_graphs_lib",
@@ -9652,134 +9535,6 @@ ts_py_library(
         "//src/tessera:serving/glm53_graphs",
         "//src/tessera:serving/graph_equivalence",
         ":glm53_graphs_support",
-    ],
-)
-
-ts_py_test(
-    name = "test_glm53_prefill",
-    path = "tests/test_glm53_prefill.py",
-    library = ":test_glm53_prefill_lib",
-    lane = "torch",
-    args = [
-        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
-    ],
-    timeout = "moderate",
-)
-
-ts_py_test(
-    name = "test_glm53_prefill.bytes",
-    path = "tests/test_glm53_prefill.py",
-    library = ":test_glm53_prefill_lib",
-    lane = "bytes",
-    args = [
-        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
-    ],
-    timeout = "moderate",
-)
-
-ts_py_test(
-    name = "test_glm53_prefill_flag_latches",
-    path = "tests/test_glm53_prefill_flag_latches.py",
-    library = ":test_glm53_prefill_flag_latches_lib",
-    lane = "torch",
-    args = [
-        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
-    ],
-    timeout = "moderate",
-)
-
-ts_py_test(
-    name = "test_glm53_prefill_flag_latches.bytes",
-    path = "tests/test_glm53_prefill_flag_latches.py",
-    library = ":test_glm53_prefill_flag_latches_lib",
-    lane = "bytes",
-    args = [
-        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
-    ],
-    timeout = "moderate",
-)
-
-ts_py_library(
-    name = "test_glm53_prefill_flag_latches_lib",
-    srcs = [
-        "test_glm53_prefill_flag_latches.py",
-    ],
-    deps = [
-        "//src/tessera:__init__",
-        "//src/tessera:serving/__init__",
-        "//src/tessera:serving/flags",
-        "//src/tessera:serving/glm53_prefill",
-    ],
-)
-
-ts_py_library(
-    name = "test_glm53_prefill_lib",
-    srcs = [
-        "test_glm53_prefill.py",
-    ],
-    deps = [
-        "//src/tessera:__init__",
-        "//src/tessera:serving/__init__",
-        "//src/tessera:serving/flags",
-        "//src/tessera:serving/glm53_prefill",
-        "//src/tessera:serving/mhc_fusion",
-        "//src/tessera:serving/stock_interface",
-    ],
-)
-
-ts_py_test(
-    name = "test_glm53_shared_fold",
-    path = "tests/test_glm53_shared_fold.py",
-    library = ":test_glm53_shared_fold_lib",
-    lane = "torch",
-    args = [
-        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
-    ],
-    timeout = "moderate",
-)
-
-ts_py_test(
-    name = "test_glm53_shared_fold.bytes",
-    path = "tests/test_glm53_shared_fold.py",
-    library = ":test_glm53_shared_fold_lib",
-    lane = "bytes",
-    args = [
-        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
-    ],
-    timeout = "moderate",
-)
-
-ts_py_test(
-    name = "test_glm53_shared_fold_check",
-    path = "tests/test_glm53_shared_fold_check.py",
-    library = ":test_glm53_shared_fold_check_lib",
-    lane = "torch",
-    args = [
-        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
-    ],
-    timeout = "moderate",
-)
-
-ts_py_test(
-    name = "test_glm53_shared_fold_check.bytes",
-    path = "tests/test_glm53_shared_fold_check.py",
-    library = ":test_glm53_shared_fold_check_lib",
-    lane = "bytes",
-    args = [
-        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
-    ],
-    timeout = "moderate",
-)
-
-ts_py_library(
-    name = "test_glm53_shared_fold_check_lib",
-    srcs = [
-        "test_glm53_shared_fold_check.py",
-    ],
-    deps = [
-        "//experiments:t8r_speed/shared_fold_check",
-        "//src/tessera:__init__",
-        "//src/tessera:routed_fused",
     ],
 )
 
@@ -9817,21 +9572,6 @@ ts_py_library(
         "//src/tessera:routed_fused_e2m1",
         ":routed_fused_window_support",
         ":shared_fold_data",
-    ],
-)
-
-ts_py_library(
-    name = "test_glm53_shared_fold_lib",
-    srcs = [
-        "test_glm53_shared_fold.py",
-    ],
-    deps = [
-        "//src/tessera:__init__",
-        "//src/tessera:serving/__init__",
-        "//src/tessera:serving/config",
-        "//src/tessera:serving/flags",
-        "//src/tessera:serving/glm53_shared_fold",
-        ":serving_dispatch_support",
     ],
 )
 
@@ -11580,7 +11320,6 @@ ts_py_library(
         "_endpoint_fixture.py",
         "_endpoint_runtime_fixture.py",
         "_gated_transport.py",
-        "_glm53_nope.py",
         "_jit_output_check.py",
         "_metal_fixtures.py",
         "_metal_synth.py",
@@ -11820,13 +11559,7 @@ ts_py_library(
         "test_gate_refresh.py",
         "test_gfx1201_v82_census.py",
         "test_glm53_allocate_l1_warning.py",
-        "test_glm53_dflash_graph_receipts.py",
-        "test_glm53_empty_rope.py",
         "test_glm53_graphs.py",
-        "test_glm53_prefill.py",
-        "test_glm53_prefill_flag_latches.py",
-        "test_glm53_shared_fold.py",
-        "test_glm53_shared_fold_check.py",
         "test_glm53_shared_fold_cuda.py",
         "test_glm_cpu_export_progress.py",
         "test_glm_nightly_census_cells.py",
@@ -12099,7 +11832,6 @@ ts_py_library(
         "test_serving_export_gate.py",
         "test_serving_fp8_gemv.py",
         "test_serving_fp8_route.py",
-        "test_serving_glm53_nope.py",
         "test_serving_head_route.py",
         "test_serving_identity_1095.py",
         "test_serving_image_definition.py",
@@ -12720,17 +12452,12 @@ ts_py_library(
         "//src/tessera:serving/ext.py",
         "//src/tessera:serving/flags.py",
         "//src/tessera:serving/fp8_gemv.py",
-        "//src/tessera:serving/glm53_empty_rope.py",
         "//src/tessera:serving/glm53_graphs.py",
         "//src/tessera:serving/glm53_interface.py",
-        "//src/tessera:serving/glm53_nope.py",
-        "//src/tessera:serving/glm53_prefill.py",
-        "//src/tessera:serving/glm53_shared_fold.py",
         "//src/tessera:serving/graph_equivalence.py",
         "//src/tessera:serving/head_route.py",
         "//src/tessera:serving/host_topology.py",
         "//src/tessera:serving/lane.py",
-        "//src/tessera:serving/method_rebuild.py",
         "//src/tessera:serving/mhc_fusion.py",
         "//src/tessera:serving/mla_prefill.py",
         "//src/tessera:serving/mla_sparse_sm120.py",
@@ -16270,17 +15997,12 @@ ts_py_library(
         "//src/tessera:serving/flags.py",
         "//src/tessera:serving/fp8_gemv.py",
         "//src/tessera:serving/fp8_route.py",
-        "//src/tessera:serving/glm53_empty_rope.py",
         "//src/tessera:serving/glm53_graphs.py",
         "//src/tessera:serving/glm53_interface.py",
-        "//src/tessera:serving/glm53_nope.py",
-        "//src/tessera:serving/glm53_prefill.py",
-        "//src/tessera:serving/glm53_shared_fold.py",
         "//src/tessera:serving/graph_equivalence.py",
         "//src/tessera:serving/head_route.py",
         "//src/tessera:serving/host_topology.py",
         "//src/tessera:serving/lane.py",
-        "//src/tessera:serving/method_rebuild.py",
         "//src/tessera:serving/mhc_fusion.py",
         "//src/tessera:serving/mla_prefill.py",
         "//src/tessera:serving/mla_sparse_sm120.py",
@@ -16383,13 +16105,9 @@ ts_py_library(
     srcs = [
         "test_nope_execution_identity.py",
     ],
-    data = [
-        "//src/tessera:serving/glm53_nope.py",
-    ],
     deps = [
         "//src/tessera:__init__",
         "//src/tessera:serving/__init__",
-        "//src/tessera:serving/graph_equivalence",
         "//src/tessera:serving/telemetry",
     ],
 )
@@ -19555,7 +19273,6 @@ ts_py_library(
         "//src/tessera:serving/ext",
         "//src/tessera:serving/flags",
         "//src/tessera:serving/fp8_route",
-        "//src/tessera:serving/glm53_shared_fold",
         "//src/tessera:serving/moe_route",
         "//src/tessera:serving/native_ops",
         "//src/tessera:serving/native_window",
@@ -20774,7 +20491,6 @@ ts_py_library(
         "//experiments:gemv_receipt_tables.py",
         "//experiments:glm53_allocate.py",
         "//experiments:glm53_full_body_cost.py",
-        "//experiments:glm53_nope_check.py",
         "//experiments:glm_control_pytest_python.py",
         "//experiments:glm_expert_comparison.py",
         "//experiments:glm_native_construction.py",
@@ -23922,7 +23638,6 @@ ts_py_library(
         "//experiments:gemv_receipt_tables.py",
         "//experiments:glm53_allocate.py",
         "//experiments:glm53_full_body_cost.py",
-        "//experiments:glm53_nope_check.py",
         "//experiments:glm_control_pytest_python.py",
         "//experiments:glm_expert_comparison.py",
         "//experiments:glm_native_construction.py",
@@ -24928,48 +24643,6 @@ ts_py_library(
 )
 
 ts_py_test(
-    name = "test_serving_glm53_nope",
-    path = "tests/test_serving_glm53_nope.py",
-    library = ":test_serving_glm53_nope_lib",
-    lane = "torch",
-    args = [
-        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
-    ],
-    timeout = "moderate",
-)
-
-ts_py_test(
-    name = "test_serving_glm53_nope.bytes",
-    path = "tests/test_serving_glm53_nope.py",
-    library = ":test_serving_glm53_nope_lib",
-    lane = "bytes",
-    args = [
-        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
-    ],
-    timeout = "moderate",
-)
-
-ts_py_library(
-    name = "test_serving_glm53_nope_lib",
-    srcs = [
-        "test_serving_glm53_nope.py",
-    ],
-    deps = [
-        "//src/tessera:__init__",
-        "//src/tessera:serving/__init__",
-        "//src/tessera:serving/config",
-        "//src/tessera:serving/endpoint_runtime",
-        "//src/tessera:serving/flags",
-        "//src/tessera:serving/glm53_graphs",
-        "//src/tessera:serving/glm53_nope",
-        "//src/tessera:serving/mla_sparse_sm120",
-        "//src/tessera:serving/pinned_embedding",
-        "//src/tessera:serving/projection_routes",
-        "//src/tessera:serving/stock_nvfp4_t2",
-    ],
-)
-
-ts_py_test(
     name = "test_serving_head_route",
     path = "tests/test_serving_head_route.py",
     library = ":test_serving_head_route_lib",
@@ -25608,8 +25281,6 @@ ts_py_library(
         "//src/tessera:metadata",
         "//src/tessera:serving/__init__",
         "//src/tessera:serving/backend",
-        "//src/tessera:serving/flags",
-        "//src/tessera:serving/glm53_shared_fold",
         "//src/tessera:serving/moe_route",
         "//src/tessera:serving/scheme",
         "//src/tessera:unit_artifact",
@@ -25886,7 +25557,6 @@ ts_py_library(
     ],
     deps = [
         "//src/tessera:__init__",
-        "//src/tessera:metadata",
         "//src/tessera:serving/__init__",
         "//src/tessera:serving/config",
         "//src/tessera:serving/endpoint_runtime",
@@ -26163,16 +25833,11 @@ ts_py_library(
         "//src/tessera:serving/endpoint_runtime.py",
         "//src/tessera:serving/expert_cache.py",
         "//src/tessera:serving/flags.py",
-        "//src/tessera:serving/glm53_empty_rope.py",
         "//src/tessera:serving/glm53_graphs.py",
         "//src/tessera:serving/glm53_interface.py",
-        "//src/tessera:serving/glm53_nope.py",
-        "//src/tessera:serving/glm53_prefill.py",
-        "//src/tessera:serving/glm53_shared_fold.py",
         "//src/tessera:serving/graph_equivalence.py",
         "//src/tessera:serving/head_route.py",
         "//src/tessera:serving/host_topology.py",
-        "//src/tessera:serving/method_rebuild.py",
         "//src/tessera:serving/mla_prefill.py",
         "//src/tessera:serving/mtp_draft_lifetime.py",
         "//src/tessera:serving/mtp_draft_shards.py",
@@ -27824,13 +27489,6 @@ ts_py_library(
         "//src/tessera:__init__",
         "//src/tessera:multi_term_nvfp4",
         "//src/tessera:serving/__init__",
-        "//src/tessera:serving/config",
-        "//src/tessera:serving/endpoint_runtime",
-        "//src/tessera:serving/flags",
-        "//src/tessera:serving/glm53_graphs",
-        "//src/tessera:serving/mla_sparse_sm120",
-        "//src/tessera:serving/pinned_embedding",
-        "//src/tessera:serving/projection_routes",
         "//src/tessera:serving/short_conv_profile",
         "//src/tessera:serving/stock_nvfp4_native",
         "//src/tessera:serving/stock_nvfp4_t2",
@@ -29738,7 +29396,6 @@ ts_py_library(
         "//experiments:gemv_receipt_tables.py",
         "//experiments:glm53_allocate.py",
         "//experiments:glm53_full_body_cost.py",
-        "//experiments:glm53_nope_check.py",
         "//experiments:glm_control_pytest_python.py",
         "//experiments:glm_expert_comparison.py",
         "//experiments:glm_native_construction.py",
@@ -30494,7 +30151,6 @@ ts_py_library(
         "//experiments:gemv_receipt_tables.py",
         "//experiments:glm53_allocate.py",
         "//experiments:glm53_full_body_cost.py",
-        "//experiments:glm53_nope_check.py",
         "//experiments:glm_control_pytest_python.py",
         "//experiments:glm_expert_comparison.py",
         "//experiments:glm_native_construction.py",

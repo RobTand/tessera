@@ -1580,18 +1580,6 @@ ts_py_library(
 )
 
 ts_py_library(
-    name = "glm53_nope_check",
-    srcs = [
-        "glm53_nope_check.py",
-    ],
-    deps = [
-        "//src/tessera:__init__",
-        "//src/tessera:serving/__init__",
-        "//src/tessera:serving/glm53_nope",
-    ],
-)
-
-ts_py_library(
     name = "glm_control_pytest_python",
     srcs = [
         "glm_control_pytest_python.py",
@@ -2175,9 +2163,6 @@ ts_py_library(
         "mhc/mhc_probe.py",
     ],
     deps = [
-        "//src/tessera:__init__",
-        "//src/tessera:serving/__init__",
-        "//src/tessera:serving/glm53_prefill",
         ":box_power_window",
         ":kda/conv_gate",
         ":kda/conv_progress",
@@ -3863,8 +3848,6 @@ ts_py_library(
         "//src/tessera:__init__",
         "//src/tessera:native_window_moe",
         "//src/tessera:routed_fused",
-        "//src/tessera:serving/__init__",
-        "//src/tessera:serving/glm53_shared_fold",
         "//src/tessera:window_gemm_grouped",
         ":t8r_speed/bench_rates",
         ":t8r_speed/bench_t8r",
@@ -3895,18 +3878,6 @@ ts_py_library(
         "//src/tessera:__init__",
         "//src/tessera:fused_frame",
         "//src/tessera:native_identity",
-    ],
-)
-
-ts_py_library(
-    name = "t8r_speed/empty_rope_cat_check",
-    srcs = [
-        "t8r_speed/empty_rope_cat_check.py",
-    ],
-    deps = [
-        "//src/tessera:__init__",
-        "//src/tessera:serving/__init__",
-        "//src/tessera:serving/glm53_empty_rope",
     ],
 )
 
@@ -4070,24 +4041,6 @@ ts_py_library(
         "//src/tessera:manifest",
         "//src/tessera:structure",
         "//src/tessera:unit_artifact",
-    ],
-)
-
-ts_py_library(
-    name = "t8r_speed/shared_fold_check",
-    srcs = [
-        "t8r_speed/shared_fold_check.py",
-    ],
-    data = [
-        "//src/tessera:serving/csrc/dense_schedule.cuh",
-        "//src/tessera:serving/csrc/routed_fused_window.cu",
-        "//src/tessera:serving/csrc/two_term_fp8_quant.cuh",
-    ],
-    deps = [
-        "//src/tessera:__init__",
-        "//src/tessera:routed_fused",
-        "//tests:shared_fold_data",
-        ":t4_code/sass_dump",
     ],
 )
 

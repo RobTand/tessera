@@ -1639,17 +1639,8 @@ def compiled_attestation(*, compiled, compilation_config, graph_mode="none"):
 def engine_backend_kwargs(args):
     """The engine's backend choices, assembled where a test can read it.
 
-    A census builds its engine with ``LLM(...)`` and nothing else, so a model
-    that serves only under a named attention backend or KV cache dtype could
-    not be loaded at all.  GLM-5.3-Flash on sm_121 is that model: its MLA
-    serves through the opt-in GLM53 NoPE backend (``glm53_nope``, enabled by
-    ``TESSERA_RESEARCH_GLM53_NOPE=1``), which registers as ``CUSTOM`` and
-    accepts only ``fp8_ds_mla``.  The serving image has no environment variable
-    for either, so a missing argument here is a checkpoint no census can
-    measure and a cell nobody can earn (issue #618).  Each field is vLLM's own
-    engine argument, passed unchanged; at the defaults nothing is added, so a
-    command line written before these arguments builds the engine it always
-    did.
+    Pass explicit backend and cache choices to vLLM. If a choice is absent,
+    vLLM selects its default.
     """
     kwargs = {key: getattr(args, key) for key in ("tokenizer", "tokenizer_mode", "engram_config")
               if getattr(args, key) is not None}
@@ -2190,8 +2181,7 @@ def parse_args(argv=None, env=None):
                          "arm exists to measure never ran. A named decoder that takes zero "
                          "modules is the same refusal from the other side (issue #104).")
     ap.add_argument("--attention-backend", default=None, metavar="NAME",
-                    help="vLLM's attention_backend engine argument, passed unchanged (e.g. "
-                         "CUSTOM for the GLM53 NoPE backend); unset leaves vLLM's choice")
+                    help="vLLM attention_backend argument. Leave unset to use the vLLM default.")
     ap.add_argument("--kv-cache-dtype", default=None, metavar="DTYPE",
                     help="vLLM's kv_cache_dtype engine argument, passed unchanged (the GLM53 "
                          "NoPE backend accepts only fp8_ds_mla); unset leaves vLLM's default")
@@ -2765,8 +2755,7 @@ def _run_census(args, checkpoint):
         "generated_text": generated,
         "declared_families": dict(sorted(collections.Counter(declared.values()).items())),
         "env": {TESSERA_MODE_ENV: mode or None,
-                "VLLM_DISABLED_KERNELS": os.environ.get("VLLM_DISABLED_KERNELS"),
-                "TESSERA_RESEARCH_GLM53_NOPE": os.environ.get("TESSERA_RESEARCH_GLM53_NOPE")},
+                "VLLM_DISABLED_KERNELS": os.environ.get("VLLM_DISABLED_KERNELS")},
         "versions": {"vllm": vllm.__version__, "torch": torch.__version__,
                      "tessera": getattr(tessera, "__version__", None),
                      "tessera_serving": getattr(serving, "__version__", None),
