@@ -636,6 +636,32 @@ def test_collection_close_waits_for_an_in_flight_check_then_refuses(collection, 
     assert all(item['closed'] for item in owner.receipt()['references'])
 
 
+def test_collection_close_waits_for_a_reader_between_its_own_and_child_checks(collection):
+    """#3084 R1: close() must not close a child that an open collection reader is yet to check."""
+    owner = ReferenceHessianCollection(collection[0], canonical_capture=CANONICAL_CAPTURE)
+    child = owner._children[0]
+    check, entered, release = child.require_current, threading.Event(), threading.Event()
+    def parked():
+        entered.set()
+        assert release.wait(5)
+        check()
+    child.require_current = parked
+    with ThreadPoolExecutor(2) as pool:
+        try:
+            flight = pool.submit(owner.require_current)
+            assert entered.wait(5)
+            closer = pool.submit(owner.close)
+            deadline = time.monotonic() + 5
+            while not owner._gate.closed:
+                assert time.monotonic() < deadline
+            assert not closer.done() and not child.receipt()['closed']
+        finally:
+            release.set()
+        flight.result()
+        closer.result()
+    assert all(item['closed'] for item in owner.receipt()['references'])
+
+
 def test_concurrent_collection_checks_stat_outside_the_lock(collection):
     """#3077: two readers must stat the collection document at the same time."""
     document = collection[0]

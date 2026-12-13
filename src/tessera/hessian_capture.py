@@ -851,10 +851,10 @@ class ReferenceHessianCollection(Mapping):
             raise
 
     def require_current(self):
+        # The window spans the children: close() must not close one mid-check.
         with self._gate.reading([self._held]):
-            pass
-        for child in self._children:
-            child.require_current()
+            for child in self._children:
+                child.require_current()
 
     @property
     def provenance(self):
