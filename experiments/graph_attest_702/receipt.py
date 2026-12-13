@@ -47,6 +47,11 @@ def sha256(path: pathlib.Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def named(value) -> bool:
+    """A provenance value names something: a string with a character that is not blank."""
+    return isinstance(value, str) and bool(value.strip())
+
+
 def engine_args(arm_dir: pathlib.Path, arm: str) -> dict[str, str]:
     out = {}
     for line in (arm_dir / f"engine-args-{arm}.txt").read_text().splitlines():
@@ -368,7 +373,7 @@ def arm_record(receipts, manifest, runs, screens, arm, pool, legacy_scripts=None
                for key, launch in launches.items()}
     comp = configs.get("serve_rank0", configs.get("serve_args"))
     submission = manifest.get(arm, {})
-    if not isinstance(submission.get("flux_job_id"), str) or not submission["flux_job_id"]:
+    if not named(submission.get("flux_job_id")):
         raise SystemExit(f"{arm}: the manifest names no flux_job_id for this arm")
     attempt = None if eager else submission.get("dispatch_attempt")
     if not eager and (not graph_receipt.valid_dispatch_attempt(attempt) or args.get("dispatch_attempt") != attempt):
@@ -414,6 +419,8 @@ def main() -> int:
     ap.add_argument("--image", default=None,
                     help="optional cross-check: refuse unless the arms measured this image")
     a = ap.parse_args()
+    if a.interface is not None and not named(a.interface):
+        raise SystemExit("--interface names no vLLM interface")
     manifest = graph_equality.load_json_object(a.manifest)
     eager, graph = a.eager.split(","), a.graph.split(",")
     why = graph_receipt.names_refusal(eager, graph)

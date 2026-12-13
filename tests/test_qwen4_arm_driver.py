@@ -249,7 +249,10 @@ def _stale_manifest_entry(rig):
 @pytest.mark.parametrize("damage, changes, extra, refusal", [
     (None, {"interface": None}, (), "--interface"),
     (None, {"interface": ""}, (), "--interface"),
+    (None, {"interface": "   "}, (), "--interface"),
     (None, {"flux_job_id": ""}, (), "--flux-job-id"),
+    (None, {"flux_job_id": " \t"}, (), "--flux-job-id"),
+    (None, {"image": " "}, (), "--image"),
     (None, {"image": "example.invalid/fixture/vllm:latest"}, (), "no resolved or declared repository@sha256 reference"),
     (None, {"image": None}, (), "--image"),
     (None, {"image_id": "latest"}, (), "--image-id"),
@@ -385,13 +388,33 @@ def test_the_manifest_keeps_an_entry_written_before_the_lock_was_granted(rig, mo
     assert not path.with_name(f"manifest.json.{os.getpid()}.tmp").exists()
 
 
-def _producer(rig, out):
+def _producer(rig, out, interface=INTERFACE):
     """The real receipt.py on the completed arms, as a consumer of the driver's evidence runs it."""
     with tempfile.TemporaryDirectory(prefix="producer-", dir=rig.root) as scratch:
         return subprocess.run(
             [sys.executable, str(PRODUCER), str(rig.receipts), str(rig.receipts / "manifest.json"), str(out),
-             "--eager", "rE1,rE2", "--graph", "rG1", "--interface", INTERFACE],
+             "--eager", "rE1,rE2", "--graph", "rG1", "--interface", interface],
             text=True, capture_output=True, timeout=300, env={**os.environ, "TMPDIR": scratch})
+
+
+@pytest.mark.parametrize("field", ["interface", "flux_job_id"])
+@pytest.mark.parametrize("value", [None, 7, "", "   "])
+def test_a_plan_needs_provenance_that_names_something(rig, field, value):
+    # argparse gives only strings; a caller of plan() can pass any value.
+    a = driver.arguments(_argv(rig))
+    setattr(a, field, value)
+    with pytest.raises(SystemExit, match="--" + field.replace("_", "-")):
+        driver.plan(a)
+    assert _nothing_started(rig)
+
+
+@pytest.mark.parametrize("blank", ["", "   "])
+def test_the_real_producer_refuses_a_blank_interface(completed, blank, tmp_path):
+    control = _producer(completed, tmp_path / "control.json")
+    assert control.returncode == 0, control.stdout + control.stderr
+    refused = _producer(completed, tmp_path / "blank.json", interface=blank)
+    assert refused.returncode != 0 and not (tmp_path / "blank.json").exists()
+    assert "--interface names no vLLM interface" in refused.stderr
 
 
 @pytest.mark.parametrize("record", ["manifest", "engine-args", "snapshot"])

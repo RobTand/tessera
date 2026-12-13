@@ -150,8 +150,8 @@ def plan(a: argparse.Namespace) -> list[tuple[str, bool, list[str], dict[str, st
     if why or not all(_ARM.fullmatch(arm) for arm in arms):
         raise SystemExit(f"--eager/--graph: {why or 'an arm name is a plain basename'} (got {arms})")
     for name in ("image", "interface", "model", "flux_job_id"):
-        if not getattr(a, name):
-            raise SystemExit(f"--{name.replace('_', '-')}: the receipt needs a nonempty value")
+        if not receipt.named(getattr(a, name)):
+            raise SystemExit(f"--{name.replace('_', '-')}: the receipt needs a value that is not blank")
     if not a.image_id or not _IMAGE_ID.fullmatch(a.image_id):
         raise SystemExit(f"--image-id: expected 64 hex digits or sha256:<64 hex>, got {a.image_id!r}")
     if a.tensor_parallel_size != TENSOR_PARALLEL_SIZE:

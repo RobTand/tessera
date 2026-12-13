@@ -162,11 +162,14 @@ def test_producer_refuses_the_previous_launchs_final_snapshot(inputs):
     _refused(inputs)
 
 
+@pytest.mark.parametrize("job", [{}, {"flux_job_id": ""}, {"flux_job_id": "   "}, {"flux_job_id": None},
+                                 {"flux_job_id": 7}])
 @pytest.mark.parametrize("arm", ["e1", "g"])
-def test_producer_requires_each_arm_to_name_its_flux_job(inputs, arm):
+def test_producer_requires_each_arm_to_name_its_flux_job(inputs, arm, job):
     _valid(inputs)
     manifest = json.loads(inputs[1].read_text())
     del manifest[arm]["flux_job_id"]
+    manifest[arm].update(job)
     _write(inputs[1], manifest)
     _refused(inputs)
 
