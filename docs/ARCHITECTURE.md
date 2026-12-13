@@ -12593,7 +12593,7 @@ landing leg within one arm; the ordering across arms costs one extra
 `lut_landing("none")` encode per arm (`experiments/lut_landing_ceiling.py`,
 no serve and no KL). `tests/test_landing_ordering.py` pins both halves.
 
-### 4.12 The LDLQ block is derived from the unit, and the default is a floor nobody has to defend
+### 4.12 LDLQ block selection
 
 `ldlq_block` sets LDLQ's error-feedback granularity, and until tessera#60 it
 was one round number (`export.DEFAULT_LDLQ_BLOCK = 32`) applied to every unit
@@ -12605,12 +12605,14 @@ between two populations one constant has to serve (and 14.7% on `q`/`k`/`v`
 specifically against `o_proj`'s 1.4%, a factor of ten inside one model;
 `compensate.block_penalty` and `tessera-dense4-gap-2026-09-03.md`).
 
-`ActivationSource.ldlq_block` therefore takes either the width it always took
-or a **budget**, `{"max_penalty": ratio}`, and `ActivationSource.block_for`
-derives each unit's block from that unit's own Hessian through
-`compensate.choose_ldl_block` at `floor=1` (the `encode_unit(ldl=...)` path's
-floor, per tessera#95; the 16 that `choose_ldl_block` used to inherit is
-`compensate.compensated_targets`' constraint, not this path's). At budget 1.02
+`ActivationSource.ldlq_block` accepts a width or a budget. A unit narrower
+than the width uses one block if it has whole 16-column groups (tessera#1009).
+Thus the default of 32 accepts 16 columns. Wider units still require whole
+blocks. The encoder checks the regularised Hessian by Cholesky in both cases.
+The cache records the configured width and the Hessian shape.
+
+For a budget of `{"max_penalty": ratio}`, `ActivationSource.block_for`
+prices the unit's Hessian at `floor=1` (tessera#95). At budget 1.02
 one export gives `q`/`k` b4-b8, `down_proj` **b64** -- coarser than today's
 default -- and GLM experts **b256 or coarser**, eight times cheaper than the
 constant they run today. That is the thing a global flip cannot do.
