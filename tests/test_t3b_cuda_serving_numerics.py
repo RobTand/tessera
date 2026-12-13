@@ -185,6 +185,9 @@ def test_quantizer_capacity(live):
         assert width % 2**32 == 64
         assert "checked_width(int64_t" in QUANT and "k <= INT_MAX" in QUANT
         assert NV.index("checked_width(x.size(1)") < NV.index("auto q = at::empty")
+        row = QUANT.split("void quantize_row(")[1].split("\n}")[0]
+        assert row.count("for (int64_t i =") == 3
+        assert "auto load = [&](int64_t i)" in row and "int64_t(2) * k" in row
         assert NV.index("2 * n <= INT_MAX") < NV.index("auto qx = at::empty")
         return
     x = torch.empty(1, width, device="cuda", dtype=torch.bfloat16)

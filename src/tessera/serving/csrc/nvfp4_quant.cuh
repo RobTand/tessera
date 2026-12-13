@@ -1,6 +1,6 @@
 // One launch writes every term's E2M1 codes, UE4M3 group scales and FP32
 // row multiplier. Wide rows recompute residuals from the previous terms.
-//  ``multi_term_nvfp4.cu`` (built with --fmad=false) and the
+// ``multi_term_nvfp4.cu`` (built with --fmad=false) and the
 // E2M1 family of ``routed_fused_window.cu`` (built without it) include it, so
 // every product that feeds a division or a subtraction is an explicit
 // round-to-nearest intrinsic: no build can contract it into an FFMA.
@@ -153,7 +153,7 @@ __global__ void quantize_row(const __nv_bfloat16 *x, uint8_t *q, uint8_t *sf,
         for (int term = 0; term < terms; ++term) {
             const int64_t index = int64_t(term) * rows + row;
             if (lane == 0) globals[index] = 1.f;
-            for (int i = 2 * lane; i < k; i += 2 * THREADS) {
+            for (int64_t i = 2 * lane; i < k; i += 2 * THREADS) {
                 if (lane % 8 == 0) sf[index * (k / 16) + i / 16] = 0;
                 q[index * (k / 2) + i / 2] = 0;
             }
@@ -161,9 +161,9 @@ __global__ void quantize_row(const __nv_bfloat16 *x, uint8_t *q, uint8_t *sf,
         return;
     }
     if (active_m1 && row == 0 && lane == 0) active_m1[0] = 1;
-    auto load = [&](int i) {
+    auto load = [&](int64_t i) {
         if constexpr (SwiGLU) {
-            int64_t g_idx = int64_t(row) * (2 * k) + i;
+            int64_t g_idx = int64_t(row) * (int64_t(2) * k) + i;
             float g = __bfloat162float(x[g_idx]);
             float u = __bfloat162float(x[g_idx + k]);
             return __bfloat162float(swiglu_bf16(g, u));
@@ -172,7 +172,7 @@ __global__ void quantize_row(const __nv_bfloat16 *x, uint8_t *q, uint8_t *sf,
         }
     };
     float peak = 0;
-    for (int i = lane; i < k; i += THREADS) {
+    for (int64_t i = lane; i < k; i += THREADS) {
         float v = load(i);
         CUDA_KERNEL_ASSERT(isfinite(v) && "x must be finite");
         if constexpr (Resident) residual[i] = v;
@@ -193,7 +193,7 @@ __global__ void quantize_row(const __nv_bfloat16 *x, uint8_t *q, uint8_t *sf,
         peak = 0;
         const int64_t index = int64_t(term) * rows + row;
         if (lane == 0) globals[index] = a;
-        for (int i = 2 * lane; i < k; i += 2 * THREADS) {
+        for (int64_t i = 2 * lane; i < k; i += 2 * THREADS) {
             float lo, hi;
             if constexpr (Resident) {
                 lo = residual[i];
