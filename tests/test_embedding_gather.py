@@ -549,6 +549,86 @@ def test_projection_routes_selectively_injects_vocab_parallel_embedding(monkeypa
     assert build_vpe(VocabParallelEmbedding, 96, 64, prefix="").arguments[5] is None
 
 
+def test_qwen4_embedding_gather_merges_with_cached_experts(tmp_path, monkeypatch):
+    from tessera import cached_unit, serving_parts
+
+    src, cache = tmp_path / "source", tmp_path / "cache"
+    src.mkdir()
+    cache.mkdir()
+    stack = "model.language_model.layers.1.mlp.experts"
+    gen = torch.Generator().manual_seed(2811)
+    embedding = torch.randn(96, 128, generator=gen).bfloat16()
+    tensors = {
+        QWEN4_KEY: embedding,
+        "lm_head.weight": embedding.flip([0]),
+        stack + ".gate_up_proj": torch.randn(2, 256, 128, generator=gen).bfloat16(),
+        stack + ".down_proj": torch.randn(2, 128, 128, generator=gen).bfloat16(),
+    }
+    config = dict(architectures=["Qwen4MoeForConditionalGeneration"], tie_word_embeddings=False,
+                  text_config=dict(hidden_size=128, vocab_size=96, num_experts=2,
+                                   moe_intermediate_size=128, num_hidden_layers=2))
+    save_file(tensors, src / "model.safetensors")
+    (src / "config.json").write_text(json.dumps(config))
+    plan = {stack: dict(grid="E4M3", q256=1024, source_layout="out_first_chunked"),
+            QWEN4_KEY: dict(grid="E4M3", q256=960), "lm_head.weight": "PASSTHROUGH"}
+    sidecar = tmp_path / "plan.json"
+    sidecar.write_text(json.dumps(plan))
+
+    def run_export(out, *options):
+        monkeypatch.setattr(sys, "argv", ["export", str(src), str(out), "--plan-json", str(sidecar),
+                                         "--device", "cpu", "--fit-tp-size", "1", *map(str, options)])
+        export_serving.main()
+
+    embedding_export = sys.modules[export_serving.encode_embedding.__module__]
+    encode_embedding = embedding_export.encode_linear
+    monkeypatch.setattr(embedding_export, "encode_linear",
+                        lambda *a, **kw: encode_embedding(*a, **dict(kw, scale_refit=0)))
+    encode_expert = export_serving.encode_linear_planes
+    baseline = tmp_path / "baseline"
+    with monkeypatch.context() as patch:
+        patch.setattr(export_serving, "encode_linear_planes",
+                      lambda *a, **kw: encode_expert(*a, **dict(kw, scale_refit=0)))
+        run_export(baseline)
+
+    payload = load_file(baseline / "model.safetensors")
+    projection = export_serving.project_expert_plan(
+        {name: list(weight.shape) for name, weight in tensors.items()}, config, {stack: plan[stack]})
+    records = {}
+    grid = export_serving.grid_for("E4M3")
+    for index, unit in enumerate(projection["stacks"][stack]["units"]):
+        member, = parse_fused(payload[unit["wire"]].numpy().tobytes())
+        weight = export_serving.packed_expert_weight(tensors[unit["source_tensor"]], unit)
+        identity = export_serving.cached_input_identity(None, weight, unit["tensor"], unit, grid, 1024)
+        filename = f"expert-{index}.wire"
+        (cache / filename).write_bytes(member.blob)
+        records[identity["unit"]] = cached_unit.make_unit_record(member.blob, identity, filename=filename)
+    cache_manifest = cache / "manifest.json"
+    cache_manifest.write_text(json.dumps(dict(schema=cached_unit.CACHE_SCHEMA,
+                                              source=serving_parts.source_identity(src), units=records)))
+    monkeypatch.setattr(export_serving, "encode_linear_planes",
+                        lambda *a, **kw: pytest.fail("cached export must not re-encode experts"))
+
+    whole, merged = tmp_path / "whole", tmp_path / "merged"
+    cached = ("--cached-expert-units", cache_manifest)
+    run_export(whole, *cached)
+    parts = [tmp_path / "part0", tmp_path / "part1"]
+    for rank, part in enumerate(parts):
+        run_export(part, *cached, "--partition", f"{rank}/2", "--partition-runtime-image",
+                   "test/image@sha256:" + "a" * 64)
+    serving_parts.merge_serving_parts(parts, merged, src)
+
+    whole_config, merged_config = (json.loads((out / "config.json").read_text()) for out in (whole, merged))
+    assert merged_config["quantization_config"]["ignore"] == whole_config["quantization_config"]["ignore"]
+    assert merged_config == whole_config
+    whole_modules, merged_modules = (json.loads((out / "tessera_serving_manifest.json").read_text())["modules"]
+                                    for out in (whole, merged))
+    assert whole_modules[QWEN4_TARGET]["structure"] == "embedding_gather"
+    assert whole_modules[stack]["structure"] == "routed_moe"
+    assert {role["cached_blob_sha256"] for role in whole_modules[stack]["roles"]} == {
+        record["blob_sha256"] for record in records.values()}
+    assert merged_modules == whole_modules
+
+
 def test_qwen4_embedding_gather_with_cached_units_and_partition(tmp_path, monkeypatch):
     from tessera import cached_unit, serving_parts
 
