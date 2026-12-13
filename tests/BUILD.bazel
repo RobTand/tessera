@@ -14896,6 +14896,9 @@ ts_py_library(
     srcs = [
         "test_multi_term_nvfp4.py",
     ],
+    data = [
+        "//src/tessera:serving/csrc/multi_term_nvfp4.cu",
+    ],
     deps = [
         "//src/tessera:__init__",
         "//src/tessera:e4m3_operands",

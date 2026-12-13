@@ -47,7 +47,7 @@ def test_packed_gemm(m, k, terms):
 
 
 @pytest.mark.parametrize('terms', [1, 2, 3, 4])
-@pytest.mark.parametrize("k", [256, 1024, 1792, 2048, 4096])
+@pytest.mark.parametrize("k", [256, 1024, 1792, 2048, 4096, 7168])
 def test_batched_edges(terms, k):
     x = torch.zeros(8, k, dtype=torch.bfloat16)
     x[0, 1] = -0.0
@@ -159,7 +159,7 @@ def test_sum_above_bf16_midpoint(terms):
     assert y.item() == 1 + 1/128
 
 
-@pytest.mark.parametrize("k", [1024, 1792, 2048, 4096])
+@pytest.mark.parametrize("k", [1024, 1792, 2048, 4096, 7168])
 @pytest.mark.parametrize("value", ["nan", "inf", "-inf"])
 @pytest.mark.parametrize("index", [0, 1], ids=["even", "odd"])
 def test_pairs_reject_nonfinite(k, value, index):
@@ -403,7 +403,7 @@ def test_routed_moe_sass_zero_spills():
         assert "OMMA.SF.16864" in kernel, f"{header} missing OMMA.SF.16864"
         assert not re.search(r"\bLDG\.E\.U8\b", kernel), f"{header} compiled byte loads for packed words"
     quant_vec8 = [s for s in funcs if "quantize_vec8" in s.splitlines()[0]]
-    assert len(quant_vec8) == 4, f"expected 4 quantize_vec8 kernels, found {len(quant_vec8)}"
+    assert len(quant_vec8) == 5, f"expected 5 quantize_vec8 kernels, found {len(quant_vec8)}"
     reduce_vec8 = [s for s in funcs if "reduce_topk_inv_vec8" in s.splitlines()[0]]
     assert len(reduce_vec8) == 2, f"expected 2 reduce_topk_inv_vec8 kernels, found {len(reduce_vec8)}"
     quant_high_occ = [
@@ -771,7 +771,7 @@ def test_routed_moe_epilogue_exact_boundaries(width, m, terms):
     assert torch.equal(actual_mid, expected_mid)
 
 
-@pytest.mark.parametrize("k", [1024, 1792, 2048, 4096])
+@pytest.mark.parametrize("k", [1024, 1792, 2048, 4096, 7168])
 @pytest.mark.parametrize("terms", [1, 2, 3, 4])
 def test_quantize_vec8_prefill_parity_and_edges(k, terms):
     rng = torch.Generator().manual_seed(61000 + k + terms)
