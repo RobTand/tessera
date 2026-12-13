@@ -459,6 +459,9 @@ def test_a_mixed_scope_receipt_is_not_one_measurement(field):
                                           ("src_sha256", "t" * 64)])
 def test_an_arm_from_another_image_or_tree_is_not_this_receipts_measurement(field, value):
     receipt = _receipt()
+    assert gr.verify(receipt, _serve()) is None
+    copies = {name: receipt[block][key] for name, block, key in gr.ARM_HEADER_FIELDS}
+    assert receipt["eager_pool"][1][field] == copies[field]
     receipt["eager_pool"][1][field] = value
     assert gr.finish(copy.deepcopy(receipt))["verdict"] == "not_equal"
     assert f"differing ['{field}']" in gr.verify(receipt, _serve())
