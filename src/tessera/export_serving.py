@@ -216,7 +216,7 @@ from tessera.serving_parts import (  # noqa: E402
     source_input_scale_key, static_input_scale_bytes, summarize_modules, validate_explicit_plan,
     wire_input_scale_key, write_serving_manifest)
 from tessera.serving_plan import (  # noqa: E402
-    SERVING_PLAN_SCHEMA, dense_rank_shape, family_for, module_scheme_key, split_serving_plan,
+    SERVING_PLAN_SCHEMA, TP_AXES, dense_rank_shape, family_for, module_scheme_key, split_serving_plan,
     validate_serving_plan)
 
 WIRE_MANIFEST_NAME = "tessera_serving_manifest.json"
@@ -2071,8 +2071,8 @@ def require_dense_rank_fit(module, parts, plan, operator, axis, tp_size):
 
     Each role's rank tile is held to the rule a dense launch asks of a rank
     (``dense_rank_shape_reason``, as for the LM head), and a K-sharded (``row``)
-    module to the loader's full-logical-K activation rule. The cut granularity
-    of the encoded wire is asked at load (``slicing.can_shard``).
+    module to the loader's full-logical-K activation rule. The encoded wire's
+    cut is ``require_wire_rank_cut``.
     """
     from tessera.serving.dispatch_spec import dense_rank_shape_reason
     from tessera.serving.scheme import require_full_activation_k
@@ -2091,6 +2091,22 @@ def require_dense_rank_fit(module, parts, plan, operator, axis, tp_size):
         reason = dense_rank_shape_reason(family_for(grid), rows, cols)
         if reason is not None:
             raise SystemExit(f"{where} role {part.role}: rank tile [{rows}, {cols}]: {reason}")
+
+
+def require_wire_rank_cut(target, manifest, axis, tp_size):
+    """Refuse a dense wire the loader cannot cut ``tp_size`` ways on ``tp_axis`` (``slicing.can_shard``).
+
+    ``TP_AXES`` and the loader's ``AXES`` list the output axis first, so a
+    ``column`` Linear cuts the wire's rows and a ``row`` Linear its columns.
+    """
+    from tessera.serving.dispatch_spec import AXES
+    from tessera.slicing import can_shard, shard_granularity
+
+    cut = AXES[TP_AXES.index(axis)]
+    if not can_shard(manifest, tp_size, cut):
+        raise SystemExit(f"{target} (tp_axis {axis!r}, --fit-tp-size {tp_size}): the wire grammar refuses a "
+                         f"TP{tp_size} {cut} cut (granularity {shard_granularity(manifest)}); "
+                         "refusing before the shard write")
 
 
 def check_native_class_geometry(record, *, fit_tp_size=1, allow_unserveable=False, overrides=None,
@@ -3905,6 +3921,7 @@ def _main(resources):
     direct_consumer_costs = {}
     geometry_unattested: list[str] = []
     geometry_passthrough: list[str] = []
+    cut_axes: dict[str, str] = {}
     owner_of = construction_owner(src_config)
     for module, members in list(modules.items()):
         axes = {plan_snapshot.entries[m].get("tp_axis") if m in explicit else None for m in members}
@@ -3953,6 +3970,8 @@ def _main(resources):
                     raise SystemExit(f"{module} role {part.role}: {reason}")
         if axis is not None and args.fit_tp_size > 1:
             require_dense_rank_fit(module, parts, plan, operators[members[0]], axis, args.fit_tp_size)
+            if axis != "none":
+                cut_axes[module] = axis
         unfit = [part for part in parts
                  if family_for(plan[part.tensor][0]) != NVFP4
                  and part.rows % (plan[part.tensor][0].arity * 32)]
@@ -4722,6 +4741,8 @@ def _main(resources):
                         del accepted, observed
                     unit, forests, stock_code = parsed.unit, parsed.forests, parsed.code
                 role = part.role
+                if module in cut_axes:
+                    require_wire_rank_cut(f"{module} role {role}", parsed.manifest, cut_axes[module], args.fit_tp_size)
                 if module in head_modules and module in dense_input_scales:
                     try:
                         static_global_ratio(parsed.manifest.scale_plane.global_scale,

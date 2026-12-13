@@ -685,3 +685,65 @@ def test_dense_rank_fit_admits_what_one_rank_serves_and_refuses_what_it_cannot()
     for axis in ("row", "none"):
         with pytest.raises(SystemExit, match=f"its tp_axis is 'column', not '{axis}'"):
             export.require_vocab_parallel_axis("lm_head.weight", axis)
+
+
+W2 = "model.layers.2.feed_forward.w2"
+#: q256=1025 over 256 columns is one 256-column Bresenham period, which a TP2
+#: input cut halves (``shard_geometry.column_period``). Its 128 rows cut anywhere.
+WIRE_CUTS = pytest.mark.parametrize("q256, axis, refusal", [
+    (1025, "row", rf"{W2} role w2 \(tp_axis 'row', --fit-tp-size 2\): the wire grammar refuses a TP2 column cut"),
+    (1024, "row", None),
+    (1025, "column", None),
+])
+
+
+def _w2_export(tmp_path, monkeypatch, q256, axis, out, *argv):
+    """Export one 128x256 E4M3 dense ``w2`` whose plan states ``tp_axis``."""
+    src = tmp_path / "src"
+    if not src.exists():
+        src.mkdir()
+        weight = torch.randn(128, 256, generator=torch.Generator().manual_seed(2406)).bfloat16()
+        save_file({W2 + ".weight": weight}, str(src / "model.safetensors"))
+        (src / "config.json").write_text(json.dumps({"architectures": ["Lfm2MoeForCausalLM"], "hidden_size": 256,
+                                                     "moe_intermediate_size": 256, "num_experts": 1}))
+    plan = tmp_path / "plan.json"
+    plan.write_text(json.dumps({W2 + ".weight": {"grid": "E4M3", "q256": q256, "tp_axis": axis}}))
+    monkeypatch.setattr(export, "output_partitions", lambda census, name: [128])
+    monkeypatch.setattr(export, "encode_linear_planes", partial(export.encode_linear_planes, scale_refit=0))
+    monkeypatch.setattr("sys.argv", ["export", str(src), str(out), "--plan-json", str(plan), "--device", "cpu",
+                                     "--allow-unrouted", *map(str, argv)])
+    export.main()
+    return src
+
+
+def _expect(refusal, run, out):
+    if refusal is None:
+        return run()
+    with pytest.raises(SystemExit, match=refusal):
+        run()
+    assert not (out / "model.safetensors").exists()
+
+
+@WIRE_CUTS
+def test_tp_export_refuses_a_fresh_wire_the_loader_cannot_cut(tmp_path, monkeypatch, q256, axis, refusal):
+    out = tmp_path / "out"
+    _expect(refusal, partial(_w2_export, tmp_path, monkeypatch, q256, axis, out, "--fit-tp-size", 2), out)
+
+
+@WIRE_CUTS
+def test_tp_export_refuses_a_cached_wire_the_loader_cannot_cut(tmp_path, monkeypatch, q256, axis, refusal):
+    from tessera.fused import parse_fused
+
+    one = tmp_path / "one"
+    src = _w2_export(tmp_path, monkeypatch, q256, axis, one)  # TP1 cuts nothing
+    member, = parse_fused(load_file(one / "model.safetensors")[W2 + ".wire_bytes"].numpy().tobytes())
+    weight = load_file(src / "model.safetensors")[W2 + ".weight"]
+    identity = export.cached_input_identity(None, weight, W2 + ".weight", None, export.grid_for("E4M3"), q256)
+    (tmp_path / "w2.wire").write_bytes(member.blob)
+    cache = tmp_path / "cache.json"
+    cache.write_text(json.dumps({"schema": cached_unit.CACHE_SCHEMA, "source": source_identity(src), "units": {
+        identity["unit"]: cached_unit.make_unit_record(member.blob, identity, filename="w2.wire")}}))
+    monkeypatch.setattr(export, "encode_dense_role", lambda *a, **kw: pytest.fail("cache encoded a role"))
+    out = tmp_path / "cached"
+    _expect(refusal, partial(_w2_export, tmp_path, monkeypatch, q256, axis, out,
+                             "--cached-units", cache, "--fit-tp-size", 2), out)

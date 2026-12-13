@@ -8931,9 +8931,12 @@ at TP2: the 16-row tile has no native E2M1 launch. The same 32-row owner on
 operator. These are structural refusals, so `--allow-unserveable` does not
 override them. An omitted axis or `--fit-tp-size 1` leaves the export unchanged.
 A stated axis that every rank can serve changes no written byte. The rule assumes
-no KV-head replication (`sharding.layer_replicas`). Qwen4 at TP2 has none. The
-export does not ask the encoded wire's cut granularity (`slicing.can_shard`) or a
-required lane's rank shape for a body module; the loader asks the granularity.
+no KV-head replication (`sharding.layer_replicas`). Qwen4 at TP2 has none. In the
+encode loop, before the shard write, the exporter asks `slicing.can_shard` of each
+fresh or cached role wire on the loader's axis (`AXIS_ROWS` for `column`,
+`AXIS_COLUMNS` for `row`). Thus an E4M3 `[128, 256]` role at `q256=1025` on `row`
+is refused at TP2: its rate schedule has a 256-column period, and a rank holds 128
+columns. The export does not ask a required lane's rank shape for a body module.
 NVFP4 returns packed low-nibble-first
 codes, linear group-16 UE4M3 scales and one FP32 quantization multiplier per term and row.
 FP8 returns E4M3FN codes and unfloored FP32 dequantization scales.
