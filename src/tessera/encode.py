@@ -386,25 +386,37 @@ class _TCQPlan:
         window capture and a TCQ capture cannot overlap either.  The one call
         no mode permits while a capture is open anywhere is a device-wide
         ``torch.cuda.synchronize()``; nothing in this package makes one.
+
+        The plan's device is current throughout (tessera#2965).  ATen runs
+        ``run`` on its tensors' device and that device's current stream, so a
+        capture opened on another device records nothing and every replay
+        returns the captured call's codes.  The caller waits for the warm
+        stream even when the warm-up raises: its eager fallback rewrites the
+        buffers the warm stream may still be writing.
         """
         from .window_viterbi import _CAPTURE_LOCK
 
-        with _CAPTURE_LOCK:
-            warm = torch.cuda.Stream()
-            warm.wait_stream(torch.cuda.current_stream())
-            with torch.cuda.stream(warm):
-                self.run()
-            torch.cuda.current_stream().wait_stream(warm)
+        with _CAPTURE_LOCK, torch.cuda.device(self.device):
+            current = torch.cuda.current_stream(self.device)
+            warm = torch.cuda.Stream(device=self.device)
+            warm.wait_stream(current)
+            try:
+                with torch.cuda.stream(warm):
+                    self.run()
+            finally:
+                current.wait_stream(warm)
             graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(graph, capture_error_mode="thread_local"):
+            with torch.cuda.graph(graph, stream=warm, capture_error_mode="thread_local"):
                 self.run()
         self.graph = graph
 
     def replay(self):
-        if self.graph is None:
-            self.run()
-        else:
-            self.graph.replay()
+        """Run the plan on its device, where its graph was captured."""
+        with torch.cuda.device(self.device):
+            if self.graph is None:
+                self.run()
+            else:
+                self.graph.replay()
 
     def sse(self) -> float:
         return float(self.cost.gather(1, self.end.unsqueeze(1)).sum())
