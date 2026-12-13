@@ -37,7 +37,7 @@ if __package__:
         rdna_roles_eligible, rdna_routed_stack_resident_bytes, require_resident_pricing_backend,
         routed_fused_table_bytes, routed_window_unit_resident_bytes)
     from .metadata import (
-        FP8_T2, SUPPORTED_QUANT_METHODS, activation_quant_method, fp4_predicate_record,
+        FP8_T2, SUPPORTED_QUANT_METHODS, activation_quant_method, dense_native_library, fp4_predicate_record,
         manifest_role_source, module_activation_contract, require_manifest_roles,
         requires_input_global_scale, routed_native_library)
 else:
@@ -92,6 +92,7 @@ else:
     FP8_T2 = _metadata.FP8_T2
     SUPPORTED_QUANT_METHODS = _metadata.SUPPORTED_QUANT_METHODS
     activation_quant_method = _metadata.activation_quant_method
+    dense_native_library = _metadata.dense_native_library
     fp4_predicate_record = _metadata.fp4_predicate_record
     manifest_role_source = _metadata.manifest_role_source
     module_activation_contract = _metadata.module_activation_contract
@@ -683,15 +684,18 @@ def _validate_part_schemes(qconfig, modules, rank, options):
         if module_activation_contract(scheme["family"], scheme, target) != module_activation_contract(
                 module["family"], module, target):
             raise ValueError(f"partition {rank}: {target} activation_contract disagrees with manifest")
-        if module.get("structure") == "routed_moe":
-            library = routed_native_library(module["family"], module, target)
-            if routed_native_library(scheme["family"], scheme, target) != library:
-                raise ValueError(f"partition {rank}: {target} native_library disagrees with manifest")
-            if "native_libraries" in options:
-                sealed = options["native_libraries"]
-                if (not isinstance(sealed, dict) or target not in sealed
-                        or not (library == sealed[target] == module.get("native_library") == scheme.get("native_library"))):
-                    raise ValueError(f"partition {rank}: {target} native_library disagrees with sealed export identity")
+        structure = module.get("structure", "dense")
+        if structure not in ("dense", "routed_moe"):
+            continue
+        resolve = routed_native_library if structure == "routed_moe" else dense_native_library
+        library = resolve(module["family"], module, target)
+        if resolve(scheme["family"], scheme, target) != library:
+            raise ValueError(f"partition {rank}: {target} native_library disagrees with manifest")
+        if structure == "routed_moe" and "native_libraries" in options:
+            sealed = options["native_libraries"]
+            if (not isinstance(sealed, dict) or target not in sealed
+                    or not (library == sealed[target] == module.get("native_library") == scheme.get("native_library"))):
+                raise ValueError(f"partition {rank}: {target} native_library disagrees with sealed export identity")
     return declared
 
 

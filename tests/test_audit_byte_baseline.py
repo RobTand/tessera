@@ -1218,8 +1218,8 @@ def test_dense_fused_and_triton_written_and_resident_bytes(monkeypatch, case):
     monkeypatch.setattr(rdna_target, "is_rdna_device", lambda *a: on_rdna)
     monkeypatch.setattr(rf, "_ext", lambda _lib: None)
     monkeypatch.setattr(rf, "smem_reason", lambda *a: None)
-    if library is not None:
-        monkeypatch.setattr(rf, "library_for_device", lambda *_a, **_kw: library)
+    monkeypatch.setenv(rf.ENV_E4M3_MMA, "f16" if library == "e4m3" else "auto")
+    monkeypatch.setattr("tessera.serving.backend.probed_platform_token", lambda *a: "sm_121")
     real_supported = rf.fused_dense_window_supported
 
     def cpu_supported(bundle, **kw):
@@ -1236,7 +1236,10 @@ def test_dense_fused_and_triton_written_and_resident_bytes(monkeypatch, case):
         out_partitions=[r for _, r in roles_spec], in_size=cols,
         tp_rank=0, tp_size=1, input_size=cols, output_size=2 * rows,
     )
-    prepared = prepare_dense_native_module(compact, plan, family=family, device="cpu", two_term=two_term)
+    def prepare(**kw):
+        return prepare_dense_native_module(compact, plan, family=family, device="cpu", two_term=two_term, **kw)
+
+    prepared = prepare(native_library=library)
     assert prepared.lane == expected_lane
 
     named = dict(prepared.named_tensors())
@@ -1263,8 +1266,27 @@ def test_dense_fused_and_triton_written_and_resident_bytes(monkeypatch, case):
 
     # On fused-eligible one-term CUDA modules, also verify TESSERA_DENSE_FUSED=0 -> LANE_TRITON parity.
     if expected_lane == LANE_FUSED and not two_term:
+        if family == "TESSERA_FP8":
+            with monkeypatch.context() as patch:
+                patch.setenv(rf.ENV_E4M3_MMA, "auto" if library == "e4m3" else "f16")
+                with pytest.raises(ValueError, match="audit.dense.*native_library"):
+                    prepare(native_library=library)
+                assert prepare().lane == LANE_FUSED
+        with monkeypatch.context() as patch:
+            patch.setattr(rf, "smem_reason", lambda *a: "insufficient memory")
+            with pytest.raises(ValueError, match="audit.dense.*native_library.*insufficient memory"):
+                prepare(native_library=library)
+        with monkeypatch.context() as patch:
+            def unavailable(lib):
+                raise RuntimeError("compiler failure")
+            patch.setattr(rf, "_ext", unavailable)
+            with pytest.raises(RuntimeError, match="audit.dense.*native_library.*compiler failure"):
+                prepare(native_library=library)
+            assert prepare().lane == LANE_TRITON
         monkeypatch.setenv(rf.ENV_TOGGLE_DENSE, "0")
-        triton_mod = prepare_dense_native_module(compact, plan, family=family, device="cpu", two_term=False)
+        with pytest.raises(ValueError, match="audit.dense.*native_library.*TESSERA_DENSE_FUSED"):
+            prepare(native_library=library)
+        triton_mod = prepare()
         assert triton_mod.lane == LANE_TRITON
         triton_named = dict(triton_mod.named_tensors())
         assert not any(k.split(".")[-1].startswith("fused_") for k in triton_named)

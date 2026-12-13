@@ -233,8 +233,19 @@ Partition identities bind the target and each stack's library before workers spl
 The loader checks the device library before decoding the first wire and before building the native tables.
 A mismatch stops the load.
 
-Legacy FP8 schemes without a library require the one-byte `e4m3mma` reader.
+Legacy routed FP8 schemes without a library require the one-byte `e4m3mma` reader.
 Set `TESSERA_FUSED_E4M3_MMA=f16` at export and load to select the two-byte `e4m3` reader explicitly.
+
+### Dense CUDA library selection in v88 ([issue 2760](https://github.com/RobTand/tessera/issues/2760))
+
+For CUDA, export records `native_library` in the dense manifest record and the scheme only when every role qualifies for fused pricing.
+FP8 uses `e4m3mma` or `e4m3`. BF16 uses `value`. Dense NVFP4, RDNA exports and Triton prices omit the field.
+Partition assembly checks that the manifest and scheme agree, including omission.
+
+On CUDA, a declared library requires the fused lane and the same library on the device.
+A mismatch, `TESSERA_DENSE_FUSED=0`, an ineligible shard, insufficient shared memory or a library build failure stops the load.
+Without the field, v88 keeps device selection and the one-term Triton fallback. Two-term FP8 still requires fusion on CUDA.
+RDNA selects its own lane from the wire. The field remains optional through v88.
 
 Re-stamped 2026-12-08 for dense fused-window plane retirement and exact library-width pricing ([issue 2257](https://github.com/RobTand/tessera/issues/2257)).
 
@@ -3939,7 +3950,7 @@ the lane once per module (`routed_fused.fused_dense_window_supported`: rate 4
 in every column, rows a multiple of 4 -- a role's last 128-row block may be
 partial since the N-tail, tessera#750 WP2 -- columns a multiple of 32 and at
 least 128, the family's arithmetic, the attested native quantiser) and keeps
-the Triton window GEMM otherwise or under `TESSERA_DENSE_FUSED=0`; the module
+the Triton window GEMM as a fallback for unpinned one-term modules. The module
 answers its own `launch_pair`, which `fp8_route` and `bf16_route` stamp
 (`DENSE_LAUNCHES`, two pairs). The pair rides the existing
 `tessera_routed_fused_{e4m3,value}` lanes in `scheme.ROUTE_LAUNCHES`, so
@@ -9167,9 +9178,9 @@ whole module on the Triton lane), columns a multiple of 32 and at least 128, win
 identity column order, the family-specific table representation, a
 bundle prepared with the native quantizer, and a
 word-stage slot the device's shared memory holds); a refusal names its reason
-(`lane_reason`, logged), `TESSERA_DENSE_FUSED=0` keeps the Triton lane for
-every module, and a build failure of the library after admission keeps the
-Triton lane. The library's `when_unavailable` row (v85: `refused`) states the
+(`lane_reason`, logged). Only unpinned one-term CUDA modules keep the
+Triton lane after `TESSERA_DENSE_FUSED=0` or a build failure.
+The library's `when_unavailable` row (v85: `refused`) states the
 routed stack's answer and cannot state this one (tessera#2754). For 1 to 16 input rows, the
 Triton dense fallback uses BM 16 and caps BN at 32; larger batches use the
 prepared BM and BN, and both schedules keep the prepared BK (GB10 parity and
