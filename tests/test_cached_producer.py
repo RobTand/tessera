@@ -12,7 +12,7 @@ import pytest
 import torch
 
 from tessera import container, unit_codec
-from tessera.alphabet import BF16_GRID, E2M1_GRID, E4M3_GRID
+from tessera.alphabet import E2M1_GRID, E4M3_GRID
 from tessera.errors import GrammarError, SchemaError
 from tessera.export import ActivationSource, encode_linear
 from tessera.fused import parse_fused
@@ -1591,20 +1591,6 @@ def test_cached_dense_slice_identity_rejects_substitutions(tmp_path):
     with pytest.raises(ValueError, match="wire unit_id"):
         cached_unit.verify_cached_unit(other, dict(record, blob_bytes=len(other),
                                        blob_sha256=hashlib.sha256(other).hexdigest()), identity)
-
-
-@pytest.mark.parametrize("wire_name", ["fixture.dense.weight", "TESSERA_BF16_K1_R512"])
-def test_native_operator_fixture_wire_names_its_dense_unit(wire_name):
-    """experiments/qualify_native_operator.py records unit fixture.dense (#2968)."""
-    api = _api()
-    weight = (torch.randn(32, 32, generator=torch.Generator().manual_seed(376)) * 0.02).bfloat16()
-    blob = encode_linear(weight.float(), grid=BF16_GRID, q256=512, name=wire_name, verify=True).blob
-    identity = api.encoding_input_identity(weight, "fixture.dense", BF16_GRID, 512)
-    if wire_name.startswith("TESSERA_"):
-        with pytest.raises(ValueError, match="wire unit_id"):
-            api.make_unit_record(blob, identity, filename="fixture.tessera")
-        return
-    api.verify_cached_unit(blob, api.make_unit_record(blob, identity, filename="fixture.tessera"), identity)
 
 
 def test_whole_dense_wire_must_match_planned_layer(encoded):

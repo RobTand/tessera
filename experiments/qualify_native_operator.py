@@ -38,8 +38,7 @@ def fixture(runtime_image, collector, device='cuda'):
         'probe_identity_sha256': fixture_sha('probe'), 'source_weight': bench.tensor_identity(weight),
         'rendered_weight': bench.tensor_identity(rendered),
         'activation': {'clip_enabled': False, 'input_global_scale': None}}
-    route = {'kind': 'dense', 'policy': 'TESSERA_BF16:resident', 'symbol': 'torch.mm',
-        'decoder': 'torch_window', 'contract': 'bf16_unquantized'}
+    route = operator['declared_route']
     phases, tensors = {}, {}
     for phase, m in [('prefill', 32), ('decode', 1)]:
         x = torch.eye(32, device=device, dtype=torch.bfloat16)[:m].contiguous()
