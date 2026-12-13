@@ -113,12 +113,16 @@ def test_cpu_export_forwards_selected_manifest_pin(tmp_path, monkeypatch):
         "schema": "prismaquant.tessera_selected_cache_handoff.v1", "manifest_sha256": selected["sha256"],
         "assignment_sha256": inputs["assignment"]["sha256"]}).encode())
     binding = _bound(tmp_path / "bindings.json", json.dumps(doc).encode())
-    module.__file__ = str(tmp_path / "tools/runner.py")
     module.sys = SimpleNamespace(path=[])
     monkeypatch.setattr(module.os, "sched_getaffinity", lambda _: range(doc["intake_threads"] + 1))
-    exporter = tmp_path / "src/tessera/export_serving.py"
-    exporter.parent.mkdir(parents=True)
-    exporter.write_text("save_serving_shard = None\ndef main(): raise SystemExit('dispatch')\n")
+
+    def dispatch():
+        raise SystemExit("dispatch")
+
+    exporter = SimpleNamespace(main=dispatch, save_serving_shard=None)
+    spec = SimpleNamespace(loader=SimpleNamespace(exec_module=lambda _: None))
+    module.importlib = SimpleNamespace(util=SimpleNamespace(
+        spec_from_file_location=lambda *_: spec, module_from_spec=lambda _: exporter))
     with pytest.raises(SystemExit, match="dispatch"):
         module.main(["--bindings", binding["path"], "--bindings-sha256", binding["sha256"]])
     argv = module.sys.argv
