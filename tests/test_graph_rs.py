@@ -464,6 +464,24 @@ def test_rust_refuses_a_relative_importer_name_that_ends_no_module_as_python_doe
     assert str(oracle.value) == reason % "'.no_such_part'"
 
 
+def test_rust_names_the_first_failing_file_of_several_as_python_does(tools, rust, tmp_path, monkeypatch):
+    """Python reads the sorted modules in turn, so it stops at the first one that fails. Rust reads them in
+    parallel and names the same file, not the first to fail in time: the first file fails at its last byte (#3043)."""
+    first, last, size = 'src/tessera/pkg/a_bad.py', 'src/tessera/pkg/z_bad.py', 64 << 20
+    (tmp_path / first).parent.mkdir(parents=True)
+    (tmp_path / 'pyproject.toml').write_text('')
+    (tmp_path / first).write_bytes(b'\n' * size + b'\xff')
+    (tmp_path / last).write_bytes(b'\xff')
+    files = ['pyproject.toml', first, last]
+    monkeypatch.setenv('RAYON_NUM_THREADS', '2')  # Two workers, whatever the executor has.
+    with pytest.raises(tools.graph_rs.GraphRsError) as refused:
+        tools.graph_impact_tessera.measure_tree(tmp_path, files)
+    assert first in str(refused.value) and last not in str(refused.value)
+    with pytest.raises(UnicodeDecodeError) as oracle:
+        _python(monkeypatch, lambda: tools.graph_impact_tessera.measure_tree(tmp_path, files))
+    assert oracle.value.start == size
+
+
 def test_rust_parses_this_tree_as_cpython_does(tools, rust):
     files = tools.evidence.repository_files(ROOT)
     trees = tools.graph_rs.run(rust, 'ast', ROOT, files)['result']
