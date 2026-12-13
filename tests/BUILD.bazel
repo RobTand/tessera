@@ -19531,6 +19531,7 @@ ts_py_library(
         "//src/tessera:serving/__init__",
         "//src/tessera:serving/ext",
         "//src/tessera:unit_artifact",
+        ":_rdna_sum_routes_isa",
         ":_rdna_wmma_bounds",
         ":window_pack_reference",
     ],
