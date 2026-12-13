@@ -119,10 +119,11 @@ def _window_dot(split, terms, step):
     if split == 3:
         assert torch.all(y == 2**-10)
     else:
-        middle = torch.full((rows,), 2**-10)
-        middle[1::2] *= -1
-        middle[-1] = 16
-        expected = ((2**20 + middle) - 2**20).bfloat16()
+        # The K64 MMA rounds toward zero. Subtracting 2^-10 selects the predecessor of 2^20.
+        peak = torch.tensor(2.**20, dtype=torch.float32)
+        expected = torch.zeros(rows, dtype=torch.bfloat16)
+        expected[1::2] = torch.nextafter(peak, torch.zeros_like(peak)) - peak
+        expected[-1] = 16
         assert torch.equal(y.cpu(), expected[:, None].expand_as(y))
 
 
