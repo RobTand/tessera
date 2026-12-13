@@ -2808,11 +2808,15 @@ containment; no application dispatcher or source/controller main bypass is
 added. The obsolete historical benchmark exemption does not authorize batch
 execution. No default, cell, pin or precision menu is promoted.
 
-Re-stamped 2026-10-02 for the uninstalled SP mHC tile pipeline primitive
-(tessera#858, children of #783/#803; §5.1.3). Its CPU fixtures cover token
-ownership, event dependencies and failure retirement. Actual TP2 NCCL
-exactness, performance, energy and serving qualification remain unmeasured;
-no installation hook, default, wire, runtime pin or contract cell changes.
+Re-stamped 2026-12-13 for the deletion of sequence-parallel mHC
+(tessera#2302; §5.1.3). `TESSERA_GLM53_SP_MHC`, `TESSERA_GLM53_SP_MHC_SPEC`,
+the rebound `Glm5NextDecoderLayer.forward`, its collective-writer admission
+(tessera#863) and the uninstalled SP tile primitive
+`serving/sp_tile_overlap.py` with its probe (tessera#858) are gone. The flag
+was off by default and stayed off after the 2-Spark TP2 campaign that
+tessera#2302 records. `mhc_fusion` now holds the five source pins it reads;
+the twelve pins that only SP read are gone. No default, wire, runtime pin or
+contract cell changes.
 
 Re-stamped 2026-10-03 for default-off folded BF16 activation prefetch (#874).
 The existing value-library owner accepts only distance0/default or opt-in4,
@@ -2868,15 +2872,6 @@ the actual resolved public source first; the suite's consumer-pinned SDK is
 not mutated or reclassified as current tooling. Exact SDK4/source/manifest
 and class-scope refusal predicates remain strict; no claim or GPU launch
 is invoked and no SDK5/runtime adoption is inferred.
-
-Re-stamped 2026-10-02 for SP collective-writer admission (tessera#863,
-§5.1.3). A pass that would activate SP refuses before activation when its
-ordinary PyNccl writer is missing, disabled, suspended or unknown. Both
-ranks agree once on the existing TP CPU group at SP activation, under the
-inspected MP communicator lifecycle. Boundary checks are local; profile,
-small, declined and captured passes retain their stock path. CPU
-fixtures reproduce the unwritten-output path and refusal. No wrong-output
-GPU observation or guard latency/energy qualification is claimed.
 
 Re-stamped 2026-10-02 for the private MLA pass-buffer experiment (#853).
 The existing MLA loader now shares one build owner with the CPU experiment
@@ -13067,112 +13062,31 @@ Input manifests, aliases, leases, launch arguments, and publication receipts alo
 GLM-5.3 (Glm5Next) prefill at serve time. `TesseraConfig.get_quant_method`
 installs it (`src/tessera/serving/config.py`). No vLLM or FlashInfer source
 file is edited. Each change checks the sha256 of every module it reads against
-an inspected interface (`_INTERFACES`: image `5be13705`, vLLM
-`0.30.1rc1.dev336+gaf5b4857e`). On any mismatch, or on a serve shape it was
-not measured on, it declines to the stock code with one warning. These
-interface/shape declines do not suppress configuration errors: invalid flag
+an inspected interface (image `5be13705`, vLLM
+`0.30.1rc1.dev336+gaf5b4857e`). On any mismatch it declines to the stock code
+with one warning. These
+interface declines do not suppress configuration errors: invalid flag
 values raise `ValueError`, and changing a latched setting raises `RuntimeError`
 requiring a process restart.
 
 | Variable | Default | What it changes |
 |---|---|---|
-| `TESSERA_GLM53_SP_MHC` | `off` | `force` or `auto` rebinds `Glm5NextDecoderLayer.forward` so that each TP 2 rank keeps the mHC state for half the batch's tokens. Every mHC call on an SP pass runs at the full batch's pre-norm split-k (`SplitForcer`), which is what makes it bitwise. `auto` measures `T*` per serve, and that measurement is known to be wrong at small token counts. |
-| `TESSERA_GLM53_SP_MHC_SPEC` | unset | `1` allows SP with speculative decoding. Without it, a speculative serve declines SP. |
-| `TESSERA_GLM53_MHC_FUSED` | unset | `glm53_interface` supplies the model check and source pins shared with prefill. `1` installs `mhc_fusion` (contract `stock_kernel_overrides`, kind `model_method`): `Glm5NextDecoderLayer.hc_fused_post_pre` runs one fused post/GEMM/pre kernel per mHC site that stock runs at split 1, the split read at call time, so it composes with `TESSERA_GLM53_SP_MHC`. It must be bitwise to stock, and it stays default-off until the GPU gate and a served A/B land (#783). Unlike the rows above, an install whose contract entry has drifted raises instead of declining. |
+| `TESSERA_GLM53_MHC_FUSED` | unset | `glm53_interface` supplies the model check. `1` installs `mhc_fusion` (contract `stock_kernel_overrides`, kind `model_method`): `Glm5NextDecoderLayer.hc_fused_post_pre` runs one fused post/GEMM/pre kernel per mHC site that stock runs at split 1, the split read at call time. It must be bitwise to stock, and it stays default-off until the GPU gate and a served A/B land (#783). Unlike the row below, an install whose contract entry has drifted raises instead of declining. |
 | `TESSERA_GLM53_KDA_CONV_SPLIT` | `off` | `on` rebinds `Glm5NextLinearAttention._forward` to run the KDA prefill's short conv once per q/k/v slice, so FlashKDA's three `.contiguous()` copies become no-ops. The rebind compiles the stock method's own source with one block replaced, and only when that block occurs exactly once. `glm53_prefill.py` reads and digest-checks the file; `src/tessera/serving/method_rebuild.py` compiles the text and reads no file. The #808 selector follows that helper call, so the generic source parameter remains unknown. The frozen `202d1f07` receipt established a static predecessor path through layout's lazy slicing import; the guarded-re-export analyzer now distinguishes direct layout names from slicing demands. Runtime callable reachability and source origin remain unproved. |
 
-SP mHC and KDA conv split each use `serving.flags` to latch the first valid setting.
-These latches operate independently of the installation caches.
-SP accepts `auto`, `off` and `force`. KDA accepts `on` and `off`.
-Both selectors ignore case and trim surrounding whitespace.
-Each selector defaults to `off` only when its environment variable is absent.
+The KDA conv split uses `serving.flags` to latch the first valid setting.
+This latch operates independently of the installation cache.
+The selector accepts `on` and `off`, ignores case and trims surrounding whitespace.
+It defaults to `off` only when its environment variable is absent.
 An empty or whitespace-only value is invalid.
 An invalid read raises `ValueError` and leaves the latch unchanged.
 A change to the normalized mode requires a process restart.
 This includes unsetting an enabled flag.
 Callers of `latched_mode` that omit the default must supply an explicit selector.
 
-The module docstring records the decline rules and the exactness argument.
-The SP source read set includes the CUDA communicator, AG/RS route rule,
-PyNccl, parallel state, Torch utilities, MP executor, GPU worker and engine
-core. The qualified backend is `mp`. Ordinary SP requires an active,
-available TP2 PyNccl writer with `disabled=False` and `_suspended=False`;
-custom or symmetric-memory SP routes are outside this inspected qualification.
-`SpCollectiveGuard` agrees local availability through a MAX on the **existing
-TP CPU group** only when the existing state/split/threshold decision would
-activate SP. The optional `auto` threshold benchmark also checks availability
-before attempting its SP measurements. Profile/small/declined/captured passes
-keep their stock path. An unavailable writer at activation refuses both ranks
-before sharding. Subsequent boundary checks only inspect local status and
-the admitted writer identity, with no CPU collective per RS/AG. This prevents the pinned stock
-reduce-scatter wrapper from returning its unwritten `torch.empty` allocation
-when PyNccl silently returns on `disabled`.
-
-This scope follows the inspected lifecycle: PyNccl writes `disabled` only in
-construction/destruction; suspend/resume modify `_suspended` without toggling
-`disabled` (`pynccl.py:584–603`). `WorkerProc.worker_busy_loop` executes one
-RPC at a time (`multiproc_executor.py:1032–1050`). Engine pause drains pending
-work and synchronizes the device before sleep; the GPU worker synchronizes
-before communicator suspension (`gpu_worker.py:271–293`), and wake resumes
-communicators before the engine resumes scheduling (`core.py:957–978`).
-An unsupported disable/suspend/owner replacement inside an admitted model
-RPC refuses locally before enqueue; concurrent out-of-contract field mutation
-and cross-rank failure containment are not qualified by the CPU fixtures.
-No vLLM lifecycle method is modified. Capture enters no SP control exchange
-and retains the stock all-reduces. The active SP writer's tensor
-arguments, results and NCCL reduction order are unchanged; the added CPU
-activation control has unmeasured latency and energy overhead.
-
-The #863 completion merges master `15d9378e1d` without changing the
-qualified serving module, `test_glm53_prefill.py`, or the pinned PyNccl
-lifecycle fixture. Their SHA256 bindings retain the accepted CPU
-qualification (`2e52573116e3`, receipt `0efd4bd14bba`: 92 tests).
-PrismaBuild action `bf74cc45d85b` (receipt `fe82ab9cfd28`) additionally
-executed 28 writer-guard tests on the merged source: either-rank
-disabled-writer refusal before sharding, active writer arguments/order,
-stock non-SP fallback, and pinned suspend/resume method slices with CPU
-NCCL stand-ins. It passed on dl380g10 with Torch 2.11.0+cpu, native
-threads one, zero skips and zero CUDA allocations. Independent review
-then removed the wiring-only fake-tensor/collective call-echo test; the
-27 retained writer-guard cases and production contract are unchanged.
-The earlier count is historical, not a claim of 28 retained behaviors.
-Refusing an unsupported candidate must not bypass this ordinary-SP
-admission guard and return to the unsafe stock SP writer.
-This is source/CPU qualification only, not actual NCCL execution,
-capture replay, concurrent teardown containment, or a performance claim;
-defaults and GPU qualification remain unchanged.
-
 Every flag that rebinds a stock method or changes a stock default stays off by default until a served
 TR3 A/B against stock, on the same pin and in the same window, shows identical
-KL. For SP mHC and the conv
-split that A/B is the VAL787 window (arms VS, VK and VB against V0).
-
-`src/tessera/serving/sp_tile_overlap.py` contains an **uninstalled** SP tile
-pipeline primitive (#858). `SpTilePlan` gives each rank its half of every
-global token tile, pads only the final tile and reconstructs gathered tiles
-in original global order. The initial residual shard and all carried mHC
-state must use that ownership for an entire pass; stock contiguous rank
-halves are incompatible. `SpTileOverlap` enqueues all tile reduce-scatters
-on one communication stream, then each tile's all-gather after its mHC
-completion event. Compute waits for each reduce-scatter and for final side
-retirement. Allocations are registered before enqueue; partial enqueue or
-consumer errors join the side stream, following #804/#847's lifetime rule.
-The output-slice adapter uses the three explicit stock post/prenorm/pre
-kernels at the full batch's `SplitForcer` value, including a one-row tail.
-This extends #802's exact tiled body without admitting its negative isolated
-timing result as a performance qualification.
-
-`experiments/mhc/sp_tile_probe.py` prepares the finite actual-vLLM TP2 screen
-at 512/2048/2049 tokens, a global tile of 1024, and both mHC sites. It uses
-the stock distributed context and inspected PyNccl SP route
-through the same active-writer refusal used by ordinary SP: unavailable,
-disabled, suspended or unknown PyNccl owners decline before enqueue. It checks
-all four outputs and global token identities, retains a wrong-layout control, and
-records ABBA timing, both-rank Torch traces, raw power and each host's Netdata.
-Its CPU stream fixtures do not qualify CUDA/NCCL arithmetic or a serving
-speedup. The old #804 all-reduce overlap runs with SP off; it cannot accelerate
-the SP-force A8SE baseline. Any future serving wiring needs a separate,
-default-off guarded hook plus this real TP2 screen and matched serving gates.
+KL. For the conv split that A/B is the VAL787 window.
 
 `experiments/mhc/mhc_probe.py --parts kdaptx --numerics-only` is the
 convolution reference screen for potential future FlashKDA fusion. It is

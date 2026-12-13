@@ -17,9 +17,8 @@ Three parts, each on the pinned serving image's own vLLM code:
            8192, with the real layer-1 ``hc_attn``/``hc_ffn`` projections,
            scales, bases and norm weights of the served checkpoint.  Records
            each kernel's device time (``torch.profiler``), its byte model and
-           its fraction of the DRAM roofline, and the split-invariance the
-           sequence-parallel override depends on: one call over T tokens
-           against the same tokens in two and four calls.
+           its fraction of the DRAM roofline, and its split-invariance: one
+           call over T tokens against the same tokens in two and four calls.
 
 ``l2``     L2 capacity (from the device properties) and a read-rate curve over
            buffer sizes 1 to 256 MB, which locates the L2 knee and the DRAM

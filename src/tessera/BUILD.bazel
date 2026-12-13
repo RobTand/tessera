@@ -2265,11 +2265,6 @@ ts_py_library(
     srcs = [
         "serving/glm53_interface.py",
     ],
-    deps = [
-        ":__init__",
-        ":serving/__init__",
-        ":serving/stock_interface",
-    ],
 )
 
 ts_py_library(
@@ -2858,19 +2853,6 @@ ts_py_library(
     deps = [
         ":__init__",
         ":source_profiles",
-    ],
-)
-
-ts_py_library(
-    name = "serving/sp_tile_overlap",
-    srcs = [
-        "serving/sp_tile_overlap.py",
-    ],
-    deps = [
-        ":__init__",
-        ":serving/__init__",
-        ":serving/glm53_prefill",
-        ":serving/stock_interface",
     ],
 )
 
