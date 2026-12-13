@@ -193,14 +193,15 @@ class PinnedHostTier:
 class RdmaTransport(Protocol):
     """A one-sided ``RDMA_READ`` of ``into``'s length from ``unit_id`` at ``offset`` into a registered buffer.
 
-    Transports serving generation-bound spans also expose ``unit_generation(unit_id) -> bytes | None``
-    and atomic ``read_generation(unit_id, generation, offset, into) -> None``, which binds the read
+    A read returns the number of bytes that completed, as an ``int``. Transports serving
+    generation-bound spans also expose ``unit_generation(unit_id) -> bytes | None``
+    and atomic ``read_generation(unit_id, generation, offset, into) -> int``, which binds the read
     to the requested generation rather than relying on an earlier check.
     """
 
     def unit_bytes(self, unit_id: str) -> int | None: ...
 
-    def read(self, unit_id: str, offset: int, into: memoryview) -> None: ...
+    def read(self, unit_id: str, offset: int, into: memoryview) -> int: ...
 
 
 class LoopbackRdmaTransport:
@@ -220,14 +221,15 @@ class LoopbackRdmaTransport:
         entry = self._entries.get(unit_id)
         return None if entry is None else entry[1]
 
-    def read(self, unit_id: str, offset: int, into: memoryview) -> None:
+    def read(self, unit_id: str, offset: int, into: memoryview) -> int:
         data, _ = self._entries[unit_id]
         if offset < 0 or offset + into.nbytes > data.nbytes:
             raise ValueError(f"loopback_rdma: {unit_id} read [{offset}, {offset + into.nbytes}) "
                              f"lies outside {data.nbytes} B")
         into[:] = data[offset:offset + into.nbytes]
+        return into.nbytes
 
-    def read_generation(self, unit_id: str, generation: bytes, offset: int, into: memoryview) -> None:
+    def read_generation(self, unit_id: str, generation: bytes, offset: int, into: memoryview) -> int:
         """Atomically verify ``generation`` against the unit's immutable handle and copy the slice."""
         want = _require_generation_bytes(generation, f"loopback_rdma {unit_id}")
         entry = self._entries.get(unit_id)
@@ -239,13 +241,15 @@ class LoopbackRdmaTransport:
             raise ValueError(f"loopback_rdma: {unit_id} read [{offset}, {offset + into.nbytes}) "
                              f"lies outside {data.nbytes} B")
         into[:] = data[offset:offset + into.nbytes]
+        return into.nbytes
 
 
 class RdmaRemoteRamdiskTier:
     """Tier 2: one-sided reads into one fixed staging buffer, then one copy to the destination.
 
     One read owns the staging buffer from the transport read until its copy out
-    completes, so a concurrent read cannot overwrite bytes not yet copied.
+    completes, so a concurrent read cannot overwrite bytes not yet copied. A
+    transport count that is not the slice length is refused before the copy out.
     """
 
     def __init__(self, transport: RdmaTransport, staging: memoryview, *, bandwidth_bytes_per_s: float,
@@ -283,10 +287,13 @@ class RdmaRemoteRamdiskTier:
             raise ValueError(f"{self.name}: slice of {desc.unit_id} is {desc.length_bytes} B; "
                              f"the staging buffer holds {self._staging.nbytes} B")
         with self._staging_owner:
+            done = 0
             if want is not None:
-                reader(desc.unit_id, want, desc.offset_bytes, self._staging[:desc.length_bytes])
+                done = reader(desc.unit_id, want, desc.offset_bytes, self._staging[:desc.length_bytes])
             elif desc.length_bytes:
-                self._transport.read(desc.unit_id, desc.offset_bytes, self._staging[:desc.length_bytes])
+                done = self._transport.read(desc.unit_id, desc.offset_bytes, self._staging[:desc.length_bytes])
+            if type(done) is not int or done != desc.length_bytes:
+                raise OSError(f"{self.name}: read of {desc.unit_id} completed {done!r} of {desc.length_bytes} B")
             if desc.length_bytes:
                 out.copy_(self._staged[:desc.length_bytes])
 

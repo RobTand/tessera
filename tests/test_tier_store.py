@@ -197,7 +197,9 @@ def test_rdma_generation_read_is_atomic_and_refuses_transport_without_read_gener
     class _UncheckedReadTransport:
         def unit_bytes(self, unit_id): return len(v1_bytes) if unit_id == "u" else None
         def unit_generation(self, unit_id): return gen_v1 if unit_id == "u" else None
-        def read(self, unit_id, offset, into): into[:] = v2_bytes[offset:offset + into.nbytes]
+        def read(self, unit_id, offset, into):
+            into[:] = v2_bytes[offset:offset + into.nbytes]
+            return into.nbytes
 
     unchecked = RdmaRemoteRamdiskTier(_UncheckedReadTransport(), memoryview(bytearray(8)),
                                       bandwidth_bytes_per_s=2.0, name="unchecked")
@@ -234,6 +236,41 @@ def test_rdma_generation_read_is_atomic_and_refuses_transport_without_read_gener
                                             bandwidth_bytes_per_s=2.0, name="refreshing_zero")
     with pytest.raises(ValueError, match=f"generation is {gen_v2.hex()[:16]}; requested {gen_v1.hex()[:16]}"):
         TierStore([refreshing_zero]).read_into(zero_span, torch.empty(0, dtype=torch.uint8))
+
+
+_GEN = b"gen-v1-digest-00"
+
+
+@pytest.mark.parametrize("generation, length, completed", [
+    (generation, length, completed) for generation in (None, _GEN)
+    for length, completed in ((8, 7), (8, 9), (8, None), (8, 8.0), (1, True))] + [(_GEN, 0, False)])
+def test_a_transport_count_that_is_not_the_slice_length_is_refused_before_the_copy_out(generation, length, completed):
+    from tessera.serving import tier_store
+
+    class _Counting(LoopbackRdmaTransport):
+        """Lands every byte in staging, then reports ``completed``."""
+
+        def read(self, unit_id, offset, into):
+            super().read(unit_id, offset, into)
+            return completed
+
+        def read_generation(self, unit_id, generation, offset, into):
+            super().read_generation(unit_id, generation, offset, into)
+            return completed
+
+    def tier(transport):
+        return RdmaRemoteRamdiskTier(transport({"u": b"01234567"}, generations=generation and {"u": generation}),
+                                     memoryview(bytearray(8)), bandwidth_bytes_per_s=1.0)
+
+    span = tier_store.ByteSlice("u", "row", 0, 1, 0, length, generation=generation)
+    out = torch.full((length,), 0xEE, dtype=torch.uint8)
+    assert TierStore([tier(LoopbackRdmaTransport)]).read_into(span, out) == "rdma_ramdisk"
+    assert bytes(out.tolist()) == b"01234567"[:length]
+    for read_into in (TierStore([tier(_Counting)]).read_into, tier(_Counting).read_into):
+        out.fill_(0xEE)
+        with pytest.raises(OSError, match=re.escape(f"rdma_ramdisk: read of u completed {completed!r} of {length} B")):
+            read_into(span, out)
+        assert out.tolist() == [0xEE] * length
 
 
 def test_a_concurrent_read_cannot_overwrite_staging_before_the_first_read_copies_out():
