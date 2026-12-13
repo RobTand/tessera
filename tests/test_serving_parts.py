@@ -6,6 +6,7 @@ import json
 import stat
 import sys
 from collections import UserString
+from functools import partial
 from importlib import import_module
 from pathlib import Path
 
@@ -491,6 +492,8 @@ def test_partitioned_expert_wires_equal_one_process_export(tmp_path, monkeypatch
     monkeypatch.delenv("TESSERA_FUSED_E4M3_MMA", raising=False)
     common = ["--target-platform", "sm_86", "--grid", "E4M3", "--q256", "1024", "--device", "cpu", "--plan-json", str(plan)]
     monkeypatch.setattr(*_cpu_trellis_memo())
+    if not torch.cuda.is_available():  # The partition merge is the subject. A CUDA host keeps the default refit.
+        monkeypatch.setattr(exporter, "encode_linear_planes", partial(exporter.encode_linear_planes, scale_refit=0))
     paths = []
     for rank in range(2):
         out = tmp_path / f"export{rank}"
