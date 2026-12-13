@@ -354,6 +354,16 @@ def stubs(monkeypatch, cuda0):
         def synchronize(self):
             log("synchronize", self.name)
 
+        def wait_event(self, event):
+            log("wait_event", self.name)
+
+    class Event:
+        def record(self, stream):
+            log("record", stream.name)
+
+        def synchronize(self):
+            log("synchronize", "done")
+
     class Graph:
         def __init__(self):
             log("CUDAGraph")
@@ -387,17 +397,19 @@ def stubs(monkeypatch, cuda0):
     main.name = "main"
     now = [main]
     for name, value in (("current_stream", lambda device=None: log("current_stream") or now[0]), ("Stream", Stream),
-                        ("stream", stream), ("CUDAGraph", Graph), ("graph", graph)):
+                        ("stream", stream), ("CUDAGraph", Graph), ("graph", graph), ("Event", Event)):
         monkeypatch.setattr(torch.cuda, name, value)
     return types.SimpleNamespace(calls=calls, faults=faults, log=log, stream=lambda: now[0].name)
 
 
 def make_plan(monkeypatch, stubs, cls, work, buffer):
     """A bare ``cls`` plan on ``cuda:1`` whose ``work`` logs the stream it is
-    queued on, and whose slot ``buffer`` holds a ``Held``."""
+    queued on, whose slot ``buffer`` holds a ``Held``, and whose other slots hold ``None``."""
     monkeypatch.setattr(cls, work, lambda plan: stubs.log("run", stubs.stream()))
     plan = object.__new__(cls)
-    plan.device, plan.graph = torch.device("cuda", 1), None
+    for name in cls.__slots__:
+        setattr(plan, name, None)
+    plan.device = torch.device("cuda", 1)
     setattr(plan, buffer, Held(stubs.log))
     stubs.plan = plan
     return stubs
@@ -405,8 +417,11 @@ def make_plan(monkeypatch, stubs, cls, work, buffer):
 
 @pytest.fixture
 def tcq(monkeypatch, stubs):
-    """A ``_TCQPlan``; ``run`` stands for the plan's ATen work."""
-    yield make_plan(monkeypatch, stubs, enc._TCQPlan, "run", "cost_a")
+    """A ``_TCQPlan``; ``run`` stands for the plan's ATen work, and ``bind`` logs its stream."""
+    monkeypatch.setattr(enc._TCQPlan, "bind", lambda plan, targets, weights: stubs.log("bind", stubs.stream()))
+    plan = make_plan(monkeypatch, stubs, enc._TCQPlan, "run", "cost_a").plan
+    plan.anchors = plan.bits = torch.zeros(4, 3, dtype=torch.long)
+    yield stubs
     enc.tcq_plan_cache_clear()
 
 
@@ -419,15 +434,13 @@ def window(monkeypatch, stubs):
     window_viterbi.window_plan_cache_clear()
 
 
-def graph_call(monkeypatch, plan):
+def graph_call(monkeypatch, plan, want_sse=False):
     """``viterbi_columns(impl="graph")`` with ``plan`` as the cached plan of the call's shape."""
     plans = enc._tcq_maps()[0]
     monkeypatch.setattr(enc, "_tcq_plan", lambda key, **kwargs: plans.setdefault(key, plan))
-    monkeypatch.setattr(enc._TCQPlan, "bind", lambda plan, targets, weights: None)
     forest = enc.build_forest(7, grid=[g for g in SERIALISABLE_GRIDS.values() if g.name == "E2M1x2"][0])
     targets = types.SimpleNamespace(device=plan.device, shape=(4 * forest.grid.arity, 3), dtype=torch.float32)
-    plan.anchors = plan.bits = torch.zeros(4, 3, dtype=torch.long)
-    return enc.viterbi_columns(targets, forest, ConvCode(), 0, span=2, impl="graph", want_sse=False)
+    return enc.viterbi_columns(targets, forest, ConvCode(), 0, span=2, impl="graph", want_sse=want_sse)
 
 
 @pytest.mark.parametrize("kind", ["tcq", "window"])
@@ -502,7 +515,7 @@ def test_a_tcq_plan_that_cannot_be_ordered_or_drained_is_dropped_unrun(tcq, monk
         graph_call(monkeypatch, tcq.plan)
     assert type(raised.value) is window_viterbi._CaptureUnsyncedError and raised.value.__cause__ is drain
     names = [name for name, _, _ in tcq.calls]
-    assert names.count("run") == 1 and "replay" not in names and not enc._tcq_maps()[0]
+    assert names.count("run") == 1 and "replay" not in names and "record" not in names and not enc._tcq_maps()[0]
 
 
 def window_call(monkeypatch, plan):
@@ -582,4 +595,145 @@ def test_an_interrupted_tcq_capture_drops_the_plan_unrun(tcq, monkeypatch):
     with pytest.raises(KeyboardInterrupt):
         graph_call(monkeypatch, tcq.plan)
     names = [name for name, _, _ in tcq.calls]
-    assert names.count("run") == 1 and tcq.stream() == "main" and not enc._tcq_maps()[0]
+    assert names.count("run") == 1 and "record" not in names and tcq.stream() == "main" and not enc._tcq_maps()[0]
+
+
+class Plane(Held):
+    """A plan buffer named by its slot: it logs each stream it is recorded on,
+    and each copy a call returns of it."""
+
+    def __init__(self, log, name):
+        super().__init__(log)
+        self.name = name
+
+    def record_stream(self, stream):
+        self.log("record_stream", (stream.name, self.name))
+
+    def clone(self):
+        self.log("clone", self.name)
+        return self
+
+
+def with_planes(tcq, monkeypatch):
+    """``tcq``'s plan with a ``Plane`` in every slot but its device, graph and
+    fence, and an ``sse`` that logs its read.
+
+    Returns the log of one call on a stream: each buffer recorded on it, the
+    bind, the replay, the two output copies, the ``sse`` read, and the fence
+    after them."""
+    plan = tcq.plan
+    buffers = [name for name in type(plan).__slots__ if name not in ("device", "graph", "done")]
+    for name in buffers:
+        setattr(plan, name, Plane(tcq.log, name))
+    monkeypatch.setattr(enc._TCQPlan, "sse", lambda plan: tcq.log("sse") or 0.0)
+    return lambda stream, run, want_sse=False: [
+        *[("record_stream", (stream, name)) for name in buffers], ("bind", stream), (run, stream),
+        ("clone", "anchors"), ("clone", "bits"), *[("sse", None)] * want_sse, ("record", stream)]
+
+
+@pytest.mark.parametrize("want_sse", [False, True])
+def test_a_tcq_cache_hit_on_another_stream_waits_for_the_last_call(tcq, monkeypatch, want_sse):
+    """A cached plan replayed on stream ``side`` after stream ``main`` must not
+    bind over ``anchors`` while ``main`` still copies them out or reads the
+    ``sse``.  ``side`` waits on the fence ``main`` recorded after its reads,
+    before it binds; each call records its own fence after its own reads; a
+    cache clear drains the last."""
+    call = with_planes(tcq, monkeypatch)
+    tcq.plan.graph = torch.cuda.CUDAGraph()
+    side = torch.cuda.Stream()
+    side.name = "side"
+    tcq.calls.clear()
+    graph_call(monkeypatch, tcq.plan, want_sse)
+    with torch.cuda.stream(side):
+        graph_call(monkeypatch, tcq.plan, want_sse)
+    enc.tcq_plan_cache_clear()
+    log = [(name, detail) for name, _, detail in tcq.calls if name not in ("current_stream", "stream")]
+    assert log == [*call("main", "replay", want_sse), ("wait_event", "side"), *call("side", "replay", want_sse),
+                   ("synchronize", "done")]
+    assert {now for name, now, _ in tcq.calls if name != "stream"} == {tcq.plan.device}, tcq.calls
+
+
+def test_a_tcq_plan_whose_capture_fails_is_recorded_on_the_callers_stream(tcq, monkeypatch):
+    """The plan of a failed capture leaves the cache and runs once, eagerly, on
+    the caller's stream; then nothing holds it.  The allocator would hand its
+    buffers out after the stream that allocated them, so each buffer is
+    recorded on the caller's stream, as the capture records each on its warm
+    stream.  No cache hit can find the plan, so it records no fence."""
+    call = with_planes(tcq, monkeypatch)
+    tcq.faults["capture_begin", None] = RuntimeError("capture_begin")
+    side = torch.cuda.Stream()
+    side.name = "side"
+    tcq.calls.clear()
+    with torch.cuda.stream(side):
+        graph_call(monkeypatch, tcq.plan)
+    log = [(name, detail) for name, _, detail in tcq.calls]
+    on_side = [entry for entry in call("side", "run") if entry[0] == "record_stream"]
+    on_warm = [("record_stream", ("warm", name)) for _, (_, name) in on_side]
+    assert [entry for entry in log if entry[0] == "record_stream"] == on_side + on_warm
+    assert log[-3:] == call("side", "run")[-4:-1] and ("record", "side") not in log
+    assert tcq.plan.graph is None and not enc._tcq_maps()[0]
+
+
+@pytest.mark.parametrize("raised", [None, RuntimeError("replay"), KeyboardInterrupt("replay")])
+def test_a_tcq_plan_whose_fence_fails_leaves_the_cache(tcq, monkeypatch, raised):
+    """A call that cannot record its fence leaves a plan no later call can wait
+    on, so the plan leaves the cache.  The fence error is raised only when the
+    call raised nothing else: it never replaces the call's error or interrupt."""
+    with_planes(tcq, monkeypatch)
+    tcq.plan.graph = torch.cuda.CUDAGraph()
+    tcq.faults["record", "main"] = fence = RuntimeError("fence")
+    if raised is not None:
+        tcq.faults["replay", "main"] = raised
+    with pytest.raises(type(raised or fence)) as caught:
+        graph_call(monkeypatch, tcq.plan)
+    assert caught.value is (raised or fence) and not enc._tcq_maps()[0]
+
+
+@pytest.fixture
+def lru(monkeypatch):
+    """The real plan cache over bare plans.  ``drain`` logs each plan it drains,
+    and raises for each plan in ``failing``."""
+    enc.tcq_plan_cache_clear()
+    plan_class, drained, failing = enc._TCQPlan, [], []
+
+    def drain(plan):
+        drained.append(plan)
+        if plan in failing:
+            raise RuntimeError("drain")
+
+    monkeypatch.setattr(plan_class, "drain", drain)
+    monkeypatch.setattr(enc, "_TCQPlan", lambda **kwargs: object.__new__(plan_class))
+    yield types.SimpleNamespace(drained=drained, failing=failing, build=lambda key: enc._tcq_plan(
+        key, device=None, rows=0, cols=0, dtype=None, weight_dtype=None, forest=None, code=None,
+        completion=0, span=1))
+    failing.clear()
+    enc.tcq_plan_cache_clear()
+
+
+def test_evicted_and_cleared_tcq_plans_are_drained(lru):
+    """A plan leaves the cache by LRU eviction or by a cache clear.  Either way
+    a stream may still read its buffers, so each leaving plan is drained."""
+    built = [lru.build(key) for key in range(enc._TCQ_PLAN_CACHE + 1)]
+    assert lru.drained == built[:1]
+    enc.tcq_plan_cache_clear()
+    assert lru.drained == built and not enc._tcq_maps()[0]
+
+
+def test_an_eviction_whose_drain_fails_caches_no_new_plan(lru):
+    """An eviction drains before it allocates, so a drain that raises leaves no
+    new, unfenced plan in the cache."""
+    built = [lru.build(key) for key in range(enc._TCQ_PLAN_CACHE)]
+    lru.failing.append(built[0])
+    with pytest.raises(RuntimeError, match="drain"):
+        lru.build("new")
+    assert lru.drained == built[:1] and list(enc._tcq_maps()[0].values()) == built[1:]
+
+
+def test_a_cache_clear_drains_every_plan_after_a_drain_fails(lru):
+    """A cache clear drains every plan even after one drain raises, and then
+    raises the first error."""
+    built = [lru.build(key) for key in range(enc._TCQ_PLAN_CACHE)]
+    lru.failing.append(built[0])
+    with pytest.raises(RuntimeError, match="drain"):
+        enc.tcq_plan_cache_clear()
+    assert lru.drained == built and not enc._tcq_maps()[0]

@@ -100,10 +100,14 @@ on a machine with no GPU.
 """
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
+import os
 import re
+import threading
 from functools import lru_cache
+from operator import is_not
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Mapping
@@ -3988,15 +3992,42 @@ def _validate_construction_disagreements(entry: Mapping[str, Any], where: str) -
             "regenerate the block with tools/tessera_update_construction_block.py")
 
 
+_PACKAGED_LOADERS = (load_serving_contract, contract_path, validate_serving_contract)
+
+
+_packaged_lock = threading.Lock()
+_packaged = [None, None]  # SHA-256 of the packaged bytes last validated, and their construction block
+
+
 def _construction_entries(architectures, contract=None):
-    payload = contract if contract is not None else load_serving_contract()
-    block = payload.get("construction")
+    """Entries of ``contract``, else of the packaged file, validated once per byte content.
+
+    The packaged bytes are read and hashed on every call, so a rewrite that
+    keeps size and mtime, or a resource with no file behind it, is never
+    served stale.  The lock makes concurrent first callers validate once.
+    A replaced loader, path or validator (a test, a producer) reads uncached.
+    The cached block is shared, so its entries are yielded as deep copies.
+    """
+    loaders = (load_serving_contract, contract_path, validate_serving_contract)
+    if contract is not None or any(map(is_not, loaders, _PACKAGED_LOADERS)):
+        payload = contract if contract is not None else load_serving_contract()
+        block, fresh = payload.get("construction"), lambda entry: entry
+    else:
+        raw = contract_path().read_bytes()
+        digest = hashlib.sha256(raw).digest()
+        with _packaged_lock:
+            if _packaged[0] != digest:
+                parsed = json.loads(raw.decode("utf-8"))
+                validate_serving_contract(parsed)
+                _packaged[:] = digest, parsed.get("construction")
+            block = _packaged[1]
+        fresh = copy.deepcopy
     if not block:
         return
     wanted = [architectures] if isinstance(architectures, str) else list(architectures or ())
     for entry in block["architectures"]:
         if entry["architecture"] in wanted:
-            yield entry
+            yield fresh(entry)
 
 
 def construction_entry(architectures, contract: Mapping[str, Any] | None = None):

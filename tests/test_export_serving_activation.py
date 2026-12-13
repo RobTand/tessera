@@ -654,3 +654,129 @@ def test_fit_tp_refuses_the_e2m1_rank_shape_the_loader_refuses():
     for tp, why in ((4, "TP4 down_proj: 128 columns"), (8, "TP8 gate_proj: 64 rows")):
         with pytest.raises(SystemExit, match=why):
             export.check_native_class_geometry(record, fit_tp_size=tp)
+
+
+def test_dense_rank_fit_admits_what_one_rank_serves_and_refuses_what_it_cannot():
+    """#2406 Option (c), at the rule: the stated axis decides each rank's tile and K."""
+    from types import SimpleNamespace
+
+    e2m1, e4m3 = export.grid_for("E2M1x2"), export.grid_for("E4M3")
+    ba = [SimpleNamespace(tensor=f"{m}.weight", role=m, rows=32) for m in ("in_proj_b", "in_proj_a")]
+    ba_plan = {part.tensor: (e2m1, 896, 32, 2048) for part in ba}
+    o_proj = [SimpleNamespace(tensor="o_proj.weight", role="o_proj", rows=2048)]
+    o_plan = {"o_proj.weight": (e4m3, 1024, 2048, 4096)}
+    static = export.module_activation_contract(export.NVFP4, {}, "in_proj_ba")
+    # Controls: a replicated 32-row E2M1 owner keeps its rows; a plain operator
+    # quantizes over the rank-local K, so a row owner may use it.
+    export.require_dense_rank_fit("gate", ba, ba_plan, static, "none", 2)
+    export.require_dense_rank_fit("o_proj", o_proj, o_plan, "fp8_per_token_dynamic", "row", 2)
+    with pytest.raises(SystemExit, match=r"role in_proj_b: rank tile \[16, 2048\]: 16 rows"):
+        export.require_dense_rank_fit("in_proj_ba", ba, ba_plan, static, "column", 2)
+    with pytest.raises(SystemExit, match=f"{FP8_T2} requires a full-logical-K"):
+        export.require_dense_rank_fit("o_proj", o_proj, o_plan, FP8_T2, "row", 2)
+    # The Triton WINDOW GEMM serves a plain BF16 or FP8 rank and masks a partial K
+    # block, so neither a 16-row BF16 tile nor a 24-column FP8 tile is refused.
+    bf16_plan = {part.tensor: (export.grid_for("BF16"), 1024, 32, 2048) for part in ba}
+    export.require_dense_rank_fit("in_proj_ba", ba, bf16_plan, BF16_ACTIVATION_CONTRACT, "column", 2)
+    narrow = {"o_proj.weight": (e4m3, 1024, 2048, 48)}
+    export.require_dense_rank_fit("o_proj", o_proj, narrow, "fp8_per_token_dynamic", "row", 2)
+    export.require_vocab_parallel_axis("lm_head.weight", "column")
+    for axis in ("row", "none"):
+        with pytest.raises(SystemExit, match=f"its tp_axis is 'column', not '{axis}'"):
+            export.require_vocab_parallel_axis("lm_head.weight", axis)
+
+def test_dense_rank_fit_holds_a_t2_rank_to_the_fused_launch():
+    """A two-term FP8 rank has no Triton fallback (``native_window._decide_lane``)."""
+    from types import SimpleNamespace
+
+    ba = [SimpleNamespace(tensor=f"{m}.weight", role=m, rows=32) for m in ("in_proj_b", "in_proj_a")]
+    plan = {part.tensor: (export.grid_for("E4M3"), 1024, 32, 2048) for part in ba}
+    # Controls: four T2 rows per rank fill the fused tile; two plain rows fall back to Triton.
+    export.require_dense_rank_fit("in_proj_ba", ba, plan, FP8_T2, "column", 8)
+    export.require_dense_rank_fit("in_proj_ba", ba, plan, "fp8_per_token_dynamic", "column", 16)
+    with pytest.raises(SystemExit, match=r"role in_proj_b: rank tile \[2, 2048\]: 2 rows; the dense identity"):
+        export.require_dense_rank_fit("in_proj_ba", ba, plan, FP8_T2, "column", 16)
+
+
+
+W2 = "model.layers.2.feed_forward.w2"
+#: q256=1025 over 256 columns is one 256-column Bresenham period, which a TP2
+#: input cut halves (``shard_geometry.column_period``). Its 128 rows cut anywhere.
+WIRE_CUTS = pytest.mark.parametrize("q256, axis, refusal", [
+    (1025, "row", rf"{W2} role w2 \(tp_axis 'row', --fit-tp-size 2\): the wire grammar refuses a TP2 column cut"),
+    (1024, "row", None),
+    (1025, "column", None),
+])
+
+
+def _w2_export(tmp_path, monkeypatch, q256, axis, out, *argv):
+    """Export one 128x256 E4M3 dense ``w2`` whose plan states ``tp_axis``."""
+    src = tmp_path / "src"
+    if not src.exists():
+        src.mkdir()
+        weight = torch.randn(128, 256, generator=torch.Generator().manual_seed(2406)).bfloat16()
+        save_file({W2 + ".weight": weight}, str(src / "model.safetensors"))
+        (src / "config.json").write_text(json.dumps({"architectures": ["Lfm2MoeForCausalLM"], "hidden_size": 256,
+                                                     "moe_intermediate_size": 256, "num_experts": 1}))
+    plan = tmp_path / "plan.json"
+    plan.write_text(json.dumps({W2 + ".weight": {"grid": "E4M3", "q256": q256, "tp_axis": axis}}))
+    monkeypatch.setattr(export, "output_partitions", lambda census, name: [128])
+    monkeypatch.setattr(export, "encode_linear_planes", partial(export.encode_linear_planes, scale_refit=0))
+    monkeypatch.setattr("sys.argv", ["export", str(src), str(out), "--plan-json", str(plan), "--device", "cpu",
+                                     "--allow-unrouted", *map(str, argv)])
+    export.main()
+    return src
+
+
+def _expect(refusal, run, out):
+    if refusal is None:
+        return run()
+    with pytest.raises(SystemExit, match=refusal):
+        run()
+    assert not (out / "model.safetensors").exists()
+
+
+@WIRE_CUTS
+def test_tp_export_refuses_a_fresh_wire_the_loader_cannot_cut(tmp_path, monkeypatch, q256, axis, refusal):
+    out = tmp_path / "out"
+    _expect(refusal, partial(_w2_export, tmp_path, monkeypatch, q256, axis, out, "--fit-tp-size", 2), out)
+
+
+@WIRE_CUTS
+def test_tp_export_refuses_a_cached_wire_the_loader_cannot_cut(tmp_path, monkeypatch, q256, axis, refusal):
+    from tessera.fused import parse_fused
+
+    one = tmp_path / "one"
+    src = _w2_export(tmp_path, monkeypatch, q256, axis, one)  # TP1 cuts nothing
+    member, = parse_fused(load_file(one / "model.safetensors")[W2 + ".wire_bytes"].numpy().tobytes())
+    weight = load_file(src / "model.safetensors")[W2 + ".weight"]
+    identity = export.cached_input_identity(None, weight, W2 + ".weight", None, export.grid_for("E4M3"), q256)
+    (tmp_path / "w2.wire").write_bytes(member.blob)
+    cache = tmp_path / "cache.json"
+    cache.write_text(json.dumps({"schema": cached_unit.CACHE_SCHEMA, "source": source_identity(src), "units": {
+        identity["unit"]: cached_unit.make_unit_record(member.blob, identity, filename="w2.wire")}}))
+    monkeypatch.setattr(export, "encode_dense_role", lambda *a, **kw: pytest.fail("cache encoded a role"))
+    out = tmp_path / "cached"
+    _expect(refusal, partial(_w2_export, tmp_path, monkeypatch, q256, axis, out,
+                             "--cached-units", cache, "--fit-tp-size", 2), out)
+
+
+def test_tp_export_binds_a_native_library_only_where_each_rank_tile_is_fused(tmp_path, monkeypatch):
+    """A whole-shape library on a TP8 rank tile of 32 columns makes the loader refuse Triton."""
+    from types import SimpleNamespace
+    from tessera.routed_fused import WINDOW_BITS, fused_dense_window_supported
+
+    def bound(tp):
+        out = tmp_path / f"tp{tp}"
+        _w2_export(tmp_path, monkeypatch, 1024, "row", out, "--fit-tp-size", tp)
+        record = json.loads((out / "tessera_serving_manifest.json").read_text())["modules"][W2]
+        return written_scheme(out, W2).get("native_library"), record.get("native_library")
+
+    whole = bound(1)
+    assert whole[0] is not None and bound(2) == whole  # TP2 rank [128, 128] stays fused
+    assert bound(8) == (None, None)
+    # The rule native_window._decide_lane asks of each role refuses one TP8 rank, so a
+    # pinned library would refuse the load where an unpinned module falls back to Triton.
+    rank = SimpleNamespace(family="e4m3", device=torch.device("cuda"), window_bits=WINDOW_BITS,
+                           quantizer="native", rows=128, cols=32)
+    assert fused_dense_window_supported(rank).startswith("32 columns")

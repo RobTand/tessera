@@ -7814,6 +7814,18 @@ unit-column, host syncs from 11.45 to 1.69 and device time from 0.280 to
 routed-expert units encode 2.49x faster. The encoder draws 27-30 % of the
 envelope, so the host is still the bound, and fused `B=32` has 1.18x the
 throughput of fused `B=8` (`docs/measurements/tessera486-fused-lut-2026-09-15.md`).
+When the fused trellis does not take a call, the captured TCQ path keeps one
+`_TCQPlan` per shape and thread, as the window Viterbi does. A call can replay
+a cached plan on a stream that is not the stream of the previous call. Before
+the call binds, its stream waits on the `done` event of the previous call. The
+call records each CUDA buffer of the plan on its stream. After the call copies
+`anchors` and `bits` out, it records `done`. A plan whose capture fails leaves
+the cache and records no `done`. A plan whose `done` cannot be recorded also
+leaves the cache. That error never replaces an error or interrupt that the
+call already raised. LRU eviction drains the oldest plan before it
+allocates the new plan, so a drain that raises leaves no new plan in the cache.
+`tcq_plan_cache_clear` drains every plan that leaves the cache, then raises the
+first drain error ([the TCQ plan lifetime issue](https://github.com/RobTand/tessera/issues/3083)).
 The fused window Viterbi computes tile offsets and stride products in signed
 64-bit arithmetic. A column's traceback stride is `steps * low` elements (e.g.
 at `L=16, R=4`, column 256 × 8,388,608 bytes reaches `2^31`).
@@ -8911,6 +8923,46 @@ once, for CUDA and RDNA, before it checks the stack geometry, and
 TP1 refusal exists (tessera#2803). The export's `--fit-tp-size` asks the same
 rule of each routed stack in `check_native_class_geometry` and refuses with the loader's
 message, so no export prices a per-rank fit that the loader refuses (tessera#2406).
+
+**Producer-stated dense TP axis (tessera#2406 Option (c)).** A dense entry in
+`tessera.serving_plan.v1` can set `tp_axis` to one of `serving_plan.TP_AXES`:
+`column` (ColumnParallelLinear and its merged and QKV forms cut the output rows),
+`row` (RowParallelLinear cuts the input columns) or `none` (ReplicatedLinear).
+The producer states the axis because the contract's construction block records
+no layer class for an offered Linear. The field is optional. A routed stack entry
+cannot set it. All members of one fused module must state the same axis, or none
+of them. A vocabulary owner (the LM head and the embedding) can state only `column`.
+When an export with `--fit-tp-size` above 1 has a stated axis, the exporter cuts
+each role with `serving_plan.dense_rank_shape`. It refuses an axis that does not
+divide. It holds each rank tile to `dispatch_spec.dense_rank_shape_reason`, which
+`require_head_admission` also asks of a head rank. A route with a lane-free launch
+(the Triton WINDOW GEMM for plain FP8 and BF16) serves any tile, because that GEMM
+masks a partial K block, so the rule asks nothing of it. A native-only route (E2M1,
+and two-term FP8, which `native_window._decide_lane` does not let fall back to
+Triton) asks `dense_lane_shape_reason` of every launch it has on
+`--target-platform`. With no platform, the CUDA fused rule is one of them. Thus a
+Qwen4 GDN `in_proj_b`/`in_proj_a` with 32 rows on `column` is refused at TP2: the
+16-row tile has no native E2M1 launch. The same 32-row owner on `none` is admitted.
+A two-term FP8 module with 32 rows on `column` is refused at TP16: 2 rows are not
+a multiple of the fused kernel's 4. Each `--require-lane` is asked of the rank tile
+through `require_lane_compatibility`, as for a head. The dense `native_library` binds only when
+each rank tile also meets the fused shape (`dense_library_for`). A rank tile that falls back to Triton
+leaves the module unpinned and priced on `LANE_TRITON`. A head also keeps the
+mainloop's K multiple (`mainloop_column_reason`) on its columns, because a head is
+never K-sharded and `validate_tessera_scheme` asks it of the scheme's columns at
+load. A `row` module is K-sharded. The exporter calls `require_full_activation_k`
+for it, which refuses a T2 operator and admits a plain operator. In the encode
+loop, before the shard write, the exporter asks `slicing.can_shard` of each fresh
+or cached role wire on the loader's axis (`AXIS_ROWS` for `column`, `AXIS_COLUMNS`
+for `row`). Thus an E4M3 `[128, 256]` role at `q256=1025` on `row` is refused at
+TP2: its rate schedule has a 256-column period, and a rank holds 128 columns.
+These are structural refusals, so `--allow-unserveable` does not override them. An
+omitted axis or `--fit-tp-size 1` leaves the export unchanged. When every rank tile
+keeps the lane of the whole module (every Qwen4 TP2 dense module does), the
+`model.safetensors` and `config.json` bytes are those of the unstated plan. A rank
+tile that falls back to Triton drops `native_library` from the `config.json` scheme. `tessera_serving_manifest.json` keeps each `tp_axis` in its
+`plan`, so its `plan_sha256` moves. The rule assumes no KV-head replication
+(`sharding.layer_replicas`). Qwen4 at TP2 has none.
 NVFP4 returns packed low-nibble-first
 codes, linear group-16 UE4M3 scales and one FP32 quantization multiplier per term and row.
 FP8 returns E4M3FN codes and unfloored FP32 dequantization scales.

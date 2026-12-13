@@ -22,7 +22,7 @@ from tessera.export import ActivationSource, _SEAL_PREFETCH_ENV
 from tessera.errors import GrammarError
 from tessera.compensate import regularize_hessian
 from tessera import hessian_capture
-from tessera.hessian_capture import ReferenceHessians, capture_sha256_from_units
+from tessera.hessian_capture import ReferenceHessianCollection, ReferenceHessians, capture_sha256_from_units
 from tessera.manifest import ScalePlaneKind
 from reuse_authority_fixture import CANONICAL_CAPTURE
 from hessian_reference_support import POLICY, PROVENANCE, build_reference, reference, write_json
@@ -258,22 +258,24 @@ def test_close_from_inside_a_reader_window_is_refused_not_deadlocked(reference):
     assert owner.receipt()['closed']
 
 
-def test_an_interrupt_while_registering_a_reader_cannot_strand_close(reference):
+@pytest.mark.parametrize('kind, fixture', [(ReferenceHessians, 'reference'),
+                                           (ReferenceHessianCollection, 'collection')])
+def test_an_interrupt_while_registering_a_reader_cannot_strand_close(kind, fixture, request):
     """An interrupt as the registering lock exits must still release the reader."""
-    handoff, *_ = reference
-    owner = ReferenceHessians(handoff, canonical_capture=CANONICAL_CAPTURE)
-    lock = owner._lock
+    owner = kind(request.getfixturevalue(fixture)[0], canonical_capture=CANONICAL_CAPTURE)
+    gate = owner._gate
+    lock = gate.lock
     class Interrupting:
         def __enter__(self):
             return lock.__enter__()
         def __exit__(self, *exc):
             lock.__exit__(*exc)
-            owner._lock = lock
+            gate.lock = lock
             raise KeyboardInterrupt
-    owner._lock = Interrupting()
+    gate.lock = Interrupting()
     with pytest.raises(KeyboardInterrupt):
-        owner.commitment('a')
-    assert owner._lock is lock
+        owner.require_current()
+    assert gate.lock is lock
     _returns(owner.close)
     assert owner.receipt()['closed']
 
@@ -600,6 +602,192 @@ def collection(tmp_path):
         "capture_sha256": capture_sha256_from_units(
             PROVENANCE, {name: tensor_identity(H)["sha256"] for name, H in merged.items()})})
     return document, paths, merged, dict(PROVENANCE)
+
+
+@pytest.mark.parametrize('kind, fixture', [(ReferenceHessians, 'reference'),
+                                           (ReferenceHessianCollection, 'collection')])
+def test_an_interrupt_while_releasing_a_reader_cannot_strand_close(kind, fixture, request):
+    """#3084 R1: an interrupt as the release takes the lock must still release the reader."""
+    owner = kind(request.getfixturevalue(fixture)[0], canonical_capture=CANONICAL_CAPTURE)
+    gate = owner._gate
+    idle = gate._idle
+    class Interrupting:
+        def __enter__(self):
+            gate._idle = idle
+            raise KeyboardInterrupt
+        def __exit__(self, *exc):
+            raise AssertionError('never entered')
+    gate._idle = Interrupting()
+    with pytest.raises(KeyboardInterrupt):
+        owner.require_current()
+    assert gate._idle is idle
+    _returns(owner.close)
+    assert owner.receipt()['closed']
+
+
+@pytest.mark.parametrize('kind, fixture', [(ReferenceHessians, 'reference'),
+                                           (ReferenceHessianCollection, 'collection')])
+def test_an_interrupt_inside_a_partial_release_cannot_strand_close(kind, fixture, request):
+    """#3084 R1: an interrupt between the count restore and its removal must still release."""
+    owner = kind(request.getfixturevalue(fixture)[0], canonical_capture=CANONICAL_CAPTURE)
+    class Interrupting(dict):
+        armed = True
+        def __delitem__(self, key):
+            if self.armed:
+                self.armed = False
+                raise KeyboardInterrupt
+            super().__delitem__(key)
+    owner._gate._readers = Interrupting()
+    with pytest.raises(KeyboardInterrupt):
+        owner.require_current()
+    assert not owner._gate._readers.armed
+    _returns(owner.close)
+    assert owner.receipt()['closed']
+
+
+def test_collection_close_waits_for_an_in_flight_check_then_refuses(collection, monkeypatch):
+    """#3077: the collection's own stat must never meet a descriptor close() closed."""
+    owner = ReferenceHessianCollection(collection[0], canonical_capture=CANONICAL_CAPTURE)
+    held = owner._held
+    fd, check, entered, release, events = held.fd, held.check, threading.Event(), threading.Event(), []
+    def parked():
+        entered.set()
+        assert release.wait(5)
+        check()
+        events.append('checked')
+    held.check = parked
+    original = os.close
+    monkeypatch.setattr(os, 'close', lambda n: (n == fd and events.append('close'), original(n)))
+    with ThreadPoolExecutor(2) as pool:
+        try:
+            flight = pool.submit(owner.require_current)
+            assert entered.wait(5)
+            closer = pool.submit(owner.close)
+            deadline = time.monotonic() + 5
+            while not owner.receipt()['closed']:
+                assert time.monotonic() < deadline and not closer.done()
+            with pytest.raises(GrammarError, match='Hessian reference collection is closed'):
+                owner.require_current()
+            assert events == [], 'close() released a descriptor under an in-flight stat'
+        finally:
+            release.set()
+        flight.result()
+        closer.result()
+    assert events == ['checked', 'close']
+    assert all(item['closed'] for item in owner.receipt()['references'])
+
+
+def test_collection_close_waits_for_a_reader_between_its_own_and_child_checks(collection):
+    """#3084 R1: close() must not close a child that an open collection reader is yet to check."""
+    owner = ReferenceHessianCollection(collection[0], canonical_capture=CANONICAL_CAPTURE)
+    child = owner._children[0]
+    check, entered, release = child.require_current, threading.Event(), threading.Event()
+    def parked():
+        entered.set()
+        assert release.wait(5)
+        check()
+    child.require_current = parked
+    with ThreadPoolExecutor(2) as pool:
+        try:
+            flight = pool.submit(owner.require_current)
+            assert entered.wait(5)
+            closer = pool.submit(owner.close)
+            deadline = time.monotonic() + 5
+            while not owner._gate.closed:
+                assert time.monotonic() < deadline
+            assert not closer.done() and not child.receipt()['closed']
+        finally:
+            release.set()
+        flight.result()
+        closer.result()
+    assert all(item['closed'] for item in owner.receipt()['references'])
+
+
+def test_concurrent_collection_checks_stat_outside_the_lock(collection):
+    """#3077: two readers must stat the collection document at the same time."""
+    document = collection[0]
+    owner = ReferenceHessianCollection(document, canonical_capture=CANONICAL_CAPTURE)
+    held = owner._held
+    check, barrier = held.check, threading.Barrier(2, timeout=5)
+    held.check = lambda: (barrier.wait(), check())
+    with ThreadPoolExecutor(2) as pool:
+        [future.result() for future in [pool.submit(owner.require_current) for _ in range(2)]]
+    del held.check
+    replacement = document.with_suffix('.new')
+    replacement.write_bytes(document.read_bytes())
+    replacement.replace(document)
+    with pytest.raises(GrammarError, match='changed or was replaced'):
+        owner.require_current()
+    owner.close()
+
+
+def test_collection_close_from_inside_its_reader_window_is_refused_not_deadlocked(collection):
+    """#3077: a close() re-entered from the collection's own stat must refuse."""
+    owner = ReferenceHessianCollection(collection[0], canonical_capture=CANONICAL_CAPTURE)
+    held = owner._held
+    check = held.check
+    held.check = lambda: (owner.close(), check())
+    def reenter():
+        with pytest.raises(RuntimeError, match='from inside its own reader window') as caught:
+            owner.require_current()
+        return caught
+    _returns(reenter)
+    del held.check
+    assert not owner.receipt()['closed']
+    owner.require_current()
+    _returns(owner.close)
+    assert owner.receipt()['closed']
+    assert all(item['closed'] for item in owner.receipt()['references'])
+
+
+def test_collection_close_from_inside_a_child_reader_closes_nothing(collection):
+    """#3084 R1: a refused close() must leave the collection and every child open."""
+    owner = ReferenceHessianCollection(collection[0], canonical_capture=CANONICAL_CAPTURE)
+    held = owner._children[0]._held[0]
+    check = held.check
+    held.check = lambda: (owner.close(), check())
+    def reenter():
+        with pytest.raises(RuntimeError, match='from inside its own reader window'):
+            owner._children[0].require_current()
+    _returns(reenter)
+    del held.check
+    receipt = owner.receipt()
+    assert not receipt['closed'] and not any(item['closed'] for item in receipt['references'])
+    owner.require_current()
+    _returns(owner.close)
+    assert all(item['closed'] for item in owner.receipt()['references'])
+
+
+@pytest.mark.parametrize('failing', ['document', 'first child'])
+def test_a_failing_close_still_closes_every_other_collection_descriptor(collection, failing):
+    """#3084 R1: one raising close() must not leave the remaining children open."""
+    owner = ReferenceHessianCollection(collection[0], canonical_capture=CANONICAL_CAPTURE)
+    target = owner if failing == 'document' else owner._children[0]
+    held = target._held if failing == 'document' else target._held[0]
+    def refused():
+        del held.close
+        raise OSError('injected close failure')
+    held.close = refused
+    with pytest.raises(OSError, match='injected close failure'):
+        owner.close()
+    assert all(child.receipt()['closed'] for child in owner._children[1:])
+    owner.close()
+    assert held.fd is None
+
+
+def test_a_failing_descriptor_close_still_closes_the_other_reference_descriptors(reference):
+    """#3084 R1: one raising descriptor close must not leave the owner's others open."""
+    owner = ReferenceHessians(reference[0], canonical_capture=CANONICAL_CAPTURE)
+    held = owner._held[0]
+    def refused():
+        del held.close
+        raise OSError('injected close failure')
+    held.close = refused
+    with pytest.raises(OSError, match='injected close failure'):
+        owner.close()
+    assert len(owner._held) > 1 and all(item.fd is None for item in owner._held[1:])
+    owner.close()
+    assert held.fd is None
 
 
 def test_collection_preserves_per_unit_cached_identity_and_lazy_uncached_read(collection, monkeypatch):
