@@ -218,12 +218,23 @@ class _ReaderGate:
                 item.check()
             yield
         finally:
-            with self._idle:
-                if before is not None and self._readers.get(tid, 0) > before:
-                    self._readers[tid] = before
-                    if not before:
-                        del self._readers[tid]
-                    self._idle.notify_all()
+            # An interrupt while the release waits for the lock must not
+            # strand close(): retry until the count is restored, then raise
+            # it.  The ``> before`` compare makes a repeated pass a no-op.
+            interrupted = None
+            while True:
+                try:
+                    with self._idle:
+                        if before is not None and self._readers.get(tid, 0) > before:
+                            self._readers[tid] = before
+                            if not before:
+                                del self._readers[tid]
+                            self._idle.notify_all()
+                    break
+                except BaseException as exc:
+                    interrupted = interrupted or exc
+            if interrupted is not None:
+                raise interrupted
 
     @contextmanager
     def closing(self):

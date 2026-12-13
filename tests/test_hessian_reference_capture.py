@@ -604,6 +604,27 @@ def collection(tmp_path):
     return document, paths, merged, dict(PROVENANCE)
 
 
+@pytest.mark.parametrize('kind, fixture', [(ReferenceHessians, 'reference'),
+                                           (ReferenceHessianCollection, 'collection')])
+def test_an_interrupt_while_releasing_a_reader_cannot_strand_close(kind, fixture, request):
+    """#3084 R1: an interrupt as the release takes the lock must still release the reader."""
+    owner = kind(request.getfixturevalue(fixture)[0], canonical_capture=CANONICAL_CAPTURE)
+    gate = owner._gate
+    idle = gate._idle
+    class Interrupting:
+        def __enter__(self):
+            gate._idle = idle
+            raise KeyboardInterrupt
+        def __exit__(self, *exc):
+            raise AssertionError('never entered')
+    gate._idle = Interrupting()
+    with pytest.raises(KeyboardInterrupt):
+        owner.require_current()
+    assert gate._idle is idle
+    _returns(owner.close)
+    assert owner.receipt()['closed']
+
+
 def test_collection_close_waits_for_an_in_flight_check_then_refuses(collection, monkeypatch):
     """#3077: the collection's own stat must never meet a descriptor close() closed."""
     owner = ReferenceHessianCollection(collection[0], canonical_capture=CANONICAL_CAPTURE)
