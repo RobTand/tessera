@@ -24,7 +24,10 @@ on the device of the pointers it receives.  When the current device is
 across its Triton launches; the native kernels take their own ``CUDAGuard``.
 The launch tests make ``torch.cuda.device`` a stack that starts at ``cuda:0``,
 record each Triton launch, and put the tensors on ``meta``, which stands in for
-``cuda:1``: a device that is not the current one.
+``cuda:1``: a device that is not the current one.  The captured TCQ trellis
+(``encode._TCQPlan``) makes its streams and graph on the current device too,
+so its capture and replay tests log each CUDA call with the device that was
+current when it was made (tessera#2965).
 """
 import contextlib
 import sys
@@ -226,8 +229,8 @@ current = []
 
 
 @pytest.fixture
-def launches(monkeypatch):
-    """The launches made under a current device that starts at ``cuda:0``."""
+def cuda0(monkeypatch):
+    """``torch.cuda.device`` as a stack whose current device is ``cuda:0`` before and after the test."""
     current[:] = [torch.device("cuda", 0)]
 
     @contextlib.contextmanager
@@ -239,6 +242,13 @@ def launches(monkeypatch):
             current.pop()
 
     monkeypatch.setattr(torch.cuda, "device", device)
+    yield
+    assert current == [torch.device("cuda", 0)], "a launch left its device current"
+
+
+@pytest.fixture
+def launches(monkeypatch, cuda0):
+    """The launches made under a current device that starts at ``cuda:0``."""
     monkeypatch.setattr(torch.cuda, "get_device_properties", lambda device=None: types.SimpleNamespace(warp_size=32))
     for name, value in (("current_stream", lambda device=None: Stream()), ("Stream", Stream), ("Event", Event),
                         ("stream", lambda stream: contextlib.nullcontext()), ("CUDAGraph", Graph),
@@ -255,7 +265,6 @@ def launches(monkeypatch):
         Kernel(recorded, name) for name in ("minima", "forward", "traceback")))
     yield recorded
     window_viterbi.window_plan_cache_clear()
-    assert current == [torch.device("cuda", 0)], "a launch left its device current"
 
 
 def on_targets_device(recorded, targets):
@@ -283,3 +292,96 @@ def test_every_tcq_launch_runs_on_the_targets_device(launches):
     assert anchors.shape == bits.shape == (4, 3) and sse is None
     assert [name for name, _, _ in launches] == ["minima", "forward", "traceback"]
     on_targets_device(launches, targets)
+
+
+@pytest.fixture
+def tcq_plan(monkeypatch, cuda0):
+    """A ``_TCQPlan`` on ``cuda:1`` with ``cuda:0`` current, the stream current then, and a log of its calls.
+
+    Each entry is ``(call, current device, argument)``.  The stubs take each
+    call with or without a device, so a call that does not bind the plan's
+    device is logged under ``cuda:0`` instead of raising.  ``run`` stands for
+    the plan's ATen work, which runs on its tensors' device whatever is current.
+    """
+    calls = []
+
+    def log(name, detail=None):
+        calls.append((name, current[-1], detail))
+
+    class Stream:
+        def __init__(self, device=None):
+            log("Stream", self)
+
+        def wait_stream(self, other):
+            log("wait", (self, other))
+
+    class Graph:
+        def __init__(self):
+            log("CUDAGraph", self)
+
+        def replay(self):
+            log("replay", self)
+
+    @contextlib.contextmanager
+    def stream(s):
+        log("stream", s)
+        yield
+
+    @contextlib.contextmanager
+    def graph(g, **kwargs):
+        log("graph", (g, kwargs))
+        yield
+
+    main = object.__new__(Stream)
+    for name, value in (("current_stream", lambda device=None: log("current_stream") or main), ("Stream", Stream),
+                        ("stream", stream), ("CUDAGraph", Graph), ("graph", graph)):
+        monkeypatch.setattr(torch.cuda, name, value)
+    monkeypatch.setattr(enc._TCQPlan, "run", lambda plan: log("run"))
+    plan = object.__new__(enc._TCQPlan)
+    plan.device, plan.graph = torch.device("cuda", 1), None
+    return plan, main, calls
+
+
+def warm_stream(calls):
+    return next(detail for name, _, detail in calls if name == "Stream")
+
+
+def test_a_tcq_capture_makes_its_streams_and_graph_on_the_plans_device(tcq_plan):
+    """With another device current the capture records nothing: ATen runs ``run``
+    on its tensors' device and that device's stream, not on the stream the
+    capture opened, and a later replay returns the captured call's codes."""
+    plan, main, calls = tcq_plan
+    plan.capture()
+    assert {now for _, now, _ in calls} == {plan.device}, calls
+    warm = warm_stream(calls)
+    assert calls == [(name, plan.device, detail) for name, detail in (
+        ("current_stream", None), ("Stream", warm), ("wait", (warm, main)), ("stream", warm), ("run", None),
+        ("wait", (main, warm)), ("CUDAGraph", plan.graph),
+        ("graph", (plan.graph, {"stream": warm, "capture_error_mode": "thread_local"})), ("run", None))]
+
+
+@pytest.mark.parametrize("captured", [False, True])
+def test_a_tcq_replay_runs_on_the_plans_device(tcq_plan, captured):
+    plan, _, calls = tcq_plan
+    plan.graph = torch.cuda.CUDAGraph() if captured else None
+    calls.clear()
+    plan.replay()
+    assert calls == [("replay", plan.device, plan.graph) if captured else ("run", plan.device, None)]
+    assert current == [torch.device("cuda", 0)]
+
+
+def test_a_failed_tcq_warm_up_still_orders_the_callers_stream(tcq_plan, monkeypatch):
+    """The caller of a failed capture runs the plan eagerly on its own stream,
+    over buffers the warm stream may still be writing, so its stream must wait
+    for the warm one even when the warm-up raises."""
+    plan, main, calls = tcq_plan
+
+    def fail(plan):
+        calls.append(("run", current[-1], None))
+        raise RuntimeError("warm-up")
+
+    monkeypatch.setattr(enc._TCQPlan, "run", fail)
+    with pytest.raises(RuntimeError, match="warm-up"):
+        plan.capture()
+    assert calls[-2:] == [("run", plan.device, None), ("wait", plan.device, (main, warm_stream(calls)))]
+    assert plan.graph is None and current == [torch.device("cuda", 0)]
