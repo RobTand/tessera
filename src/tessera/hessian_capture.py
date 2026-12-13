@@ -788,10 +788,10 @@ class ReferenceHessians(Mapping):
                 resident_units_observed=sorted(self._resident_observed))
 
     def close(self):
-        with self._gate.closing():
+        with self._gate.closing(), ExitStack() as stack:
             self._resident = None
-            for held in self._held:
-                held.close()
+            for held in reversed(self._held):  # every descriptor closes even if one raises
+                stack.callback(held.close)
 
     def __enter__(self):
         self.require_current()

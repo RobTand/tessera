@@ -755,6 +755,21 @@ def test_a_failing_close_still_closes_every_other_collection_descriptor(collecti
     assert held.fd is None
 
 
+def test_a_failing_descriptor_close_still_closes_the_other_reference_descriptors(reference):
+    """#3084 R1: one raising descriptor close must not leave the owner's others open."""
+    owner = ReferenceHessians(reference[0], canonical_capture=CANONICAL_CAPTURE)
+    held = owner._held[0]
+    def refused():
+        del held.close
+        raise OSError('injected close failure')
+    held.close = refused
+    with pytest.raises(OSError, match='injected close failure'):
+        owner.close()
+    assert len(owner._held) > 1 and all(item.fd is None for item in owner._held[1:])
+    owner.close()
+    assert held.fd is None
+
+
 def test_collection_preserves_per_unit_cached_identity_and_lazy_uncached_read(collection, monkeypatch):
     document, paths, hessians, _ = collection
     original = torch.load
