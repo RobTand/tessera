@@ -4627,8 +4627,8 @@ cache's private `_record`/`_entry_path`/`_key`. No default moves.
 Re-stamped 2026-12-11 for the HIP producer (tessera#481, §3.1):
 `fused_available(device)` answers `True` for a wave32 gfx1201 device of a ROCm
 build, each device for itself, the native window, TCQ and LUT extensions build
-for the bare `gcnArchName` with `-ffp-contract=off`, and the LUT swap passes and the TCQ
-external event stay on their reference forms on a ROCm torch. The CUDA build
+for the bare `gcnArchName` with `-ffp-contract=off`. That revision kept LUT swaps
+on the reference path and used a plain TCQ event on ROCm. The CUDA build
 key, flags and module names do not move. On a gfx1201 device the default path
 moves from the reference to the fused one; the gfx1201 wires do not move. A
 gfx1151 device keeps the reference: it is compile-only.
@@ -4848,7 +4848,7 @@ cell in `runtime_contract.json` is `device_qualified` and
 `backed_with_serve_flag`, so no shipped rung is newly refused.
 
 Re-stamped 2026-12-04 for torch 2.14 on the fused LUT swap passes (tessera#2472).
-`lut_swap_refusal` now admits fits on torch 2.14 (`2.14.0+cu130` in
+That revision admitted fits on torch 2.14 (`2.14.0+cu130` in
 `spark-vllm-nccl230@sha256:f98fc1787...`) as well as 2.11 and 2.13. On GB10
 (Flux `ƒ6QU4DemjrF`), `experiments/tessera486_sum_order_probe.py` matches
 `torch.sum` bitwise in 906 of 906 cases (611 order-sensitive across 151 sizes
@@ -4856,7 +4856,7 @@ from 128 to 33,333,331), and `tests/test_lut_fused.py` passes 94/94 under
 `--strict-cuda` (Flux `ƒ6QUYifUy3u`, `cuda_surface.executed=82`).
 
 Re-stamped 2026-09-15 for torch 2.13 on the fused LUT swap passes
-(tessera#486, tessera#519). `lut_swap_refusal` now admits fits on torch 2.13,
+(tessera#486, tessera#519). That revision admitted fits on torch 2.13,
 the GLM census image's release, as well as on 2.11. 2.13's `Reduce.cuh` keeps
 2.11's CUDA float32 `sum` order, and in the census image the replica matches
 `torch.sum` bitwise in 906 of 906 cases. There the census wires re-encode byte
@@ -4891,19 +4891,15 @@ interleaved ABBA across Qwen4 LDLQ units (`ƒ6QUYifUy3u`, `ƒ6QrD5KK3Ww`) measur
 0/292 byte diffs against the reference with +3.3–3.5% throughput gain on
 `E2M1x2` at `B=16/32`.
 
-Re-stamped 2026-09-15 for the fused LUT swap passes (tessera#486, stage 2).
-`encode._fit_lut`'s swap refinement now takes `lut_fused.swap_passes_fused`
-on a CUDA device whenever `fused_available()` holds and `lut_swap_refusal`
-names nothing: float32 targets, weights, table and grid on one device, 128 to
-33,333,331 live halves, torch 2.11, 2.13 or 2.14 and the native caching allocator.
-The passes make one host sync a pass instead of one a trial.
-`TESSERA_LUT_FUSED=0` runs `_lut_swap_passes_reference`, the unchanged loop,
-on every fit. The contract is identity with that loop: the same bytes, the
-same table floats and the same accept/reject sequence, exact ties included,
-because every trial cost is the float torch's CUDA `sum` returns
-(`tests/test_lut_fused.py`). A tripwire holds the replica to torch on every
-fit and hands a fit it disagrees on back to the reference. On the same
-binary the encoder does 3.93x the work per second and 4.49x the work per
+Re-stamped 2026-12-13 for [LUT swap sum order](https://github.com/RobTand/tessera/issues/2960).
+The fused passes require `fused_available(device)`, 128 to 33,333,331 live
+halves and float32 targets, weights, table and grid on one device.
+The torch release and allocator do not affect admission.
+`TESSERA_LUT_FUSED=0` selects the reference loop. A cost mismatch sends
+the fit back to that loop with its original inputs.
+
+The original measurements (tessera#486, stage 2) used one host sync per
+pass. On the same binary the encoder does 3.93x the work per second and 4.49x the work per
 joule at `B=32`, and the GLM census wires re-encode byte for byte
 (`docs/measurements/tessera486-fused-lut-2026-09-15.md`).
 
@@ -4931,8 +4927,8 @@ demand via shared `window_viterbi._load_cuda_extension` with
 `-O3 -fmad=false -std=c++20` (no production feature flag). `_can_use_cuda`
 selects CUDA C++ when `TESSERA_LUT_FUSED_TILE` is unset, `1 <= entries <= 128`,
 `trials <= 65535 * 8`, the current stream is not capturing, and the extension
-loads (CUDA available, non-HIP, build succeeds); otherwise -- including
-`TESSERA_LUT_FUSED_TILE` set, HIP/ROCm, `build_failed` (emitting a
+loads for the CUDA or qualified HIP target. Otherwise, including
+`TESSERA_LUT_FUSED_TILE` set, `build_failed` (emitting a
 `RuntimeWarning`, including an unusable `TORCH_EXTENSIONS_DIR`), out-of-range
 `entries`/`trials`, or active stream capture -- `_can_use_cuda` returns `None`
 and callers fall back to the Triton path (`position_costs` completes under CUDA
@@ -5005,7 +5001,7 @@ and quadratic up to 128). On GB10 (Flux `ƒ6coGUzRheF` below), the direct
 `swap_passes_fused_batched` benchmark ran `1.055x` to `1.390x` faster at head
 `1299c4d7e` than at the overlap-only commit `70d654645`. The head arm also
 contains `6aff2d8db`, so this run does not separate the two commits.
-The host still sums torch's own `_lut_cost` of every unit's table at the start
+The host calls `_lut_cost` for each unit's table at the start
 of each pass, and hands those floats to `swap_pass_batched_cuda`.
 `validate_pass_batched_kernel` makes each one the pass's base and, after an
 improving pass, adds the tripwire bit when the replica's last running cost
@@ -8345,16 +8341,26 @@ object, which Triton's AMD driver passes to `hipModuleLaunchKernel`. The gate
 stops when that file is missing, because Triton's LDS is one external array
 and the code object alone reads 0 bytes.
 
-On gfx1201 the fused paths are the reference bit for bit: the window,
-TCQ and LUT-elimination GPU suites pass under `--strict-cuda`, and
-weights-only wires encoded through the native and Triton paths are
-byte-identical to the gfx1201 reference path and to the CPU reference.
-Two parts stay on the reference on a ROCm torch, by name.
-`lut_fused.lut_swap_refusal` refuses the swap passes, because the replica is
-the float32 order of torch's CUDA `sum` (`Reduce.cuh` without `USE_ROCM`) and
-a ROCm `sum` reduces in another order. Because each device's reference sums
-in its own order, a LUT table can differ by box; the #472 unit's E4M3 and
-E2M1x2 wires did not ([issue 2960](https://github.com/RobTand/tessera/issues/2960)).
+On gfx1201 the window, TCQ and LUT-elimination GPU suites passed under
+`--strict-cuda`. The measured weights-only wires matched the CPU reference.
+Those runs used the old reference swap loop on ROCm.
+
+**LUT swap costs.** For the same inputs, `_encode_tables._lut_cost` uses
+one addition order on all devices
+([the LUT swap sum-order issue](https://github.com/RobTand/tessera/issues/2960)).
+It computes `(weight * gap) * gap` in the tensor dtype. Below 128 targets,
+scalar lanes add any second value before a halving tree combines them.
+From 128 targets, `sum_plan(n)` fixes the GB10 CUDA layout for the reference,
+native and Triton paths. Each lane accumulates four columns in load order.
+The first lanes of block zero add the tail to column zero. Lanes combine
+columns from left to right. A halving tree combines lanes within each block.
+Above 130,560 targets a second tree combines the block sums.
+
+A near tie can change LUT bytes where the old device sum used another order.
+This includes larger fits on GPUs with a different block count.
+Qualified gfx1201 devices now admit fused swaps. Live comparisons of the
+new reference with both kernels on GB10 and gfx1201 remain pending.
+
 `tcq_fused._make_ready_event` gives the
 TCQ tables a plain event, because a ROCm torch refuses
 `Event(external=True)`. Receipts, throughput and power:
