@@ -618,21 +618,29 @@ TESSERA_FAMILIES = tuple(ROUTES)
 
 
 REGDIRECT_LIBRARY = "tessera_regdirect_routed"
+_WINDOW_LIBRARIES = {TESSERA_FP8: ("e4m3mma", "e4m3"), TESSERA_BF16: ("value",), TESSERA_NVFP4: ()}
+
+
+def dense_native_library(family: str, fields: Mapping, target: str) -> str | None:
+    """Only an explicit dense library binds the CUDA loader in v88."""
+    if "native_library" not in fields:
+        return None
+    library = fields["native_library"]
+    if type(library) is not str or library not in _WINDOW_LIBRARIES[family]:
+        raise ValueError(f"{target}: {family} cannot serve native_library={library!r}")
+    return library
 
 
 def routed_native_library(family: str, fields: Mapping, target: str) -> str | None:
     """A missing library uses the historical offline table price for this family."""
-    libraries = {TESSERA_FP8: ("e4m3mma", "e4m3"), TESSERA_BF16: ("value",), TESSERA_NVFP4: (None,)}[family]
     library = fields.get("native_library")
     if family == TESSERA_FP8 and fields.get("activation_contract") == FP8_T2:
         if library != REGDIRECT_LIBRARY:
             raise ValueError(f"{target}: {FP8_T2} requires native_library={REGDIRECT_LIBRARY!r}, got {library!r}")
         return library
     if library is None:
-        return libraries[0]
-    if library not in libraries:
-        raise ValueError(f"{target}: {family} cannot serve native_library={library!r}")
-    return library
+        return None if family == TESSERA_NVFP4 else _WINDOW_LIBRARIES[family][0]
+    return dense_native_library(family, fields, target)
 
 
 def module_activation_contract(family: str, fields: Mapping, target: str) -> str:

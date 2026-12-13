@@ -27,7 +27,8 @@ if __package__:
         source_part_identity, source_roster_identity, tensor_names, unique_json_pairs,
         write_serving_manifest)
     from .resident_pricing import (
-        DENSE_BF16_RATE_MAX, DENSE_FUSED_LIBRARIES, DENSE_NATIVE_LANES, E2M1_TAIL_TUPLES, FUSED_DENSE_MIN_COLS,
+        DENSE_BF16_RATE_MAX, DENSE_FUSED_LIBRARIES, DENSE_NATIVE_LANES, DenseLaneError, DenseLibraryError,
+        E2M1_TAIL_TUPLES, FUSED_DENSE_MIN_COLS,
         FUSED_DENSE_ROW_QUANTUM, FUSED_RATE_MAX, NATIVE_TILE_ROWS, NATIVE_WINDOW_BITS,
         RDNA_PRICING_PLATFORMS, RDNA_TILE_ROWS, ROUTED_FUSED_BDESC_INTS, ROUTED_FUSED_BLOCK_COLS,
         ROUTED_FUSED_RUN_PAIR_INTS, _require_native_window_bits, dense_fused_role_refusal,
@@ -37,7 +38,7 @@ if __package__:
         rdna_roles_eligible, rdna_routed_stack_resident_bytes, require_resident_pricing_backend,
         routed_fused_table_bytes, routed_window_unit_resident_bytes)
     from .metadata import (
-        FP8_T2, SUPPORTED_QUANT_METHODS, activation_quant_method, fp4_predicate_record,
+        FP8_T2, SUPPORTED_QUANT_METHODS, activation_quant_method, dense_native_library, fp4_predicate_record,
         manifest_role_source, module_activation_contract, require_manifest_roles,
         requires_input_global_scale, routed_native_library)
 else:
@@ -92,6 +93,7 @@ else:
     FP8_T2 = _metadata.FP8_T2
     SUPPORTED_QUANT_METHODS = _metadata.SUPPORTED_QUANT_METHODS
     activation_quant_method = _metadata.activation_quant_method
+    dense_native_library = _metadata.dense_native_library
     fp4_predicate_record = _metadata.fp4_predicate_record
     manifest_role_source = _metadata.manifest_role_source
     module_activation_contract = _metadata.module_activation_contract
@@ -320,7 +322,7 @@ def dense_resident_bytes_resident_mode(family: str, rows: int, cols: int,
     if family not in ("TESSERA_BF16", "TESSERA_FP8", "TESSERA_NVFP4"):
         raise ValueError(f"no resident-mode accounting for family {family!r}")
     if lane is not None and (type(lane) is not str or lane not in DENSE_NATIVE_LANES):
-        raise ValueError(f"unknown dense native lane {lane!r}; expected one of {DENSE_NATIVE_LANES}")
+        raise DenseLaneError(f"unknown dense native lane {lane!r}; expected one of {DENSE_NATIVE_LANES}")
     scale_bytes = static_input_scale_bytes(family, activation_contract, "tied_vocab" if tied_vocab else None)
     on_rdna = is_rdna_pricing_backend(backend)
     if on_rdna:
@@ -430,44 +432,23 @@ def dense_resident_bytes_resident_mode(family: str, rows: int, cols: int,
         raise ValueError("native dense role rows do not cover the fused module")
     if native_library is not None:
         fused_table_element_bytes(family, native_library)
-    if on_rdna:
-        resolved_lane = "triton"
+    fused = False
+    if not on_rdna:
+        refusal = next((reason for count, width, rates, bits, tile in parsed_roles
+                        if (reason := dense_fused_role_refusal(
+                            family, count, width, rates, window_bits=bits, tile_rows=tile)) is not None), None)
+        if lane == "fused" and refusal is not None:
+            raise DenseLaneError(f"LANE_FUSED dense {family} refuses role: {refusal}")
+        fused = lane != "triton" and refusal is None
+        if activation_contract == FP8_T2 and not fused:
+            reason = ", not 'triton'" if lane == "triton" else f": {refusal}"
+            raise DenseLaneError(f"{FP8_T2} requires LANE_FUSED{reason}")
+    if fused:
+        price, options = dense_fused_role_resident_bytes, dict(native_library=native_library, backend=backend)
     else:
-        refusal = next(
-            (reason for count, width, rates, bits, tile in parsed_roles
-             if (reason := dense_fused_role_refusal(
-                 family, count, width, rates, window_bits=bits, tile_rows=tile)) is not None),
-            None,
-        )
-        if lane == "fused":
-            if refusal is not None:
-                raise ValueError(f"LANE_FUSED dense {family} refuses role: {refusal}")
-            resolved_lane = "fused"
-        elif lane == "triton":
-            if activation_contract == FP8_T2:
-                raise ValueError(f"{FP8_T2} requires LANE_FUSED, not 'triton'")
-            resolved_lane = "triton"
-        elif refusal is None:
-            resolved_lane = "fused"
-        else:
-            if activation_contract == FP8_T2:
-                raise ValueError(f"{FP8_T2} requires LANE_FUSED: {refusal}")
-            resolved_lane = "triton"
-    total = rows * 4
-    if resolved_lane == "fused":
-        # Fail closed when native_library is omitted rather than guessing table width.
-        fused_table_element_bytes(family, native_library)
-        for count, width, rates, bits, tile in parsed_roles:
-            total += dense_fused_role_resident_bytes(
-                family, count, width, rates, window_bits=bits, tile_rows=tile,
-                native_library=native_library, backend=backend,
-            )
-    else:
-        for count, width, rates, bits, tile in parsed_roles:
-            total += dense_triton_role_resident_bytes(
-                family, count, width, rates, window_bits=bits, tile_rows=tile,
-            )
-    return total
+        price, options = dense_triton_role_resident_bytes, {}
+    return rows * 4 + sum(price(family, count, width, rates, window_bits=bits, tile_rows=tile, **options)
+                          for count, width, rates, bits, tile in parsed_roles)
 
 
 def routed_window_part_resident_bytes(experts: int, *, backend: str = "cuda") -> int:
@@ -683,15 +664,18 @@ def _validate_part_schemes(qconfig, modules, rank, options):
         if module_activation_contract(scheme["family"], scheme, target) != module_activation_contract(
                 module["family"], module, target):
             raise ValueError(f"partition {rank}: {target} activation_contract disagrees with manifest")
-        if module.get("structure") == "routed_moe":
-            library = routed_native_library(module["family"], module, target)
-            if routed_native_library(scheme["family"], scheme, target) != library:
-                raise ValueError(f"partition {rank}: {target} native_library disagrees with manifest")
-            if "native_libraries" in options:
-                sealed = options["native_libraries"]
-                if (not isinstance(sealed, dict) or target not in sealed
-                        or not (library == sealed[target] == module.get("native_library") == scheme.get("native_library"))):
-                    raise ValueError(f"partition {rank}: {target} native_library disagrees with sealed export identity")
+        structure = module.get("structure", "dense")
+        if structure not in ("dense", "routed_moe"):
+            continue
+        resolve = routed_native_library if structure == "routed_moe" else dense_native_library
+        library = resolve(module["family"], module, target)
+        if resolve(scheme["family"], scheme, target) != library:
+            raise ValueError(f"partition {rank}: {target} native_library disagrees with manifest")
+        if structure == "routed_moe" and "native_libraries" in options:
+            sealed = options["native_libraries"]
+            if (not isinstance(sealed, dict) or target not in sealed
+                    or not (library == sealed[target] == module.get("native_library") == scheme.get("native_library"))):
+                raise ValueError(f"partition {rank}: {target} native_library disagrees with sealed export identity")
     return declared
 
 

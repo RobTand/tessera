@@ -70,7 +70,8 @@ from ..grammar import require_column_groups, vocab_parallel_rows
 
 from ..metadata import (
     BF16_ACTIVATION_CONTRACT, FP8_ACTIVATION_CONTRACT, FP8_T2, NVFP4_ACTIVATION_CONTRACT, NVFP4_T2,
-    DECODE_ONCE_MIN_M, FUSED, GLM_FUSED, QWEN4_FUSED, TESSERA_FAMILIES, decide_lane_requirements, module_activation_contract, routed_native_library,
+    DECODE_ONCE_MIN_M, FUSED, GLM_FUSED, QWEN4_FUSED, TESSERA_FAMILIES, decide_lane_requirements,
+    dense_native_library, module_activation_contract, routed_native_library,
 )
 from ..rdna_regdirect_launch import RDNA_REGDIRECT_PLATFORMS
 from .dispatch_spec import (
@@ -1029,6 +1030,8 @@ def validate_tessera_scheme(scheme: Mapping, target: str, *, lm_head: bool = Fal
             "declares its route, grid, body, plane, rate, geometry, byte count and roles")
     declared = _validate_group(scheme, family, target, byte_field="wire_bytes")
     declared["activation_contract"] = module_activation_contract(family, scheme, target)
+    if structure == STRUCTURE_DENSE and "native_library" in scheme:
+        declared["native_library"] = dense_native_library(family, scheme, target)
     if structure == STRUCTURE_TIED_VOCAB:
         if target != VOCAB_OWNER or declared["roles"] != [("embed_tokens", declared["rows"])]:
             raise ValueError(f"{target}: tied_vocab requires {VOCAB_OWNER} with one embed_tokens role")
