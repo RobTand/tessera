@@ -37,6 +37,8 @@ from pathlib import Path
 
 import pytest
 
+from _serving_wire import inline_unit
+
 torch = pytest.importorskip("torch")
 safetensors_torch = pytest.importorskip("safetensors.torch")
 
@@ -191,9 +193,7 @@ def test_a_foreign_loaded_submodule_refuses_with_installed_init(tmp_path, monkey
     module, before anything else in the authentication can pass."""
     site = _fixture_install(tmp_path / "site")
     installed_pkg = site / "tessera"
-    payload = {p.relative_to(installed_pkg).as_posix(): p.read_bytes()
-               for p in installed_pkg.rglob("*")
-               if p.is_file() and "__pycache__" not in p.parts}
+    payload = {name: (installed_pkg / name).read_bytes() for name in ("__init__.py", "export_serving.py")}
     fake = types.ModuleType("tessera")
     fake.__file__ = str(installed_pkg / "__init__.py")
     fake.__path__ = [str(installed_pkg)]
@@ -629,12 +629,13 @@ def dense_slice_baseline(tmp_path_factory):
         stop = start + member.rows
         key = f"{tensor}[{start}:{stop}]"
         filename = f"unit-{start}.wire"
-        (tmp_path / filename).write_bytes(member.blob)
+        blob = inline_unit(tmp_path / "fresh", member)
+        (tmp_path / filename).write_bytes(blob)
         inputs = cached_unit.encoding_input_identity(weight[start:stop], tensor, grid, rung, activation=activation)
         role = dict(tensor=tensor, row_offset=start, source_rows=member.rows, rows=member.rows,
                     padding_rows=0)
         identity = dict(inputs, unit=key, dense_slice=role, input_global_scale=2.)
-        records[key] = cached_unit.make_unit_record(member.blob, identity, filename=filename)
+        records[key] = cached_unit.make_unit_record(blob, identity, filename=filename)
     source = parts.source_identity(src)
     manifest = dict(schema=cached_unit.CACHE_SCHEMA, source=source, units=records)
 
@@ -849,6 +850,7 @@ def test_cached_mixed_dense_partitions(tmp_path, monkeypatch):
     monkeypatch.setattr(export, "encode_linear_planes", partial(export.encode_linear_planes, scale_refit=0))
     export.main()
     for record in (_part_manifest(out)["modules"][module], written_scheme(out, module)):
+        assert record["tp_axis"] == "column"
         assert "native_library" not in record  # 32 columns require Triton.
     key = module + ".wire_bytes"
     fresh = safetensors_torch.load_file(out / "model.safetensors")[key]
@@ -865,8 +867,9 @@ def test_cached_mixed_dense_partitions(tmp_path, monkeypatch):
                                                      1024 if index else 896)
         identity = cached_unit.dense_role_input_identity(inputs, part, len(weight), input_global_scale=None)
         filename = member.name + ".wire"
-        (tmp_path / filename).write_bytes(member.blob)
-        records[identity["unit"]] = cached_unit.make_unit_record(member.blob, identity, filename=filename)
+        blob = inline_unit(out, member)
+        (tmp_path / filename).write_bytes(blob)
+        records[identity["unit"]] = cached_unit.make_unit_record(blob, identity, filename=filename)
     path = tmp_path / "bundle.json"
     path.write_text(json.dumps(dict(schema=cached_unit.CACHE_SCHEMA, units=records,
                                     source=parts.source_identity(tmp_path / "src"))))
@@ -966,6 +969,14 @@ def test_whole_export_claims_both_destinations(tmp_path, monkeypatch, contender)
     monkeypatch.setattr(sys, "argv", owner)
     export.main()
     assert attempted == [wire / "model.safetensors"]
+    from tessera.serving.scheme import validate_tessera_scheme
+    from export_serving_support import written_scheme
+    name = tensor.removesuffix(".weight")
+    scheme = written_scheme(wire, name)
+    assert scheme["tp_axis"] == _part_manifest(wire)["modules"][name]["tp_axis"] == "row"
+    assert validate_tessera_scheme(scheme, name)["tp_axis"] == "row"
+    with pytest.raises(ValueError, match="tp_axis"):
+        validate_tessera_scheme(dict(scheme, tp_axis="rows"), name)
     assert note.read_text() == "keep"
     for dest in (wire, twin, other):
         assert not (dest / ".tessera-export.lock").exists()

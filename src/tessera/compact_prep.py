@@ -68,7 +68,7 @@ __all__ = [
 
 
 def parse_compact_expert(blob: bytes, device="cuda",
-                        memo: "dict | None" = None) -> "list[CompactWire]":
+                        memo: "dict | None" = None, *, shared_tables=None) -> "list[CompactWire]":
     """One ``tessera.fused`` container -> its members' ``CompactWire``s.
 
     The framing checks are ``fused.parse_fused``'s (magic, version, member
@@ -80,7 +80,7 @@ def parse_compact_expert(blob: bytes, device="cuda",
 
     out = []
     for member in parse_fused(bytes(blob)):
-        metadata = parse_unit_metadata(member.blob, device, memo=memo)
+        metadata = parse_unit_metadata(member.blob, device, memo=memo, shared_tables=shared_tables)
         out.append(CompactWire(name=member.name, rows=int(member.rows),
                                metadata=metadata, blob_len=len(member.blob)))
     return out

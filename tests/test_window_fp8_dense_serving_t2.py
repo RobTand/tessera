@@ -11,6 +11,7 @@ from safetensors.torch import load_file, save_file
 from tessera import export_serving as export, routed_fused as rf
 from tessera.fused import parse_fused
 from tessera.metadata import FP8_T2
+from tessera.shared_alphabet import checkpoint_tables
 from tessera.two_term_fp8 import quantize_e4m3_two_term
 from tessera.unit_artifact import parse_unit_metadata
 from tessera.serving import e4m3_prefill, flags, fp8_route, native_ops, telemetry
@@ -207,7 +208,8 @@ def test_mixed_checkpoint_reuses_weight_wire(tmp_path, monkeypatch):
     # The outer manifest stores the tensor name. Compare those envelopes for
     # each target across activation choices, and compare the inner weight payloads across targets.
     members = [parse_fused(blob)[0] for blob in wires]
-    digests = [parse_unit_metadata(member.blob).manifest.payload_digest for member in members]
+    tables = checkpoint_tables(out)
+    digests = [parse_unit_metadata(member.blob, shared_tables=tables).manifest.payload_digest for member in members]
     assert digests[0] == digests[1]
     choices[module + ".weight"].pop("activation_contract")
     choices[other + ".weight"]["activation_contract"] = FP8_T2
@@ -215,11 +217,13 @@ def test_mixed_checkpoint_reuses_weight_wire(tmp_path, monkeypatch):
     swapped = tmp_path / "swapped"
     monkeypatch.setattr(sys, "argv", [str(swapped) if v == str(out) else v for v in sys.argv])
     export.main()
+    assert checkpoint_tables(swapped) == tables
     alternate = load_file(str(swapped / "model.safetensors"))
     for name, wire in zip((module, other), wires):
         assert alternate[name + ".wire_bytes"].numpy().tobytes() == wire
     _install_vllm_stubs(monkeypatch)
     assert callable(fp8_route.build_tessera_fp8_method(schemes[module], module, "resident").apply)
     require_cuda()
+    monkeypatch.setattr(fp8_route, "checkpoint_shared_tables", lambda: tables)
     method, layer = load_layer(schemes[module], wires[0], 1)
     assert method.apply(layer, torch.ones(1, 256, device="cuda", dtype=torch.bfloat16)).isfinite().all()

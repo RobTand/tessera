@@ -5,6 +5,8 @@ import json
 import sys
 
 import pytest
+
+from _serving_wire import inline_unit
 torch = pytest.importorskip("torch")
 from safetensors.torch import load_file, save_file
 
@@ -632,7 +634,7 @@ def test_mixed_export_reuses_every_dense_and_routed_wire(tmp_path, monkeypatch):
                 blob = frozen[role["tensor"]]
                 assert role["cached_blob_sha256"] == hashlib.sha256(blob).hexdigest()
                 members = parse_fused(wires[role.get("wire", name + ".wire_bytes")])
-                assert {member.name: member.blob for member in members}[role["role"]] == blob
+                assert {member.name: inline_unit(out, member) for member in members}[role["role"]] == blob
     assert captures[0] == captures[1] == activation.config_block()
     assert digests[0] == digests[1]
     # One rank: a routed T2 stack is refused at --fit-tp-size above one (#2406).
@@ -748,13 +750,16 @@ def test_tp_export_refuses_a_cached_wire_the_loader_cannot_cut(tmp_path, monkeyp
 
     one = tmp_path / "one"
     src = _w2_export(tmp_path, monkeypatch, q256, axis, one)  # TP1 cuts nothing
+    record = json.loads((one / "tessera_serving_manifest.json").read_text())["modules"][W2]
+    assert record["tp_axis"] == written_scheme(one, W2)["tp_axis"] == axis
     member, = parse_fused(load_file(one / "model.safetensors")[W2 + ".wire_bytes"].numpy().tobytes())
     weight = load_file(src / "model.safetensors")[W2 + ".weight"]
     identity = export.cached_input_identity(None, weight, W2 + ".weight", None, export.grid_for("E4M3"), q256)
-    (tmp_path / "w2.wire").write_bytes(member.blob)
+    blob = inline_unit(one, member)
+    (tmp_path / "w2.wire").write_bytes(blob)
     cache = tmp_path / "cache.json"
     cache.write_text(json.dumps({"schema": cached_unit.CACHE_SCHEMA, "source": source_identity(src), "units": {
-        identity["unit"]: cached_unit.make_unit_record(member.blob, identity, filename="w2.wire")}}))
+        identity["unit"]: cached_unit.make_unit_record(blob, identity, filename="w2.wire")}}))
     monkeypatch.setattr(export, "encode_dense_role", lambda *a, **kw: pytest.fail("cache encoded a role"))
     out = tmp_path / "cached"
     _expect(refusal, partial(_w2_export, tmp_path, monkeypatch, q256, axis, out,
@@ -780,3 +785,20 @@ def test_tp_export_binds_a_native_library_only_where_each_rank_tile_is_fused(tmp
     rank = SimpleNamespace(family="e4m3", device=torch.device("cuda"), window_bits=WINDOW_BITS,
                            quantizer="native", rows=128, cols=32)
     assert fused_dense_window_supported(rank).startswith("32 columns")
+
+
+def test_tp_axis_inference_and_explicit_override():
+    from tessera.serving_plan import dense_tp_axis
+
+    for owner in ("self_attn.qkv_proj", "attn.qkv", "conv.in_proj", "linear_attn.in_proj_ba",
+                  "mlp.gate_up_proj", "feed_forward.w13", "ple.kv_proj", "self_attn.kv_b_proj",
+                  "self_attn.in_proj_qkvbfg_a", "input_mix_weight_down_block_inject"):
+        assert dense_tp_axis(owner) == "column"
+        assert dense_tp_axis(owner, "none") == "none"
+    for owner in ("mlp.down_proj", "self_attn.o_proj", "conv.out_proj", "feed_forward.w2"):
+        assert dense_tp_axis(owner) == "row"
+        assert dense_tp_axis(owner, "column") == "column"
+    for owner in ("synthetic", "mlp.gate", "hyper_connection_mixer.up_proj", "input_mix_weight_up",
+                  "index_qk_proj", "q_a_proj", "kv_a_proj_with_mqa", "fused_qkv_a_proj"):
+        assert dense_tp_axis(owner) == "none"
+        assert dense_tp_axis(owner, "row") == "row"

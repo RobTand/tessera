@@ -653,6 +653,17 @@ def checkpoint_quant_method(config_groups):
     return max(methods, key=SUPPORTED_QUANT_METHODS.index, default=SUPPORTED_QUANT_METHODS[0])
 
 
+def _part_axes(record, target):
+    from .structure import MOE_GROUPS, declared_tp_axis
+
+    if record.get("structure") != "routed_moe":
+        return declared_tp_axis(record, target)
+    groups = record.get("groups", {})
+    if not isinstance(groups, dict) or any(not isinstance(groups.get(g, {}), dict) for g in MOE_GROUPS):
+        raise ValueError(f"{target}: expected routed groups with tp_axis metadata")
+    return tuple(declared_tp_axis(groups.get(g, {}), target, group=g) for g in MOE_GROUPS)
+
+
 def _validate_part_schemes(qconfig, modules, rank, options):
     groups = qconfig["config_groups"]
     method = checkpoint_quant_method(groups)
@@ -673,6 +684,8 @@ def _validate_part_schemes(qconfig, modules, rank, options):
                 module["family"], module, target):
             raise ValueError(f"partition {rank}: {target} activation_contract disagrees with manifest")
         structure = module.get("structure", "dense")
+        if _part_axes(scheme, target) != _part_axes(module, target):
+            raise ValueError(f"partition {rank}: {target} tp_axis disagrees with manifest")
         if structure not in ("dense", "routed_moe"):
             continue
         resolve = routed_native_library if structure == "routed_moe" else dense_native_library
@@ -1241,8 +1254,7 @@ def _prove_part_contents(rank, count, path, part, manifest, index, whole, source
     if actual != local_map:
         raise ValueError(f"partition {rank}: index disagrees with actual tensor headers")
     validate_explicit_plan(plan, modules, qconfig["config_groups"], partition=(rank, count))
-    tables = _part_tables(rank, path, manifest, options, qconfig,
-                          _module_wire_tables(f"partition {rank}", path, local_map, modules))
+    tables = _part_tables(rank, path, manifest, qconfig, local_map)
     for target, source_name in heads.items():
         wire = f"{target}.wire_bytes"
         module = modules[target]
@@ -1386,7 +1398,7 @@ def _merged_batch_widths(loaded) -> dict | None:
     return dict(sorted(widths.items(), key=lambda item: int(item[0])))
 
 
-def _module_wire_tables(label, path: Path, local_map, modules, referenced=None) -> dict:
+def _module_wire_tables(label, path: Path, local_map, modules, referenced=None, *, require_shared=False) -> dict:
     """``{sha256 hex: bytes}`` of each shared table the part's wires name (tessera#2934).
 
     Every wire is read once, in file order, and must be a 1-D uint8
@@ -1396,6 +1408,7 @@ def _module_wire_tables(label, path: Path, local_map, modules, referenced=None) 
     own grid's ``2^L`` codes (``unit_codec.window_table_bytes``).
     """
     from .container import parse_head
+    from .manifest import BodyKind
     from .errors import TesseraError
     from .fused_frame import parse_fused
 
@@ -1416,6 +1429,9 @@ def _module_wire_tables(label, path: Path, local_map, modules, referenced=None) 
                 try:
                     heads = [parse_head(member.blob).manifest for member in parse_fused(handle.read(hi - lo))]
                     for head in heads:
+                        if require_shared and head.body is BodyKind.WINDOW and head.shared_alphabet_sha256 is None:
+                            raise ValueError(f"{label}: {wire}: a minor-9 part requires WINDOW "
+                                             "members to declare shared_alphabet_sha256")
                         if head.shared_alphabet_sha256 is not None:
                             from .unit_codec import window_table_bytes
 
@@ -1428,29 +1444,17 @@ def _module_wire_tables(label, path: Path, local_map, modules, referenced=None) 
     return referenced
 
 
-def _part_tables(rank, path: Path, manifest, options, qconfig, referenced) -> dict:
-    """A part's shared WINDOW tables, proved against its manifest's record, the tables its
-    wires name (``referenced``) and its sealed export identity (tessera#2934).
-
-    The sidecar holds exactly the tables the wires name, each at its unit's
-    length (``checkpoint_shared_tables``).  A minor-9 wire needs the sealed
-    ``dedup_window_tables``, and a part declares minor 9 exactly when that is
-    set.  A dedup part whose wires name no table holds no sidecar.
-    """
+def _part_tables(rank, path: Path, manifest, qconfig, local_map) -> dict:
+    """Check each part against its declared wire minor before the merge."""
     from .container import SHARED_ALPHABET_SCHEMA_MINOR
 
-    if "dedup_window_tables" in options and options["dedup_window_tables"] is not True:
-        raise ValueError(f"partition {rank}: the sealed dedup_window_tables is "
-                         f"{options['dedup_window_tables']!r}; an export seals it only as true")
-    dedup, declared = "dedup_window_tables" in options, qconfig.get("schema_minor")
-    if dedup != (declared == SHARED_ALPHABET_SCHEMA_MINOR):
-        raise ValueError(f"partition {rank}: quantization_config.schema_minor is {declared!r}, and a "
-                         f"part declares minor {SHARED_ALPHABET_SCHEMA_MINOR} exactly when its sealed "
-                         f"export identity sets dedup_window_tables (it {'does' if dedup else 'does not'})")
-    if referenced and not dedup:
-        raise ValueError(f"partition {rank}: its wires name shared tables, and its sealed "
-                         "export identity does not set dedup_window_tables")
-    return checkpoint_shared_tables(f"partition {rank}", path, manifest, referenced)[1]
+    label = f"partition {rank}"
+    minor = qconfig.get("schema_minor")
+    shared = minor == SHARED_ALPHABET_SCHEMA_MINOR
+    referenced = _module_wire_tables(label, path, local_map, manifest["modules"], require_shared=shared)
+    if referenced and not shared:
+        raise ValueError(f"{label}: schema_minor {minor!r} cannot reference shared tables")
+    return checkpoint_shared_tables(label, path, manifest, referenced)[1]
 
 
 def checkpoint_shared_tables(label, path: Path, manifest, referenced) -> tuple:
@@ -1488,6 +1492,8 @@ def checkpoint_shared_tables(label, path: Path, manifest, referenced) -> tuple:
             raise ValueError(f"{label}: {SIDECAR_NAME} holds other tables than its "
                              "manifest's shared_alphabets record lists")
     held = {key: len(table) for key, table in tables.items()}
+    if data is not None and not held:
+        raise ValueError(f"{label}: {SIDECAR_NAME} is empty")
     if held != referenced:
         other = sorted((key, held[key], referenced[key]) for key in held.keys() & referenced.keys()
                        if held[key] != referenced[key])
@@ -1509,6 +1515,7 @@ def merge_serving_parts(paths, out: Path, source: Path, *, move=False,
     reused. Without it the pass hashes every shard and no ``source_proof`` is
     written. Output shards are always hashed.
     """
+    from .container import SHARED_ALPHABET_SCHEMA_MINOR
     from .shared_alphabet import SIDECAR_NAME, checkpoint_sidecar
 
     out, source = Path(out), Path(source)
@@ -1607,16 +1614,17 @@ def merge_serving_parts(paths, out: Path, source: Path, *, move=False,
             "resident")
     execution_config = ({"research_selected_moe": research_execution.config.as_checkpoint()}
                         if research_execution is not None else {})
-    config["quantization_config"] = {"quant_method": checkpoint_quant_method(groups), "format": base_format,
-                                      **base_slicing,
-                                      **execution_config,
-                                      "config_groups": groups, "ignore": sorted(ignore)}
+    if groups or base_slicing.get("schema_minor") != SHARED_ALPHABET_SCHEMA_MINOR:
+        config["quantization_config"] = {
+            "quant_method": checkpoint_quant_method(groups), "format": base_format,
+            **base_slicing, **execution_config, "config_groups": groups, "ignore": sorted(ignore)}
     manifest = copy.deepcopy(loaded[0][3])
     manifest.pop("export_partition")
     manifest["requires_lanes"] = canonical_required_lanes(identity["options"].get("require_lane"))
     if "vllm_fp4_predicate" in manifest:
+        quant = config.get("quantization_config") or {}
         manifest["vllm_fp4_predicate"] = fp4_predicate_record(
-            config["quantization_config"]["quant_method"], base_format, manifest["vllm_fp4_predicate"]["attested"])
+            quant.get("quant_method"), quant.get("format", ""), manifest["vllm_fp4_predicate"]["attested"])
     observed = _merged_batch_widths(loaded)
     if observed is not None:
         manifest["encode_batch_observed"] = observed

@@ -34,6 +34,8 @@ from pathlib import Path
 
 import pytest
 
+from _serving_wire import legacy_export
+
 torch = pytest.importorskip("torch")
 safetensors_torch = pytest.importorskip("safetensors.torch")
 
@@ -47,6 +49,7 @@ from tessera.serving.contract import (classify_construction,  # noqa: E402
 from tessera.serving.scheme import (MOE_GROUPS, expert_role_declarations,  # noqa: E402
                                     parse_tessera_expert_blob,
                                     validate_tessera_moe_scheme)
+from tessera.shared_alphabet import checkpoint_tables
 from tessera.moe_execution import ResearchSelectedMoeConfig
 
 from export_moe_write_support import (
@@ -262,7 +265,8 @@ def _encode_canonical_wire(matrix, expert, projection, device="cuda"):
         matrix.to(device, torch.float32).contiguous(),
         grid=export.grid_for("E4M3"), q256=896,  # the plans' rung (contract v38)
         name=f"{STACK}.{expert}.{projection}.weight", verify=True)
-    return pack_fused([(projection, exported.rows, exported.blob)])
+    from tessera.shared_alphabet import strip_shared_alphabet
+    return pack_fused([(projection, exported.rows, strip_shared_alphabet(exported.blob)[0])])
 
 
 def _written_wires(out: Path):
@@ -569,7 +573,7 @@ def test_a_planned_stack_is_written_as_the_plugin_reads_it(tmp_path, monkeypatch
                 # wrong; nothing caught it because the case is @cuda-gated and
                 # the CPU suite skips it.  It is the check, not a formality:
                 # the parse compares the wire's columns against the sidecar's.)
-                (name, parsed), = parse_tessera_expert_blob(blob, role, STACK)
+                (name, parsed), = parse_tessera_expert_blob(blob, role, STACK, shared_tables=checkpoint_tables(out))
                 assert name == projection
                 assert parsed.manifest.geometry.columns == declaration["columns"]
         assert max(lengths) == stride, (
@@ -758,6 +762,8 @@ def test_an_nvfp4_stack_writes_a_static_input_scale_beside_each_wire(tmp_path, m
     manifest = json.loads((after / "tessera_serving_manifest.json").read_text())
     stack_record = manifest["modules"][STACK]
     assert stack_record["family"] == TESSERA_NVFP4
+    for name, axis in (("w13", "column"), ("w2", "row")):
+        assert declared["groups"][name]["tp_axis"] == stack_record["groups"][name]["tp_axis"] == axis
     scale_of = {f"{STACK}.{record['expert']}.{record['role']}.input_global_scale":
                 record["input_global_scale"] for record in stack_record["roles"]}
     assert scale_of == scales
@@ -770,7 +776,7 @@ def test_an_nvfp4_stack_writes_a_static_input_scale_beside_each_wire(tmp_path, m
             for role in expert_role_declarations(declared["groups"][group_name]):
                 projection = role["roles"][0][0]
                 blob = handle.get_tensor(f"{STACK}.0.{projection}.wire").numpy().tobytes()
-                parsed = parse_tessera_expert_blob(blob, role, STACK)
+                parsed = parse_tessera_expert_blob(blob, role, STACK, shared_tables=checkpoint_tables(after))
                 assert len(parsed) == 1
 
 
@@ -872,20 +878,18 @@ def _manifest_bytes(blob: bytes) -> int:
     return struct.unpack_from("<I", blob, 16)[0]
 
 
-def test_dedup_window_tables_writes_each_table_once_and_serves_the_same_units(
-        tmp_path, monkeypatch, cpu_trellis_patch):
-    """tessera#2934: ``--dedup-window-tables`` against the default export of one source.
+def test_removed_table_option(monkeypatch, capsys, tmp_path):
+    flag = "--dedup-window-tables"
+    monkeypatch.setattr("sys.argv", ["export", str(tmp_path), str(tmp_path / "out"), flag, "--encode-batch", "0"])
+    with pytest.raises(SystemExit) as error:
+        export.main()
+    assert "unrecognized arguments: " + flag in capsys.readouterr().err
+    assert error.value.code == 2
 
-    The default writes self-contained minor-7 wires and no sidecar.  The flag
-    writes minor-9 wires and each distinct table once in the sidecar, and saves
-    exactly each blob's table less the 32-byte digest and varints its manifest
-    grows by.  Every stripped wire hydrates to the default wire byte for byte
-    and decodes bit-exact, and both plugin readers take it with the sidecar's
-    tables and refuse it without them.  The weight index never names the
-    sidecar, and is written even for this single-shard source, so vLLM never
-    loads the sidecar as weights.  A one-part partitioned export merges to
-    the whole export's tensors, config and sidecar.
-    """
+
+def test_export_shares_window_tables_and_serves_the_same_units(
+        tmp_path, monkeypatch, cpu_trellis_patch):
+    """Compare the checkpoint and its merged parts with self-contained v88 units."""
     from tessera import serving_parts
     from tessera.container import SCHEMA_MINOR, SHARED_ALPHABET_SCHEMA_MINOR, parse
     from tessera.errors import SchemaError
@@ -898,24 +902,28 @@ def test_dedup_window_tables_writes_each_table_once_and_serves_the_same_units(
     scales, plan = _nvfp4_scales(experts=2), {STACK: {"grid": "E2M1x2", "q256": 896}}
     outs = {}
     part = ("--partition", "0/1", "--partition-runtime-image", "test/image@sha256:" + "b" * 64)
-    for name, extra in (("default", ()), ("dedup", ("--dedup-window-tables",)),
-                        ("part", ("--dedup-window-tables", *part))):
+    for name, extra in (("legacy", ()), ("shared", ()), ("part", part)):
         root = tmp_path / name
         root.mkdir()
-        outs[name] = _export(root, monkeypatch, _nvfp4_stack_tensors(experts=2), plan, "--device", "cpu",
-                             "--input-scales", str(_input_scales_file(root, scales)), *extra,
-                             config=_nvfp4_config(experts=2))
-    default, dedup = outs.pop("default"), outs.pop("dedup")
+        with monkeypatch.context() as patch:
+            if name == "legacy":
+                legacy_export(patch)
+            outs[name] = _export(root, patch, _nvfp4_stack_tensors(experts=2), plan, "--device", "cpu",
+                                 "--input-scales", str(_input_scales_file(root, scales)), *extra,
+                                 config=_nvfp4_config(experts=2))
+    legacy, shared = outs["legacy"], outs["shared"]
+    config = json.loads((shared / "config.json").read_text())["quantization_config"]
+    assert config["schema_minor"] == SHARED_ALPHABET_SCHEMA_MINOR
+    assert (shared / SIDECAR_NAME).is_file()
     merged = tmp_path / "merged"
     serving_parts.merge_serving_parts([outs.pop("part")], merged, tmp_path / "part" / "src")
-    outs = {"default": default, "dedup": dedup}
-    assert not (default / SIDECAR_NAME).exists() and not (default / "model.safetensors.index.json").exists()
-    for out in (dedup, merged):
+    assert not (legacy / SIDECAR_NAME).exists() and not (legacy / "model.safetensors.index.json").exists()
+    for out in (shared, merged):
         index = json.loads((out / "model.safetensors.index.json").read_text())["weight_map"]
         assert SIDECAR_NAME not in set(index.values()), out
-    tables = read_shared_tables(dedup / SIDECAR_NAME)
-    assert (merged / SIDECAR_NAME).read_bytes() == (dedup / SIDECAR_NAME).read_bytes()
-    assert json.loads((merged / "config.json").read_text()) == json.loads((dedup / "config.json").read_text())
+    tables = read_shared_tables(shared / SIDECAR_NAME)
+    assert (merged / SIDECAR_NAME).read_bytes() == (shared / SIDECAR_NAME).read_bytes()
+    assert json.loads((merged / "config.json").read_text()) == json.loads((shared / "config.json").read_text())
     # Codex R1 P1-3 on #3086: the sidecar is a checkpoint file.  Its bytes, header and
     # all, are in checkpoint_bytes and once in on_disk_bytes and on_disk_bpp.
     records = {name: json.loads((out / "tessera_serving_manifest.json").read_text())
@@ -923,21 +931,21 @@ def test_dedup_window_tables_writes_each_table_once_and_serves_the_same_units(
     merged_record = json.loads((merged / "tessera_serving_manifest.json").read_text())
     totals = {name: record["totals"] for name, record in records.items()}
     totals["merged"] = merged_record["totals"]
-    sidecar = (dedup / SIDECAR_NAME).stat().st_size
+    sidecar = (shared / SIDECAR_NAME).stat().st_size
     assert sidecar > sum(map(len, tables.values()))
-    assert totals["dedup"]["shared_alphabet_bytes"] == totals["merged"]["shared_alphabet_bytes"] == sidecar
-    assert "shared_alphabet_bytes" not in totals["default"]
-    for name, out in (("default", default), ("dedup", dedup), ("merged", merged)):
-        shards = ({"model.safetensors"} if name == "default" else {SIDECAR_NAME, *json.loads(
+    assert totals["shared"]["shared_alphabet_bytes"] == totals["merged"]["shared_alphabet_bytes"] == sidecar
+    assert "shared_alphabet_bytes" not in totals["legacy"]
+    for name, out in (("legacy", legacy), ("shared", shared), ("merged", merged)):
+        shards = ({"model.safetensors"} if name == "legacy" else {SIDECAR_NAME, *json.loads(
             (out / "model.safetensors.index.json").read_text())["weight_map"].values()})
         assert totals[name]["checkpoint_bytes"] == sum((out / shard).stat().st_size for shard in shards), name
         assert totals[name]["on_disk_bpp"] == totals[name]["on_disk_bytes"] * 8 / totals[name]["quantized_params"]
-    whole = safetensors_torch.load_file(str(dedup / "model.safetensors"))
+    whole = safetensors_torch.load_file(str(shared / "model.safetensors"))
     pieces = {}
     for shard in set(index.values()):
         pieces.update(safetensors_torch.load_file(str(merged / shard)))
     assert pieces.keys() == whole.keys() and all(torch.equal(pieces[n], whole[n]) for n in whole)
-    old, new = (safetensors_torch.load_file(str(out / "model.safetensors")) for out in (default, dedup))
+    old, new = (safetensors_torch.load_file(str(out / "model.safetensors")) for out in (legacy, shared))
     wires = sorted(n for n in old if n.startswith(f"{STACK}.") and n.endswith(".wire"))
     assert len(wires) == 2 * 3 and old.keys() == new.keys()
     assert all(torch.equal(old[n], new[n]) for n in old if n not in wires)
@@ -956,20 +964,17 @@ def test_dedup_window_tables_writes_each_table_once_and_serves_the_same_units(
     (each,) = {len(table) for table in tables.values()}
     assert named == tables.keys() and len(tables) < len(wires)
     assert saved == len(wires) * each - growth
-    # The dedup export saves the stripped tables less the one file that keeps them.
-    assert totals["default"]["on_disk_bytes"] - totals["dedup"]["on_disk_bytes"] == saved - sidecar
+    # The shared export saves the stripped tables less the one file that keeps them.
+    assert totals["legacy"]["on_disk_bytes"] - totals["shared"]["on_disk_bytes"] == saved - sidecar
 
-    assert "shared_alphabets" not in records["default"]
-    assert records["dedup"]["shared_alphabets"] == {
-        "file": SIDECAR_NAME, "sha256": hashlib.sha256((dedup / SIDECAR_NAME).read_bytes()).hexdigest(),
+    assert "shared_alphabets" not in records["legacy"]
+    assert records["shared"]["shared_alphabets"] == {
+        "file": SIDECAR_NAME, "sha256": hashlib.sha256((shared / SIDECAR_NAME).read_bytes()).hexdigest(),
         "tables": {key: len(table) for key, table in sorted(tables.items())}}
-    assert merged_record["shared_alphabets"] == records["dedup"]["shared_alphabets"]
-    configs = {name: json.loads((out / "config.json").read_text())["quantization_config"]
-               for name, out in outs.items()}
-    assert [configs[name]["schema_minor"] for name in outs] == [SCHEMA_MINOR, SHARED_ALPHABET_SCHEMA_MINOR]
-    assert configs["dedup"]["tp_agnostic"] is True
+    assert merged_record["shared_alphabets"] == records["shared"]["shared_alphabets"]
+    assert config["tp_agnostic"] is True
 
-    (group,) = [g for g in configs["dedup"]["config_groups"].values() if STACK in g["targets"]]
+    (group,) = [g for g in config["config_groups"].values() if STACK in g["targets"]]
     declared = validate_tessera_moe_scheme(group["scheme"], STACK)
     for group_name in MOE_GROUPS:
         for role in expert_role_declarations(declared["groups"][group_name]):
@@ -980,12 +985,11 @@ def test_dedup_window_tables_writes_each_table_once_and_serves_the_same_units(
                     read(blob, role, STACK)
 
 
-@pytest.mark.parametrize("extra", [(), ("--dedup-window-tables",)], ids=["self-contained", "dedup"])
 def test_a_source_shard_named_as_the_sidecar_is_refused_before_any_encode(
-        tmp_path, monkeypatch, cpu_trellis_patch, extra):
+        tmp_path, monkeypatch, cpu_trellis_patch):
     """Codex R1 P0-1 on #3086: an exported shard keeps its source name.  A source shard
     named ``tessera_shared_alphabets.safetensors`` would be overwritten by the sidecar while
-    the weight index still names it, and without the flag the loader would read it as a
+    the weight index still names it, and the loader would read it as a
     sidecar.  The exporter refuses it by name before it encodes or writes a shard."""
     import export_moe_write_support as support
     from tessera.shared_alphabet import SIDECAR_NAME
@@ -1003,15 +1007,14 @@ def test_a_source_shard_named_as_the_sidecar_is_refused_before_any_encode(
     scales, plan = _nvfp4_scales(experts=2), {STACK: {"grid": "E2M1x2", "q256": 896}}
     with pytest.raises(SystemExit, match=f"source shard {SIDECAR_NAME}: that file name is reserved"):
         _export(tmp_path, monkeypatch, _nvfp4_stack_tensors(experts=2), plan, "--device", "cpu",
-                "--input-scales", str(_input_scales_file(tmp_path, scales)), *extra,
+                "--input-scales", str(_input_scales_file(tmp_path, scales)),
                 config=_nvfp4_config(experts=2))
     assert not (tmp_path / "out" / SIDECAR_NAME).exists()
     assert not (tmp_path / "out" / "config.json").exists()
 
 
-@pytest.mark.parametrize("extra", [(), ("--dedup-window-tables",)], ids=["self-contained", "dedup"])
 def test_an_indexed_source_shard_that_resolves_to_the_sidecar_is_refused_before_any_encode(
-        tmp_path, monkeypatch, cpu_trellis_patch, extra):
+        tmp_path, monkeypatch, cpu_trellis_patch):
     """Codex R3 P0-1 on #3086: the index's shard name ``./tessera_shared_alphabets.safetensors``
     passed the literal ``SIDECAR_NAME in shards`` check, and ``out / name`` is the sidecar's
     path.  The exporter refuses each indexed shard that is not a bare file name before it
@@ -1034,7 +1037,7 @@ def test_an_indexed_source_shard_that_resolves_to_the_sidecar_is_refused_before_
     scales, plan = _nvfp4_scales(experts=2), {STACK: {"grid": "E2M1x2", "q256": 896}}
     with pytest.raises(ValueError, match=f"shard must be a local filename: '\\./{SIDECAR_NAME}'"):
         _export(tmp_path, monkeypatch, _nvfp4_stack_tensors(experts=2), plan, "--device", "cpu",
-                "--input-scales", str(_input_scales_file(tmp_path, scales)), *extra,
+                "--input-scales", str(_input_scales_file(tmp_path, scales)),
                 config=_nvfp4_config(experts=2))
     assert not (tmp_path / "out" / SIDECAR_NAME).exists()
     assert not (tmp_path / "out" / "config.json").exists()

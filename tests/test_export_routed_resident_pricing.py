@@ -16,6 +16,8 @@ import hashlib
 
 import pytest
 
+from _serving_wire import legacy_export
+
 torch = pytest.importorskip("torch")
 
 from tessera import kernel_window_gemv as kg
@@ -458,6 +460,8 @@ def _export(tmp_path_factory, request, solves, target, library):
     with out.with_suffix(".lock").open("a") as lock, pytest.MonkeyPatch.context() as monkeypatch:
         fcntl.flock(lock, fcntl.LOCK_EX)
         if not out.exists():
+            # Exercise historical v88 repricing. The shared and distinct table cases below use v89.
+            legacy_export(monkeypatch)
             monkeypatch.setattr(*solves)
             monkeypatch.delenv(routed_fused.ENV_E4M3_MMA, raising=False)
             monkeypatch.setattr(export, "encode_linear_planes", partial(export.encode_linear_planes, scale_refit=0))
@@ -1023,10 +1027,12 @@ def _export_two_experts(tmp_path, monkeypatch, grid, q256, target, hidden, inter
     with safetensors_torch.safe_open(str(out / "model.safetensors"), framework="pt") as handle:
         wires = {key: handle.get_tensor(key).numpy().tobytes()
                  for key in handle.keys() if key.startswith(STACK) and key.endswith(".wire")}
+    from tessera.shared_alphabet import checkpoint_tables
+    shared = checkpoint_tables(out)
     parsed = {(role["group"], role["role"], role["storage_expert"]): parse_compact_expert(
-                  wires[role["wire"]], device="cpu")[0]
+                  wires[role["wire"]], device="cpu", shared_tables=shared)[0]
               for role in record["roles"]}
-    return manifest, record, wires, parsed
+    return manifest, record, wires, parsed, shared
 
 
 def _one_shard(*rows):
@@ -1053,7 +1059,7 @@ def test_written_wires_match_native_owner_across_all_libraries_shared_and_distin
     from tessera.unit_codec import served_table_sha256
 
     experts = 2
-    manifest, record, wires, parsed = _export_two_experts(tmp_path, monkeypatch, grid, q256, target, hidden, inter,
+    manifest, record, wires, parsed, sidecar = _export_two_experts(tmp_path, monkeypatch, grid, q256, target, hidden, inter,
                                                           tables)
     digests = {served_table_sha256(wire.metadata) for wire in parsed.values()}
     assert len(digests) == (1 if tables == "shared" else 3)
@@ -1090,7 +1096,7 @@ def test_written_wires_match_native_owner_across_all_libraries_shared_and_distin
         assert tuple(int(t.shape[0]) for t in held) == (1, 2, 1)
         assert held[0] is held[2] and held[1] is not held[0] and held[1].data_ptr() != held[0].data_ptr()
     assert record["resident_bytes_resident_mode"] == actual
-    assert export.reprice_routed_tables(manifest, wires.__getitem__) == manifest
+    assert export.reprice_routed_tables(manifest, wires.__getitem__, shared_tables=sidecar) == manifest
 
 
 @pytest.mark.parametrize("grid,q256,family,hidden,inter", _one_shard(
@@ -1109,7 +1115,7 @@ def test_written_wires_match_the_rdna_owner_shared_and_distinct(tmp_path, monkey
     from tessera.serving import rdna_a4_dispatch, rdna_target, rdna_window_dispatch
 
     experts = 2
-    manifest, record, wires, parsed = _export_two_experts(tmp_path, monkeypatch, grid, q256, "gfx1201", hidden, inter,
+    manifest, record, wires, parsed, sidecar = _export_two_experts(tmp_path, monkeypatch, grid, q256, "gfx1201", hidden, inter,
                                                           tables)
     monkeypatch.setattr(kernel_wire, "window_repack_stream_cuda", lambda plane, *, out, **_kw: out)
     monkeypatch.setattr(rdna_target, "require_rdna_device", lambda device, context="": "gfx1201")
@@ -1128,7 +1134,7 @@ def test_written_wires_match_the_rdna_owner_shared_and_distinct(tmp_path, monkey
     assert tuple(owner.w2.tables.shape) == (1, 1, 1 << WINDOW_BITS)
     assert (owner.w2.tables is owner.w13.tables) == shared
     assert record["resident_bytes_resident_mode"] == owner.resident_bytes() + (0 if family == "e2m1" else 4 * experts)
-    assert export.reprice_routed_tables(manifest, wires.__getitem__) == manifest
+    assert export.reprice_routed_tables(manifest, wires.__getitem__, shared_tables=sidecar) == manifest
 
 
 @pytest.mark.parametrize("text, layers", [

@@ -4,6 +4,8 @@ import json
 
 import pytest
 
+from _serving_wire import inline_unit
+
 from tessera.cached_unit import CachedUnitBundle
 import reuse_authority_fixture as fixture
 from reuse_authority_fixture import AUTHORITY
@@ -185,7 +187,7 @@ def test_actual_mixed_producers_export_complete_dense_and_expert_roster(
         '--producer-authority', str(fixture.PATH), '--cached-units-sha256', digest])
     exporter.main()
     with safe_open(str(out / 'model.safetensors'), framework='pt') as handle:
-        actual = [member.blob for name in handle.keys() if name.endswith(('.wire', '.wire_bytes'))
+        actual = [inline_unit(out, member) for name in handle.keys() if name.endswith(('.wire', '.wire_bytes'))
                   for member in parse_fused(handle.get_tensor(name).numpy().tobytes())]
     assert len(actual) == len(tensors) == 6
     assert sorted(actual) == sorted(originals.values())
