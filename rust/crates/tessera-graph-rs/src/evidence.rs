@@ -916,15 +916,14 @@ impl Evidence {
         path: &str,
         aliases: &FxHashMap<String, Vec<String>>,
         all: &FxHashMap<String, Facts>,
-    ) -> Set {
+    ) -> Result<Set> {
         let facts = &all[path];
         let mut modules = Set::default();
         for name in facts.names.iter().filter(|n| !facts.deferred.contains(*n)) {
             let found = self.imported(name, aliases, all, &[]);
-            assert!(
-                !name.starts_with('.') || !found.is_empty(),
-                "{path} imports {name:?}, and no repository module name ends in it (#2591)"
-            );
+            if name.starts_with('.') && found.is_empty() {
+                bail!("{path} imports {name:?}, and no repository module name ends in it (#2591)");
+            }
             modules.extend(found);
         }
         if facts.dynamic {
@@ -951,10 +950,10 @@ impl Evidence {
             }
         }
         modules.remove(path);
-        modules
+        Ok(modules)
     }
 
-    pub fn edges(&self, path: &str) -> Set {
+    pub fn edges(&self, path: &str) -> Result<Set> {
         self.edges_with(path, &self.aliases, &self.facts)
     }
 
@@ -1022,7 +1021,7 @@ impl Evidence {
 
     pub fn data(&self, path: &str) -> Result<Set> {
         let facts = &self.facts[path];
-        let mut imports = self.edges(path);
+        let mut imports = self.edges(path)?;
         imports.extend(self.programs(path));
         let mut files: Set = facts
             .paths
@@ -1054,7 +1053,7 @@ impl Evidence {
 
     pub fn tree_reads(&self, path: &str) -> Result<Set> {
         let facts = &self.facts[path];
-        let mut imports = self.edges(path);
+        let mut imports = self.edges(path)?;
         imports.extend(self.programs(path));
         let mut found: Set = facts
             .patterns
@@ -1093,10 +1092,10 @@ impl Evidence {
             .collect::<Result<_>>()?;
         let mut facts = self.facts.clone();
         facts.extend(extra.into_iter().cloned().zip(read));
-        Ok(modules
+        modules
             .iter()
-            .map(|path| (path.clone(), self.edges_with(path, &aliases, &facts)))
-            .collect())
+            .map(|path| Ok((path.clone(), self.edges_with(path, &aliases, &facts)?)))
+            .collect()
     }
 }
 
@@ -1932,6 +1931,21 @@ mod tests {
                 .contains("not a regular file")
         );
         assert!(read_text(directory.path(), false).is_err());
+    }
+
+    #[test]
+    fn a_relative_importer_name_that_ends_no_module_is_an_error_not_a_panic() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join("src/tessera")).unwrap();
+        std::fs::write(root.path().join("pyproject.toml"), "").unwrap();
+        let source = "from importlib import import_module\nimport_module('.absent', __name__)\n";
+        std::fs::write(root.path().join("src/tessera/a.py"), source).unwrap();
+        let files = vec!["pyproject.toml".to_string(), "src/tessera/a.py".to_string()];
+        let evidence = Evidence::new(root.path(), files).unwrap();
+        assert_eq!(
+            evidence.edges("src/tessera/a.py").unwrap_err().to_string(),
+            "src/tessera/a.py imports \".absent\", and no repository module name ends in it (#2591)"
+        );
     }
 
     #[test]
