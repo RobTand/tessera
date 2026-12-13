@@ -14,7 +14,7 @@ from tessera.serving import nvfp4_quant
 def test_extension_platform_gate(monkeypatch, token):
     monkeypatch.setattr(nvfp4_quant, "probed_platform_token", lambda device, torch: token)
     loaded = []
-    monkeypatch.setattr(nvfp4_quant, "_load", loaded.append)
+    monkeypatch.setattr(nvfp4_quant, "_load", lambda token, *configuration: loaded.append(token))
     if token in E2M1_MMA_PLATFORMS:
         nvfp4_quant.extension()
         assert loaded == [token]

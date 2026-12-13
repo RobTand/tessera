@@ -1,10 +1,11 @@
 """Load the registered NVFP4 library and quantize contiguous BF16 rows."""
 from functools import cache
+import os
 
 import torch
 
 from tessera.e4m3_operands import E2M1_MMA_PLATFORMS
-from tessera.load_built import load_built
+from tessera.load_built import ENV, RECORD_ENV, load_built
 from tessera.serving.ext import STOCK_NVFP4_MODULE_NAME, native_source_path
 
 from . import ext
@@ -17,7 +18,8 @@ def extension(device=None):
     token = probed_platform_token(device, torch)
     if token not in E2M1_MMA_PLATFORMS:
         raise ValueError(f"{token} cannot run multi-term NVFP4. It requires sm_120a or sm_121a")
-    return _load(token)
+    # The retained-bank configuration is part of the key, so a changed bank is validated again.
+    return _load(token, os.environ.get(ENV), os.environ.get(RECORD_ENV))
 
 
 def cflags(token):
@@ -34,7 +36,7 @@ def retained_flags_match(token, flags):
 
 
 @cache
-def _load(token):
+def _load(token, *configuration):
     from torch.utils.cpp_extension import _get_build_directory, load
 
     suffix = "" if token == "sm_121" else "_sm120"
