@@ -22,8 +22,8 @@ contract on a layout and a kernel built for bandwidth:
   shuffle.  A state is a funnel shift by an immediate and a mask; the value
   is one shared-memory lookup (the 2^14 table as bf16, 32 KB, exact for
   E4M3 and for the bf16 value family alike); the product is one FMA per
-  batch row.  Warps split an item's columns, reduce through shared memory,
-  and retire one coalesced ``atomicAdd`` per output.
+  batch row. Warps split an item's columns and write FP32 sums to shared
+  memory. The kernel adds them in warp order in FP64.
 * **Blocks loop over items**, so the table is staged once per resident
   block, not once per tile.
 
@@ -41,7 +41,7 @@ Scope, stated: window body at L=14, CHANNEL plane, scalar 256-code grid with a
 state** (the kernel supplies ``state_{-1} = 0``, so a tensor-parallel row
 shard is refused with the two lanes that do serve it named), the rates the
 kernel declares (:data:`SUPPORTED_RATES`, read off ``window_gemv.cu``: R=3
-would need 6-byte lanes and is refused with the fallback named), M <= 8.  The activation contract is W4A16: ``x`` is bf16, accumulation fp32.
+would need 6-byte lanes and is refused with the fallback named), M <= 8.  W4A16 uses BF16 activations and FP32 products.
 The scope is PUBLISHED -- ``runtime_contract.json``
 ``native_extensions[tessera_window_gemv].lane.requires``, contract v20 --
 and :func:`prepare_from_parsed` refuses through the same decision every
@@ -1235,12 +1235,9 @@ def window_gemv(unit: WindowGemvUnit, x: torch.Tensor, *, out: "torch.Tensor | N
     """``x [M, K] bf16 -> [M, rows] fp32``: the wire read directly.
 
     Without ``out`` this is the functional custom op ``tessera_window_gemv::gemv``
-    -- the shape a compiled forward traces (module docstring).  ``out`` is the
-    bench's instrument: a caller-owned zeroed fp32 ``[M_tile, rows]`` buffer
-    the launch writes into eagerly through the same concrete launch (split-K
-    launches accumulate unscaled partials and rescale the whole slice in place,
-    so a buffer that is not zeroed holds no defined value); never a serving
-    path, and not traceable.
+    that a compiled forward traces. Benchmarks can pass an FP32 ``[M_tile, rows]``
+    output buffer in eager mode. Split launches reduce FP64 partials in
+    split order before they apply the scale and write the output.
     ``ablation``: 0 the kernel; 1 no table gather; 2 no wire read; 3 no FMA;
     4 neither read -- the instruments behind the receipt, never a result.
     """
@@ -1289,7 +1286,7 @@ def decode_values(unit: WindowGemvUnit) -> torch.Tensor:
     unchanged: the tile is the table's values, and the per-row fp32
     ``unit.scale`` goes to the GEMM epilogue
     (``y_i = s_i * sum_k t_ik x_k``), exactly as the fused GEMV applies it
-    once on the accumulated fp32 output.
+    once to the FP64 sum before the FP32 store.
     """
     if unit.family != "value":
         raise GrammarError("decode_values is the value family's tile; use decode_fp8 for E4M3")

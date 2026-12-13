@@ -745,7 +745,7 @@ __global__ void __launch_bounds__(256, 2) routed_proj_grouped(
     }
 }
 
-// Wave 6 BK=256 grouped prefill projection (2 CTAs/SM, 38,400 B SMEM, 0 spills):
+// BK=256 grouped prefill projection with FP64 sums across K64 fragments.
 // MW=4, NW=2, NPW=2 (BN=32), GW=3 (G=12 chunks = 96 T=2 routes or 192 T=1 routes), BK=256.
 // Overlaps DRAM B streaming (ld.global.cs.L2::256B -> bq_r registers, L2 evict-first so weights
 // never evict A or intermediates) with 4x ldmatrix.x4 OMMA.SF.16864 K-steps; stages L2-resident
