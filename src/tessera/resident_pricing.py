@@ -367,13 +367,21 @@ FUSED_DENSE_MIN_COLS = 4 * ROUTED_FUSED_BLOCK_COLS
 FUSED_DENSE_ROW_QUANTUM = 4
 
 
+class DenseLaneError(ValueError):
+    field = "lane"
+
+
+class DenseLibraryError(ValueError):
+    field = "native_library"
+
+
 def fused_table_element_bytes(family: str, native_library: str | None) -> int:
     """Byte width per 14-bit table entry for a CUDA fused dense/tied-vocab library."""
     libraries = DENSE_FUSED_LIBRARIES.get(family)
     if libraries is None:
         raise ValueError(f"no CUDA fused dense table width for family {family!r}")
     if type(native_library) is not str or native_library not in libraries:
-        raise ValueError(
+        raise DenseLibraryError(
             f"{family} LANE_FUSED dense resident accounting requires native_library in "
             f"{libraries}, got {native_library!r}"
         )

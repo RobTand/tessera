@@ -808,13 +808,19 @@ def test_served_window_matrix_records_actual_bytes_and_detects_table_changes(mon
     assert torch.equal(decode_window_bytes(changed["bytes"]), decoded)
 
 
-def test_projection_matrix_reaches_padding_and_all_direct_buffer_dtypes():
+def test_projection_matrix_reaches_padding_and_all_direct_buffer_dtypes(monkeypatch):
     module = _load()
+    monkeypatch.setenv("TESSERA_FUSED_E4M3_MMA", "auto")
     cases = module._projection_cases()
     assert {case.condition for case in cases} == {"nope", "head", "mla"}
     assert {case.grid.name for case in cases} == {"E4M3", "BF16", "E2M1x2"}
     for case in cases:
         record = module.projection_record(case)
+        if case.grid.name == "E4M3" and case.condition == "head":
+            with monkeypatch.context() as patch:
+                patch.setenv("TESSERA_FUSED_E4M3_MMA", "f16")
+                wide = module.projection_record(case)
+            assert wide["native_resident_bytes"] - record["native_resident_bytes"] == 1 << 14
         assert record["encoded_rows"] == record["source_rows"] + record["padding_rows"]
         assert record["container_bytes"] >= record["wire_accounted_bytes"]
         assert record["resident_bytes"] == record["native_resident_bytes"] + record["direct_buffer_bytes"]
