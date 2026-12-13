@@ -9229,6 +9229,16 @@ and both widths give the same bits.
 - Not measured: other devices, K other than 2048, other role row counts and
   launches of more than one role.
 
+**Empty 16-row blocks.** `routed_fused_kernel` skips a consumer warp's 16-row
+MMA blocks that lie wholly past the item's `mb` routes, at every superblock
+width. A warp with no live block skips its A and B fragment loads and its
+`mma.sync`. Before this change the 64-route one-term launch ran every block,
+also at M = 1. The epilogue stores no row at or past `mb`, so the result is
+the same bits. The `BAR_FULL0` waits and `BAR_EMPTY0` arrivals stay outside
+the skip. The skip also removes the B loads of an empty warp in the wide and
+two-term launches. GB10 qualification is pending (Phase-2 v89): bit equality
+at each width, registers and 0 spills, and decode tokens per joule.
+
 Prefill shapes, whose items fill whole waves or whose partials outweigh the
 idle tail, run the unsplit kernel. Two runs are bitwise equal in both regimes and a captured
 forward replays (the work counter is zeroed inside the region; the partial is
