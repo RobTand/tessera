@@ -8900,6 +8900,28 @@ once, for CUDA and RDNA, before it checks the stack geometry, and
 TP1 refusal exists (tessera#2803). The export's `--fit-tp-size` asks the same
 rule of each routed stack in `check_native_class_geometry` and refuses with the loader's
 message, so no export prices a per-rank fit that the loader refuses (tessera#2406).
+
+**Producer-stated dense TP axis (tessera#2406 Option (c)).** A dense entry in
+`tessera.serving_plan.v1` can set `tp_axis` to one of `serving_plan.TP_AXES`:
+`column` (ColumnParallelLinear and its merged and QKV forms cut the output rows),
+`row` (RowParallelLinear cuts the input columns) or `none` (ReplicatedLinear).
+The producer states the axis because the contract's construction block records
+no layer class for an offered Linear. The field is optional. A routed stack entry
+cannot set it. All members of one fused module must state the same axis, or none
+of them. A vocabulary owner (the LM head and the embedding) can state only `column`.
+When an export with `--fit-tp-size` above 1 has a stated axis, the exporter cuts
+each role with `serving_plan.dense_rank_shape`. It refuses an axis that does not
+divide. It applies the whole-role shape rule to each rank tile: `e2m1_shape_reason`
+for E2M1, and whole tuples of rows with a multiple of 16 columns for the other
+grids. Thus a Qwen4 GDN `in_proj_b`/`in_proj_a` with 32 rows on `column` is refused
+at TP2: the 16-row tile has no native E2M1 launch. The same 32-row owner on
+`none` is admitted. A `row` module is K-sharded. The exporter calls
+`require_full_activation_k` for it, which refuses a T2 operator and admits a plain
+operator. These are structural refusals, so `--allow-unserveable` does not
+override them. An omitted axis or `--fit-tp-size 1` leaves the export unchanged.
+A stated axis that every rank can serve changes no written byte. The rule assumes
+no KV-head replication (`sharding.layer_replicas`). Qwen4 at TP2 has none. The
+loader still asks the wire's own cut granularity (`slicing.can_shard`) at load.
 NVFP4 returns packed low-nibble-first
 codes, linear group-16 UE4M3 scales and one FP32 quantization multiplier per term and row.
 FP8 returns E4M3FN codes and unfloored FP32 dequantization scales.

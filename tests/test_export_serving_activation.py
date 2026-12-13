@@ -632,3 +632,27 @@ def test_fit_tp_refuses_the_e2m1_rank_shape_the_loader_refuses():
     for tp, why in ((4, "TP4 down_proj: 128 columns"), (8, "TP8 gate_proj: 64 rows")):
         with pytest.raises(SystemExit, match=why):
             export.check_native_class_geometry(record, fit_tp_size=tp)
+
+
+def test_dense_rank_fit_admits_what_one_rank_serves_and_refuses_what_it_cannot():
+    """#2406 Option (c), at the rule: the stated axis decides each rank's tile and K."""
+    from types import SimpleNamespace
+
+    e2m1, e4m3 = export.grid_for("E2M1x2"), export.grid_for("E4M3")
+    ba = [SimpleNamespace(tensor=f"{m}.weight", role=m, rows=32) for m in ("in_proj_b", "in_proj_a")]
+    ba_plan = {part.tensor: (e2m1, 896, 32, 2048) for part in ba}
+    o_proj = [SimpleNamespace(tensor="o_proj.weight", role="o_proj", rows=2048)]
+    o_plan = {"o_proj.weight": (e4m3, 1024, 2048, 4096)}
+    static = export.module_activation_contract(export.NVFP4, {}, "in_proj_ba")
+    # Controls: a replicated 32-row E2M1 owner keeps its rows; a plain operator
+    # quantizes over the rank-local K, so a row owner may use it.
+    export.require_dense_rank_fit("gate", ba, ba_plan, static, "none", 2)
+    export.require_dense_rank_fit("o_proj", o_proj, o_plan, "fp8_per_token_dynamic", "row", 2)
+    with pytest.raises(SystemExit, match=r"role in_proj_b: rank tile \[16, 2048\]: 16 rows"):
+        export.require_dense_rank_fit("in_proj_ba", ba, ba_plan, static, "column", 2)
+    with pytest.raises(SystemExit, match=f"{FP8_T2} requires a full-logical-K"):
+        export.require_dense_rank_fit("o_proj", o_proj, o_plan, FP8_T2, "row", 2)
+    export.require_vocab_parallel_axis("lm_head.weight", "column")
+    for axis in ("row", "none"):
+        with pytest.raises(SystemExit, match=f"its tp_axis is 'column', not '{axis}'"):
+            export.require_vocab_parallel_axis("lm_head.weight", axis)

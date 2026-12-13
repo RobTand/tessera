@@ -23,6 +23,9 @@ the exporter refuses mixed NVFP4 schedules before writing bytes.
 Each grid entry can select a compatible ``activation_contract``. Omission
 selects the family's legacy operator. Fused members share one operator,
 and one routed stack selects the operator for both GEMMs.
+A dense entry may state its ``tp_axis`` (``TP_AXES``): the axis the vLLM
+Linear that serves it cuts at tensor-parallel degree above one. The producer
+states it (#2406 Option (c)); the exporter checks each rank's tile against it.
 One field name -- ``producer_annotations`` -- is the PRODUCER
 ANNOTATION: a JSON object the exporter copies through to the published plan
 verbatim and never reads (#691 item 6).  It carries whatever sidecar the
@@ -61,7 +64,12 @@ PRODUCER_ANNOTATIONS = "producer_annotations"
 STACK_SUFFIX = ".experts"
 
 _PASSTHROUGH = ("PASSTHROUGH", "BF16")
-_OWNED_FIELDS = ("grid", "q256", "source_layout", "unit_q256", "activation_contract")
+_OWNED_FIELDS = ("grid", "q256", "source_layout", "unit_q256", "activation_contract", "tp_axis")
+
+#: The ``tp_axis`` vocabulary: ``column`` cuts output rows (ColumnParallelLinear
+#: and its merged/QKV forms), ``row`` cuts input columns (RowParallelLinear),
+#: ``none`` cuts nothing (ReplicatedLinear).
+TP_AXES = ("column", "row", "none")
 _SOURCE_LAYOUTS = ("unpacked_per_expert", "out_first_chunked", "in_first_interleaved")
 
 
@@ -143,6 +151,15 @@ def validate_serving_plan(entries) -> None:
                 raise ValueError(
                     f"has an invalid entry {name!r}: source_layout "
                     f"{layout!r} is not one of {_SOURCE_LAYOUTS}")
+        if "tp_axis" in spec:
+            if not isinstance(name, str) or name.endswith(STACK_SUFFIX):
+                raise ValueError(
+                    f"has an invalid entry {name!r}: tp_axis is a dense field; a "
+                    f"{STACK_SUFFIX} stack cuts each expert on its own fixed axes")
+            if type(spec["tp_axis"]) is not str or spec["tp_axis"] not in TP_AXES:
+                raise ValueError(
+                    f"has an invalid entry {name!r}: tp_axis {spec['tp_axis']!r} "
+                    f"is not one of {TP_AXES}")
         unit_rates = spec.get("unit_q256")
         if "unit_q256" in spec:
             if not isinstance(name, str) or not name.endswith(STACK_SUFFIX):
@@ -155,6 +172,19 @@ def validate_serving_plan(entries) -> None:
                     raise ValueError(
                         f"{name!r}: unit_q256[{unit!r}] must name a canonical projected "
                         f"unit with a positive integer rung, got {rung!r}")
+
+
+def dense_rank_shape(rows: int, cols: int, tp_axis: "str | None", tp_size: int) -> tuple[int, int]:
+    """One rank's ``(rows, cols)`` of a dense Linear cut ``tp_size`` ways on ``tp_axis``."""
+    if tp_size == 1 or tp_axis in (None, "none"):
+        return rows, cols
+    cut = TP_AXES.index(tp_axis)
+    shape = [rows, cols]
+    if shape[cut] % tp_size:
+        raise ValueError(f"tp_axis {tp_axis!r} cuts {shape[cut]} {('rows', 'columns')[cut]} "
+                         f"{tp_size} ways, which does not divide")
+    shape[cut] //= tp_size
+    return shape[0], shape[1]
 
 
 def family_for(grid) -> str:

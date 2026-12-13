@@ -216,7 +216,8 @@ from tessera.serving_parts import (  # noqa: E402
     source_input_scale_key, static_input_scale_bytes, summarize_modules, validate_explicit_plan,
     wire_input_scale_key, write_serving_manifest)
 from tessera.serving_plan import (  # noqa: E402
-    SERVING_PLAN_SCHEMA, family_for, module_scheme_key, split_serving_plan, validate_serving_plan)
+    SERVING_PLAN_SCHEMA, dense_rank_shape, family_for, module_scheme_key, split_serving_plan,
+    validate_serving_plan)
 
 WIRE_MANIFEST_NAME = "tessera_serving_manifest.json"
 STOCK_TWIN_MANIFEST_NAME = "tessera_stock_twin_manifest.json"
@@ -2050,6 +2051,39 @@ def _e2m1_stack_resident_bytes(experts: int, layouts, *, expert_classes, tp_size
                          + 2 * static_input_scale_bytes(NVFP4, activation_contract))
 
 
+def require_vocab_parallel_axis(name, axis):
+    """A vocabulary owner (LM head, embedding) is cut on its vocab rows: a stated ``tp_axis`` is ``column``."""
+    if axis not in (None, "column"):
+        raise SystemExit(f"{name}: a vocab-parallel owner cuts its vocabulary rows, so its tp_axis "
+                         f"is 'column', not {axis!r}")
+
+
+def require_dense_rank_fit(module, parts, plan, operator, axis, tp_size):
+    """Refuse a dense module that one of ``tp_size`` ranks cannot serve on its ``tp_axis`` (#2406).
+
+    Each role's rank tile is held to the same shape rule as the whole role, and a
+    K-sharded (``row``) module to the loader's full-logical-K activation rule.
+    """
+    from tessera.serving.scheme import e2m1_shape_reason, require_full_activation_k
+
+    where = f"{module} (tp_axis {axis!r}, --fit-tp-size {tp_size})"
+    try:
+        require_full_activation_k(where, operator, axis == "row")
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from exc
+    for part in parts:
+        grid, cols = plan[part.tensor][0], plan[part.tensor][3]
+        try:
+            rows, cols = dense_rank_shape(part.rows, cols, axis, tp_size)
+        except ValueError as exc:
+            raise SystemExit(f"{where} role {part.role}: {exc}") from exc
+        reason = (e2m1_shape_reason(rows, cols) if family_for(grid) == NVFP4 else
+                  None if not (rows % (grid.arity * 32) or cols % 16) else
+                  f"{grid.name} needs rows in whole tuples of {grid.arity * 32} and columns a multiple of 16")
+        if reason is not None:
+            raise SystemExit(f"{where} role {part.role}: rank tile [{rows}, {cols}]: {reason}")
+
+
 def check_native_class_geometry(record, *, fit_tp_size=1, allow_unserveable=False, overrides=None,
                                 target_platform: str | None = None,
                                 placement_may_vary: bool = False):
@@ -3433,6 +3467,7 @@ def _main(resources):
     if embedding_weight is not None:
         choice = plan_snapshot.entries[embedding_weight]
         if isinstance(choice, dict):
+            require_vocab_parallel_axis(embedding_weight, choice.get("tp_axis"))
             if dense_phase:
                 raise SystemExit(f"{embedding_weight}: embedding_gather does not support the dense handoff")
             try:
@@ -3863,6 +3898,11 @@ def _main(resources):
     geometry_passthrough: list[str] = []
     owner_of = construction_owner(src_config)
     for module, members in list(modules.items()):
+        axes = {plan_snapshot.entries[m].get("tp_axis") if m in explicit else None for m in members}
+        if len(axes) > 1:
+            raise SystemExit(f"{module}: members {members} state tp_axis {sorted(map(str, axes))}; one "
+                             "vLLM Linear cuts one axis, so every member states the same tp_axis or none does")
+        axis, = axes
         sizes = attested_partitions(owner_of(module), module, members)
         if sizes is None:
             geometry_unattested.append(module)
@@ -3879,6 +3919,7 @@ def _main(resources):
             if len(parts) != 1:
                 raise SystemExit(f"{name}: the LM head requires one whole-weight role")
             part, = parts
+            require_vocab_parallel_axis(name, axis)
             grid, q256, rows, cols = plan[name]
             recipe = served_recipe(grid, q256)
             scheme = {"family": family_for(grid), "q256": q256, "rows": part.rows, "columns": cols,
@@ -3901,6 +3942,8 @@ def _main(resources):
                 reason = e2m1_shape_reason(part.rows, part_cols)
                 if reason is not None:
                     raise SystemExit(f"{module} role {part.role}: {reason}")
+        if axis is not None and args.fit_tp_size > 1:
+            require_dense_rank_fit(module, parts, plan, operators[members[0]], axis, args.fit_tp_size)
         unfit = [part for part in parts
                  if family_for(plan[part.tensor][0]) != NVFP4
                  and part.rows % (plan[part.tensor][0].arity * 32)]

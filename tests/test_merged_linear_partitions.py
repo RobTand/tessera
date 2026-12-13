@@ -19,6 +19,7 @@ nothing, and the manifest says so.
 from __future__ import annotations
 
 import copy
+from functools import partial
 import importlib.util
 import json
 from pathlib import Path
@@ -423,12 +424,43 @@ def test_export_writes_one_rung_per_partition(tmp_path, monkeypatch):
     assert manifest["modules"][target]["q256"] == declared["role_q256"]
 
 
+QWEN4_LAYER = "model.language_model.layers.1."
+
+
+def _qwen4_export(tmp_path, monkeypatch, groups, entry_for, *argv, tensors=None, plan=None):
+    """Export one Qwen4 body layer. ``groups``: owner -> (members, partitions, rows[, cols])."""
+    import torch
+    from export_serving_support import _write
+
+    arch = "Qwen4MoeForConditionalGeneration"
+    tensors, plan, sizes = dict(tensors or {}), dict(plan or {}), {}
+    for owner, (members, partitions, rows, *cols) in groups.items():
+        sizes["language_model.model.layers.*." + owner] = partitions
+        prefix = QWEN4_LAYER + owner.rsplit(".", 1)[0] + "."
+        for i, (member, count) in enumerate(zip(members, rows)):
+            name = prefix + member + ".weight"
+            tensors[name] = torch.full((count, *(cols or [32])), i + 1, dtype=torch.bfloat16)
+            plan[name] = entry_for(owner, member)
+    config = {"architectures": [arch], "hidden_size": 32, "model_type": "qwen4_moe"}
+    tmp_path.mkdir(exist_ok=True)
+    src = _write(tmp_path, tensors, config)
+    entry = {"architecture": arch, "supports_quant": False, "runtime": {"image": "fixture"}, "model": config,
+             "hf_to_vllm_mapper_unstacked": {"orig_to_new_prefix": {"model.language_model.": "language_model.model."}},
+             "output_sizes": sizes, "offered": list(sizes), "never_offered": [], "offered_non_linear": []}
+    monkeypatch.setattr(exporter, "construction_entry", lambda architectures: entry)
+    monkeypatch.setattr(exporter, "encode_linears_planes", partial(exporter.encode_linears_planes, scale_refit=0))
+    path = tmp_path / "plan.json"
+    path.write_text(json.dumps(plan))
+    out = tmp_path / "out"
+    monkeypatch.setattr("sys.argv", ["export", str(src), str(out), "--plan-json", str(path), "--device", "cpu", *argv])
+    exporter.main()
+    return out
+
+
 def test_qwen4_dense_export_preserves_source_order_and_indexer(tmp_path, monkeypatch):
     import torch
-    from export_serving_support import _write, written_scheme
+    from export_serving_support import written_scheme
 
-    layer = "model.language_model.layers.1."
-    arch = "Qwen4MoeForConditionalGeneration"
     groups = {
         "linear_attn.in_proj_qkvz": (["in_proj_qkv", "in_proj_z"], [32, 32, 64, 64], [128, 64]),
         "linear_attn.in_proj_ba": (["in_proj_b", "in_proj_a"], [32, 32], [32, 32]),
@@ -439,30 +471,13 @@ def test_qwen4_dense_export_preserves_source_order_and_indexer(tmp_path, monkeyp
         "self_attn.o_proj": (["o_proj"], [32], [32]),
         "linear_attn.out_proj": (["out_proj"], [32], [32]),
     }
-    indexer = layer + "self_attn.indexer.index_qk_proj"
+    indexer = QWEN4_LAYER + "self_attn.indexer.index_qk_proj"
     tensors = {indexer + ".weight": torch.arange(2048).reshape(64, 32).bfloat16()}
-    plan = {indexer + ".weight": "PASSTHROUGH"}
-    sizes = {}
-    for owner, (members, partitions, rows) in groups.items():
-        sizes["language_model.model.layers.*." + owner] = partitions
-        prefix = layer + owner.rsplit(".", 1)[0] + "."
-        for i, (member, count) in enumerate(zip(members, rows)):
-            name = prefix + member + ".weight"
-            tensors[name] = torch.full((count, 32), i + 1, dtype=torch.bfloat16)
-            plan[name] = {"grid": "BF16", "q256": 896 if member == "in_proj_z" else 1024}
-    config = {"architectures": [arch], "hidden_size": 32, "model_type": "qwen4_moe"}
-    src = _write(tmp_path, tensors, config)
-    entry = {"architecture": arch, "supports_quant": False, "runtime": {"image": "fixture"}, "model": config,
-             "hf_to_vllm_mapper_unstacked": {"orig_to_new_prefix": {"model.language_model.": "language_model.model."}},
-             "output_sizes": sizes, "offered": list(sizes), "never_offered": [], "offered_non_linear": []}
-    monkeypatch.setattr(exporter, "construction_entry", lambda architectures: entry)
-    path = tmp_path / "plan.json"
-    path.write_text(json.dumps(plan))
-    out = tmp_path / "out"
-    monkeypatch.setattr("sys.argv", ["export", str(src), str(out), "--plan-json", str(path), "--device", "cpu"])
-    exporter.main()
+    out = _qwen4_export(tmp_path, monkeypatch, groups,
+                        lambda owner, member: {"grid": "BF16", "q256": 896 if member == "in_proj_z" else 1024},
+                        tensors=tensors, plan={indexer + ".weight": "PASSTHROUGH"})
     for owner, (members, partitions, _) in groups.items():
-        scheme = written_scheme(out, layer + owner)
+        scheme = written_scheme(out, QWEN4_LAYER + owner)
         roles = members
         if owner == "linear_attn.in_proj_qkvz":
             roles = ["in_proj_qkv.0", "in_proj_qkv.1", "in_proj_qkv.2", "in_proj_z"]
@@ -471,3 +486,68 @@ def test_qwen4_dense_export_preserves_source_order_and_indexer(tmp_path, monkeyp
     assert indexer in json.loads((out / "config.json").read_text())["quantization_config"]["ignore"]
     with safe_open(str(out / "model.safetensors"), framework="pt") as handle:
         assert torch.equal(handle.get_tensor(indexer + ".weight"), tensors[indexer + ".weight"])
+
+
+#: Qwen4's TP2 layer at fixture size: column owners hold 64-row partitions so a
+#: rank's BF16 tile is still whole tuples, row owners 32 columns of input.
+QWEN4_TP_GROUPS = {
+    "linear_attn.in_proj_ba": (["in_proj_b", "in_proj_a"], [64, 64], [64, 64]),
+    "self_attn.qkv_proj": (["q_proj", "k_proj", "v_proj"], [128, 64, 64], [128, 64, 64]),
+    "mlp.shared_expert.gate_up_proj": (["gate_proj", "up_proj"], [64, 64], [64, 64]),
+    "mlp.shared_expert.down_proj": (["down_proj"], [32], [32]),
+    "self_attn.o_proj": (["o_proj"], [32], [32]),
+    "linear_attn.out_proj": (["out_proj"], [32], [32]),
+}
+QWEN4_ROW_OWNERS = ("self_attn.o_proj", "linear_attn.out_proj", "mlp.shared_expert.down_proj")
+
+
+def test_qwen4_tp2_export_with_stated_axes_writes_the_bytes_of_an_unstated_plan(tmp_path, monkeypatch):
+    """#2406 Option (c): stated axes that every rank can serve change no byte."""
+    def bf16(axis):
+        return lambda owner, member: {"grid": "BF16", "q256": 1024, **(
+            {} if axis is None else {"tp_axis": "row" if owner in QWEN4_ROW_OWNERS else "column"})}
+
+    stated = _qwen4_export(tmp_path / "stated", monkeypatch, QWEN4_TP_GROUPS, bf16("stated"), "--fit-tp-size", "2")
+    unstated = _qwen4_export(tmp_path / "unstated", monkeypatch, QWEN4_TP_GROUPS, bf16(None), "--fit-tp-size", "2")
+    for name in ("model.safetensors", "config.json"):
+        assert (stated / name).read_bytes() == (unstated / name).read_bytes(), name
+    published = json.loads((stated / "tessera_serving_manifest.json").read_text())["plan"]
+    assert published[QWEN4_LAYER + "self_attn.o_proj.weight"]["tp_axis"] == "row"
+    assert published[QWEN4_LAYER + "linear_attn.in_proj_b.weight"]["tp_axis"] == "column"
+
+
+GDN_BA = {"linear_attn.in_proj_ba": (["in_proj_b", "in_proj_a"], [32, 32], [32, 32], 2048)}
+
+
+@pytest.mark.parametrize("groups, entry_for, tp, refusal", [
+    # One TP2 rank holds 16 of the 32 GDN b/a rows: no native E2M1 launch takes them.
+    (GDN_BA, lambda owner, member: {"grid": "E2M1x2", "q256": 896, "tp_axis": "column"}, 2,
+     r"linear_attn.in_proj_ba \(tp_axis 'column', --fit-tp-size 2\) role in_proj_b: rank tile \[16, 2048\]: 16 rows"),
+    # One vLLM Linear cuts one axis; an unstated member is not an agreement.
+    (GDN_BA, lambda owner, member: {"grid": "E2M1x2", "q256": 896,
+                                    "tp_axis": "column" if member == "in_proj_b" else "row"}, 2,
+     r"in_proj_ba: members .* state tp_axis \['column', 'row'\]"),
+    (GDN_BA, lambda owner, member: {"grid": "E2M1x2", "q256": 896,
+                                    **({"tp_axis": "column"} if member == "in_proj_b" else {})}, 1,
+     r"in_proj_ba: members .* state tp_axis \['None', 'column'\]"),
+    # A row owner is K-sharded: a full-logical-K operator has no collective.
+    ({"self_attn.o_proj": (["o_proj"], [64], [64], 128)},
+     lambda owner, member: {"grid": "E4M3", "q256": 1024, "tp_axis": "row",
+                            "activation_contract": "e4m3_per_row_unfloored_t2"}, 2,
+     r"self_attn.o_proj \(tp_axis 'row', --fit-tp-size 2\): e4m3_per_row_unfloored_t2 requires a full-logical-K"),
+    ({"linear_attn.out_proj": (["out_proj"], [64], [64], 512)},
+     lambda owner, member: {"grid": "E2M1x2", "q256": 896, "tp_axis": "row",
+                            "activation_contract": "e2m1_group16_ue4m3_dynamic_t2"}, 2,
+     r"linear_attn.out_proj \(tp_axis 'row', --fit-tp-size 2\): e2m1_group16_ue4m3_dynamic_t2 requires a full-logical-K"),
+    # A cut that does not divide is refused on the axis that does not divide.
+    (QWEN4_TP_GROUPS, lambda owner, member: {"grid": "BF16", "q256": 1024, "tp_axis": "column"}, 3,
+     r"role in_proj_b: tp_axis 'column' cuts 64 rows 3 ways"),
+    ({"self_attn.o_proj": (["o_proj"], [32], [32], 64)},
+     lambda owner, member: {"grid": "BF16", "q256": 1024, "tp_axis": "row"}, 3,
+     r"role o_proj: tp_axis 'row' cuts 64 columns 3 ways"),
+], ids=["gdn-ba-e2m1-column", "siblings-disagree", "sibling-unstated", "o-proj-fp8-t2",
+        "out-proj-e2m1-t2", "column-indivisible", "row-indivisible"])
+def test_qwen4_tp_export_refuses_what_a_rank_cannot_serve(tmp_path, monkeypatch, groups, entry_for, tp, refusal):
+    with pytest.raises(SystemExit, match=refusal):
+        _qwen4_export(tmp_path, monkeypatch, groups, entry_for, "--fit-tp-size", str(tp))
+    assert not (tmp_path / "out").exists()
