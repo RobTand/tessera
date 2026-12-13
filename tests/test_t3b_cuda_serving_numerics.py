@@ -68,21 +68,44 @@ def test_split_terms(live):
         assert "double2 acc" in FUSED.split("void dense_reduce_t2(Params p)")[1].split("paired_bits")[0]
         assert "paired_bits(double hi, double lo" in FUSED and "scaled_term(double dot" in FUSED
         return
+    _window_dot(3, 2, 8)
+
+
+def test_window_k64_cancellation(live):
+    if not live:
+        chunks = torch.tensor([2**20, 2**-10, -(2**20)])
+        assert sum(chunks) == 0 and sum(chunks.double()) == 2**-10
+        assert "double acc[MI][8][4]" in FUSED
+        mma = FUSED.split("void mma_fp4(")[1].split("\n}")[0]
+        assert "float frag[4] = {}" in mma and "dot[i] += frag[i]" in mma
+        return
+    for terms in (1, 2):
+        for split in (1, 2):
+            _window_dot(split, terms, 4)
+
+
+def _window_dot(split, terms, step):
+    # One nonzero product per K64. Step 8 puts the three products in separate splits.
     words, codes, init, has, runs = _window(384, 0x66)
     plane = codes.new_zeros((1, 24, 16))
-    plane[:, 8] = 0x11
+    plane[:, step] = 0x11
     lut = codes.new_full((1, 16), 0x78)  # 256
     lut[:, 1] = 0x08  # 2^-6
-    x = codes.new_zeros((2, 1, 192))
-    x[0, 0, ::64] = codes.new_tensor([6, 2, 14])
-    sf = codes.new_full((2, 1, 24), 0x78)
-    sf[0, 0, 8] = 0x08
-    y = torch.empty(1, 32, device="cuda", dtype=torch.bfloat16)
-    fp4._ext().dense_forward_fp4_t2(x, sf, words, codes, init, has, plane.flatten(1), lut,
-                                    torch.ones(1, device="cuda"), runs, words.new_zeros((1, 6, 4)),
-                                    32, words.numel(), 8, words.new_zeros(1), 3,
-                                    torch.empty(192, device="cuda"), y, 1, torch.ones(2, 1, device="cuda"), None)
-    assert torch.all(y == 2**-10)
+    rows = 1 if split == 3 else 65
+    x = codes.new_zeros((2, rows, 192))
+    x[0, :, :24 * step:8 * step] = codes.new_tensor([6, 2, 14])
+    x[0, 1::2, 8 * step] = 10
+    sf = codes.new_full((2, rows, 24), 0x78)
+    sf[0, :, step] = 0x08
+    y = torch.empty(rows, 32, device="cuda", dtype=torch.bfloat16)
+    args = (words, codes, init, has, plane.flatten(1), lut, torch.ones(1, device="cuda"), runs,
+            words.new_zeros((1, 6, 4)), 32, words.numel(), 8, words.new_zeros(1), split,
+            torch.empty(y.numel() * split * terms if split > 1 else 0, device="cuda"), y, 1)
+    if terms == 1:
+        fp4._ext().dense_forward_fp4(x[0], sf[0], *args)
+    else:
+        fp4._ext().dense_forward_fp4_t2(x, sf, *args, torch.ones(2, rows, device="cuda"), None)
+    assert torch.all(y[::2] == 2**-10) and torch.all(y[1::2] == -(2**-10))
 
 
 @pytest.mark.parametrize("values,table,scale,width", [
