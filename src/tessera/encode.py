@@ -172,31 +172,6 @@ def _tcq_maps():
     return plans, _TCQ_LOCAL.seen
 
 
-class _TCQCaptureUnsyncedError(RuntimeError):
-    """A failed TCQ capture left work on its warm stream that the caller is not ordered after."""
-
-
-def _join(current, warm):
-    """Order ``current`` after ``warm``, or else drain ``warm``.
-
-    The caller of a failed capture runs the plan eagerly on ``current``, over
-    the buffers that the warm-up writes on ``warm``.  When neither step
-    works, those buffers can still be written, and the caller must drop the
-    plan without running it.
-    """
-    try:
-        current.wait_stream(warm)
-    except Exception:
-        try:
-            warm.synchronize()
-        except Exception as error:
-            raise _TCQCaptureUnsyncedError(
-                "the TCQ capture could neither order the caller after its warm "
-                "stream nor drain it, so the plan's buffers can still be written"
-            ) from error
-        raise
-
-
 class _TCQPlan:
     """One TCQ Viterbi's tensors, and the graph that replays its step loop.
 
@@ -412,30 +387,14 @@ class _TCQPlan:
         no mode permits while a capture is open anywhere is a device-wide
         ``torch.cuda.synchronize()``; nothing in this package makes one.
 
-        The plan's device is current throughout (tessera#2965).  ATen runs
-        ``run`` on its tensors' device and that device's current stream, so a
-        capture opened on another device records nothing and every replay
-        returns the captured call's codes.  ``_join`` orders the caller after
-        the warm-up even when the warm-up raises.  ``torch.cuda.graph`` selects
-        the caller's stream again only after ``capture_end`` returns, so the
-        outer ``torch.cuda.stream`` does it when the capture raises.
+        ``_capture_graph`` holds the rest: the plan's device stays current
+        (tessera#2965), each CUDA buffer is recorded on the warm stream, the
+        caller is ordered after the warm-up, and the caller gets its stream
+        back when the capture raises.
         """
-        from .window_viterbi import _CAPTURE_LOCK
+        from .window_viterbi import _capture_graph
 
-        with _CAPTURE_LOCK, torch.cuda.device(self.device):
-            current = torch.cuda.current_stream(self.device)
-            warm = torch.cuda.Stream(device=self.device)
-            warm.wait_stream(current)
-            try:
-                with torch.cuda.stream(warm):
-                    self.run()
-            finally:
-                _join(current, warm)
-            graph = torch.cuda.CUDAGraph()
-            with (torch.cuda.stream(warm),
-                  torch.cuda.graph(graph, stream=warm, capture_error_mode="thread_local")):
-                self.run()
-        self.graph = graph
+        self.graph = _capture_graph(self, self.run)
 
     def replay(self):
         """Run the plan on its device, where its graph was captured."""
@@ -612,13 +571,16 @@ def viterbi_columns(
     if plan.graph is None:
         try:
             plan.capture()
-        except Exception as error:
+        except BaseException as error:
+            from .window_viterbi import _CaptureUnsyncedError
+
             # A capture that will not take is a performance loss, never a
             # wrong answer: the eager replay below is the same ops on the same
             # tensors.  The plan is dropped so the next call does not retry,
-            # and a plan whose warm stream can still write is never run.
+            # and a plan whose warm stream can still write is never run.  An
+            # interrupt drops the plan and propagates.
             _tcq_maps()[0].pop(key, None)
-            if isinstance(error, _TCQCaptureUnsyncedError):
+            if not isinstance(error, Exception) or isinstance(error, _CaptureUnsyncedError):
                 raise
     plan.replay()
     return plan.anchors.clone(), plan.bits.clone(), plan.sse() if want_sse else None
