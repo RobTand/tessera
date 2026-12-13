@@ -41,11 +41,17 @@ __device__ __forceinline__ float decode(uint8_t code, float s, float a) {
 
 // -89 is the first BF16 gate for which expf(-g) overflows.
 __device__ __forceinline__ __nv_bfloat16 swiglu_bf16(float g, float u) {
-    // exp(-18) < 2^-25, so the FP32 denominator rounds to one.
     if (g >= 18.f) return __float2bfloat16_rn(__fmul_rn(g, u));
     if (g <= -89.f && isfinite(g)) {
-        const double e = exp(double(g));
-        return __double2bfloat16((double(g) * u) * e / (1.0 + e));
+        if (g < -186.f) return __float2bfloat16_rn(__fmul_rn(-0.f, u));
+        float e = expf(__fmul_rn(g, 0.25f));
+        float p = __fmul_rn(__fmul_rn(__fmul_rn(__fmul_rn(u, e), e), e), __fmul_rn(e, g));
+        float ap = fabsf(p);
+        if (ap < 0x1p-135f) return __float2bfloat16_rn(__fmul_rn(-0.f, u));
+        int low16 = int(__float_as_uint(p) & 0xffffu);
+        if (ap >= 0x1p-126f && abs(low16 - 0x8000) > 128) return __float2bfloat16_rn(p);
+        const double ed = exp(double(g));
+        return __double2bfloat16((double(g) * u) * ed / (1.0 + ed));
     }
     return __float2bfloat16_rn(__fmul_rn(__fdiv_rn(g, 1.f + expf(-g)), u));
 }

@@ -1076,7 +1076,9 @@ A small term between large opposite K64 products can round away.
 T1 and T2 use `epilogue_t1_exact` and `epilogue_t2_exact`. BK=256 T2 uses `epilogue_t2_interval`.
 These epilogues use FP32 when the bounds prove the same BF16 result as FP64 scaling. Otherwise they use FP64.
 T3 and T4 scale and add the FP32 dots in term order in FP64 before BF16 rounding.
-For finite BF16 gates at or below −89, SwiGLU uses `exp(gate)` in FP64 to keep the negative tail.
+For finite BF16 gates from −186 through −89, SwiGLU uses four FP32 factors of `exp(gate / 4)`.
+It uses FP64 near BF16 rounding boundaries and for small results that can round to a nonzero subnormal.
+Lower finite gates give signed zero for finite BF16 inputs.
 `nvfp4_multi_term_gemm` leaves activation and clipping to the caller; `nvfp4_multi_term_routed_moe` supports `"silu"` and refuses unsupported activations by name.
 The JIT targets sm_120a or sm_121a according to the input device.
 

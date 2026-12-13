@@ -276,8 +276,12 @@ def test_swiglu_tail(live):
     else:
         assert torch.tensor(-90 * 2**120 / (1 + math.exp(90)), dtype=torch.bfloat16) == expected
         assert torch.all(_moe(1, 1, 1, tail=True, device="cpu") == expected)
-        for source in (QUANT, FUSED, *DIRECT):
-            assert "exp(double(g))" in source
+        tails = {source.split("swiglu_bf16(float g, float u) {")[1].split("\n}")[0]
+                 for source in (QUANT, FUSED, *DIRECT)}
+        assert len(tails) == 1
+        tail = tails.pop()
+        assert "expf(__fmul_rn(g, 0.25f))" in tail and "exp(double(g))" in tail
+        assert "ap >= 0x1p-126f && abs(low16 - 0x8000) > 128" in tail
 
 
 def test_mla_mask(live):
