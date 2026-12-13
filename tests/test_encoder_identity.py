@@ -313,6 +313,7 @@ def test_a_compatibility_witness_contributes_exactly_when_its_bytes_moved(
             "e2m1-768/release", "e2m1-768/shard",
             "e4m3-640/channel+activation-fractional",
             "e4m3-1024/channel+hout-diag", "e2m1x2-768/lut+hout-diag",
+            "e2m1x2-512/lut-rare+hout-diag",
         }:
             assert not neutral, f"{case.label} matches its superseded baseline {computed}"
 
@@ -328,16 +329,24 @@ def test_a_compatibility_witness_contributes_exactly_when_its_bytes_moved(
     ("e4m3-1024/channel+hout-diag", "median"),
     ("e4m3-1024/channel+hout-diag", "trellis"),
     ("e2m1x2-768/lut+hout-diag", "trellis"),
-    ("e2m1x2-768/lut+hout-diag", "refit"),
+    ("e2m1x2-512/lut-rare+hout-diag", "refit"),
+    ("e2m1x2-512/lut-rare+hout-diag", "cap"),
 ])
 def test_identity_sees_hout_diag(label, branch, identity, monkeypatch, fixture_blobs):
-    """Remove the output weights from one operation. Keep the other two intact."""
+    """Remove one use of the Fisher weights or just the range bound."""
     import tessera.encode as enc
     import tessera.scale_channel as sc
 
     if branch == "median":
         globals_ = sc._channel_globals
         monkeypatch.setattr(sc, "_channel_globals", lambda scales, row_weights=None: globals_(scales))
+    elif branch == "cap":
+        def uncapped(w, sv):
+            assert sv is None
+            z = 3 * w + w.mean()
+            return (z / z.max()).float()
+
+        monkeypatch.setattr(enc, "shared_row_weight", uncapped)
     elif branch == "refit":
         refit = enc._refit_scales_lut_steps
 
@@ -906,8 +915,8 @@ def test_identity_sees_refit_improvements_below_the_rounded_loss_ulp(identity, m
 
     current = sc.refit_channel_scale
 
-    def rounded_loss_guard(work, units, stored, global_scale, metric=None, floor=None):
-        new_stored, effective = current(work, units, stored, global_scale, metric, floor)
+    def rounded_loss_guard(work, units, stored, global_scale, metric=None, floor=None, **kwargs):
+        new_stored, effective = current(work, units, stored, global_scale, metric, floor, **kwargs)
         if metric is not None or floor is not None:
             return new_stored, effective
         W, U = work.float(), units.float()

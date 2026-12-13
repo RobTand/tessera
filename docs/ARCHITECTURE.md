@@ -7461,8 +7461,10 @@ Two witnesses pass a seeded output diagonal through `ActivationSource.hout_diags
 weight the trellis. E4M3 q1024 uses the weighted CHANNEL median without a refit.
 E2M1x2 q768 uses one plain LUT refit. Both disable LDLQ to isolate row weighting.
 Both witnesses now differ from their SHA-256 baselines at `30dccb581`.
-The identity includes both encoded contributions. A merge rejects parts
-from the previous encoder.
+A third witness repeats the matrix twice at E2M1x2 q512. It assigns
+mass 1 to the first row and `1e-16` to the other 31. Removing the cap
+or the LUT refit weight changes its bytes. Its baseline comes from
+`81435120`. All three contributions distinguish the new encoder at merge.
 
 The E2M1x2 identity fixtures cover the research WINDOW L12 recipe at q768 and
 the research TCQ recipe at q896. The served q896 witness uses `served_recipe`
