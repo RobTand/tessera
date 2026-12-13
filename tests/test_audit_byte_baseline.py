@@ -126,6 +126,14 @@ def _channel_value_case(module):
     raise AssertionError("no CHANNEL-plane value case to mutate")
 
 
+def test_one_group_matches_an_explicit_ldl_block_on_the_captured_slice():
+    audit = _load()
+    payload = audit.load_value_slice()
+    case = audit.ValueCase("one-group", audit.E4M3_GRID, 640, {}, cols=16)
+    control = case._replace(source={"ldlq_block": 16})
+    assert audit.encode_value_case(control, payload) == audit.encode_value_case(case, payload)
+
+
 def test_the_value_matrix_catches_the_channel_refit_mutation(monkeypatch):
     """Remove the ``B > 0`` hold; a value digest must move.
 
@@ -163,6 +171,11 @@ def test_the_value_matrix_catches_the_channel_refit_mutation(monkeypatch):
         f"case has stopped reaching the condition -- check the slice, the rung "
         f"and DEFAULT_REFIT_OBJECTIVE, not this test"
     )
+
+
+def test_channel_refuses_to_write_a_tiny_nonzero_tensor():
+    with pytest.raises(GrammarError, match="CHANNEL global scale.*denominator"):
+        encode_linear(torch.full((8, 64), 2.0 ** -80), grid=_load().BF16_GRID, q256=1024)
 
 
 def test_the_value_matrix_catches_the_initial_reach_floor(monkeypatch):

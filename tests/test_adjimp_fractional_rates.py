@@ -55,7 +55,7 @@ from tessera.manifest import (
 )
 from tessera.routed_fused import block_desc, perm_reason
 from tessera.routed_fused_e2m1 import chunk_desc
-from tessera.unit_artifact import parse_unit_metadata, read_unit_artifact
+from tessera.unit_artifact import parse_unit_artifact, parse_unit_metadata, read_unit_artifact
 from tessera.window_layout import run_pair_values, window_column_runs
 from tessera.wire import pack_bodies, pack_body
 from tessera.wire_recipes import _recipe_kwargs
@@ -149,6 +149,34 @@ def test_importance_rate_schedule_rejects_nonfinite_scores():
         importance_rate_schedule(Fraction(5, 2), [float("nan")] + [1.0] * 15, cap=8)
     with pytest.raises(GrammarError, match="finite"):
         importance_rate_schedule(Fraction(5, 2), [float("inf")] + [1.0] * 15, cap=8)
+
+
+def test_default_ldl_preserves_calibration_on_one_16_column_group():
+    w = torch.ones(8, 16)
+    h = torch.diag(torch.arange(1, 17).float())
+    source = ActivationSource({"u": h}, PROVENANCE, refit_objective="plain")
+    kw = source.for_unit("u.weight", 16, scale_plane=ScalePlaneKind.CHANNEL)
+    assert source.block_for(h) == kw["ldl_block"] == 16
+    assert torch.equal(kw["hessian_diag"], h.diagonal())
+    args = dict(grid=E4M3_GRID, q256=640, name="u.weight", scale_refit=0, **kw)
+    wire, unit, forests = encode_linear_planes(w, **args)
+    assert encode_linear(w, **args).blob == wire.blob
+    parsed = parse_unit_artifact(wire.blob)
+    assert parsed.manifest.rates == (2,) * 8 + (3,) * 8
+    identity = cached_unit.encoding_input_identity(w, "u.weight", E4M3_GRID, 640, activation=source)
+    record = cached_unit.make_unit_record(wire.blob, identity, filename="u.wire")
+    assert cached_unit.verify_cached_unit(wire.blob, record, identity).manifest.rates == unit.rates
+    assert torch.equal(reconstruct_unit(parsed.unit, parsed.forests, parsed.code),
+                       reconstruct_unit(unit, forests, DEFAULT_CODE))
+
+    for n in (8, 24, 48):
+        with pytest.raises(GrammarError, match="multiple of the LDL block 32"):
+            ActivationSource({"u": torch.eye(n)}, PROVENANCE).for_unit("u", n)
+    for value, reason in ((3.0, "Cholesky"), (float("inf"), "finite")):
+        bad = torch.eye(16)
+        bad[0, 1] = bad[1, 0] = value
+        with pytest.raises(GrammarError, match=reason):
+            ActivationSource({"u": bad}, PROVENANCE).for_unit("u", 16)
 
 
 @pytest.mark.parametrize(

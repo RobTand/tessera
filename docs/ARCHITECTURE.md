@@ -8395,15 +8395,14 @@ rows share:
   so that fp32 path costs stay O(1). The window body (reference, Triton
   and native) and `viterbi_columns` already take per-position weights, so
   `window_viterbi.py` and every kernel are unchanged.
-- **CHANNEL binade.** `channel_global` takes the weighted lower median,
-  decided exactly: the first rank whose prefix mass reaches the rest, by the
-  sign of a `math.fsum` difference, so no weight ratio absorbs one row into
-  another. An unweighted unit keeps the rank `(n - 1) // 2`. A weighted binade
-  too low for the loudest row is raised to the smallest binade that holds that
-  row. A weighted binade whose ratio the codec cannot write is moved to the
-  nearest one it can (read off `canonical.fits_uint`: `2^-63` to `2^63`), still
-  holding that row. A weight never refuses a
-  tensor that the unweighted global accepts.
+- **CHANNEL binade.** For peaks below `2^-63`, the encoder computes the RMS
+  and reach adjustment in units of the peak's binade (tessera#2871).
+  It restores the scale in fp64 so even a sparse subnormal row counts.
+  Larger peaks keep the original fp32 rounding. `channel_global` takes the
+  lower median of positive finite scales. With weights, `math.fsum` finds
+  the first rank whose cumulative mass reaches the remaining mass. The
+  weighted binade adjusts for the largest row and the wire range. The encoder
+  refuses a global whose denominator fails `canonical.fits_uint` before fp16 landing.
 - **LUT table.** The sixteen-entry fit and the cost between tables carry the
   weight on the plain refit and on the metric-aware refit. The plain refit
   refuses a row weight when a 16-weight block crosses a row
@@ -12546,7 +12545,7 @@ landing leg within one arm; the ordering across arms costs one extra
 `lut_landing("none")` encode per arm (`experiments/lut_landing_ceiling.py`,
 no serve and no KL). `tests/test_landing_ordering.py` pins both halves.
 
-### 4.12 The LDLQ block is derived from the unit, and the default is a floor nobody has to defend
+### 4.12 LDLQ block selection
 
 `ldlq_block` sets LDLQ's error-feedback granularity, and until tessera#60 it
 was one round number (`export.DEFAULT_LDLQ_BLOCK = 32`) applied to every unit
@@ -12558,12 +12557,14 @@ between two populations one constant has to serve (and 14.7% on `q`/`k`/`v`
 specifically against `o_proj`'s 1.4%, a factor of ten inside one model;
 `compensate.block_penalty` and `tessera-dense4-gap-2026-09-03.md`).
 
-`ActivationSource.ldlq_block` therefore takes either the width it always took
-or a **budget**, `{"max_penalty": ratio}`, and `ActivationSource.block_for`
-derives each unit's block from that unit's own Hessian through
-`compensate.choose_ldl_block` at `floor=1` (the `encode_unit(ldl=...)` path's
-floor, per tessera#95; the 16 that `choose_ldl_block` used to inherit is
-`compensate.compensated_targets`' constraint, not this path's). At budget 1.02
+`ActivationSource.ldlq_block` accepts a width or a budget. A unit narrower
+than the width uses one block if it has whole 16-column groups (tessera#1009).
+Thus the default of 32 accepts 16 columns. Wider units still require whole
+blocks. The encoder checks the regularised Hessian by Cholesky in both cases.
+The cache records the configured width and the Hessian shape.
+
+For a budget of `{"max_penalty": ratio}`, `ActivationSource.block_for`
+prices the unit's Hessian at `floor=1` (tessera#95). At budget 1.02
 one export gives `q`/`k` b4-b8, `down_proj` **b64** -- coarser than today's
 default -- and GLM experts **b256 or coarser**, eight times cheaper than the
 constant they run today. That is the thing a global flip cannot do.

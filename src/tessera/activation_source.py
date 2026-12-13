@@ -691,16 +691,13 @@ class ActivationSource:
         return bool(flag.get(key, False))
 
     def block_for(self, H_reg: "torch.Tensor") -> int:
-        """Return a fixed block without reading H, or price this unit at floor 1.
-
-        Units with the same Hessian get the same block. The proxy measures
-        skipped feedback and cannot predict how much each unit benefits.
-        """
+        """Fit a fixed block to whole 16-column groups, or price a block at floor 1."""
         return self._block_and_cholesky(H_reg)[0]
 
     def _block_and_cholesky(self, H_reg: torch.Tensor) -> tuple[int, torch.Tensor | None]:
         if isinstance(self.ldlq_block, int):
-            return self.ldlq_block, None
+            n, block = H_reg.shape[0], self.ldlq_block
+            return (n if 0 < n < block and n % 16 == 0 else block), None
         from .compensate import _choose_ldl_block
 
         return _choose_ldl_block(H_reg, max_penalty=self.ldlq_block["max_penalty"], floor=1)
