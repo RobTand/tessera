@@ -14,6 +14,7 @@ checked (see ``tp_byte_slices``); the window-local checks run here.
 from __future__ import annotations
 
 from collections import defaultdict
+from collections.abc import Mapping
 from dataclasses import dataclass
 from types import SimpleNamespace
 
@@ -24,6 +25,7 @@ from .alphabet import AnchorForest, PayloadGrid
 from .container import ParsedHead, parse_head
 from .diagonals import Diagonals
 from .errors import GrammarError
+from .grammar import completion_limit_from_elements, validate_rate_schedule
 from .manifest import BodyKind, Manifest
 from .planes import PlaneKind
 from .slicing import _initial_state
@@ -34,7 +36,6 @@ from .unit_codec import (
     _require_scale_words, _resolve_tcq_profile, _resolve_window_grid, _unit_fields,
     parse_unit_artifact,
 )
-from .grammar import validate_rate_schedule
 from .unit_types import SlicedUnit
 from .wire import unpack_body
 
@@ -67,26 +68,43 @@ def _bits(parts) -> bytes:
         for data, skip, length in parts])).tobytes()
 
 
+def _fetched_planes(segments, fetched):
+    if not isinstance(fetched, Mapping):
+        raise GrammarError("fetched must map planned spans to bytes")
+    planned = {segment.span for segment in segments}
+    if planned != fetched.keys():
+        missing, extra = planned - fetched.keys(), fetched.keys() - planned
+        reason = f"span {next(iter(missing))} was not fetched whole: absent. " if missing else ""
+        if extra:
+            reason += f"unexpected fetched spans: {extra}"
+        raise GrammarError(reason)
+    planes = defaultdict(list)
+    for segment in segments:
+        span = segment.span
+        data = fetched[span]
+        try:
+            if type(data) is not bytes:
+                data = memoryview(data)
+        except (TypeError, ValueError) as error:
+            raise GrammarError(f"span {span} requires a bytes-like value") from error
+        size = len(data) if type(data) is bytes else data.nbytes
+        if size != span.length_bytes:
+            raise GrammarError(f"span {span} was not fetched whole: {size} bytes")
+        planes[span.plane].append((bytes(data), segment.bit_skip, segment.bit_len))
+    return planes
+
+
 def assemble_rank_unit_from_spans(head, fetched, *, axis: str, tp_rank: int, tp_size: int,
                                   unit_id: "str | None" = None, base_offset: int = 0,
                                   device="cpu") -> RankUnit:
     """Build rank ``tp_rank`` of ``tp_size``'s shard from ``fetched``.
 
-    ``fetched`` maps each ``ShardByteSpan`` of ``plan_tp_byte_slices`` (same
-    arguments) to its bytes.  A missing span or a span of the wrong length is
-    refused by name.
+    ``fetched`` must map exactly the planned spans to buffers of the planned byte lengths.
     """
     head = head if isinstance(head, ParsedHead) else parse_head(head)
     segments = plan_segments(head, unit_id=unit_id, axis=axis, tp_rank=tp_rank,
                              tp_size=tp_size, base_offset=base_offset)
-    planes = defaultdict(list)
-    for segment in segments:
-        data = fetched.get(segment.span)
-        if data is None or len(data) != segment.span.length_bytes:
-            raise GrammarError(
-                f"span {segment.span} was not fetched whole: "
-                f"{'absent' if data is None else f'{len(data)} bytes'}")
-        planes[segment.span.plane].append((bytes(data), segment.bit_skip, segment.bit_len))
+    planes = _fetched_planes(segments, fetched)
     if tp_size == 1:
         parsed = parse_unit_artifact(planes["whole"][0][0], device=device)
         _require_planned(head, parsed.manifest, head.region_offset, head.region_bytes, "blob")
@@ -117,9 +135,13 @@ def assemble_rank_unit_from_spans(head, fetched, *, axis: str, tp_rank: int, tp_
     _require_plane_grid(plane.kind, grid)
     validate_rate_schedule(manifest.rates, manifest.branch.root, cap)
     _require_scale_words(plane, chunks, geometry)
+    # The planner admits only empty COMPLETION planes. Recover the parent depth
+    # from all its rates, even when this rank holds only a column window.
+    limit = 0 if code is None else completion_limit_from_elements(
+        0, manifest.rates, rows // grid.arity, cap)
     metadata = ParsedMetadata(
         manifest=manifest, terminal=full, body=manifest.body, code=code, grid=grid,
-        chunks=chunks, completion_limit=0, widths=(0,) * width_cols, n_released=0,
+        chunks=chunks, completion_limit=limit, widths=(0,) * width_cols, n_released=0,
         release_counts=None, diagonals=None, forests=forests, shard_state=None)
     fields = _unit_fields(metadata, device, rows=width_rows, cols=width_cols, rates=rates,
                           widths=(0,) * width_cols, chunks=chunks,

@@ -736,7 +736,7 @@ def test_backend_and_contract_share_platform_token_rules():
     """Rule 4 (#2394): backend and serving/contract share GFX_ARCH_RE and cuda_capability_token."""
     from tessera import arithmetic_models
 
-    assert backend_module._GFX_TOKEN is arithmetic_models.GFX_ARCH_RE
+    assert backend_module.gcn_arch_token.__globals__["_GFX_TOKEN"] is arithmetic_models.GFX_ARCH_RE
     assert backend_module.capability_token((12, 1)) == "sm_121"
     for bad in ((1, 21), (0, 0), (12, -1)):
         with pytest.raises(ValueError, match="compute_capability"):

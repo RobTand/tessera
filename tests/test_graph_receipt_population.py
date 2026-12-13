@@ -162,6 +162,18 @@ def test_producer_refuses_the_previous_launchs_final_snapshot(inputs):
     _refused(inputs)
 
 
+@pytest.mark.parametrize("job", [{}, {"flux_job_id": ""}, {"flux_job_id": "   "}, {"flux_job_id": None},
+                                 {"flux_job_id": 7}])
+@pytest.mark.parametrize("arm", ["e1", "g"])
+def test_producer_requires_each_arm_to_name_its_flux_job(inputs, arm, job):
+    _valid(inputs)
+    manifest = json.loads(inputs[1].read_text())
+    del manifest[arm]["flux_job_id"]
+    manifest[arm].update(job)
+    _write(inputs[1], manifest)
+    _refused(inputs)
+
+
 def test_producer_requires_case_files_in_the_measured_arms_directory(inputs):
     _valid(inputs)
     case = next(iter(_cases()))
@@ -267,6 +279,13 @@ def test_producer_accepts_launch_option_aliases_without_changing_values(inputs, 
 @pytest.mark.parametrize("override", [
     "-tp 2", """-cc '{"mode":"NONE"}'""", "--compilation_config.cudagraph_mode=FULL",
     "--spec_tokens 1", "--max-num-seq 4", "--config launch.yaml",
+    # Another model config than the hashed one, and compilation settings outside the config.
+    "--hf-config-path /other", "--hf_config_path=/other", "--hf-config /other",
+    """--hf-overrides '{"indexer_budget": 4096}'""", "--hf_overrides.indexer_budget=4096",
+    "--cudagraph-capture-sizes 1 2", "--cudagraph_capture_sizes=1", "--max-cudagraph-capture-size 4",
+    "--decode-cudagraph-capture-request-sizes 1", "--decode_cudagraph_capture_request_sizes.0=1",
+    "--capture-sizes 1", "--capture_sizes=1",
+    "--optimization-level 3", "--optimization_level=0", "-O3", "-O=1", "-O 2",
 ])
 def test_producer_refuses_unverified_scope_overrides(inputs, override):
     _valid(inputs)

@@ -249,7 +249,6 @@ BYTES_UNCOLLECTABLE = {
     "tests/test_tier_store.py": "skips without torch",
     "tests/test_tier_store_tp_generation.py": "skips without torch",
     "tests/test_tp_byte_slice_overhead.py": "imports torch",
-    "tests/test_tp_byte_slices.py": "imports torch",
     "tests/test_transform_refusals.py": "skips without torch",
     "tests/test_triton_negative_views.py": "imports torch",
     "tests/test_two_term_fp8_cuda.py": "imports torch",

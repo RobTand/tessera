@@ -245,8 +245,9 @@ Re-stamped 2026-11-17T12:42:09Z for retained native library loading.
 `TESSERA_LOAD_BUILT` names a build.json directory. Unset preserves native JIT.
 Set loads native extensions without compilation, locks or directory creation.
 Triton still compiles. This identity record covers native extension libraries only.
-The routed, E2M1, window-GEMV, register-direct and two-term FP8 loaders can load retained libraries.
-The MLA-prefill, mHC, multi-term NVFP4, RDNA quant, RDNA window and sm86 register-direct loaders refuse builds in retained mode.
+The routed, E2M1, window-GEMV, register-direct, two-term FP8 and multi-term NVFP4 loaders can load retained libraries.
+The multi-term NVFP4 loader accepts a retained `tessera_multi_term_nvfp4` (sm_121) or `tessera_multi_term_nvfp4_sm120` (sm_120) only when its recorded flags equal the JIT flags: `-O3`, `--fmad=false`, the four `-DROUTES_T*` capacities and the joined architecture-specific `-gencode`. The refusal gives the recorded list and the JIT list ([issue 2904](https://github.com/RobTand/tessera/issues/2904)).
+The MLA-prefill, mHC, RDNA quant, RDNA window and sm86 register-direct loaders refuse builds in retained mode.
 Missing libraries, wrong platforms and raw SHA-256 mismatches refuse before loading.
 The shipped inode reader checks executable mappings. Retained mode also works from the wheel.
 `NATIVE_LIBRARY_RECORD_DIR` names an existing writable directory outside the build tree.
@@ -634,7 +635,7 @@ The 5400-second bound, caps, guards, image and numerical rules stay unchanged.
 
 Re-stamped 2026-10-08 for the explicit A8S graph MNBT matrix (issue #1057).
 
-**Archived driver.** The PrismaBuild-admitted graph-attest window driver (rank, window, queue-watcher, submit and recipe modules, their plans and gate tests) moved to [archive/flux-migration/R-CONTESTED/](https://github.com/RobTand/tessera/tree/62c88591a92516002cbcc0e3e81918be2c0b22a9/archive/flux-migration/R-CONTESTED); the passages below describe that archived driver as history. Only `experiments/graph_attest_702/managed_window.py` (the process-group `Envelope` with `TERM_GRACE_SECONDS = 10.0`) and `receipt.py` stay live. The D30 memory policy is archived with the driver; its TERM grace remains live. A Flux GPU window path belongs to the GPU-qualification work (4E).
+**Archived driver.** The PrismaBuild-admitted graph-attest window driver (rank, window, queue-watcher, submit and recipe modules, their plans and gate tests) moved to [archive/flux-migration/R-CONTESTED/](https://github.com/RobTand/tessera/tree/62c88591a92516002cbcc0e3e81918be2c0b22a9/archive/flux-migration/R-CONTESTED); the passages below describe that archived driver as history. Only `experiments/graph_attest_702/managed_window.py` (the process-group `Envelope` with `TERM_GRACE_SECONDS = 10.0`), `receipt.py` and `qwen4_arm_driver.py` stay live. The driver runs the Qwen4-35B-A3B TP1 eager and `full_replay` graph arms in one `Envelope`, and it writes each arm's launch record and the launch manifest that `receipt.py` reads. The D30 memory policy is archived with the driver; its TERM grace remains live. A Flux GPU window path belongs to the GPU-qualification work (4E).
 
 The opt-in mode `WINDOW_MODE=ship-graph-mnbt-matrix` selects [archive/flux-migration/R-CONTESTED/experiments/graph_attest_702/plan-graph-mnbt-matrix.txt](https://github.com/RobTand/tessera/blob/62c88591a92516002cbcc0e3e81918be2c0b22a9/archive/flux-migration/R-CONTESTED/experiments/graph_attest_702/plan-graph-mnbt-matrix.txt).
 The arms compare maximum batched tokens 2048 and 4096.
@@ -4626,8 +4627,8 @@ cache's private `_record`/`_entry_path`/`_key`. No default moves.
 Re-stamped 2026-12-11 for the HIP producer (tessera#481, §3.1):
 `fused_available(device)` answers `True` for a wave32 gfx1201 device of a ROCm
 build, each device for itself, the native window, TCQ and LUT extensions build
-for the bare `gcnArchName` with `-ffp-contract=off`, and the LUT swap passes and the TCQ
-external event stay on their reference forms on a ROCm torch. The CUDA build
+for the bare `gcnArchName` with `-ffp-contract=off`. That revision kept LUT swaps
+on the reference path and used a plain TCQ event on ROCm. The CUDA build
 key, flags and module names do not move. On a gfx1201 device the default path
 moves from the reference to the fused one; the gfx1201 wires do not move. A
 gfx1151 device keeps the reference: it is compile-only.
@@ -4847,7 +4848,7 @@ cell in `runtime_contract.json` is `device_qualified` and
 `backed_with_serve_flag`, so no shipped rung is newly refused.
 
 Re-stamped 2026-12-04 for torch 2.14 on the fused LUT swap passes (tessera#2472).
-`lut_swap_refusal` now admits fits on torch 2.14 (`2.14.0+cu130` in
+That revision admitted fits on torch 2.14 (`2.14.0+cu130` in
 `spark-vllm-nccl230@sha256:f98fc1787...`) as well as 2.11 and 2.13. On GB10
 (Flux `ƒ6QU4DemjrF`), `experiments/tessera486_sum_order_probe.py` matches
 `torch.sum` bitwise in 906 of 906 cases (611 order-sensitive across 151 sizes
@@ -4855,7 +4856,7 @@ from 128 to 33,333,331), and `tests/test_lut_fused.py` passes 94/94 under
 `--strict-cuda` (Flux `ƒ6QUYifUy3u`, `cuda_surface.executed=82`).
 
 Re-stamped 2026-09-15 for torch 2.13 on the fused LUT swap passes
-(tessera#486, tessera#519). `lut_swap_refusal` now admits fits on torch 2.13,
+(tessera#486, tessera#519). That revision admitted fits on torch 2.13,
 the GLM census image's release, as well as on 2.11. 2.13's `Reduce.cuh` keeps
 2.11's CUDA float32 `sum` order, and in the census image the replica matches
 `torch.sum` bitwise in 906 of 906 cases. There the census wires re-encode byte
@@ -4890,19 +4891,15 @@ interleaved ABBA across Qwen4 LDLQ units (`ƒ6QUYifUy3u`, `ƒ6QrD5KK3Ww`) measur
 0/292 byte diffs against the reference with +3.3–3.5% throughput gain on
 `E2M1x2` at `B=16/32`.
 
-Re-stamped 2026-09-15 for the fused LUT swap passes (tessera#486, stage 2).
-`encode._fit_lut`'s swap refinement now takes `lut_fused.swap_passes_fused`
-on a CUDA device whenever `fused_available()` holds and `lut_swap_refusal`
-names nothing: float32 targets, weights, table and grid on one device, 128 to
-33,333,331 live halves, torch 2.11, 2.13 or 2.14 and the native caching allocator.
-The passes make one host sync a pass instead of one a trial.
-`TESSERA_LUT_FUSED=0` runs `_lut_swap_passes_reference`, the unchanged loop,
-on every fit. The contract is identity with that loop: the same bytes, the
-same table floats and the same accept/reject sequence, exact ties included,
-because every trial cost is the float torch's CUDA `sum` returns
-(`tests/test_lut_fused.py`). A tripwire holds the replica to torch on every
-fit and hands a fit it disagrees on back to the reference. On the same
-binary the encoder does 3.93x the work per second and 4.49x the work per
+Re-stamped 2026-12-13 for [LUT swap sum order](https://github.com/RobTand/tessera/issues/2960).
+The fused passes require `fused_available(device)`, 128 to 33,333,331 live
+halves and float32 targets, weights, table and grid on one device.
+The torch release and allocator do not affect admission.
+`TESSERA_LUT_FUSED=0` selects the reference loop. A cost mismatch sends
+the fit back to that loop with its original inputs.
+
+The original measurements (tessera#486, stage 2) used one host sync per
+pass. On the same binary the encoder does 3.93x the work per second and 4.49x the work per
 joule at `B=32`, and the GLM census wires re-encode byte for byte
 (`docs/measurements/tessera486-fused-lut-2026-09-15.md`).
 
@@ -4930,8 +4927,8 @@ demand via shared `window_viterbi._load_cuda_extension` with
 `-O3 -fmad=false -std=c++20` (no production feature flag). `_can_use_cuda`
 selects CUDA C++ when `TESSERA_LUT_FUSED_TILE` is unset, `1 <= entries <= 128`,
 `trials <= 65535 * 8`, the current stream is not capturing, and the extension
-loads (CUDA available, non-HIP, build succeeds); otherwise -- including
-`TESSERA_LUT_FUSED_TILE` set, HIP/ROCm, `build_failed` (emitting a
+loads for the CUDA or qualified HIP target. Otherwise, including
+`TESSERA_LUT_FUSED_TILE` set, `build_failed` (emitting a
 `RuntimeWarning`, including an unusable `TORCH_EXTENSIONS_DIR`), out-of-range
 `entries`/`trials`, or active stream capture -- `_can_use_cuda` returns `None`
 and callers fall back to the Triton path (`position_costs` completes under CUDA
@@ -5004,7 +5001,7 @@ and quadratic up to 128). On GB10 (Flux `ƒ6coGUzRheF` below), the direct
 `swap_passes_fused_batched` benchmark ran `1.055x` to `1.390x` faster at head
 `1299c4d7e` than at the overlap-only commit `70d654645`. The head arm also
 contains `6aff2d8db`, so this run does not separate the two commits.
-The host still sums torch's own `_lut_cost` of every unit's table at the start
+The host calls `_lut_cost` for each unit's table at the start
 of each pass, and hands those floats to `swap_pass_batched_cuda`.
 `validate_pass_batched_kernel` makes each one the pass's base and, after an
 improving pass, adds the tripwire bit when the replica's last running cost
@@ -8344,16 +8341,26 @@ object, which Triton's AMD driver passes to `hipModuleLaunchKernel`. The gate
 stops when that file is missing, because Triton's LDS is one external array
 and the code object alone reads 0 bytes.
 
-On gfx1201 the fused paths are the reference bit for bit: the window,
-TCQ and LUT-elimination GPU suites pass under `--strict-cuda`, and
-weights-only wires encoded through the native and Triton paths are
-byte-identical to the gfx1201 reference path and to the CPU reference.
-Two parts stay on the reference on a ROCm torch, by name.
-`lut_fused.lut_swap_refusal` refuses the swap passes, because the replica is
-the float32 order of torch's CUDA `sum` (`Reduce.cuh` without `USE_ROCM`) and
-a ROCm `sum` reduces in another order. Because each device's reference sums
-in its own order, a LUT table can differ by box; the #472 unit's E4M3 and
-E2M1x2 wires did not ([issue 2960](https://github.com/RobTand/tessera/issues/2960)).
+On gfx1201 the window, TCQ and LUT-elimination GPU suites passed under
+`--strict-cuda`. The measured weights-only wires matched the CPU reference.
+Those runs used the old reference swap loop on ROCm.
+
+**LUT swap costs.** For the same inputs, `_encode_tables._lut_cost` uses
+one addition order on all devices
+([the LUT swap sum-order issue](https://github.com/RobTand/tessera/issues/2960)).
+It computes `(weight * gap) * gap` in the tensor dtype. Below 128 targets,
+scalar lanes add any second value before a halving tree combines them.
+From 128 targets, `sum_plan(n)` fixes the GB10 CUDA layout for the reference,
+native and Triton paths. Each lane accumulates four columns in load order.
+The first lanes of block zero add the tail to column zero. Lanes combine
+columns from left to right. A halving tree combines lanes within each block.
+Above 130,560 targets a second tree combines the block sums.
+
+A near tie can change LUT bytes where the old device sum used another order.
+This includes larger fits on GPUs with a different block count.
+Qualified gfx1201 devices now admit fused swaps. Live comparisons of the
+new reference with both kernels on GB10 and gfx1201 remain pending.
+
 `tcq_fused._make_ready_event` gives the
 TCQ tables a plain event, because a ROCm torch refuses
 `Event(external=True)`. Receipts, throughput and power:
@@ -9815,8 +9822,8 @@ declines to make about vLLM's replication rule, which is neither.)
 The artifact stays TP-agnostic and its bytes do not change. What is added is
 the byte map of a cut. `tp_byte_slices.plan_tp_byte_slices(head, *, unit_id,
 axis, tp_rank, tp_size, base_offset=0)` reads the header and the manifest
-alone (`container.parse_head`; planning loads no torch, tested in a process
-that blocks it) and returns a tuple of
+alone (`container.parse_head`). It can plan a cut or refuse a rotated unit
+without torch. It returns a tuple of
 `ShardByteSpan(unit_id, axis, tp_rank, tp_size, plane, offset_bytes,
 length_bytes, generation)`: the byte ranges of the shared blob that rank `tp_rank` of
 `tp_size` reads for an equal `row` or `column` cut, each bound to `generation =
@@ -9825,12 +9832,16 @@ require the complete full terminal matching the header's declared region length,
 the blob once with `container.parse` at staging time, and return its manifest digest for
 `TierStore` backends (refusing legal prefix terminals, tessera#2933). `offset_bytes` is
 absolute in the store's blob (`base_offset` is where the unit starts).
-`tp_assemble.assemble_rank_unit_from_spans(head, fetched, ...)` builds the
-rank's unit from those spans alone, and it is the unit `slicing.slice_unit`
-cuts from the whole blob, field for field and written byte for byte. The
-planes go through `unit_codec._unit_fields`, the whole-unit reader's own
-builder, and the start state through `slicing._initial_state`, the cutter's
-own replay. `serving.sharding.role_byte_spans` and `shard_role_from_spans`
+Both the planner and assembler require Python `int` values for `tp_size`,
+`tp_rank` and `base_offset`. They reject booleans. They require `tp_size >= 1`,
+`0 <= tp_rank < tp_size` and `base_offset >= 0`.
+
+`tp_assemble.assemble_rank_unit_from_spans(head, fetched, ...)` requires a
+mapping with exactly the planned spans as keys. Each value must be a buffer
+of the planned byte length. The rank's unit matches the fields and bytes of
+the cut from `slicing.slice_unit`. This includes the parent's `completion_limit`,
+which is `None` for full-rate TCQ. The assembler uses `unit_codec._unit_fields`
+to build the planes and `slicing._initial_state` to replay the start state. `serving.sharding.role_byte_spans` and `shard_role_from_spans`
 are the same pair for one role of a `ShardPlan`. They ask with the role's own
 shard index and count (`role.lo // width`, `role.shards`), never the process
 rank, so KV replication keeps its #32 rule.
@@ -9903,8 +9914,9 @@ outside a rank's spans and requires the built unit to equal `slice_unit`'s
 over every `dataclasses.fields` entry, its decode to equal the TP=1 decode
 sliced, and its written bytes to equal the cutter's shard bytes. It covers
 both bodies, all four scale planes, the segment-2a diagonals, arity 2, mixed
-schedules, a clipped halo and a full one, at TP=2, 4 and 8 on both axes. A
-control flips one bit inside a span and the result moves. Each rank's CPU
+schedules, a clipped halo and a full one, at TP=2, 4 and 8 on both axes.
+Full-rate TCQ also has field checks for every rank on both axes at TP=3 and 5.
+A control flips one bit inside a span and the result moves. Each rank's CPU
 `x @ W_r.T` equals the same product over the TP=1 decode's slice, bit for
 bit. `experiments/audit_byte_baseline.py`'s `rank_span` matrix pins the bytes
 each rank reads and the shard it builds, and
@@ -13398,6 +13410,7 @@ and `src/tessera/serving/backend.py` is the one place that speaks both
 dialects. It is a build and discovery concern only: `device.type` is still
 `"cuda"` on ROCm, so every `!= "cuda"` refusal in the tree keeps meaning what
 it meant, and nothing here is a second serving code path.
+The device probe and the flag spelling (`backend()`, `probed_platform_token()`, `offload_flags()`, `capability_token()`, `gcn_arch_token()`) are in the leaf `src/tessera/serving/platform_probe.py`, which imports no contract and no extension module. `backend.py` passes them on, and a loader that needs only the probe imports the leaf.
 
 - `backend()` is `"hip"` iff `torch.version.hip` is set -- the same fact
   torch's own `IS_HIP_EXTENSION` keys on, so the two cannot disagree.
@@ -13475,7 +13488,8 @@ launches.
 
 The retained loader checks HIP targets against the exact `--offload-arch=<token>`
 argument and CUDA targets against a whole `code=<token>[a]` token through
-`backend.retained_flags_match`. When system ROCm lives under a root whose
+`backend.retained_flags_match`. The multi-term NVFP4 loader is the exception: its own
+check needs the recorded flags to equal its JIT flags, and it refuses with both lists. When system ROCm lives under a root whose
 `include/` contains `math.h` (such as `/usr` on Debian/Ubuntu),
 `ensure_toolchain_on_path` points `cpp_extension.ROCM_HOME` at a small private
 shim linking `bin/hipcc` and only the ROCm header subdirectories (leaving
