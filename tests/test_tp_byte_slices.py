@@ -870,3 +870,40 @@ def test_a_shared_table_unit_is_refused_without_its_table_on_every_reader(blobs)
     assert torch.equal(reconstruct_unit(got.unit, got.forests, got.code), read_unit_artifact(blob))
     # A self-contained unit reads its own table and ignores the ones it does not name.
     assert torch.equal(read_unit_artifact(blob, shared_tables={key: b""}), read_unit_artifact(blob))
+
+
+@needs_torch
+def test_a_shared_table_of_another_length_is_refused_by_its_digest_on_every_reader(blobs):
+    """Codex R1 P1-5 on #3086: a digest binds bytes, not the unit's ``2^L`` states.
+
+    A minor-9 unit that names the digest of a 1-byte table, read with that very
+    table, is refused by ``shared_alphabet_sha256`` with both lengths, on every
+    reader, before any state indexes the table; the length is the unit's own
+    table (the bytes ``strip_shared_alphabet`` took off its self-contained twin).
+    """
+    import hashlib
+
+    from tessera.container import parse, serialize
+
+    blob = blobs["e4m3-1088/window-channel"]
+    v2, tables = _shared(blob)
+    ((_key, table),) = tables.items()
+    art = parse(v2)
+    forged = hashlib.sha256(b"x").digest()
+    crafted = serialize(dataclasses.replace(art.manifest, shared_alphabet_sha256=forged),
+                        bytes(art.plane_region))
+    spans = plan_tp_byte_slices(crafted, axis="row", tp_rank=1, tp_size=2)
+    (whole,) = plan_tp_byte_slices(crafted, axis="row", tp_rank=0, tp_size=1)
+    readers = {
+        "parse": lambda t: parse_unit_artifact(crafted, shared_tables=t),
+        "read": lambda t: read_unit_artifact(crafted, shared_tables=t),
+        "compact": lambda t: parse_compact_wire(crafted, device="cpu", shared_tables=t),
+        "rank": lambda t: assemble_rank_unit_from_spans(
+            crafted, _fetch(crafted, spans), axis="row", tp_rank=1, tp_size=2, shared_tables=t),
+        "whole": lambda t: assemble_rank_unit_from_spans(
+            crafted, {whole: crafted}, axis="row", tp_rank=0, tp_size=1, shared_tables=t),
+    }
+    for name, read in readers.items():
+        with pytest.raises(SchemaError, match=f"shared_alphabet_sha256 {forged.hex()}: .* holds 1 bytes "
+                                              f"and this unit's table is exactly {len(table)}"):
+            read({forged.hex(): b"x"})

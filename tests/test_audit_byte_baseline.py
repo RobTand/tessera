@@ -516,6 +516,7 @@ def test_shared_alphabet_rows_save_the_table_and_serve_the_same_weights_at_every
     from tessera.slicing import slice_unit
     from tessera.trellis import ConvCode
     from tessera.unit_artifact import build_unit_artifact, parse_unit_artifact, read_unit_artifact
+    from tessera.unit_codec import window_table_bytes
 
     module = _load()
     cases = module._shared_alphabet_cases()
@@ -527,7 +528,7 @@ def test_shared_alphabet_rows_save_the_table_and_serve_the_same_weights_at_every
         tables = {hashlib.sha256(table).hexdigest(): table}
         growth = struct.unpack_from("<I", v2, 16)[0] - struct.unpack_from("<I", v1, 16)[0]
         assert len(v1) - len(v2) == len(table) - growth and 0 < growth < len(table), case.label
-        assert hydrate_shared_alphabet(v2, tables) == v1, case.label
+        assert hydrate_shared_alphabet(v2, tables, window_table_bytes) == v1, case.label
         whole = read_unit_artifact(v1)
         assert torch.equal(read_unit_artifact(v2, shared_tables=tables), whole), case.label
         shared = parse_unit_artifact(v2, shared_tables=tables)

@@ -914,7 +914,7 @@ class ParsedMetadata:
         }
 
 
-def _plane_chunks(art, shared_tables=None) -> "dict[PlaneKind, bytes]":
+def _plane_chunks(art, shared_tables=None, memo=None) -> "dict[PlaneKind, bytes]":
     """The terminal's plane bytes, in wire order, after the partial-plane
     refusals.  ONE home: ``parse_unit_artifact`` and ``parse_unit_metadata``
     slice the same region and refuse the same truncations, and take a minor-9
@@ -925,7 +925,8 @@ def _plane_chunks(art, shared_tables=None) -> "dict[PlaneKind, bytes]":
     for descriptor, offset, content, _total in plane_ranges(art.manifest, art.terminal):
         chunks[descriptor.kind] = art.plane_region[offset : offset + content]
     _refuse_partial_planes(art.manifest, art.terminal)
-    return shared_chunks(art.manifest, chunks, shared_tables)
+    return shared_chunks(art.manifest, chunks, shared_tables,
+                         lambda manifest: window_table_bytes(manifest, memo))
 
 
 def _plane_element_lookup(manifest: Manifest, terminal):
@@ -1103,6 +1104,24 @@ def served_table_sha256(metadata: "ParsedMetadata") -> str:
     return hashlib.sha256(served_table_row(metadata).view(torch.uint8).numpy().tobytes()).hexdigest()
 
 
+def _table_bytes(grid: PayloadGrid, window_bits: int) -> int:
+    """A ``window_bits`` table's bytes over ``grid``: one ``code_bytes`` code per state.
+
+    ONE home: ``_window_table`` reads a table of this length, and a shared
+    table is held to it before it is used (``window_table_bytes``).
+    """
+    return grid.code_bytes << window_bits
+
+
+def window_table_bytes(manifest: Manifest, memo: "dict | None" = None) -> int:
+    """The bytes of a WINDOW unit's ``2^L`` table, its grid resolved from the profile id.
+
+    A minor-9 unit holds no table, so its length is this, and
+    ``shared_alphabet.verify_table`` refuses a table of any other length.
+    """
+    return _table_bytes(_resolve_window_grid(manifest, memo), manifest.window_bits)
+
+
 def _window_table(chunks, grid: PayloadGrid, window_bits: int) -> torch.Tensor:
     """The window body's ``2^L`` table off the ALPHABET plane, range-checked.
 
@@ -1113,7 +1132,7 @@ def _window_table(chunks, grid: PayloadGrid, window_bits: int) -> torch.Tensor:
     the unit) both call this.
     """
     table_bytes = chunks[PlaneKind.ALPHABET]
-    need = grid.code_bytes << window_bits
+    need = _table_bytes(grid, window_bits)
     if len(table_bytes) != need:
         raise GrammarError(
             f"ALPHABET holds {len(table_bytes)} bytes; a {window_bits}-bit "
@@ -1170,7 +1189,7 @@ def _metadata_from_container(art: ParsedArtifact, device, memo: "dict | None" = 
     if manifest.scale_plane.kind in (ScalePlaneKind.S6B, ScalePlaneKind.MX):
         require_scale_groups(cols, geometry.group_weights)
 
-    chunks = _plane_chunks(art, shared_tables)
+    chunks = _plane_chunks(art, shared_tables, memo)
     plane = manifest.scale_plane
     body, window_bits, span = manifest.body, manifest.window_bits, manifest.span
     elements = _plane_element_lookup(manifest, terminal)

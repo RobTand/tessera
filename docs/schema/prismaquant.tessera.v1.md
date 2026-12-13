@@ -761,12 +761,14 @@ LEGACY layout, beside a non-empty ALPHABET plane, and at a length other than
 32.
 
 **Reading.** The reader takes the table from a mapping keyed by the
-lowercase hex of the digest, requires `sha256(table)` to equal the digest,
-and uses it as the ALPHABET plane's bytes (`shared_alphabet.shared_chunks`,
-called by `unit_codec._plane_chunks`). The table's length and code range are
-then checked against the grid as for an inline table (`_window_table`). A
-minor-9 unit read with no table, or with a table that hashes to another
-value, is refused by name. A checkpoint keeps each distinct table once, as
+lowercase hex of the digest. It requires the table to hold exactly the
+unit's `2^window_bits` codes of the grid's `code_bytes` (the grid that the
+profile id binds), then requires `sha256(table)` to equal the digest. Then it
+uses the table as the ALPHABET plane's bytes (`shared_alphabet.shared_chunks`,
+called by `unit_codec._plane_chunks`). The code range is then checked
+against the grid as for an inline table (`_window_table`). A minor-9 unit
+read with no table, or with a table of another length or another digest, is
+refused by name. A checkpoint keeps each distinct table once, as
 a 1-D `uint8` tensor named by that hex, in
 `tessera_shared_alphabets.safetensors`, which is not in the weight index.
 

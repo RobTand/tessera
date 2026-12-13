@@ -31,6 +31,12 @@ def _window(layout=PlaneLayout.LADDER) -> bytes:
     return serialize(dataclasses.replace(manifest, body=BodyKind.WINDOW, window_bits=4), region)
 
 
+def _one_byte_codes(manifest: Manifest) -> int:
+    """The fixture's table length: ``ALPHABET_BLOB`` is ``2^L`` one-byte codes.  Its profile
+    id names no grid, so ``unit_codec.window_table_bytes`` cannot resolve it."""
+    return 1 << manifest.window_bits
+
+
 def _manifest_bytes(blob: bytes) -> int:
     return struct.unpack_from("<I", blob, 16)[0]
 
@@ -40,7 +46,7 @@ def test_strip_then_hydrate_is_the_identity_and_moves_exactly_the_table():
     v2, key, table = strip_shared_alphabet(v1)
     assert (v1[10], v2[10]) == (SCHEMA_MINOR, SHARED_ALPHABET_SCHEMA_MINOR)
     assert table == ALPHABET_BLOB and key == hashlib.sha256(table).hexdigest()
-    assert hydrate_shared_alphabet(v2, {key: table}) == v1
+    assert hydrate_shared_alphabet(v2, {key: table}, _one_byte_codes) == v1
     # The region loses the table and nothing else; the manifest gains its digest.
     assert len(v1) - len(v2) == len(table) - (_manifest_bytes(v2) - _manifest_bytes(v1))
     one, two = parse(v1).manifest, parse(v2).manifest
@@ -65,7 +71,7 @@ def test_a_missing_or_corrupt_table_is_refused_by_its_digest(case):
     tables = {"none": None, "empty": {}, "flip": {key: bytes([table[0] ^ 1]) + table[1:]},
               "short": {key: table[:-1]}, "other": {hashlib.sha256(b"x").hexdigest(): table}}[case]
     with pytest.raises(SchemaError, match="shared_alphabet_sha256"):
-        hydrate_shared_alphabet(v2, tables)
+        hydrate_shared_alphabet(v2, tables, _one_byte_codes)
 
 
 def test_only_a_self_contained_window_unit_is_stripped():
@@ -107,7 +113,23 @@ def test_a_header_minor_and_the_digest_must_agree():
 
 def test_verify_table_returns_the_bytes_it_checked():
     key = hashlib.sha256(ALPHABET_BLOB).digest()
-    assert verify_table(key, {key.hex(): bytearray(ALPHABET_BLOB)}) == ALPHABET_BLOB
+    assert verify_table(key, {key.hex(): bytearray(ALPHABET_BLOB)}, len(ALPHABET_BLOB)) == ALPHABET_BLOB
+
+
+def test_a_table_of_another_length_is_refused_before_it_is_checked_or_written():
+    """Codex R1 P1-5 on #3086: a minor-9 unit that names the digest of a 1-byte table is
+    refused with that table, by ``shared_alphabet_sha256`` and both lengths, and
+    ``hydrate_shared_alphabet`` writes no artifact around it."""
+    v2, _key, table = strip_shared_alphabet(_window())
+    art = parse(v2)
+    forged = hashlib.sha256(b"x").digest()
+    crafted = serialize(dataclasses.replace(art.manifest, shared_alphabet_sha256=forged),
+                        bytes(art.plane_region))
+    message = f"shared_alphabet_sha256 {forged.hex()}: .* holds 1 bytes .* exactly {len(table)}"
+    with pytest.raises(SchemaError, match=message):
+        verify_table(forged, {forged.hex(): b"x"}, len(table))
+    with pytest.raises(SchemaError, match=message):
+        hydrate_shared_alphabet(crafted, {forged.hex(): b"x"}, _one_byte_codes)
 
 
 def test_the_sidecar_round_trips_and_refuses_a_table_its_key_does_not_name(tmp_path):

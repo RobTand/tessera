@@ -12,8 +12,8 @@ At ``tp_size == 1`` the one span is the whole blob, read by
 checked (see ``tp_byte_slices``); the window-local checks run here.
 
 A minor-9 unit's ALPHABET is no span: the table comes from ``shared_tables``
-(sha256 hex -> bytes, fetched once per table, ``tier_store.read_shared_tables``)
-and is verified against the manifest's digest before any state indexes it.
+(sha256 hex -> bytes, fetched once per table, ``tier_store.fetch_shared_tables``)
+and is held to the unit's table length and digest before any state indexes it.
 """
 from __future__ import annotations
 
@@ -39,7 +39,7 @@ from .trellis import ConvCode
 from .unit_codec import (
     ParsedMetadata, _read_diagonals, _read_forest_planes, _require_plane_grid,
     _require_scale_words, _resolve_tcq_profile, _resolve_window_grid, _unit_fields,
-    parse_unit_artifact,
+    parse_unit_artifact, window_table_bytes,
 )
 from .unit_types import SlicedUnit
 from .wire import unpack_body
@@ -125,7 +125,7 @@ def assemble_rank_unit_from_spans(head, fetched, *, axis: str, tp_rank: int, tp_
     (r0, r1), (c0, c1) = ((lo, hi), (0, cols)) if axis == "row" else ((0, rows), (lo, hi))
     width_rows, width_cols, rates = r1 - r0, c1 - c0, manifest.rates[c0:c1]
     chunks = shared_chunks(manifest, {kind: _bits(planes[kind.name.lower()]) for kind in PlaneKind},
-                           shared_tables)
+                           shared_tables, window_table_bytes)
     full = max(manifest.terminals, key=lambda terminal: terminal.exact_bytes)
     present = {kind for kind, count in zip(manifest.plane_order, full.plane_elements) if count}
     blocks = {PlaneKind.SCALE_BASE: geometry.group_weights, PlaneKind.SCALE_REFINE: geometry.half_weights}

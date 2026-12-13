@@ -892,6 +892,7 @@ def test_dedup_window_tables_writes_each_table_once_and_serves_the_same_units(
     from tessera.serving.scheme import parse_compact_tessera_expert_blob
     from tessera.shared_alphabet import SIDECAR_NAME, hydrate_shared_alphabet, read_shared_tables
     from tessera.unit_artifact import read_unit_artifact
+    from tessera.unit_codec import window_table_bytes
 
     monkeypatch.setattr(*cpu_trellis_patch)
     monkeypatch.setattr(export, "encode_linear_planes", partial(export.encode_linear_planes, scale_refit=0))
@@ -930,7 +931,7 @@ def test_dedup_window_tables_writes_each_table_once_and_serves_the_same_units(
     for name in wires:
         (one,), (two,) = (parse_fused(t[name].numpy().tobytes()) for t in (old, new))
         assert (one.blob[10], two.blob[10]) == (SCHEMA_MINOR, SHARED_ALPHABET_SCHEMA_MINOR), name
-        assert hydrate_shared_alphabet(two.blob, tables) == one.blob, name
+        assert hydrate_shared_alphabet(two.blob, tables, window_table_bytes) == one.blob, name
         assert torch.equal(read_unit_artifact(two.blob, shared_tables=tables), read_unit_artifact(one.blob))
         named.add(parse(two.blob).manifest.shared_alphabet_sha256.hex())
         saved += old[name].numel() - new[name].numel()

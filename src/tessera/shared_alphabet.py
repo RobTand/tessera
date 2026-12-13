@@ -14,7 +14,10 @@ on its input and ``container.serialize`` on its output, so neither writes a
 byte that the container did not verify.  A reader does not hydrate: it passes
 the tables to ``unit_codec``, whose ``_plane_chunks`` takes the ALPHABET bytes
 from ``shared_chunks``.  ``verify_table`` is the one check of a table (its
-sha256 against the unit's digest), whatever store the table came from.
+length against the unit's ``2^L`` states, then its sha256 against the unit's
+digest), whatever store the table came from.  The length is the grid's, and
+only ``unit_codec`` resolves a grid from a profile id, so each caller passes
+``unit_codec.window_table_bytes`` as ``table_bytes``.
 """
 from __future__ import annotations
 
@@ -40,8 +43,12 @@ SIDECAR_NAME = "tessera_shared_alphabets.safetensors"
 _KEY = re.compile(r"[0-9a-f]{64}")
 
 
-def verify_table(digest: bytes, tables: "Mapping[str, bytes] | None") -> bytes:
-    """The table ``tables`` holds under ``digest``, or a refusal that names it."""
+def verify_table(digest: bytes, tables: "Mapping[str, bytes] | None", nbytes: int) -> bytes:
+    """The ``nbytes``-byte table ``tables`` holds under ``digest``, or a refusal that names it.
+
+    The length is checked before the digest: a table of another length is not
+    this unit's table, whatever it hashes to.
+    """
     key = digest.hex()
     table = None if tables is None else tables.get(key)
     if table is None:
@@ -50,6 +57,11 @@ def verify_table(digest: bytes, tables: "Mapping[str, bytes] | None") -> bytes:
             f"table with that digest was supplied; a deduplicated checkpoint keeps it in "
             f"{SIDECAR_NAME}")
     table = bytes(table)
+    if len(table) != nbytes:
+        raise SchemaError(
+            f"shared_alphabet_sha256 {key}: the table supplied under that digest holds "
+            f"{len(table)} bytes and this unit's table is exactly {nbytes}; refusing a "
+            "malformed table")
     if hashlib.sha256(table).digest() != digest:
         raise SchemaError(
             f"shared_alphabet_sha256 {key}: the {len(table)}-byte table supplied under that "
@@ -57,10 +69,14 @@ def verify_table(digest: bytes, tables: "Mapping[str, bytes] | None") -> bytes:
     return table
 
 
-def shared_chunks(manifest: Manifest, chunks: dict, tables) -> dict:
-    """``chunks`` with a minor-9 unit's ALPHABET bytes taken from its verified table."""
+def shared_chunks(manifest: Manifest, chunks: dict, tables, table_bytes) -> dict:
+    """``chunks`` with a minor-9 unit's ALPHABET bytes taken from its verified table.
+
+    ``table_bytes(manifest)`` is the unit's table length (``unit_codec.window_table_bytes``).
+    """
     if manifest.shared_alphabet_sha256 is not None:
-        chunks[PlaneKind.ALPHABET] = verify_table(manifest.shared_alphabet_sha256, tables)
+        chunks[PlaneKind.ALPHABET] = verify_table(
+            manifest.shared_alphabet_sha256, tables, table_bytes(manifest))
     return chunks
 
 
@@ -114,13 +130,17 @@ def strip_shared_alphabet(blob: bytes) -> "tuple[bytes, str, bytes]":
     return stripped, alphabet.content_digest.hex(), table
 
 
-def hydrate_shared_alphabet(blob: bytes, tables: "Mapping[str, bytes]") -> bytes:
-    """The self-contained artifact a minor-9 ``blob`` was stripped from; any other blob as is."""
+def hydrate_shared_alphabet(blob: bytes, tables: "Mapping[str, bytes]", table_bytes) -> bytes:
+    """The self-contained artifact a minor-9 ``blob`` was stripped from; any other blob as is.
+
+    ``table_bytes(manifest)`` is the unit's table length (``unit_codec.window_table_bytes``):
+    a table of another length is refused before a byte is written.
+    """
     art = _complete(blob)
     digest = art.manifest.shared_alphabet_sha256
     if digest is None:
         return blob
-    table = verify_table(digest, tables)
+    table = verify_table(digest, tables, table_bytes(art.manifest))
     return _respell(art.manifest, table + bytes(art.plane_region), len(table), digest, None)
 
 
@@ -130,7 +150,7 @@ def write_shared_tables(path, tables: "Mapping[str, bytes]") -> None:
     from safetensors.numpy import save_file
 
     for key, table in tables.items():
-        verify_table(bytes.fromhex(key), {key: table})
+        _keyed(key, table)
     save_file({key: np.frombuffer(bytes(tables[key]), dtype=np.uint8) for key in sorted(tables)},
               str(path))
 
@@ -163,5 +183,11 @@ def read_shared_tables(path) -> "dict[str, bytes]":
     for key, value in load_file(str(path)).items():
         if not _KEY.fullmatch(key) or value.dtype != np.uint8 or value.ndim != 1:
             raise SchemaError(f"{path}: {key!r} is not a 1-D uint8 table keyed by a sha256 hex")
-        tables[key] = verify_table(bytes.fromhex(key), {key: value.tobytes()})
+        tables[key] = _keyed(key, value.tobytes())
     return tables
+
+
+def _keyed(key: str, table) -> bytes:
+    """``table`` held to the digest ``key`` names.  A sidecar names no unit, so the
+    length is checked where a unit reads the table (``shared_chunks``)."""
+    return verify_table(bytes.fromhex(key), {key: table}, len(table))

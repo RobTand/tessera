@@ -10057,17 +10057,24 @@ below minor 9 cannot carry it, and a minor-9 header cannot omit it.
 default writer emits it.
 
 **One home per rule.** `shared_alphabet.verify_table` is the one check of a
-table (its sha256 against the unit's digest), whatever store supplied it.
+table, whatever store supplied it. It checks the length first, then the
+sha256 against the unit's digest. The length is the unit's `2^L` states of
+its grid's `code_bytes`, `unit_codec.window_table_bytes`, which resolves the
+grid from the profile id. `unit_codec._window_table` reads a table of the same
+length (`unit_codec._table_bytes`). `shared_alphabet` resolves no grid, so its
+callers pass `window_table_bytes`. A table of another length is refused even
+when its sha256 is the unit's digest.
 `shared_alphabet.shared_chunks` puts the verified table on the ALPHABET chunk,
 and `unit_codec._plane_chunks` (both readers) and `tp_assemble` call it. Every
 reader takes `shared_tables` (sha256 hex to bytes): `parse_unit_metadata`,
 `parse_unit_artifact`, `read_unit_artifact`, `parse_compact_wire`,
 `scheme.parse_compact_tessera_expert_blob`, `scheme.parse_tessera_expert_blob`
 and `assemble_rank_unit_from_spans`. A minor-9 unit read without its table,
-or with a table that hashes to another digest, is refused with
+or with a table of another length or another digest, is refused with
 `SchemaError` naming `shared_alphabet_sha256`. Units at minors 0 to 8 ignore
 the argument. `strip_shared_alphabet` and `hydrate_shared_alphabet` are exact
-inverses, `hydrate(strip(v1)) == v1` byte for byte. Each one parses its input
+inverses, `hydrate(strip(v1), tables, window_table_bytes) == v1` byte for byte.
+Each one parses its input
 and serializes its output, so neither writes bytes the container did not
 verify. No reader hydrates: that would hash each region three times
 (tessera#503).

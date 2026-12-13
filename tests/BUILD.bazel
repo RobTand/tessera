@@ -7685,6 +7685,7 @@ ts_py_library(
         "//src/tessera:serving_parts",
         "//src/tessera:shared_alphabet",
         "//src/tessera:unit_artifact",
+        "//src/tessera:unit_codec",
         ":export_moe_write_support",
     ],
 )
