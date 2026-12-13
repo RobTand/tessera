@@ -167,8 +167,7 @@ def f16_twin(method):
         projections = tuple(rf._UniformProjection(getattr(c, role), getattr(c, "words_" + role),
             getattr(c, "table_" + role), getattr(c, "runs_" + role), getattr(c, "bdesc_" + role)) for role in roles)
         uniform = dataclasses.replace(native.uniform, library="e4m3", module=rf._ext("e4m3"),
-            gate=projections[0], up=projections[1], down=projections[2],
-            counters=(counters[0, :1], counters[0, 1:2]))
+            gate=projections[0], up=projections[1], down=projections[2])
         resources = resource_key = None
     else:
         resources = dataclasses.replace(native.dispatch_resources, kernel=rf._LutClassKernel("e4m3", rf._ext("e4m3")))
