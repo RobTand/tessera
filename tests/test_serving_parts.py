@@ -1362,3 +1362,15 @@ def test_dense_fused_pricing_fails_closed_on_missing_or_invalid_library_and_lane
     ) == parts.dense_resident_bytes_resident_mode(
         "TESSERA_FP8", 128, 256, native_roles=[alt_128x256], backend="cuda", lane="triton",
     )
+
+
+def test_the_publication_gate_accepts_a_stated_tp_axis():
+    """#2406: the plan's ``tp_axis`` reaches publication and the gate holds its vocabulary."""
+    name = "model.layers.0.mlp.down_proj"
+    modules = {name: {"family": "TESSERA_FP8", "structure": "dense", "roles": [
+        {"tensor": name + ".weight", "role": "down_proj", "rows": 32, "cols": 32, "grid": "E4M3", "q256": 1024}]}}
+    groups = {"dense": {"targets": [name], "scheme": {"family": "TESSERA_FP8"}}}
+    entry = {"grid": "E4M3", "q256": 1024}
+    parts.validate_explicit_plan({name + ".weight": dict(entry, tp_axis="row")}, modules, groups)
+    with pytest.raises(ValueError, match="tp_axis 'rows' is not one of"):
+        parts.validate_explicit_plan({name + ".weight": dict(entry, tp_axis="rows")}, modules, groups)

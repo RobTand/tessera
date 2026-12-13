@@ -184,6 +184,41 @@ def test_refusals_name_the_entry(entry, mutate, needle):
         f"refusal names no entry: {caught.value}")
 
 
+def test_a_dense_entry_may_state_its_tp_axis():
+    """#2406 Option (c): the producer states each dense Linear's TP axis."""
+    from tessera.serving_plan import TP_AXES
+
+    for axis in TP_AXES:
+        plan = _plan()
+        plan[TENSOR]["tp_axis"] = axis
+        _validate(plan)
+    for value, needle in (("rows", "is not one of"), (None, "is not one of"), (1, "is not one of")):
+        plan = _plan()
+        plan[TENSOR]["tp_axis"] = value
+        with pytest.raises(ValueError, match=needle) as caught:
+            _validate(plan)
+        assert TENSOR in str(caught.value)
+    plan = _plan()
+    plan[STACK]["tp_axis"] = "column"
+    with pytest.raises(ValueError, match="tp_axis is a dense field") as caught:
+        _validate(plan)
+    assert STACK in str(caught.value)
+
+
+def test_dense_rank_shape_cuts_the_stated_axis():
+    from tessera.serving_plan import dense_rank_shape
+
+    assert dense_rank_shape(32, 2048, "column", 2) == (16, 2048)
+    assert dense_rank_shape(2048, 4096, "row", 2) == (2048, 2048)
+    assert dense_rank_shape(32, 2048, "none", 2) == (32, 2048)
+    assert dense_rank_shape(33, 2048, None, 2) == (33, 2048)
+    assert dense_rank_shape(33, 2047, "column", 1) == (33, 2047)
+    with pytest.raises(ValueError, match="cuts 33 rows 2 ways"):
+        dense_rank_shape(33, 2048, "column", 2)
+    with pytest.raises(ValueError, match="cuts 2047 columns 2 ways"):
+        dense_rank_shape(32, 2047, "row", 2)
+
+
 def test_module_scheme_key_is_importable_from_the_package():
     from tessera.alphabet import E4M3_GRID
     from tessera.export import served_recipe
