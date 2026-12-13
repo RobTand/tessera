@@ -34,6 +34,8 @@ For LFM2 MoE with `tie_word_embeddings: true`, an object plan entry for
 `model.embed_tokens` sidecar declares the projection activation contract.
 The checkpoint stores one `wire_bytes` tensor. W4A4 also stores its calibrated
 FP32 `trellis_input_global_scale`.
+The exporter refuses `--partition`, `--cached-units`, `--cached-expert-units`
+and `--require-lane` for `tied_vocab`.
 
 The pinned vLLM constructor offers the output head to the quantizer and calls
 its `tie_weights` method. That method removes the input embedding's initial
