@@ -612,11 +612,16 @@ def shared_candidate_pricing(modules: dict, module_groups: dict) -> dict:
     return build_pricing(modules, module_groups)
 
 
-def summarize_modules(modules: dict, passthrough_bytes: int, checkpoint_bytes: int) -> dict:
+def summarize_modules(modules: dict, passthrough_bytes: int, checkpoint_bytes: int,
+                      sidecar_bytes: int = 0) -> dict:
+    """The checkpoint's totals.  ``checkpoint_bytes`` is every safetensors file it holds,
+    and ``sidecar_bytes`` the shared-table sidecar among them (tessera#2934), which
+    ``on_disk_bytes`` charges once beside the containers that no longer hold its tables."""
     roles = [role for module in modules.values() for role in module["roles"]]
     params = sum(r["rows"] * r["cols"] for r in roles)
     wire = sum(m["wire_bytes"] for m in modules.values())
-    containers = sum(m.get("checkpoint_tensor_bytes", m["container_bytes"]) for m in modules.values())
+    containers = sidecar_bytes + sum(m.get("checkpoint_tensor_bytes", m["container_bytes"])
+                                     for m in modules.values())
     resident = sum(m["resident_bytes_resident_mode"] for m in modules.values())
     families = {}
     for family in sorted({m["family"] for m in modules.values()}):
@@ -636,7 +641,8 @@ def summarize_modules(modules: dict, passthrough_bytes: int, checkpoint_bytes: i
             "resident_mode_bpp": resident * 8 / params if params else None,
             "streamed_mode_note": "dense streamed working storage is reader-specific; routed native WINDOW classes require resident mode and do not materialize expert tiles",
             "by_family": families, "passthrough_bytes": passthrough_bytes,
-            "checkpoint_bytes": checkpoint_bytes}
+            "checkpoint_bytes": checkpoint_bytes,
+            **({"shared_alphabet_bytes": sidecar_bytes} if sidecar_bytes else {})}
 
 
 def checkpoint_quant_method(config_groups):
@@ -1487,6 +1493,8 @@ def merge_serving_parts(paths, out: Path, source: Path, *, move=False,
     reused. Without it the pass hashes every shard and no ``source_proof`` is
     written. Output shards are always hashed.
     """
+    from .shared_alphabet import SIDECAR_NAME, shared_tables_bytes
+
     out, source = Path(out), Path(source)
     if out.exists():
         raise ValueError(f"merge output already exists: {out}")
@@ -1615,10 +1623,10 @@ def merge_serving_parts(paths, out: Path, source: Path, *, move=False,
     moe["disposition"] = ("quantized" if moe["quantized_stacks"] and not moe["modules"]
                           else "mixed" if moe["quantized_stacks"] else "passed_through_bf16")
     size = sum(payload.stat().st_size for payload, _ in copies)
-    manifest["totals"] = summarize_modules(modules, passthrough_bytes, size)
+    # The merged sidecar is priced from the bytes written below, before anything is published.
+    sidecar = shared_tables_bytes(tables) if tables else b""
+    manifest["totals"] = summarize_modules(modules, passthrough_bytes, size + len(sidecar), len(sidecar))
     manifest.pop("shared_alphabets", None)
-    if tables:
-        manifest["totals"]["shared_alphabet_bytes"] = sum(map(len, tables.values()))
     # Each part proved its own embedding module and claims; the merge holds them to one module.
     embedded = [name for name, module in modules.items() if module.get("structure") == "embedding_gather"]
     if len(embedded) > 1:
@@ -1654,12 +1662,10 @@ def merge_serving_parts(paths, out: Path, source: Path, *, move=False,
         # keep their private modes; only the destination gains read bits.
         make_artifact_readable(destination)
     if tables:
-        from .shared_alphabet import SIDECAR_NAME, write_shared_tables
-
-        write_shared_tables(out / SIDECAR_NAME, tables)
+        (out / SIDECAR_NAME).write_bytes(sidecar)
         make_artifact_readable(out / SIDECAR_NAME)
         manifest["shared_alphabets"] = {
-            "file": SIDECAR_NAME, "sha256": sha256_file(out / SIDECAR_NAME),
+            "file": SIDECAR_NAME, "sha256": hashlib.sha256(sidecar).hexdigest(),
             "tables": {key: len(table) for key, table in sorted(tables.items())}}
     for pattern in ("*.json", "*.txt", "*.jinja", "*.model"):
         for aux in source.glob(pattern):

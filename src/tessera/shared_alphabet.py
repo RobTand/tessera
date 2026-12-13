@@ -37,8 +37,8 @@ from .manifest import BodyKind, Manifest
 from .planes import PlaneKind
 
 __all__ = ["SIDECAR_NAME", "checkpoint_tables", "hydrate_shared_alphabet", "parse_shared_tables",
-           "read_shared_tables", "shared_chunks", "sidecar_bytes", "strip_shared_alphabet",
-           "verify_table", "write_shared_tables"]
+           "read_shared_tables", "shared_chunks", "shared_tables_bytes", "sidecar_bytes",
+           "strip_shared_alphabet", "verify_table", "write_shared_tables"]
 
 #: The checkpoint file that holds each shared table once.
 SIDECAR_NAME = "tessera_shared_alphabets.safetensors"
@@ -150,15 +150,23 @@ def hydrate_shared_alphabet(blob: bytes, tables: "Mapping[str, bytes]", table_by
     return _respell(art.manifest, table + bytes(art.plane_region), len(table), digest, None)
 
 
-def write_shared_tables(path, tables: "Mapping[str, bytes]") -> None:
-    """Write each table once, as a 1-D uint8 tensor keyed by its sha256 hex."""
+def shared_tables_bytes(tables: "Mapping[str, bytes]") -> bytes:
+    """The sidecar's bytes: each table once, a 1-D uint8 tensor keyed by its sha256 hex.
+
+    A writer prices the file from these bytes before it writes them.
+    """
     import numpy as np
-    from safetensors.numpy import save_file
+    from safetensors.numpy import save
 
     for key, table in tables.items():
         _keyed(key, table)
-    save_file({key: np.frombuffer(bytes(tables[key]), dtype=np.uint8) for key in sorted(tables)},
-              str(path))
+    return save({key: np.frombuffer(bytes(tables[key]), dtype=np.uint8) for key in sorted(tables)})
+
+
+def write_shared_tables(path, tables: "Mapping[str, bytes]") -> None:
+    """Write the sidecar of ``tables`` (``shared_tables_bytes``) to ``path``."""
+    with open(path, "wb") as handle:
+        handle.write(shared_tables_bytes(tables))
 
 
 def _open_sidecar(path):

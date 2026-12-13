@@ -201,7 +201,7 @@ from tessera.stock import (  # noqa: E402
     FLOAT_QUANTIZED, MIXED_PRECISION, NVFP4_PACK_QUANTIZED, materialize_stock,
     _po2, require_untransformed, share_global, stock_bytes, vllm_fp4_predicate)
 from tessera.manifest import BodyKind  # noqa: E402
-from tessera.shared_alphabet import SIDECAR_NAME, strip_shared_alphabet, write_shared_tables  # noqa: E402
+from tessera.shared_alphabet import SIDECAR_NAME, shared_tables_bytes, strip_shared_alphabet  # noqa: E402
 from tessera.unit_artifact import parse_unit_artifact  # noqa: E402
 from tessera.unit_codec import parse_unit_metadata, served_table_sha256  # noqa: E402
 from tessera.checkpoint_identity import read_serving_manifest, sha256_files, unique_json_pairs  # noqa: E402
@@ -1993,7 +1993,8 @@ def reprice_routed_tables(manifest: dict, read_wire) -> dict:
         prices.append(price)
     totals = out["totals"]
     out["totals"] = {**totals, **summarize_modules(out["modules"], totals["passthrough_bytes"],
-                                                     totals["checkpoint_bytes"])}
+                                                     totals["checkpoint_bytes"],
+                                                     totals.get("shared_alphabet_bytes", 0))}
     fit = totals["per_rank"]
     tp_size, ranks = fit["tp_size"], [row.get("rank") for row in fit["ranks"]]
     if (type(tp_size) is not int or tp_size < 1 or any(type(rank) is not int for rank in ranks)
@@ -5007,17 +5008,18 @@ def _main(resources):
         source_snapshot.require_unchanged()
     if fresh_shards is not None:
         fresh_shards.require_unchanged()
-    shared_record = None
+    shared_record, sidecar = None, b""
     if shared_tables:
-        sidecar = args.out / SIDECAR_NAME
-        write_shared_tables(sidecar, shared_tables)
-        shared_record = {"file": SIDECAR_NAME, "sha256": sha256_file(sidecar),
+        sidecar = shared_tables_bytes(shared_tables)
+        (args.out / SIDECAR_NAME).write_bytes(sidecar)
+        shared_record = {"file": SIDECAR_NAME, "sha256": hashlib.sha256(sidecar).hexdigest(),
                          "tables": {key: len(table) for key, table in sorted(shared_tables.items())}}
     (args.out / config_name).write_text(json.dumps(config, indent=2))
 
-    totals = summarize_modules(module_records, passthrough_bytes, size)
-    if shared_record is not None:
-        totals["shared_alphabet_bytes"] = sum(shared_record["tables"].values())
+    # The sidecar is a checkpoint file the weight index does not name: its
+    # bytes are charged to checkpoint_bytes and once to on_disk_bytes, and
+    # the index's total_size stays the weight shards it names.
+    totals = summarize_modules(module_records, passthrough_bytes, size + len(sidecar), len(sidecar))
     # THE PER-RANK FIT BLOCK (tessera#624, #645): what one rank retains of
     # the routed stacks at ``--fit-tp-size`` -- each unit's rank-local cut,
     # so the per-expert tables and bookkeeping a cut does not shrink are

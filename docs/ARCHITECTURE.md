@@ -10089,9 +10089,16 @@ the minor-9 digest keys.
 
 **The checkpoint.** `export_serving --dedup-window-tables` (default off)
 strips each routed WINDOW expert wire before any record prices it, so
-`blob_bytes`, `container_bytes`, `wire_stride` and `totals.on_disk_bytes` are
-the written bytes. `wire_bytes` stays the logical unit, with the table
-included. The exporter writes each distinct table once, as a 1-D `uint8`
+`blob_bytes`, `container_bytes` and `wire_stride` are the written bytes.
+`wire_bytes` stays the logical unit, with the table included. The sidecar is
+a checkpoint file. `totals.shared_alphabet_bytes` is its file size, header
+included (`serving_parts.summarize_modules`). `totals.checkpoint_bytes`
+counts it with the weight shards, and `totals.on_disk_bytes` (and
+`on_disk_bpp`) charge it once beside the stripped containers. So a dedup
+export saves the stripped tables less that one file. The writer and the merge
+price the file from the bytes they write (`shared_alphabet.shared_tables_bytes`).
+The index's `metadata.total_size` stays the weight shards that the index
+names. The exporter writes each distinct table once, as a 1-D `uint8`
 tensor keyed by its sha256 hex, to `tessera_shared_alphabets.safetensors`
 (`shared_alphabet.SIDECAR_NAME`). That file name is reserved. An exported
 shard keeps its source name, and the loader reads that name as the sidecar
@@ -10099,7 +10106,7 @@ with or without the flag. So the exporter refuses a source shard of that name
 before it encodes, with or without the flag, and a part whose index names it
 as a weight shard is refused. It records
 `shared_alphabets: {file, sha256, tables: {sha256: bytes}}` in
-`tessera_serving_manifest.json` and `totals.shared_alphabet_bytes`. It
+`tessera_serving_manifest.json`. It
 declares `quantization_config.schema_minor = 9` in every part of the run.
 Dense wires stay self-contained. The sidecar is not in
 `model.safetensors.index.json`, and the exporter writes that index whenever
@@ -10158,7 +10165,9 @@ spans and requires the built `SlicedUnit` to equal the minor-7 one on every
 field except `parent_digest`, the parent manifest's own digest.
 `tests/test_export_moe_write.py` exports one NVFP4 routed stack with and
 without the flag. Every stripped wire hydrates to the default wire, and the
-saving is `wires x table - manifest growth`. Not measured here: a served
+stripped bytes are `wires x table - manifest growth`. `on_disk_bytes` falls
+by that less the sidecar file, and `checkpoint_bytes` is the sum of the
+`.safetensors` files, the sidecar included. Not measured here: a served
 GPU load of a minor-9 checkpoint, and the download and load time on Qwen4-35B.
 
 ### 4.1 The allocator proposes; nothing here re-prices quality

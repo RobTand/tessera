@@ -836,8 +836,14 @@ def test_the_merge_publishes_the_union_of_the_tables_the_parts_wires_name(tmp_pa
     assert on_disk["shared_alphabets"] == manifest["shared_alphabets"]
     config = json.loads((tmp_path / "merged" / "config.json").read_text())["quantization_config"]
     assert config["schema_minor"] == SHARED_ALPHABET_SCHEMA_MINOR
-    assert SIDECAR_NAME not in json.dumps(json.loads(
-        (tmp_path / "merged" / "model.safetensors.index.json").read_text()))
+    index = json.loads((tmp_path / "merged" / "model.safetensors.index.json").read_text())
+    assert SIDECAR_NAME not in json.dumps(index)
+    # Codex R1 P1-3 on #3086: the merged sidecar is priced as the file it is.
+    totals, size = manifest["totals"], merged.stat().st_size
+    assert totals["shared_alphabet_bytes"] == size
+    assert totals["checkpoint_bytes"] == size + sum(
+        (tmp_path / "merged" / shard).stat().st_size for shard in set(index["weight_map"].values()))
+    assert totals["on_disk_bytes"] == size + sum(m["container_bytes"] for m in manifest["modules"].values())
 
 
 def test_a_dedup_part_whose_wires_name_no_table_holds_no_sidecar(tmp_path):

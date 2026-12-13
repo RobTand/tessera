@@ -892,7 +892,6 @@ def test_dedup_window_tables_writes_each_table_once_and_serves_the_same_units(
     from tessera.serving.scheme import parse_compact_tessera_expert_blob
     from tessera.shared_alphabet import SIDECAR_NAME, hydrate_shared_alphabet, read_shared_tables
     from tessera.unit_artifact import read_unit_artifact
-    from tessera.unit_codec import window_table_bytes
 
     monkeypatch.setattr(*cpu_trellis_patch)
     monkeypatch.setattr(export, "encode_linear_planes", partial(export.encode_linear_planes, scale_refit=0))
@@ -917,6 +916,22 @@ def test_dedup_window_tables_writes_each_table_once_and_serves_the_same_units(
     tables = read_shared_tables(dedup / SIDECAR_NAME)
     assert (merged / SIDECAR_NAME).read_bytes() == (dedup / SIDECAR_NAME).read_bytes()
     assert json.loads((merged / "config.json").read_text()) == json.loads((dedup / "config.json").read_text())
+    # Codex R1 P1-3 on #3086: the sidecar is a checkpoint file.  Its bytes, header and
+    # all, are in checkpoint_bytes and once in on_disk_bytes and on_disk_bpp.
+    records = {name: json.loads((out / "tessera_serving_manifest.json").read_text())
+               for name, out in outs.items()}
+    merged_record = json.loads((merged / "tessera_serving_manifest.json").read_text())
+    totals = {name: record["totals"] for name, record in records.items()}
+    totals["merged"] = merged_record["totals"]
+    sidecar = (dedup / SIDECAR_NAME).stat().st_size
+    assert sidecar > sum(map(len, tables.values()))
+    assert totals["dedup"]["shared_alphabet_bytes"] == totals["merged"]["shared_alphabet_bytes"] == sidecar
+    assert "shared_alphabet_bytes" not in totals["default"]
+    for name, out in (("default", default), ("dedup", dedup), ("merged", merged)):
+        shards = ({"model.safetensors"} if name == "default" else {SIDECAR_NAME, *json.loads(
+            (out / "model.safetensors.index.json").read_text())["weight_map"].values()})
+        assert totals[name]["checkpoint_bytes"] == sum((out / shard).stat().st_size for shard in shards), name
+        assert totals[name]["on_disk_bpp"] == totals[name]["on_disk_bytes"] * 8 / totals[name]["quantized_params"]
     whole = safetensors_torch.load_file(str(dedup / "model.safetensors"))
     pieces = {}
     for shard in set(index.values()):
@@ -926,6 +941,8 @@ def test_dedup_window_tables_writes_each_table_once_and_serves_the_same_units(
     wires = sorted(n for n in old if n.startswith(f"{STACK}.") and n.endswith(".wire"))
     assert len(wires) == 2 * 3 and old.keys() == new.keys()
     assert all(torch.equal(old[n], new[n]) for n in old if n not in wires)
+    from tessera.unit_codec import window_table_bytes
+
     saved = growth = 0
     named = set()
     for name in wires:
@@ -939,18 +956,14 @@ def test_dedup_window_tables_writes_each_table_once_and_serves_the_same_units(
     (each,) = {len(table) for table in tables.values()}
     assert named == tables.keys() and len(tables) < len(wires)
     assert saved == len(wires) * each - growth
+    # The dedup export saves the stripped tables less the one file that keeps them.
+    assert totals["default"]["on_disk_bytes"] - totals["dedup"]["on_disk_bytes"] == saved - sidecar
 
-    records = {name: json.loads((out / "tessera_serving_manifest.json").read_text())
-               for name, out in outs.items()}
     assert "shared_alphabets" not in records["default"]
     assert records["dedup"]["shared_alphabets"] == {
         "file": SIDECAR_NAME, "sha256": hashlib.sha256((dedup / SIDECAR_NAME).read_bytes()).hexdigest(),
         "tables": {key: len(table) for key, table in sorted(tables.items())}}
-    merged_record = json.loads((merged / "tessera_serving_manifest.json").read_text())
     assert merged_record["shared_alphabets"] == records["dedup"]["shared_alphabets"]
-    totals = {name: record["totals"] for name, record in records.items()}
-    assert totals["dedup"]["shared_alphabet_bytes"] == len(tables) * each
-    assert totals["default"]["on_disk_bytes"] - totals["dedup"]["on_disk_bytes"] == saved
     configs = {name: json.loads((out / "config.json").read_text())["quantization_config"]
                for name, out in outs.items()}
     assert [configs[name]["schema_minor"] for name in outs] == [SCHEMA_MINOR, SHARED_ALPHABET_SCHEMA_MINOR]
