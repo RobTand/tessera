@@ -142,7 +142,15 @@ _SCOPE_FLAGS = {"tensor_parallel_size": "--tensor-parallel-size",
 _LAUNCH_VALUE_FLAGS = {*_SCOPE_FLAGS.values(), "--compilation-config", "--kernel-config",
                        "--speculative-config", "--model"}
 _LAUNCH_ALIASES = {"-tp": "--tensor-parallel-size", "-cc": "--compilation-config", "-sc": "--speculative-config"}
-_UNVERIFIED_SCOPE_FLAGS = {"--config", "--spec-method", "--spec-model", "--spec-tokens"}
+#: Options that move a scope value past the fields this producer reads: a launch file, the
+#: speculative shorthand, another model config than the hashed one (--hf-config-path,
+#: --hf-overrides), and compilation settings outside --compilation-config. vLLM dae9b505a
+#: has --cudagraph-capture-sizes, --max-cudagraph-capture-size and --optimization-level
+#: (-O); the last two names are not its options and are refused if a vLLM adds them.
+_UNVERIFIED_SCOPE_FLAGS = {"--config", "--spec-method", "--spec-model", "--spec-tokens",
+                           "--hf-config-path", "--hf-overrides", "--optimization-level",
+                           "--cudagraph-capture-sizes", "--max-cudagraph-capture-size",
+                           "--decode-cudagraph-capture-request-sizes", "--capture-sizes"}
 _LAUNCH_SCOPE_FLAGS = _LAUNCH_VALUE_FLAGS | _MODE_FLAGS.keys() | _UNVERIFIED_SCOPE_FLAGS
 _REFERENCE = re.compile(r"[a-z0-9./:_-]+@sha256:[0-9a-f]{64}")
 
@@ -164,7 +172,9 @@ def _launch_words(words: list[str], source: str) -> list[str]:
             argv.append(word)
             continue
         base, dot, suffix = name.partition(".")
-        base = base.replace("_", "-") if base.startswith("--") else _LAUNCH_ALIASES.get(base, base)
+        # vLLM reads -O, -O3 and -O=3 as --optimization-level.
+        base = (base.replace("_", "-") if base.startswith("--") else
+                "--optimization-level" if base.startswith("-O") else _LAUNCH_ALIASES.get(base, base))
         if (base in _UNVERIFIED_SCOPE_FLAGS or (dot and base in _LAUNCH_SCOPE_FLAGS)
                 or (separator and _MODE_FLAGS.get(base) == 0)
                 or (base.startswith("--") and base not in _LAUNCH_SCOPE_FLAGS
