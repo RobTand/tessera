@@ -26028,7 +26028,10 @@ ts_py_library(
     ],
     deps = [
         "//src/tessera:__init__",
+        "//src/tessera:alphabet",
         "//src/tessera:checkpoint_identity",
+        "//src/tessera:container",
+        "//src/tessera:export",
         "//src/tessera:export_serving",
         "//src/tessera:fused_frame",
         "//src/tessera:kernel_roster",

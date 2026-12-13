@@ -10107,9 +10107,26 @@ it writes a sidecar, also for a single-shard source. With an index present,
 vLLM's `filter_duplicate_safetensors_files` drops every file that the index
 does not name. Without an index it loads every `*.safetensors` file. That
 was read from vLLM 0.16.0's `weight_utils`, not from the pinned serve image
-(`vllm>=0.28`). `serving_parts.merge_serving_parts` proves each part's sidecar
-against its manifest's digest and table list, and publishes one sidecar
-that holds each distinct table once (`tests/test_serving_parts.py`).
+(`vllm>=0.28`).
+
+**A part's sidecar is proved against its wires.** `validate_serving_part`
+and `merge_serving_parts` share one proof (`serving_parts._part_tables`).
+`_routed_wire_tables` reads every routed wire once, in file order. Each wire
+must be a 1-D `uint8` fused container of Tessera artifacts, and only each
+member's header and manifest are parsed (`container.parse_head`). It collects
+each `shared_alphabet_sha256` that a member names, with the member's own
+table length (`unit_codec.window_table_bytes`). A part without a minor-9
+member resolves no grid. The sidecar must match its manifest's record (file,
+sha256, table list), and it must hold exactly the tables the wires name, each
+at its unit's length. A minor-9 wire needs `dedup_window_tables` in the sealed
+export identity. A part declares `schema_minor = 9` exactly when that flag is
+sealed, and an export seals it only as `true`. So these parts are refused: a
+minor-9 part whose sidecar and record were both deleted, a sidecar that holds
+a table no wire names, a table missing or of another length, a dedup part at
+minor 7, and minor-9 wires without the flag. A dedup part whose routed wires
+all hold their own tables writes no sidecar and still declares minor 9, as
+every part of the run does. The merge publishes one sidecar that holds each
+distinct table once (`tests/test_serving_parts.py`).
 
 **At load.** `moe_route.checkpoint_shared_tables` reads the sidecar of the
 local model folder once per file (`shared_alphabet.checkpoint_tables`, which
