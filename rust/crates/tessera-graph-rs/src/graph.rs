@@ -99,10 +99,10 @@ pub struct Graph<'e> {
 impl<'e> Graph<'e> {
     pub fn new(evidence: &'e Evidence) -> Result<Self> {
         let modules = &evidence.modules;
-        let edges: BTreeMap<String, Set> = modules
+        let edges = modules
             .par_iter()
-            .map(|p| (p.clone(), evidence.edges(p)))
-            .collect();
+            .map(|p| Ok((p.clone(), evidence.edges(p)?)))
+            .collect::<Result<BTreeMap<_, _>>>()?;
         let data = modules
             .par_iter()
             .map(|p| Ok((p.clone(), evidence.data(p)?)))
