@@ -851,6 +851,12 @@ class ParsedMetadata:
     shard_state: "torch.Tensor | None"
 
     @property
+    def logical_wire_bytes(self) -> int:
+        """The terminal payload size with its full alphabet, as priced before deduplication."""
+        shared = self.manifest.shared_alphabet_sha256 is not None
+        return self.terminal.exact_bytes + (len(self.chunks[PlaneKind.ALPHABET]) if shared else 0)
+
+    @property
     def rates(self) -> "tuple[int, ...]":
         return self.manifest.rates
 

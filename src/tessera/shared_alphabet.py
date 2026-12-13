@@ -36,7 +36,7 @@ from .errors import SchemaError
 from .manifest import BodyKind, Manifest
 from .planes import PlaneKind
 
-__all__ = ["SIDECAR_NAME", "checkpoint_tables", "hydrate_shared_alphabet", "parse_shared_tables",
+__all__ = ["SIDECAR_NAME", "checkpoint_sidecar", "checkpoint_tables", "stored_unit", "hydrate_shared_alphabet", "parse_shared_tables",
            "read_shared_tables", "shared_chunks", "shared_tables_bytes", "sidecar_bytes",
            "strip_shared_alphabet", "verify_table", "write_shared_tables"]
 
@@ -136,6 +136,15 @@ def strip_shared_alphabet(blob: bytes) -> "tuple[bytes, str, bytes]":
     return stripped, alphabet.content_digest.hex(), table
 
 
+def stored_unit(blob, body, tables):
+    """Move a WINDOW table into the checkpoint before framing the member."""
+    if tables is None or body is not BodyKind.WINDOW:
+        return blob
+    stripped, key, table = strip_shared_alphabet(blob)
+    tables[key] = table
+    return stripped
+
+
 def hydrate_shared_alphabet(blob: bytes, tables: "Mapping[str, bytes]", table_bytes) -> bytes:
     """The self-contained artifact a minor-9 ``blob`` was stripped from; any other blob as is.
 
@@ -161,6 +170,15 @@ def shared_tables_bytes(tables: "Mapping[str, bytes]") -> bytes:
     for key, table in tables.items():
         _keyed(key, table)
     return save({key: np.frombuffer(bytes(tables[key]), dtype=np.uint8) for key in sorted(tables)})
+
+
+def checkpoint_sidecar(tables):
+    """Return the bytes to charge once and the manifest record for those bytes."""
+    if not tables:
+        return b"", None
+    data = shared_tables_bytes(tables)
+    return data, {"file": SIDECAR_NAME, "sha256": hashlib.sha256(data).hexdigest(),
+                  "tables": {key: len(table) for key, table in sorted(tables.items())}}
 
 
 def write_shared_tables(path, tables: "Mapping[str, bytes]") -> None:

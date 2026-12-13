@@ -169,13 +169,13 @@ from tessera.cached_unit import (CachedUnitIdentity, HESSIAN_IDENTITY_MODES, den
 from tessera.alphabet import (  # noqa: E402
     BF16_GRID, E2M1_GRID, E4M3_GRID, tuple_grid)
 from tessera.bf16_route import BF16_FAMILY  # noqa: E402
-from tessera.container import SCHEMA_MINOR, SHARED_ALPHABET_SCHEMA_MINOR, parse_head  # noqa: E402
+from tessera.container import SCHEMA_MINOR, SHARED_ALPHABET_SCHEMA_MINOR  # noqa: E402
 from tessera.e2m1_scales import static_global_ratio
 from tessera.slicing import tp_agnostic_at_minor  # noqa: E402
 from tessera.export import (  # noqa: E402
     DEFAULT_CODE, DEFAULT_LDLQ_BLOCK, DEFAULT_LDLQ_SIGMA,
     ActivationSource, ShardDigests, encode_linear_planes, encode_linears_planes, served_recipe)
-from tessera.fused import pack_fused, parse_fused, shared_input_global_scale  # noqa: E402
+from tessera.fused import pack_fused, shared_input_global_scale  # noqa: E402
 from tessera.serving.backend import validate_platform_token
 from tessera.serving.contract import (  # noqa: E402
     PAYLOAD_FAMILY_BY_ROUTE, cell_covers_rung,
@@ -198,8 +198,7 @@ from tessera.serving.scheme import (  # noqa: E402
 from tessera.stock import (  # noqa: E402
     FLOAT_QUANTIZED, MIXED_PRECISION, NVFP4_PACK_QUANTIZED, materialize_stock,
     _po2, require_untransformed, share_global, stock_bytes, vllm_fp4_predicate)
-from tessera.manifest import BodyKind  # noqa: E402
-from tessera.shared_alphabet import SIDECAR_NAME, shared_tables_bytes, strip_shared_alphabet  # noqa: E402
+from tessera.shared_alphabet import SIDECAR_NAME, checkpoint_sidecar, stored_unit  # noqa: E402
 from tessera.unit_artifact import parse_unit_artifact  # noqa: E402
 from tessera.unit_codec import parse_unit_metadata, served_table_sha256  # noqa: E402
 from tessera.checkpoint_identity import read_serving_manifest, sha256_files, unique_json_pairs  # noqa: E402
@@ -2629,19 +2628,6 @@ def split_by_shared_schedule(prepared, shared=None):
     return list(groups.values())
 
 
-def strip_fused_tables(blob: bytes, tables: dict) -> bytes:
-    """``blob`` with each WINDOW member's table moved into ``tables`` (sha256 hex -> bytes)."""
-    members = []
-    for member in parse_fused(blob):
-        if parse_head(member.blob).manifest.body is BodyKind.WINDOW:
-            stripped, key, table = strip_shared_alphabet(member.blob)
-            tables[key] = table
-            members.append((member.name, member.rows, stripped))
-        else:
-            members.append((member.name, member.rows, member.blob))
-    return pack_fused(members)
-
-
 def _frame_expert(unit, exported):
     """Price the table and layout from the same verified wire."""
     metadata = parse_unit_metadata(exported.blob)
@@ -3361,7 +3347,7 @@ def _main(resources):
                     help="write research checkpoints with an unsupported wire or activation operator. "
                          "The manifest records each refusal in serving_gate.unserveable_overrides.")
     ap.add_argument("--dedup-window-tables", action="store_true",
-                    help="write each routed WINDOW expert wire at schema minor 9, without its 2^L "
+                    help="write each WINDOW wire at schema minor 9, without its 2^L "
                          f"table, and each distinct table once in {SIDECAR_NAME} (tessera#2934). "
                          "Default off: every wire stays a self-contained minor-7 unit.")
     args = ap.parse_args()
@@ -3530,7 +3516,7 @@ def _main(resources):
     if SIDECAR_NAME in shards:
         # An exported shard keeps its source name, and the loader reads this
         # name as the shared-table sidecar with or without the flag
-        # (``moe_route.checkpoint_shared_tables``).
+        # (``scheme.checkpoint_shared_tables``).
         raise SystemExit(f"source shard {SIDECAR_NAME}: that file name is reserved for a Tessera "
                          "checkpoint's shared WINDOW tables (tessera#2934), and an exported shard "
                          "keeps its source name; rename the source shard")
@@ -4612,12 +4598,15 @@ def _main(resources):
                             exported = ExportedUnit(name, raw, *tensor.shape, embedding.q256, accepted.wire_bytes)
                             blob, scheme, record, reference = pack_embedding(
                                 exported, embedding, verify_decode=not args.no_verify,
-                                fit_tp=args.fit_tp_size, stock_twin=twin is not None)
+                                fit_tp=args.fit_tp_size, stock_twin=twin is not None, shared_tables=shared_tables)
+                            if shared_tables is not None:
+                                record["roles"][0]["cached_blob_sha256"] = receipt["blob_sha256"]
                             del accepted, raw, exported, observed
                         else:
                             blob, scheme, record, reference = encode_embedding(
                                 tensor.to(args.device), embedding, verify=not args.no_verify,
-                                fit_tp=args.fit_tp_size, stock_twin=twin is not None, input_global_scale=embedding_scale)
+                                fit_tp=args.fit_tp_size, stock_twin=twin is not None, input_global_scale=embedding_scale,
+                                shared_tables=shared_tables)
                     except GrammarError as exc:
                         raise SystemExit(f"{embedding.weight_name}: {exc}") from exc
                     shard_payload[module + ".wire_bytes"] = blob
@@ -4670,7 +4659,8 @@ def _main(resources):
                         if shared_tables is not None:
                             # Before any record prices the blob: the bytes
                             # written ARE the stripped container (tessera#2934).
-                            blob = strip_fused_tables(blob, shared_tables)
+                            member = stored_unit(exported.blob, unit_manifest.body, shared_tables)
+                            blob = pack_fused([(unit["projection"], exported.rows, member)])
                             payload = torch.frombuffer(bytearray(blob), dtype=torch.uint8)
                         # ONE container per expert PROJECTION -- the granularity of
                         # the runtime's shard ids and of
@@ -4812,7 +4802,8 @@ def _main(resources):
                                             dense_input_scales[module], f"{module} role {role!r}")
                     except GrammarError as exc:
                         raise SystemExit(str(exc)) from exc
-                roles.append((role, exported.rows, exported.blob))
+                stored = stored_unit(exported.blob, parsed.body, shared_tables)
+                roles.append((role, exported.rows, stored))
                 if family == NVFP4:
                     native_a4_roles.append({"rows": exported.rows, "cols": exported.columns,
                                             "rates": unit.rates, "arity": parsed.grid.arity,
@@ -4832,7 +4823,7 @@ def _main(resources):
                     "row_offset": part.row_offset, "source_rows": source_rows,
                     "padding_rows": part.padding_rows,
                     "grid": member_grid.name, "q256": q256, "family": family,
-                    "wire_bytes": exported.exact_bytes, "blob_bytes": len(exported.blob),
+                    "wire_bytes": exported.exact_bytes, "blob_bytes": len(stored),
                     "wire_bpp": float(exported.bpp), "own_global": float(unit.scale_global),
                     "resident_bytes_stock": stock_size,
                     **({"cached_blob_sha256": cache_record["blob_sha256"]}
@@ -5095,12 +5086,9 @@ def _main(resources):
         source_snapshot.require_unchanged()
     if fresh_shards is not None:
         fresh_shards.require_unchanged()
-    shared_record, sidecar = None, b""
-    if shared_tables:
-        sidecar = shared_tables_bytes(shared_tables)
+    sidecar, shared_record = checkpoint_sidecar(shared_tables)
+    if sidecar:
         (args.out / SIDECAR_NAME).write_bytes(sidecar)
-        shared_record = {"file": SIDECAR_NAME, "sha256": hashlib.sha256(sidecar).hexdigest(),
-                         "tables": {key: len(table) for key, table in sorted(shared_tables.items())}}
     (args.out / config_name).write_text(json.dumps(config, indent=2))
 
     # The sidecar is a checkpoint file the weight index does not name: its

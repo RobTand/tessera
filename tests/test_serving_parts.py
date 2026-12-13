@@ -859,12 +859,12 @@ def test_a_dedup_part_whose_wires_name_no_table_holds_no_sidecar(tmp_path):
 
 
 @pytest.mark.parametrize("damage, message", [
-    ("deleted", r"must hold exactly the shared tables its routed wires name: missing \['"),
+    ("deleted", r"must hold exactly the shared tables its wires name: missing \['"),
     ("unnamed", r"missing \[\], unnamed \['"),
     ("missing", r"missing \['"),
     ("length", r"of another length \(held, named\) \[\('"),
     ("minor-7", "schema_minor is 7, and a part declares minor 9 exactly when"),
-    ("unsealed", "routed wires name shared tables, and its sealed export identity does not set"),
+    ("unsealed", "wires name shared tables, and its sealed export identity does not set"),
     ("stray", r"missing \[\], unnamed \['"),
 ])
 def test_a_part_sidecar_its_routed_wires_do_not_name_refuses(tmp_path, damage, message):

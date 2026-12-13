@@ -14,6 +14,7 @@ from .e4m3_operands import CUDA_PLUGIN_MIN_CAPABILITY, library_for
 from .embedding_layout import EmbeddingLayout
 from .metadata import module_activation_contract, requires_input_global_scale
 from .resident_pricing import FUSED_RATE_MAX, is_rdna_pricing_backend, pricing_backend, rdna_group_rates
+from .shared_alphabet import stored_unit
 from .structure import STRUCTURE_TIED_VOCAB
 from .vocab_geometry import (VOCAB_OWNER as OWNER, embedding_owner, embedding_partition,
                              is_embedding_weight as is_embedding_weight, require_tied_vocab,
@@ -133,27 +134,29 @@ def plan_embedding(src, shards, config, spec, fit_tp, *, platform=None, weight_n
                          weight_name=weight_name, owner=owner)
 
 
-def encode_embedding(weight, plan, *, verify, fit_tp, stock_twin, input_global_scale=None):
+def encode_embedding(weight, plan, *, verify, fit_tp, stock_twin, input_global_scale=None, shared_tables=None):
     grid, q256, recipe = plan.grid, plan.q256, plan.recipe
     exported = encode_linear(weight.float(), grid=grid, q256=q256, name=plan.weight_name,
                              verify=verify, **_recipe_kwargs(recipe))
     return pack_embedding(exported, plan, fit_tp=fit_tp, stock_twin=stock_twin,
-                          input_global_scale=input_global_scale)
+                          input_global_scale=input_global_scale, shared_tables=shared_tables)
 
 
-def pack_embedding(exported, plan, *, fit_tp, stock_twin, verify_decode=False, input_global_scale=None):
+def pack_embedding(exported, plan, *, fit_tp, stock_twin, verify_decode=False, input_global_scale=None,
+                   shared_tables=None):
     """Frame the original unit and price its packed rows for each rank."""
     grid, q256, recipe = plan.grid, plan.q256, plan.recipe
     rows, columns = exported.rows, exported.columns
     role = "embed_tokens"
-    blob = pack_fused([(role, rows, exported.blob)])
     meta = parse_unit_metadata(exported.blob)
+    member = stored_unit(exported.blob, meta.body, shared_tables)
+    blob = pack_fused([(role, rows, member)])
     scheme = dict(structure=plan.structure, family=family_for(grid), grid=grid.name,
                   q256=q256, body=recipe.body.name, plane=recipe.scale_plane.name,
                   rows=rows, columns=columns, roles=[[role, rows]], wire_bytes=len(blob))
     unit = dict(tensor=plan.weight_name, role=role, family=scheme["family"], grid=grid.name,
                 q256=q256, rows=rows, cols=columns, wire_bytes=exported.exact_bytes,
-                blob_bytes=len(exported.blob), wire_bpp=float(exported.bpp))
+                blob_bytes=len(member), wire_bpp=float(exported.bpp))
     if plan.structure == STRUCTURE_TIED_VOCAB:
         from .serving.scheme import validate_tessera_scheme
 

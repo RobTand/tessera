@@ -116,6 +116,23 @@ def assert_part_refused(parts, src, merged, reason):
     assert not merged.exists()
 
 
+def test_shared_dense_head_partition(tmp_path):
+    src = qwen4_source(tmp_path, 64, 32)
+    part = head_part(src, BF16_CHOICE, "--dedup-window-tables")
+    sidecar = part / export.SIDECAR_NAME
+    assert sidecar.is_file()
+    manifest = merge_control(part, src)
+    assert manifest["totals"]["shared_alphabet_bytes"] == sidecar.stat().st_size
+    sidecar.write_bytes(sidecar.read_bytes() + b"x")
+    assert_part_refused([part], src, tmp_path / "corrupt", "shared_alphabets record")
+    sidecar.unlink()
+    path = part / "tessera_serving_manifest.json"
+    record = json.loads(path.read_text())
+    del record["shared_alphabets"]
+    path.write_text(json.dumps(record))
+    assert_part_refused([part], src, tmp_path / "broken", "must hold exactly .*missing")
+
+
 @pytest.fixture(scope="module")
 def bf16_head_control(tmp_path_factory):
     src = qwen4_source(tmp_path_factory.mktemp("bf16-head"), 64, 32)

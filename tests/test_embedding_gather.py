@@ -87,9 +87,17 @@ def make_rank(rank, start, stop, *, tp=2, padded=128):
 
 
 @pytest.mark.parametrize(("grid", "q256"), [("E4M3", 960), ("BF16", 1792), ("E2M1x2", 896)])
-def test_embedding_wire_gather(tmp_path, monkeypatch, grid, q256, resident_config):
+@pytest.mark.parametrize("dedup", [False, True])
+def test_embedding_wire_gather(tmp_path, monkeypatch, grid, q256, resident_config, dedup):
+    from vllm import config as live
+    from tessera.shared_alphabet import checkpoint_tables
+
+    options = ("--dedup-window-tables",) if dedup else ()
     out = export_vocab(tmp_path, monkeypatch, {KEY: {"grid": grid, "q256": q256},
-                                               "lm_head.weight": "PASSTHROUGH"})
+                                               "lm_head.weight": "PASSTHROUGH"}, options=options)
+    live.get_current_vllm_config_or_none().model_config.model = str(out)
+    tables = checkpoint_tables(out)
+    assert bool(tables) == dedup
     from tessera.serving.embedding import prepare_embedding
     payload = load_file(out / "model.safetensors")
     assert set(payload) == {TARGET + ".wire_bytes", "lm_head.weight"}
@@ -99,11 +107,11 @@ def test_embedding_wire_gather(tmp_path, monkeypatch, grid, q256, resident_confi
     assert group["targets"] == [TARGET] and scheme["structure"] == "embedding_gather"
     blob = payload[TARGET + ".wire_bytes"].numpy().tobytes()
     member, = parse_fused(blob)
-    reference = read_unit_artifact(member.blob).bfloat16()
+    reference = read_unit_artifact(member.blob, shared_tables=tables).bfloat16()
     totals = json.loads((out / "tessera_serving_manifest.json").read_text())["totals"]
-    assert len(blob) == scheme["wire_bytes"] == totals["on_disk_bytes"]
+    assert len(blob) == scheme["wire_bytes"] == totals["on_disk_bytes"] - totals.get("shared_alphabet_bytes", 0)
     for index, (start, stop) in enumerate(((0, 64), (64, 96), (0, 96))):
-        shard = prepare_embedding(blob, scheme, TARGET, start, stop, "cpu", torch.bfloat16)
+        shard = prepare_embedding(blob, scheme, TARGET, start, stop, "cpu", torch.bfloat16, shared_tables=tables)
         actual = sum(t.untyped_storage().nbytes() for t in shard.buffers())
         price = (totals["per_rank"]["ranks"][index]["items"]["embedding_gather_bytes"]
                  if index < 2 else totals["resident_mode_bytes"])
@@ -549,7 +557,8 @@ def test_projection_routes_selectively_injects_vocab_parallel_embedding(monkeypa
     assert build_vpe(VocabParallelEmbedding, 96, 64, prefix="").arguments[5] is None
 
 
-def test_qwen4_embedding_gather_merges_with_cached_experts(tmp_path, monkeypatch):
+@pytest.mark.parametrize("dedup_cache", [None, "--cached-expert-units", "--cached-units"])
+def test_qwen4_embedding_gather_merges_with_cached_experts(tmp_path, monkeypatch, dedup_cache):
     from tessera import cached_unit, serving_parts
 
     src, cache = tmp_path / "source", tmp_path / "cache"
@@ -557,26 +566,41 @@ def test_qwen4_embedding_gather_merges_with_cached_experts(tmp_path, monkeypatch
     cache.mkdir()
     stack = "model.language_model.layers.1.mlp.experts"
     gen = torch.Generator().manual_seed(2811)
-    embedding = torch.randn(96, 128, generator=gen).bfloat16()
+    dense = "model.language_model.layers.0.mlp.shared_expert.down_proj"
+    width = 256 if dedup_cache else 128
+    embedding = torch.randn(96, width, generator=gen).bfloat16()
     tensors = {
         QWEN4_KEY: embedding,
         "lm_head.weight": embedding.flip([0]),
-        stack + ".gate_up_proj": torch.randn(2, 256, 128, generator=gen).bfloat16(),
-        stack + ".down_proj": torch.randn(2, 128, 128, generator=gen).bfloat16(),
+        stack + ".gate_up_proj": torch.randn(2, 2 * width, width, generator=gen).bfloat16(),
+        stack + ".down_proj": torch.randn(2, width, width, generator=gen).bfloat16(),
     }
     config = dict(architectures=["Qwen4MoeForConditionalGeneration"], tie_word_embeddings=False,
-                  text_config=dict(hidden_size=128, vocab_size=96, num_experts=2,
-                                   moe_intermediate_size=128, num_hidden_layers=2))
+                  text_config=dict(hidden_size=width, vocab_size=96, num_experts=2,
+                                   moe_intermediate_size=width, num_hidden_layers=2))
+    spec = dict(grid="E2M1x2", q256=896) if dedup_cache else dict(grid="E4M3", q256=1024)
+    plan = {stack: dict(spec, source_layout="out_first_chunked"), "lm_head.weight": "PASSTHROUGH",
+            QWEN4_KEY: spec if dedup_cache else dict(grid="E4M3", q256=960)}
+    complete = dedup_cache == "--cached-units"
+    flags = []
+    if dedup_cache:
+        scales = {f"{stack}.{e}.{role}.input_global_scale": torch.tensor(2.)
+                  for e in range(2) for role in ("gate_proj", "up_proj", "down_proj")}
+        if complete:
+            tensors[dense + ".weight"] = torch.randn(width, width, generator=gen).bfloat16()
+            plan[dense + ".weight"] = spec
+            scales[dense + ".input_global_scale"] = torch.tensor(2.)
+            monkeypatch.setattr(export_serving, "output_partitions", lambda census, name: [width])
+        save_file(scales, tmp_path / "scales.safetensors")
+        flags = ["--input-scales", str(tmp_path / "scales.safetensors")]
     save_file(tensors, src / "model.safetensors")
     (src / "config.json").write_text(json.dumps(config))
-    plan = {stack: dict(grid="E4M3", q256=1024, source_layout="out_first_chunked"),
-            QWEN4_KEY: dict(grid="E4M3", q256=960), "lm_head.weight": "PASSTHROUGH"}
     sidecar = tmp_path / "plan.json"
     sidecar.write_text(json.dumps(plan))
 
     def run_export(out, *options):
         monkeypatch.setattr(sys, "argv", ["export", str(src), str(out), "--plan-json", str(sidecar),
-                                         "--device", "cpu", "--fit-tp-size", "1", *map(str, options)])
+                                         "--device", "cpu", "--fit-tp-size", "1", *flags, *map(str, options)])
         export_serving.main()
 
     embedding_export = sys.modules[export_serving.encode_embedding.__module__]
@@ -594,14 +618,23 @@ def test_qwen4_embedding_gather_merges_with_cached_experts(tmp_path, monkeypatch
     projection = export_serving.project_expert_plan(
         {name: list(weight.shape) for name, weight in tensors.items()}, config, {stack: plan[stack]})
     records = {}
-    grid = export_serving.grid_for("E4M3")
-    for index, unit in enumerate(projection["stacks"][stack]["units"]):
-        member, = parse_fused(payload[unit["wire"]].numpy().tobytes())
-        weight = export_serving.packed_expert_weight(tensors[unit["source_tensor"]], unit)
-        identity = export_serving.cached_input_identity(None, weight, unit["tensor"], unit, grid, 1024)
-        filename = f"expert-{index}.wire"
+    grid = export_serving.grid_for(spec["grid"])
+
+    def cache_wire(wire, weight, name, unit=None):
+        member, = parse_fused(payload[wire].numpy().tobytes())
+        identity = export_serving.cached_input_identity(None, weight, name, unit, grid, spec["q256"])
+        filename = f"unit-{len(records)}.wire"
         (cache / filename).write_bytes(member.blob)
         records[identity["unit"]] = cached_unit.make_unit_record(member.blob, identity, filename=filename)
+
+    for unit in projection["stacks"][stack]["units"]:
+        weight = export_serving.packed_expert_weight(tensors[unit["source_tensor"]], unit)
+        cache_wire(unit["wire"], weight, unit["tensor"], unit)
+    if complete:
+        for target in (dense, QWEN4_TARGET):
+            cache_wire(target + ".wire_bytes", tensors[target + ".weight"], target + ".weight")
+        monkeypatch.setattr(embedding_export, "encode_linear", lambda *a, **kw: pytest.fail("encoded embedding"))
+        monkeypatch.setattr(export_serving, "encode_dense_role", lambda *a, **kw: pytest.fail("encoded dense"))
     cache_manifest = cache / "manifest.json"
     cache_manifest.write_text(json.dumps(dict(schema=cached_unit.CACHE_SCHEMA,
                                               source=serving_parts.source_identity(src), units=records)))
@@ -610,7 +643,11 @@ def test_qwen4_embedding_gather_merges_with_cached_experts(tmp_path, monkeypatch
 
     whole, merged = tmp_path / "whole", tmp_path / "merged"
     cached = ("--cached-expert-units", cache_manifest)
+    if dedup_cache:
+        cached = (dedup_cache, cache_manifest, "--dedup-window-tables")
     run_export(whole, *cached)
+    if dedup_cache:
+        _check_repack(baseline, whole, payload, records)
     parts = [tmp_path / "part0", tmp_path / "part1"]
     for rank, part in enumerate(parts):
         run_export(part, *cached, "--partition", f"{rank}/2", "--partition-runtime-image",
@@ -625,8 +662,58 @@ def test_qwen4_embedding_gather_merges_with_cached_experts(tmp_path, monkeypatch
     assert whole_modules[QWEN4_TARGET]["structure"] == "embedding_gather"
     assert whole_modules[stack]["structure"] == "routed_moe"
     assert {role["cached_blob_sha256"] for role in whole_modules[stack]["roles"]} == {
-        record["blob_sha256"] for record in records.values()}
+        r["blob_sha256"] for name, r in records.items() if name.startswith(stack + ".")}
     assert merged_modules == whole_modules
+    if dedup_cache:
+        _check_repack(baseline, merged, payload, records)
+        (parts[0] / export_serving.SIDECAR_NAME).unlink()
+        with pytest.raises(ValueError, match="shared_alphabets record"):
+            serving_parts.validate_serving_part(parts[0], src, partition=(0, 2))
+
+
+def _check_repack(baseline, out, old, records):
+    from tessera.shared_alphabet import SIDECAR_NAME, hydrate_shared_alphabet, read_shared_tables
+    from tessera.unit_codec import window_table_bytes
+
+    manifest = json.loads((out / "tessera_serving_manifest.json").read_text())
+    original = json.loads((baseline / "tessera_serving_manifest.json").read_text())
+    config = json.loads((out / "config.json").read_text())["quantization_config"]
+    schemes = {g["targets"][0]: g["scheme"] for g in config["config_groups"].values()}
+    index = json.loads((out / "model.safetensors.index.json").read_text())["weight_map"]
+    shards = set(index.values())
+    assert SIDECAR_NAME not in shards and config["schema_minor"] == 9
+    new = {key: t for shard in shards for key, t in load_file(out / shard).items()}
+    tables = read_shared_tables(out / SIDECAR_NAME)
+    assert old.keys() == new.keys()
+    assert all(torch.equal(old[k], new[k]) for k in old if not k.endswith((".wire", ".wire_bytes")))
+    savings = {}
+    for name, module in manifest["modules"].items():
+        routed = module.get("structure") == "routed_moe"
+        before = original["modules"][name]
+        assert module["resident_bytes_resident_mode"] == before["resident_bytes_resident_mode"]
+        assert module["wire_bytes"] == before["wire_bytes"]
+        for role in module["roles"]:
+            key = role["wire"] if routed else name + ".wire_bytes"
+            one, = parse_fused(old[key].numpy().tobytes())
+            two, = parse_fused(new[key].numpy().tobytes())
+            assert (one.blob[10], two.blob[10]) == (7, 9), key
+            assert hydrate_shared_alphabet(two.blob, tables, window_table_bytes) == one.blob
+            assert torch.equal(read_unit_artifact(two.blob, shared_tables=tables), read_unit_artifact(one.blob))
+            if (unit := role["tensor"].removesuffix(".weight")) in records:
+                assert role["cached_blob_sha256"] == records[unit]["blob_sha256"] == hashlib.sha256(one.blob).hexdigest()
+            assert role["blob_bytes"] == (new[key].nbytes if routed else len(two.blob))
+            if not routed:
+                assert schemes[name]["wire_bytes"] == module["container_bytes"] == new[key].nbytes
+        savings[name] = before["container_bytes"] - module["container_bytes"]
+    size = (out / SIDECAR_NAME).stat().st_size
+    totals = manifest["totals"]
+    assert totals["shared_alphabet_bytes"] == size
+    assert totals["checkpoint_bytes"] == size + sum((out / f).stat().st_size for f in shards)
+    disk = size + sum(t.nbytes for k, t in new.items() if k.endswith((".wire", ".wire_bytes")))
+    assert totals["on_disk_bytes"] == disk
+    assert totals["on_disk_bpp"] == disk * 8 / totals["quantized_params"]
+    assert original["totals"]["on_disk_bytes"] - disk == sum(savings.values()) - size > 0
+    print("Repack savings", savings, "sidecar", size, "net", sum(savings.values()) - size)
 
 
 def test_qwen4_embedding_gather_with_cached_units_and_partition(tmp_path, monkeypatch):
