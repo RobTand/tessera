@@ -2016,6 +2016,7 @@ ts_py_library(
         "//src/tessera:scale_channel",
         "//src/tessera:serving/__init__",
         "//src/tessera:serving/backend",
+        "//src/tessera:serving/dispatch_spec",
         "//src/tessera:serving/embedding",
         "//src/tessera:serving/native_ops",
         "//src/tessera:serving/native_window",
@@ -2025,6 +2026,8 @@ ts_py_library(
         "//src/tessera:serving/sharding",
         "//src/tessera:serving/tied_vocab",
         "//src/tessera:serving_parts",
+        "//src/tessera:serving_plan",
+        "//src/tessera:shared_alphabet",
         "//src/tessera:slicing",
         "//src/tessera:structure",
         "//src/tessera:trellis",
@@ -3609,6 +3612,7 @@ ts_py_library(
         "test_serving_t4_window_admission.py",
         "test_serving_tp_axes.py",
         "test_serving_window.py",
+        "test_shared_alphabet.py",
         "test_shared_candidate_preflight.py",
         "test_shared_candidate_pricing.py",
         "test_shipped_checkpoint_minor7.py",
@@ -7667,7 +7671,9 @@ ts_py_library(
     deps = [
         "//src/tessera:__init__",
         "//src/tessera:alphabet",
+        "//src/tessera:container",
         "//src/tessera:control",
+        "//src/tessera:decode",
         "//src/tessera:errors",
         "//src/tessera:export",
         "//src/tessera:fused",
@@ -7677,7 +7683,13 @@ ts_py_library(
         "//src/tessera:serving/__init__",
         "//src/tessera:serving/contract",
         "//src/tessera:serving/scheme",
+        "//src/tessera:serving/sharding",
+        "//src/tessera:serving/tier_store",
         "//src/tessera:serving_parts",
+        "//src/tessera:shared_alphabet",
+        "//src/tessera:tp_byte_slices",
+        "//src/tessera:unit_artifact",
+        "//src/tessera:unit_codec",
         ":export_moe_write_support",
     ],
 )
@@ -11465,6 +11477,7 @@ ts_py_library(
         "//src/tessera:serving_parts.py",
         "//src/tessera:serving_plan.py",
         "//src/tessera:shard_geometry.py",
+        "//src/tessera:shared_alphabet.py",
         "//src/tessera:shared_candidate.py",
         "//src/tessera:slicing.py",
         "//src/tessera:sm86_regdirect.py",
@@ -12117,6 +12130,7 @@ ts_py_library(
         "test_serving_t4_window_admission.py",
         "test_serving_tp_axes.py",
         "test_serving_window.py",
+        "test_shared_alphabet.py",
         "test_shared_candidate_preflight.py",
         "test_shared_candidate_pricing.py",
         "test_shipped_checkpoint_minor7.py",
@@ -16145,6 +16159,7 @@ ts_py_library(
         "//src/tessera:serving/residency",
         "//src/tessera:serving/scheme",
         "//src/tessera:serving/telemetry",
+        "//src/tessera:shared_alphabet",
         "//src/tessera:two_term_fp8_cuda",
         "//src/tessera:unit_codec",
         "//src/tessera:window_gemm_grouped",
@@ -26017,8 +26032,12 @@ ts_py_library(
     ],
     deps = [
         "//src/tessera:__init__",
+        "//src/tessera:alphabet",
         "//src/tessera:checkpoint_identity",
+        "//src/tessera:container",
+        "//src/tessera:export",
         "//src/tessera:export_serving",
+        "//src/tessera:fused_frame",
         "//src/tessera:kernel_roster",
         "//src/tessera:metadata",
         "//src/tessera:resident_pricing",
@@ -26026,8 +26045,10 @@ ts_py_library(
         "//src/tessera:serving/dispatch_spec",
         "//src/tessera:serving/native_window",
         "//src/tessera:serving_parts",
+        "//src/tessera:shared_alphabet",
         "//src/tessera:window_geometry",
         "//src/tessera:window_layout",
+        ":artifact_fixtures",
         ":cpu_trellis_memo",
         ":reuse_authority_fixture",
         ":serving_parts_support",
@@ -26555,6 +26576,44 @@ ts_py_library(
         "//src/tessera:decode",
         "//src/tessera:serving/__init__",
         "//src/tessera:serving/window",
+    ],
+)
+
+ts_py_test(
+    name = "test_shared_alphabet",
+    path = "tests/test_shared_alphabet.py",
+    library = ":test_shared_alphabet_lib",
+    lane = "torch",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_test(
+    name = "test_shared_alphabet.bytes",
+    path = "tests/test_shared_alphabet.py",
+    library = ":test_shared_alphabet_lib",
+    lane = "bytes",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_library(
+    name = "test_shared_alphabet_lib",
+    srcs = [
+        "test_shared_alphabet.py",
+    ],
+    deps = [
+        "//src/tessera:__init__",
+        "//src/tessera:container",
+        "//src/tessera:errors",
+        "//src/tessera:manifest",
+        "//src/tessera:planes",
+        "//src/tessera:shared_alphabet",
+        ":artifact_fixtures",
     ],
 )
 
@@ -28886,6 +28945,7 @@ ts_py_library(
         "//src/tessera:serving/storage",
         "//src/tessera:serving/telemetry",
         "//src/tessera:serving/tied_vocab",
+        "//src/tessera:shared_alphabet",
         "//src/tessera:unit_artifact",
         "//src/tessera:vocab_swap",
         "//tools:__init__",
@@ -29167,11 +29227,13 @@ ts_py_library(
         "//src/tessera:planes",
         "//src/tessera:serving/__init__",
         "//src/tessera:serving/sharding",
+        "//src/tessera:shared_alphabet",
         "//src/tessera:slicing",
         "//src/tessera:tp_assemble",
         "//src/tessera:tp_byte_slices",
         "//src/tessera:trellis",
         "//src/tessera:unit_artifact",
+        "//src/tessera:unit_codec",
         ":artifact_fixtures",
     ],
 )

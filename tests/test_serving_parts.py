@@ -1,9 +1,12 @@
 """A serving part is incomplete by construction; only its checked union loads."""
+import dataclasses
+import functools
 import hashlib
 import importlib.metadata
 import importlib.util
 import json
 import stat
+import struct
 import sys
 from collections import UserString
 from functools import partial
@@ -639,6 +642,26 @@ def test_a_part_with_a_whole_source_identity_from_before_495_refuses_by_name(tmp
         parts.merge_serving_parts(paths, tmp_path / "merged", source)
 
 
+def _routed_wire(role, rows, blob=None):
+    """A fused routed wire of one member: ``blob``, or a torch-free container (``artifact_fixtures``)."""
+    from artifact_fixtures import make_artifact
+    from tessera.fused_frame import pack_fused
+
+    return pack_fused([(role, rows, make_artifact()[2] if blob is None else blob)])
+
+
+def _wire_file(path, names, wires):
+    """A safetensors file: each of ``wires`` (name -> bytes) a 1-D uint8 tensor, any other name a BF16 scalar."""
+    header, payload = {}, b""
+    for name in names:
+        data = wires.get(name, b"\0\0")
+        header[name] = {"dtype": "U8" if name in wires else "BF16", "shape": [len(data)] if name in wires else [1],
+                        "data_offsets": [len(payload), len(payload) + len(data)]}
+        payload += data
+    raw = json.dumps(header).encode()
+    path.write_bytes(struct.pack("<Q", len(raw)) + raw + payload)
+
+
 def _moe_plan_parts(tmp_path, encoded=None, count=2, input_scales=False):
     """Two source stacks; an omitted encode is internally consistent BF16.
 
@@ -691,7 +714,8 @@ def _moe_plan_parts(tmp_path, encoded=None, count=2, input_scales=False):
                            "roles": [["down_proj", dimension]]}}}}
         else:
             names, ignore = owned, [stack]
-        _tensor_file(path / "model.safetensors", names)
+        _wire_file(path / "model.safetensors", names, {
+            role["wire"]: _routed_wire(role["role"], dimension) for role in modules.get(stack, {}).get("roles", ())})
         (path / "model.safetensors.index.json").write_text(json.dumps({
             "weight_map": {name: "model.safetensors" for name in names}}))
         (path / "tessera_part_config.json").write_text(json.dumps({"architectures": ["Example"],
@@ -722,6 +746,271 @@ def test_complete_explicit_stack_plan_still_merges_partial_matrix(tmp_path):
     manifest = parts.merge_serving_parts(paths, tmp_path / "merged", source)
     assert set(manifest["modules"]) == set(plan)
     assert manifest["totals"]["units"] == 6
+
+
+def _with_tables(path, tables):
+    """Give one synthetic part a shared-table sidecar and its manifest record (tessera#2934)."""
+    pytest.importorskip("safetensors.numpy", reason="the sidecar is a numpy-written safetensors file")
+    from tessera.shared_alphabet import SIDECAR_NAME, write_shared_tables
+
+    write_shared_tables(path / SIDECAR_NAME, tables)
+    manifest = json.loads((path / "tessera_serving_manifest.json").read_text())
+    manifest["shared_alphabets"] = {
+        "file": SIDECAR_NAME, "sha256": parts.sha256_file(path / SIDECAR_NAME),
+        "tables": {key: len(table) for key, table in sorted(tables.items())}}
+    (path / "tessera_serving_manifest.json").write_text(json.dumps(manifest))
+
+
+@functools.cache
+def _shared_unit(seed):
+    """``(minor-9 blob, table sha256 hex, table)`` of a real 32x32 E4M3 WINDOW unit whose
+    window seed is ``seed``: each seed is another table."""
+    torch = pytest.importorskip("torch")
+    from tessera.alphabet import E4M3_GRID
+    from tessera.export import encode_linear
+    from tessera.shared_alphabet import strip_shared_alphabet
+
+    weights = torch.randn(32, 32, generator=torch.Generator().manual_seed(seed))
+    return strip_shared_alphabet(encode_linear(weights, grid=E4M3_GRID, q256=1024, scale_refit=0,
+                                               window_seed=seed).blob)
+
+
+def _set_routed_wires(path, blobs):
+    """Rewrite one ``_moe_plan_parts`` part's routed wires, one blob per role, and restamp it."""
+    manifest = json.loads((path / "tessera_serving_manifest.json").read_text())
+    (module,) = manifest["modules"].values()
+    names = list(json.loads((path / "model.safetensors.index.json").read_text())["weight_map"])
+    _wire_file(path / "model.safetensors", names, {
+        role["wire"]: _routed_wire(role["role"], role["rows"], blob) for role, blob in zip(module["roles"], blobs)})
+    _change(path, lambda m: m["export_partition"]["output_sha256"].update(
+        {"model.safetensors": parts.sha256_file(path / "model.safetensors")}))
+
+
+def _seal_dedup(path, minor=None, dedup=True):
+    """Seal (or unseal) ``dedup_window_tables`` in a part's identity and declare ``minor``."""
+    from tessera.container import SHARED_ALPHABET_SCHEMA_MINOR
+
+    options = lambda m: m["export_partition"]["identity"]["options"]
+    _change(path, lambda m: options(m).update(dedup_window_tables=True) if dedup
+            else options(m).pop("dedup_window_tables", None))
+    config_path = path / "tessera_part_config.json"
+    config = json.loads(config_path.read_text())
+    config["quantization_config"]["schema_minor"] = SHARED_ALPHABET_SCHEMA_MINOR if minor is None else minor
+    config_path.write_text(json.dumps(config))
+
+
+def _dedup_parts(tmp_path):
+    """Two parts as ``--dedup-window-tables`` writes them (tessera#2934).
+
+    Every routed wire is a real minor-9 WINDOW unit: part 0's three name table
+    0, part 1's name tables 0 and 1.  Each sidecar holds exactly the tables its
+    wires name, each config declares minor 9, and the identity seals the flag.
+    """
+    pytest.importorskip("safetensors.numpy", reason="the sidecar is a numpy-written safetensors file")
+    source, paths, _plan = _moe_plan_parts(tmp_path)
+    for path, seeds in zip(paths, ((0, 0, 0), (0, 1, 1))):
+        _set_routed_wires(path, [_shared_unit(seed)[0] for seed in seeds])
+        _seal_dedup(path)
+        _with_tables(path, {_shared_unit(seed)[1]: _shared_unit(seed)[2] for seed in seeds})
+    return source, paths
+
+
+def test_the_merge_publishes_the_union_of_the_tables_the_parts_wires_name(tmp_path):
+    """tessera#2934, Codex R1 P0-2 on #3086: each part's sidecar is proved against the tables
+    its own routed wires name.  The merge publishes one sidecar with each distinct table
+    once, and declares minor 9 as every part does."""
+    from tessera.container import SHARED_ALPHABET_SCHEMA_MINOR
+    from tessera.shared_alphabet import SIDECAR_NAME, read_shared_tables
+
+    source, paths = _dedup_parts(tmp_path)
+    for rank, path in enumerate(paths):
+        parts.validate_serving_part(path, source, partition=(rank, 2))
+    manifest = parts.merge_serving_parts(paths, tmp_path / "merged", source)
+    merged = tmp_path / "merged" / SIDECAR_NAME
+    want = {_shared_unit(seed)[1]: _shared_unit(seed)[2] for seed in (0, 1)}
+    assert len(want) == 2 and read_shared_tables(merged) == want
+    assert manifest["shared_alphabets"] == {
+        "file": SIDECAR_NAME, "sha256": parts.sha256_file(merged),
+        "tables": {key: len(table) for key, table in sorted(want.items())}}
+    on_disk = json.loads((tmp_path / "merged" / "tessera_serving_manifest.json").read_text())
+    assert on_disk["shared_alphabets"] == manifest["shared_alphabets"]
+    config = json.loads((tmp_path / "merged" / "config.json").read_text())["quantization_config"]
+    assert config["schema_minor"] == SHARED_ALPHABET_SCHEMA_MINOR
+    index = json.loads((tmp_path / "merged" / "model.safetensors.index.json").read_text())
+    assert SIDECAR_NAME not in json.dumps(index)
+    # Codex R1 P1-3 on #3086: the merged sidecar is priced as the file it is.
+    totals, size = manifest["totals"], merged.stat().st_size
+    assert totals["shared_alphabet_bytes"] == size
+    assert totals["checkpoint_bytes"] == size + sum(
+        (tmp_path / "merged" / shard).stat().st_size for shard in set(index["weight_map"].values()))
+    assert totals["on_disk_bytes"] == size + sum(m["container_bytes"] for m in manifest["modules"].values())
+
+
+def test_a_dedup_part_whose_wires_name_no_table_holds_no_sidecar(tmp_path):
+    """A dedup run declares minor 9 in every part; a part whose routed wires all hold
+    their own tables writes no sidecar, and merges without one."""
+    from tessera.shared_alphabet import SIDECAR_NAME
+
+    source, paths, _plan = _moe_plan_parts(tmp_path)
+    for path in paths:
+        _seal_dedup(path)
+    parts.merge_serving_parts(paths, tmp_path / "merged", source)
+    assert not (tmp_path / "merged" / SIDECAR_NAME).exists()
+
+
+@pytest.mark.parametrize("damage, message", [
+    ("deleted", r"must hold exactly the shared tables its routed wires name: missing \['"),
+    ("unnamed", r"missing \[\], unnamed \['"),
+    ("missing", r"missing \['"),
+    ("length", r"of another length \(held, named\) \[\('"),
+    ("minor-7", "schema_minor is 7, and a part declares minor 9 exactly when"),
+    ("unsealed", "routed wires name shared tables, and its sealed export identity does not set"),
+    ("stray", r"missing \[\], unnamed \['"),
+])
+def test_a_part_sidecar_its_routed_wires_do_not_name_refuses(tmp_path, damage, message):
+    """Codex R1 P0-2 on #3086: a part's sidecar was proved only against its own manifest
+    record, so a part with no sidecar and no record, or with tables no wire names, merged
+    into a checkpoint that cannot load.  Each damage is refused by validation and by the
+    merge, and nothing is published."""
+    from tessera.container import parse, serialize
+    from tessera.shared_alphabet import SIDECAR_NAME
+
+    if damage == "stray":
+        source, paths, _plan = _moe_plan_parts(tmp_path)
+        _with_tables(paths[0], {hashlib.sha256(b"z").hexdigest(): b"z"})
+    else:
+        source, paths = _dedup_parts(tmp_path)
+    blob, key, table = _shared_unit(0)
+    if damage == "deleted":
+        (paths[0] / SIDECAR_NAME).unlink()
+        _change(paths[0], lambda manifest: manifest.pop("shared_alphabets"))
+    elif damage == "unnamed":
+        _with_tables(paths[0], {key: table, hashlib.sha256(b"z").hexdigest(): b"z"})
+    elif damage == "missing":
+        _set_routed_wires(paths[0], [blob, _shared_unit(1)[0], _shared_unit(1)[0]])
+    elif damage == "length":
+        art = parse(blob)
+        forged = hashlib.sha256(b"x").digest()
+        crafted = serialize(dataclasses.replace(art.manifest, shared_alphabet_sha256=forged),
+                            bytes(art.plane_region))
+        _set_routed_wires(paths[0], [crafted] * 3)
+        _with_tables(paths[0], {forged.hex(): b"x"})
+    elif damage == "minor-7":
+        for path in paths:
+            _seal_dedup(path, minor=7)
+    elif damage == "unsealed":
+        for path in paths:
+            _seal_dedup(path, minor=7, dedup=False)
+    with pytest.raises(ValueError, match="partition 0: .*" + message):
+        parts.validate_serving_part(paths[0], source, partition=(0, 2))
+    with pytest.raises(ValueError, match="partition 0: .*" + message):
+        parts.merge_serving_parts(paths, tmp_path / "merged", source)
+    assert not (tmp_path / "merged").exists()
+
+
+@pytest.mark.parametrize("damage, message", [
+    ("unrecorded", "declares no shared_alphabets"),
+    ("rewritten", "is not the file"),
+    ("missing", "is not the file"),
+])
+def test_a_part_sidecar_its_manifest_does_not_name_refuses(tmp_path, damage, message):
+    pytest.importorskip("safetensors.numpy", reason="the sidecar is a numpy-written safetensors file")
+    from tessera.shared_alphabet import SIDECAR_NAME, write_shared_tables
+
+    source, paths, _plan = _moe_plan_parts(tmp_path)
+    key = hashlib.sha256(b"a").hexdigest()
+    if damage == "unrecorded":
+        write_shared_tables(paths[0] / SIDECAR_NAME, {key: b"a"})
+    else:
+        _with_tables(paths[0], {key: b"a"})
+        if damage == "missing":
+            (paths[0] / SIDECAR_NAME).unlink()
+        else:
+            write_shared_tables(paths[0] / SIDECAR_NAME, {hashlib.sha256(b"z").hexdigest(): b"z"})
+    with pytest.raises(ValueError, match=message):
+        parts.merge_serving_parts(paths, tmp_path / "merged", source)
+    assert not (tmp_path / "merged").exists()
+
+
+def test_a_part_whose_index_names_the_sidecar_as_a_weight_shard_refuses(tmp_path):
+    """Codex R1 P0-1 on #3086: a part keeps its source shard names, so a weight shard named
+    as the sidecar is refused by that name, by validation and by the merge."""
+    from tessera.shared_alphabet import SIDECAR_NAME
+
+    source, paths, _plan = _moe_plan_parts(tmp_path)
+    (paths[0] / "model.safetensors").rename(paths[0] / SIDECAR_NAME)
+    index_path = paths[0] / "model.safetensors.index.json"
+    index = json.loads(index_path.read_text())
+    index["weight_map"] = dict.fromkeys(index["weight_map"], SIDECAR_NAME)
+    index_path.write_text(json.dumps(index))
+    _change(paths[0], lambda manifest: manifest["export_partition"].update(
+        output_sha256={SIDECAR_NAME: parts.sha256_file(paths[0] / SIDECAR_NAME)}))
+    message = f"partition 0: the index names {SIDECAR_NAME} as a weight shard"
+    with pytest.raises(ValueError, match=message):
+        parts.validate_serving_part(paths[0], source, partition=(0, 2))
+    with pytest.raises(ValueError, match=message):
+        parts.merge_serving_parts(paths, tmp_path / "merged", source)
+    assert not (tmp_path / "merged").exists()
+
+
+def test_a_part_whose_index_names_the_sidecar_never_opens_it_while_hashing_ahead(tmp_path, monkeypatch):
+    """Codex R3 P1-3 on #3086: the merge hashed each indexed shard ahead on a pool before the
+    part's proof refused the reserved name, so a FIFO at the sidecar path blocked a worker
+    and the merge never returned.  The pool never opens the sidecar, and the merge refuses
+    the part by that name."""
+    import errno
+    import os
+    import threading
+
+    from tessera.shared_alphabet import SIDECAR_NAME
+
+    monkeypatch.setattr(checkpoint_identity, "_affinity_cpus", lambda: 4)
+    source, paths, _plan = _moe_plan_parts(tmp_path)
+    fifo = paths[0] / SIDECAR_NAME
+    os.mkfifo(fifo)
+    index_path = paths[0] / "model.safetensors.index.json"
+    index = json.loads(index_path.read_text())
+    index["weight_map"] = dict.fromkeys(index["weight_map"], SIDECAR_NAME)
+    index_path.write_text(json.dumps(index))
+    raised = []
+
+    def merge():
+        try:
+            parts.merge_serving_parts(paths, tmp_path / "merged", source)
+        except ValueError as exc:
+            raised.append(str(exc))
+
+    worker = threading.Thread(target=merge, daemon=True)
+    worker.start()
+    worker.join(timeout=120)
+    if worker.is_alive():
+        os.close(os.open(fifo, os.O_WRONLY | os.O_NONBLOCK))  # release the blocked reader
+        worker.join()
+        pytest.fail(f"the merge opened {SIDECAR_NAME} (a FIFO) and blocked")
+    assert raised == [f"partition 0: the index names {SIDECAR_NAME} as a weight shard; "
+                      "that file name is reserved for the part's shared WINDOW tables"]
+    with pytest.raises(OSError) as no_reader:
+        os.open(fifo, os.O_WRONLY | os.O_NONBLOCK)
+    assert no_reader.value.errno == errno.ENXIO
+    assert not (tmp_path / "merged").exists()
+
+
+def test_a_part_sidecar_that_is_a_symlink_refuses(tmp_path):
+    """Codex R1 P1-4 on #3086: a part's sidecar is read as a regular file, never through a
+    symlink, by the part's validation and by the merge."""
+    pytest.importorskip("safetensors.numpy", reason="the sidecar is a numpy-written safetensors file")
+    from tessera.shared_alphabet import SIDECAR_NAME
+
+    source, paths, _plan = _moe_plan_parts(tmp_path)
+    _with_tables(paths[0], {hashlib.sha256(b"a").hexdigest(): b"a"})
+    elsewhere = tmp_path / "elsewhere.safetensors"
+    (paths[0] / SIDECAR_NAME).rename(elsewhere)
+    (paths[0] / SIDECAR_NAME).symlink_to(elsewhere)
+    with pytest.raises(ValueError, match="partition 0: .* is a symlink"):
+        parts.validate_serving_part(paths[0], source, partition=(0, 2))
+    with pytest.raises(ValueError, match="partition 0: .* is a symlink"):
+        parts.merge_serving_parts(paths, tmp_path / "merged", source)
+    assert not (tmp_path / "merged").exists()
 
 
 def test_routed_part_requires_roles(tmp_path):

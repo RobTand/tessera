@@ -1223,13 +1223,15 @@ def _require_planned_role(head, plan: ShardPlan, role: RoleShard) -> None:
 
 
 def shard_role_from_spans(head, fetched, plan: ShardPlan, role: RoleShard, *,
-                          base_offset: int = 0, device="cpu"):
+                          base_offset: int = 0, device="cpu", shared_tables=None):
     """This rank's ``ParsedUnit`` of one role, from the spans ``role_byte_spans`` named.
 
     The rank's unit is the one ``_shard_unit_for_rank`` cuts from the whole
     blob (``tp_assemble``), wrapped as ``shard_parsed_roles`` wraps a cut: the
     shard's manifest is written only when something reads it.  A role held
-    whole is parsed from its one span with every digest.
+    whole is parsed from its one span with every digest.  ``shared_tables``
+    (sha256 hex -> bytes, ``tier_store.fetch_shared_tables``) supplies a
+    minor-9 role's table, which no span holds (tessera#2934).
     """
     from tessera.container import parse_head
     from tessera.tp_assemble import assemble_rank_unit_from_spans
@@ -1238,7 +1240,7 @@ def shard_role_from_spans(head, fetched, plan: ShardPlan, role: RoleShard, *,
     head = parse_head(head) if isinstance(head, (bytes, bytearray, memoryview)) else head
     _require_planned_role(head, plan, role)
     rank = assemble_rank_unit_from_spans(head, fetched, base_offset=base_offset, device=device,
-                                         **_role_cut(plan, role))
+                                         shared_tables=shared_tables, **_role_cut(plan, role))
     if rank.manifest is not None:              # held whole: the parse's own manifest
         return ParsedUnit(unit=rank.unit, forests=rank.forests, code=rank.code, grid=rank.grid,
                           manifest=rank.manifest)

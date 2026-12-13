@@ -1269,8 +1269,10 @@ def _dense_unit_ids(source, roles):
 
 
 def _parse_container(blob: bytes, declared: Mapping, target: str, device="cpu",
-                     expect_bytes=None, *, compact=False, memo=None) -> list:
-    """Check the same role facts and source identities for both readers."""
+                     expect_bytes=None, *, compact=False, memo=None, shared_tables=None) -> list:
+    """Check the same role facts and source identities for both readers.
+
+    ``shared_tables`` (sha256 hex -> bytes) supplies a minor-9 member's ALPHABET."""
     from ..unit_codec import parse_compact_wire, parse_unit_artifact
 
     members = _declared_members(blob, declared, target, expect_bytes)
@@ -1279,10 +1281,12 @@ def _parse_container(blob: bytes, declared: Mapping, target: str, device="cpu",
     parsed = []
     for member, member_q256 in zip(members, declared["role_q256"]):
         if compact:
-            unit = parse_compact_wire(member.blob, device=device, name=member.name, memo=memo)
+            unit = parse_compact_wire(member.blob, device=device, name=member.name, memo=memo,
+                                      shared_tables=shared_tables)
             meta = unit.metadata
         else:
-            meta = unit = parse_unit_artifact(member.blob, device=device)
+            meta = unit = parse_unit_artifact(member.blob, device=device,
+                                              shared_tables=shared_tables)
         manifest = meta.manifest
         geometry = manifest.geometry
         actual = {
@@ -1354,7 +1358,8 @@ def parse_compact_blob_for_scheme(blob: bytes, scheme: Mapping, target: str,
 
 
 def parse_compact_tessera_expert_blob(blob: bytes, declared_role: Mapping, target: str,
-                                      device="cpu", memo: "dict | None" = None) -> list:
+                                      device="cpu", memo: "dict | None" = None,
+                                      shared_tables=None) -> list:
     """The compact twin of ``parse_tessera_expert_blob``, signature for signature.
 
     ``declared_role`` is one entry of :func:`expert_role_declarations`.  The
@@ -1370,7 +1375,8 @@ def parse_compact_tessera_expert_blob(blob: bytes, declared_role: Mapping, targe
             f"tessera target {target!r}: the expert blob is {len(blob)} bytes, longer than the "
             f"group's declared wire_stride={stride} -- the parameter row it was copied into "
             "ends before the blob does, so this is truncated data rather than a shorter read")
-    return _parse_container(blob, declared_role, target, device, compact=True, memo=memo)
+    return _parse_container(blob, declared_role, target, device, compact=True, memo=memo,
+                            shared_tables=shared_tables)
 
 
 def expert_role_declarations(declared_group: Mapping, *,
@@ -1477,7 +1483,7 @@ def stack_effective_rungs(declared: Mapping) -> "list[int]":
 
 
 def parse_tessera_expert_blob(blob: bytes, declared_role: Mapping, target: str,
-                              device="cpu") -> list:
+                              device="cpu", shared_tables=None) -> list:
     """One expert projection's container against the role the sidecar declared.
 
     ``declared_role`` is one entry of :func:`expert_role_declarations`.  The
@@ -1492,4 +1498,5 @@ def parse_tessera_expert_blob(blob: bytes, declared_role: Mapping, target: str,
             f"tessera target {target!r}: the expert blob is {len(blob)} bytes, longer than the "
             f"group's declared wire_stride={stride} -- the parameter row it was copied into "
             "ends before the blob does, so this is truncated data rather than a shorter read")
-    return _parse_container(blob, declared_role, target, device, expect_bytes=None)
+    return _parse_container(blob, declared_role, target, device, expect_bytes=None,
+                            shared_tables=shared_tables)

@@ -17,8 +17,10 @@ from .source_digest_cache import SourceDigestCache
 from .checkpoint_files import auxiliary_files
 from .embedding_export import EMBEDDING_WEIGHT, OWNER, encode_embedding, plan_embedding
 from .metadata import SUPPORTED_QUANT_METHODS, requires_input_global_scale
-from .serving_parts import checkpoint_quant_method, git_hash, summarize_modules
+from .serving_parts import (_routed_wire_tables, checkpoint_quant_method, checkpoint_shared_tables, git_hash,
+                            summarize_modules)
 from .serving_plan import validate_serving_plan
+from .shared_alphabet import SIDECAR_NAME
 from .stock import vllm_fp4_predicate
 from .vocab_geometry import require_vocab_keys
 
@@ -50,6 +52,9 @@ def swap_vocab(src, bf16, out, spec, *, device, input_global_scale=None):
     inventory = source_inventory(src, snapshot=snapshot)
     if set(inventory.values()) != {WEIGHTS}:
         raise ValueError("vocabulary swap requires one monolithic model.safetensors")
+    # A dedup body's wires name tables its sidecar holds (tessera#2934): the
+    # body is carried with exactly the tables its wires and its manifest name, or not at all.
+    sidecar = checkpoint_shared_tables("source", src, manifest, _routed_wire_tables("source", src, inventory, modules))[0]
     quant = cfg.get("quantization_config")
     if quant is None and not modules:
         from .export_serving import ignored_modules, serving_quantization_config
@@ -113,6 +118,8 @@ def swap_vocab(src, bf16, out, spec, *, device, input_global_scale=None):
                 passthrough -= old.nbytes
             save_file(dict(payload, **additions), dest / WEIGHTS, metadata=body.metadata())
         file_size = (dest / WEIGHTS).stat().st_size
+        if sidecar:
+            (dest / SIDECAR_NAME).write_bytes(sidecar)
         with safe_open(str(dest / WEIGHTS), framework="pt") as saved:
             if set(saved.keys()) != set(before) | set(additions):
                 raise ValueError("vocabulary swap changed checkpoint keys")
@@ -142,7 +149,8 @@ def swap_vocab(src, bf16, out, spec, *, device, input_global_scale=None):
             items.pop("embedding_gather_bytes", None)
             items["tied_vocab_bytes"] = record["resident_bytes_by_rank"][rank["rank"]]
             rank["total_bytes"] = sum(items.values())
-        manifest["totals"] = dict(summarize_modules(modules, passthrough, file_size), per_rank=fit)
+        manifest["totals"] = dict(summarize_modules(modules, passthrough, file_size + len(sidecar), len(sidecar)),
+                                  per_rank=fit)
         plan_json = dict(manifest.get("plan") or {}, **{EMBEDDING_WEIGHT: spec})
         _write_json(dest / "tessera_plan.json", plan_json)
         body_git = manifest.get("git")

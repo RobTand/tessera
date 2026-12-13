@@ -54,6 +54,7 @@ from .manifest import (
     scale_plane_terminal_flags,
 )
 from .planes import NORMATIVE_ELEMENT_BITS, PlaneKind, PlaneLayout
+from .shared_alphabet import shared_chunks
 from .unit_types import ParsedUnit, SlicedUnit
 from .scale_channel import default_channel_sigma
 from .scale_codec import GROUP_WEIGHTS
@@ -793,20 +794,21 @@ def _reach_attrs(manifest: Manifest) -> "tuple[int, float | None, float | None]"
     return reach.window_seed, reach.window_sigma, reach.channel_sigma
 
 
-def read_unit_artifact(blob: bytes, device="cpu") -> torch.Tensor:
+def read_unit_artifact(blob: bytes, device="cpu", *, shared_tables=None) -> torch.Tensor:
     """Decode an artifact to weights from **bytes alone**: ``reconstruct_unit``
     over ``parse_unit_artifact``, without the device re-checks of words the
-    metadata reader already refused on the bytes (each one a device sync)."""
-    return _read_container_artifact(parse(blob), device, {})
+    metadata reader already refused on the bytes (each one a device sync).
+    ``shared_tables`` is read as ``parse_unit_metadata`` reads it."""
+    return _read_container_artifact(parse(blob), device, {}, shared_tables=shared_tables)
 
 
 def _read_container_artifact(
-    art: ParsedArtifact, device="cpu", memo: "dict | None" = None
+    art: ParsedArtifact, device="cpu", memo: "dict | None" = None, *, shared_tables=None
 ) -> torch.Tensor:
     """Private half of ``read_unit_artifact``: decode tensors from a
     ``ParsedArtifact`` returned directly by ``container.parse`` (which has
     already verified container, terminal and plane digests)."""
-    metadata = _metadata_from_container(art, device, memo=memo)
+    metadata = _metadata_from_container(art, device, memo=memo, shared_tables=shared_tables)
     parsed = _expand_unit(metadata, device, decode_memo=memo)
     reconstruct = reconstruct_unit if memo is None else _reconstruct_framed_unit
     return reconstruct(parsed.unit, parsed.forests, parsed.code)
@@ -912,17 +914,19 @@ class ParsedMetadata:
         }
 
 
-def _plane_chunks(art) -> "dict[PlaneKind, bytes]":
+def _plane_chunks(art, shared_tables=None, memo=None) -> "dict[PlaneKind, bytes]":
     """The terminal's plane bytes, in wire order, after the partial-plane
     refusals.  ONE home: ``parse_unit_artifact`` and ``parse_unit_metadata``
-    slice the same region and refuse the same truncations."""
+    slice the same region and refuse the same truncations, and take a minor-9
+    unit's ALPHABET from its verified shared table (``shared_alphabet``)."""
     from .container import plane_ranges
 
     chunks = {}
     for descriptor, offset, content, _total in plane_ranges(art.manifest, art.terminal):
         chunks[descriptor.kind] = art.plane_region[offset : offset + content]
     _refuse_partial_planes(art.manifest, art.terminal)
-    return chunks
+    return shared_chunks(art.manifest, chunks, shared_tables,
+                         lambda manifest: window_table_bytes(manifest, memo))
 
 
 def _plane_element_lookup(manifest: Manifest, terminal):
@@ -1100,6 +1104,24 @@ def served_table_sha256(metadata: "ParsedMetadata") -> str:
     return hashlib.sha256(served_table_row(metadata).view(torch.uint8).numpy().tobytes()).hexdigest()
 
 
+def _table_bytes(grid: PayloadGrid, window_bits: int) -> int:
+    """A ``window_bits`` table's bytes over ``grid``: one ``code_bytes`` code per state.
+
+    ONE home: ``_window_table`` reads a table of this length, and a shared
+    table is held to it before it is used (``window_table_bytes``).
+    """
+    return grid.code_bytes << window_bits
+
+
+def window_table_bytes(manifest: Manifest, memo: "dict | None" = None) -> int:
+    """The bytes of a WINDOW unit's ``2^L`` table, its grid resolved from the profile id.
+
+    A minor-9 unit holds no table, so its length is this, and
+    ``shared_alphabet.verify_table`` refuses a table of any other length.
+    """
+    return _table_bytes(_resolve_window_grid(manifest, memo), manifest.window_bits)
+
+
 def _window_table(chunks, grid: PayloadGrid, window_bits: int) -> torch.Tensor:
     """The window body's ``2^L`` table off the ALPHABET plane, range-checked.
 
@@ -1110,7 +1132,7 @@ def _window_table(chunks, grid: PayloadGrid, window_bits: int) -> torch.Tensor:
     the unit) both call this.
     """
     table_bytes = chunks[PlaneKind.ALPHABET]
-    need = grid.code_bytes << window_bits
+    need = _table_bytes(grid, window_bits)
     if len(table_bytes) != need:
         raise GrammarError(
             f"ALPHABET holds {len(table_bytes)} bytes; a {window_bits}-bit "
@@ -1137,7 +1159,8 @@ def _window_table(chunks, grid: PayloadGrid, window_bits: int) -> torch.Tensor:
     return table
 
 
-def parse_unit_metadata(blob: bytes, device="cpu", memo: "dict | None" = None) -> ParsedMetadata:
+def parse_unit_metadata(blob: bytes, device="cpu", memo: "dict | None" = None, *,
+                        shared_tables=None) -> ParsedMetadata:
     """Parse an artifact to its **verified metadata**, expanding no weight plane.
 
     Both readers use these checks for the profile, rates, geometry, release
@@ -1147,11 +1170,16 @@ def parse_unit_metadata(blob: bytes, device="cpu", memo: "dict | None" = None) -
     The container parse is unconditional and identical: payload digests,
     canonical padding, sub-byte slack and terminal truncation all run in
     ``container.parse``, and there is no verify-off switch.
+
+    ``shared_tables`` maps a table's sha256 hex to its bytes.  A minor-9 unit
+    takes its ALPHABET from it and is refused without it; any other unit
+    ignores it.
     """
-    return _metadata_from_container(parse(blob), device, memo)
+    return _metadata_from_container(parse(blob), device, memo, shared_tables=shared_tables)
 
 
-def _metadata_from_container(art: ParsedArtifact, device, memo: "dict | None" = None) -> ParsedMetadata:
+def _metadata_from_container(art: ParsedArtifact, device, memo: "dict | None" = None, *,
+                             shared_tables=None) -> ParsedMetadata:
     manifest, terminal = art.manifest, art.terminal
     memo = {} if memo is None else memo
     geometry, rates = manifest.geometry, manifest.rates
@@ -1161,7 +1189,7 @@ def _metadata_from_container(art: ParsedArtifact, device, memo: "dict | None" = 
     if manifest.scale_plane.kind in (ScalePlaneKind.S6B, ScalePlaneKind.MX):
         require_scale_groups(cols, geometry.group_weights)
 
-    chunks = _plane_chunks(art)
+    chunks = _plane_chunks(art, shared_tables, memo)
     plane = manifest.scale_plane
     body, window_bits, span = manifest.body, manifest.window_bits, manifest.span
     elements = _plane_element_lookup(manifest, terminal)
@@ -1234,7 +1262,7 @@ def _metadata_from_container(art: ParsedArtifact, device, memo: "dict | None" = 
     )
 
 
-def parse_unit_artifact(blob: bytes, device="cpu") -> ParsedUnit:
+def parse_unit_artifact(blob: bytes, device="cpu", *, shared_tables=None) -> ParsedUnit:
     """Parse an artifact to a ``ParsedUnit`` from **bytes alone**.
 
     Nothing here comes from the encoder: the forests come off the ALPHABET and
@@ -1246,14 +1274,16 @@ def parse_unit_artifact(blob: bytes, device="cpu") -> ParsedUnit:
     shorter than the writer's is a rung of the ladder the wire admits since
     minor 7, and what each shorter count means -- or that it means nothing,
     and is refused by name -- is ``_refuse_partial_planes``'s docstring.
+    ``shared_tables`` is read as ``parse_unit_metadata`` reads it.
     """
-    return _parse_container_artifact(parse(blob), device)
+    return _parse_container_artifact(parse(blob), device, shared_tables=shared_tables)
 
 
 def _parse_container_artifact(
-    art: ParsedArtifact, device, memo: "dict | None" = None
+    art: ParsedArtifact, device, memo: "dict | None" = None, *, shared_tables=None
 ) -> ParsedUnit:
-    return _expand_unit(_metadata_from_container(art, device, memo=memo), device)
+    return _expand_unit(_metadata_from_container(art, device, memo=memo,
+                                                 shared_tables=shared_tables), device)
 
 
 def _expand_unit(metadata, device, decode_memo=None) -> ParsedUnit:
@@ -1718,8 +1748,8 @@ class CompactWire:
 
 
 def parse_compact_wire(blob: bytes, device="cuda", *, name: str = "",
-                       memo: "dict | None" = None) -> CompactWire:
+                       memo: "dict | None" = None, shared_tables=None) -> CompactWire:
     """Read metadata without expanding weights. Reuse geometry through the caller's memo."""
-    metadata = parse_unit_metadata(bytes(blob), device, memo=memo)
+    metadata = parse_unit_metadata(bytes(blob), device, memo=memo, shared_tables=shared_tables)
     return CompactWire(name=str(name), rows=metadata.rows, metadata=metadata,
                        blob_len=len(blob))

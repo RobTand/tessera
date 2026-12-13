@@ -630,6 +630,58 @@ def test_swap_vocab_accepts_default_cuda_export_without_target_platform(tmp_path
     with pytest.raises(ValueError, match="platform token"):
         swap_vocab(out, src / "model.safetensors", tmp_path / "swapped_bad", CHOICES[1], device="cpu")
 
+    # tessera#2934: a dedup body's shared-table sidecar is part of the body.  A dedup
+    # export always writes the weight index, which does not name the sidecar.  The swap
+    # carries the sidecar byte for byte and charges it to the totals, and refuses a
+    # sidecar other than the tables its routed minor-9 wires and its manifest record name
+    # (Codex R3 P0-2 on #3086: also when both the sidecar and the record are removed).
+    import hashlib
+
+    from safetensors import safe_open
+    from tessera.fused import pack_fused
+    from tessera.shared_alphabet import SIDECAR_NAME, strip_shared_alphabet, write_shared_tables
+
+    blob, key, table = strip_shared_alphabet(embedding_export.encode_linear(
+        torch.randn(32, 32, generator=torch.Generator().manual_seed(0)), grid=export_serving.E4M3_GRID,
+        q256=1024, scale_refit=0).blob)
+    wire = torch.frombuffer(bytearray(pack_fused([("gate_proj", 32, blob)])), dtype=torch.uint8)
+    with safe_open(str(out / "model.safetensors"), framework="pt") as body:
+        metadata = body.metadata()
+    save_file(dict(load_file(str(out / "model.safetensors")), **{"model.layers.0.mlp.experts.0.gate_proj.wire": wire}),
+              str(out / "model.safetensors"), metadata=metadata)
+    (out / "model.safetensors.index.json").write_text(json.dumps({"weight_map": dict.fromkeys(
+        load_file(str(out / "model.safetensors")), "model.safetensors")}))
+    modules = dict(manifest["modules"], **{"model.layers.0.mlp.experts": {
+        "structure": "routed_moe", "family": "TESSERA_FP8", "roles": [{
+            "tensor": "model.layers.0.mlp.experts.0.gate_proj.weight", "rows": 32, "cols": 32}],
+        "wire_bytes": len(wire), "container_bytes": len(wire), "resident_bytes_resident_mode": len(wire)}})
+
+    def with_tables(tables):
+        write_shared_tables(out / SIDECAR_NAME, tables)
+        sidecar = (out / SIDECAR_NAME).read_bytes()
+        (out / "tessera_serving_manifest.json").write_text(json.dumps(dict(manifest, modules=modules, shared_alphabets={
+            "file": SIDECAR_NAME, "sha256": hashlib.sha256(sidecar).hexdigest(),
+            "tables": {name: len(held) for name, held in sorted(tables.items())}})))
+        return sidecar
+
+    sidecar = with_tables({key: table})
+    swap_vocab(out, src / "model.safetensors", tmp_path / "carried", CHOICES[1], device="cpu")
+    assert (tmp_path / "carried" / SIDECAR_NAME).read_bytes() == sidecar
+    totals = json.loads((tmp_path / "carried" / "tessera_serving_manifest.json").read_text())["totals"]
+    assert totals["shared_alphabet_bytes"] == len(sidecar)
+    assert totals["checkpoint_bytes"] == len(sidecar) + (tmp_path / "carried" / "model.safetensors").stat().st_size
+    (out / SIDECAR_NAME).write_bytes(sidecar + b"\0")
+    with pytest.raises(ValueError, match="is not the file .*shared_alphabets record names"):
+        swap_vocab(out, src / "model.safetensors", tmp_path / "carried_bad", CHOICES[1], device="cpu")
+    (out / SIDECAR_NAME).unlink()
+    (out / "tessera_serving_manifest.json").write_text(json.dumps(dict(manifest, modules=modules)))
+    with pytest.raises(ValueError, match=f"source: .* must hold exactly .*missing \\['{key}'\\]"):
+        swap_vocab(out, src / "model.safetensors", tmp_path / "carried_none", CHOICES[1], device="cpu")
+    assert not (tmp_path / "carried_none").exists()
+    with_tables({key: table, hashlib.sha256(b"z").hexdigest(): b"z"})
+    with pytest.raises(ValueError, match=r"source: .* must hold exactly .*missing \[\], unnamed \['"):
+        swap_vocab(out, src / "model.safetensors", tmp_path / "carried_extra", CHOICES[1], device="cpu")
+
 
 def test_cuda_fp4_registration_runs_before_vllm_stubs(_register_cuda_fp4_op, runtime_modules):
     assert _register_cuda_fp4_op is False

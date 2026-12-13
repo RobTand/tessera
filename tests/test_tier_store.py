@@ -12,7 +12,8 @@ torch = pytest.importorskip("torch")
 from _gated_transport import GatedTransport  # noqa: E402
 from tessera.serving.host_topology import HostMemoryTopology  # noqa: E402
 from tessera.serving.tier_store import (  # noqa: E402
-    LoopbackRdmaTransport, PinnedHostTier, RdmaRemoteRamdiskTier, TierStore, rank_slice)
+    LoopbackRdmaTransport, PinnedHostTier, RdmaRemoteRamdiskTier, TierStore, fetch_shared_tables,
+    rank_slice)
 
 UMA = {
     "gb10": HostMemoryTopology("cuda:0", "cuda", True, None, False, "unified memory GPU (is_integrated=1): host spill frees 0 B"),
@@ -401,3 +402,50 @@ def test_cuda_live_tier1_and_tier2_serve_bit_exact_rank_slices_into_device_buffe
                 assert served == ("pinned_host" if unit_id in ("expert.0", "expert.1") else "rdma_ramdisk")
                 parts.append(out)
             assert torch.equal(torch.cat(parts).cpu(), tensors[unit_id])
+
+
+def test_each_shared_table_is_read_once_whatever_number_of_units_names_it():
+    """tessera#2934: 31,488 routed units name a few tables; the store reads each table once.
+
+    ``fetch_shared_tables`` takes the distinct digests (a mapping), so twelve
+    units that name two tables cost two reads, each the whole table.  It moves
+    bytes and checks none: each reader checks the table against the unit that
+    names it (``shared_alphabet.verify_table``, ``tests/test_tp_byte_slices.py``).
+    """
+    import hashlib
+
+    tables = {hashlib.sha256(table).hexdigest(): table for table in (b"\x01" * 4096, b"\x02" * 4096)}
+    reads = []
+
+    class Counting(LoopbackRdmaTransport):
+        def read(self, unit_id, offset, into):
+            reads.append((unit_id, offset, into.nbytes))
+            return super().read(unit_id, offset, into)
+
+    store = TierStore([RdmaRemoteRamdiskTier(
+        Counting({f"alphabet.{key}": table for key, table in tables.items()}),
+        memoryview(bytearray(4096)), bandwidth_bytes_per_s=12.5e9)])
+    named = [key for key in tables for _unit in range(6)]
+    assert fetch_shared_tables(store, {key: 4096 for key in named}) == tables
+    assert sorted(reads) == [(f"alphabet.{key}", 0, 4096) for key in sorted(tables)]
+    absent = hashlib.sha256(b"absent").hexdigest()
+    with pytest.raises(KeyError, match=f"alphabet.{absent}"):
+        fetch_shared_tables(store, {absent: 4096})
+
+
+def test_shared_tables_are_fetched_into_host_memory_whatever_the_default_device():
+    """Codex R1 P1-6 on #3086: ``fetch_shared_tables`` returns host bytes, so its transfer
+    buffer is host memory even when the process's default device is not the CPU."""
+    import hashlib
+
+    table = b"\x03" * 4096
+    key = hashlib.sha256(table).hexdigest()
+    store = TierStore([RdmaRemoteRamdiskTier(
+        LoopbackRdmaTransport({f"alphabet.{key}": table}), memoryview(bytearray(4096)),
+        bandwidth_bytes_per_s=12.5e9)])
+    previous = torch.get_default_device()
+    torch.set_default_device("meta")
+    try:
+        assert fetch_shared_tables(store, {key: len(table)}) == {key: table}
+    finally:
+        torch.set_default_device(previous)

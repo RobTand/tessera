@@ -10,6 +10,10 @@ not name is never in ``fetched``.
 At ``tp_size == 1`` the one span is the whole blob, read by
 ``parse_unit_artifact`` with every digest.  Above it the digests cannot be
 checked (see ``tp_byte_slices``); the window-local checks run here.
+
+A minor-9 unit's ALPHABET is no span: the table comes from ``shared_tables``
+(sha256 hex -> bytes, fetched once per table, ``tier_store.fetch_shared_tables``)
+and is held to the unit's table length and digest before any state indexes it.
 """
 from __future__ import annotations
 
@@ -28,13 +32,14 @@ from .errors import GrammarError
 from .grammar import completion_limit_from_elements, validate_rate_schedule
 from .manifest import BodyKind, Manifest
 from .planes import PlaneKind
+from .shared_alphabet import shared_chunks
 from .slicing import _initial_state
 from .tp_byte_slices import HALO_PLANE, halo_steps, plan_segments, rank_window
 from .trellis import ConvCode
 from .unit_codec import (
     ParsedMetadata, _read_diagonals, _read_forest_planes, _require_plane_grid,
     _require_scale_words, _resolve_tcq_profile, _resolve_window_grid, _unit_fields,
-    parse_unit_artifact,
+    parse_unit_artifact, window_table_bytes,
 )
 from .unit_types import SlicedUnit
 from .wire import unpack_body
@@ -96,7 +101,7 @@ def _fetched_planes(segments, fetched):
 
 def assemble_rank_unit_from_spans(head, fetched, *, axis: str, tp_rank: int, tp_size: int,
                                   unit_id: "str | None" = None, base_offset: int = 0,
-                                  device="cpu") -> RankUnit:
+                                  device="cpu", shared_tables=None) -> RankUnit:
     """Build rank ``tp_rank`` of ``tp_size``'s shard from ``fetched``.
 
     ``fetched`` must map exactly the planned spans to buffers of the planned byte lengths.
@@ -106,7 +111,8 @@ def assemble_rank_unit_from_spans(head, fetched, *, axis: str, tp_rank: int, tp_
                              tp_size=tp_size, base_offset=base_offset)
     planes = _fetched_planes(segments, fetched)
     if tp_size == 1:
-        parsed = parse_unit_artifact(planes["whole"][0][0], device=device)
+        parsed = parse_unit_artifact(planes["whole"][0][0], device=device,
+                                     shared_tables=shared_tables)
         _require_planned(head, parsed.manifest, head.region_offset, head.region_bytes, "blob")
         return RankUnit(parsed.unit, parsed.forests, parsed.code, parsed.grid, parsed.manifest)
     fetched_head = parse_head(planes["header"][0][0])
@@ -118,7 +124,8 @@ def assemble_rank_unit_from_spans(head, fetched, *, axis: str, tp_rank: int, tp_
     lo, hi = rank_window(rows if axis == "row" else cols, tp_rank, tp_size)
     (r0, r1), (c0, c1) = ((lo, hi), (0, cols)) if axis == "row" else ((0, rows), (lo, hi))
     width_rows, width_cols, rates = r1 - r0, c1 - c0, manifest.rates[c0:c1]
-    chunks = {kind: _bits(planes[kind.name.lower()]) for kind in PlaneKind}
+    chunks = shared_chunks(manifest, {kind: _bits(planes[kind.name.lower()]) for kind in PlaneKind},
+                           shared_tables, window_table_bytes)
     full = max(manifest.terminals, key=lambda terminal: terminal.exact_bytes)
     present = {kind for kind, count in zip(manifest.plane_order, full.plane_elements) if count}
     blocks = {PlaneKind.SCALE_BASE: geometry.group_weights, PlaneKind.SCALE_REFINE: geometry.half_weights}

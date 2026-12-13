@@ -17,7 +17,7 @@ Little-endian. Three regions: header, manifest, plane region.
 |---|---|---|
 | 0 | 8 | magic `\x89TESSERA` |
 | 8 | 2 | schema major (`1`) |
-| 10 | 2 | schema minor (`0`–`7`; see §1a–§1d, §1f for the reach record, §1g for the encoder identity, §1h for the plane layout, and §1e for a width that needs no minor) |
+| 10 | 2 | schema minor (`0`–`9`; see §1a–§1d, §1f for the reach record, §1g for the encoder identity, §1h for the plane layout, §1i for the MX plane, §1j for a shared WINDOW table, and §1e for a width that needs no minor) |
 | 12 | 4 | header bytes (`24`) |
 | 16 | 4 | manifest bytes |
 | 20 | 4 | plane-region bytes (full extent) |
@@ -739,6 +739,46 @@ total bytes with the side bytes and reports `scale_bpp`, `payload_bpp`,
 declared `exact_bpp`, the accountant's rate, the physical plane region and
 the served pair's byte count are one number across rates, shapes and
 padding.
+
+### 1j. Schema minor 9 (2026-12-13): a shared WINDOW table
+
+Minor 9 appends one field after the minor-6 encoder identity, with no
+presence flag: a minor-9 manifest always carries it and a lower minor
+cannot (tessera#2934).
+
+| Field | Encoding | Meaning |
+|---|---|---|
+| `shared_alphabet_sha256` | digest32 | sha256 of the WINDOW body's `2^L` table, which this artifact does not hold |
+
+**Planes.** The ALPHABET plane of a minor-9 unit declares **zero elements**
+(its descriptor `counts` is `(0,)` and its `content_digest` is
+`sha256(b"")`), and every terminal counts zero ALPHABET elements. The plane
+region, each terminal's `exact_bytes`, `exact_bpp` and `payload_digest`, and
+the manifest's `payload_digest` cover the bytes the artifact holds, so §3c's
+integrity checks run without the table. The manifest refuses the field on a
+TCQ body (whose ALPHABET plane is an anchor forest, not a table), in the
+LEGACY layout, beside a non-empty ALPHABET plane, and at a length other than
+32.
+
+**Reading.** The reader takes the table from a mapping keyed by the
+lowercase hex of the digest. It requires the table to hold exactly the
+unit's `2^window_bits` codes of the grid's `code_bytes` (the grid that the
+profile id binds), then requires `sha256(table)` to equal the digest. Then it
+uses the table as the ALPHABET plane's bytes (`shared_alphabet.shared_chunks`,
+called by `unit_codec._plane_chunks`). The code range is then checked
+against the grid as for an inline table (`_window_table`). A minor-9 unit
+read with no table, or with a table of another length or another digest, is
+refused by name. A checkpoint keeps each distinct table once, as
+a 1-D `uint8` tensor named by that hex, in
+`tessera_shared_alphabets.safetensors`, which is not in the weight index.
+
+**Identity.** The minor-9 artifact is the minor-7 artifact with the table
+moved: `shared_alphabet.hydrate_shared_alphabet` rebuilds the minor-7 bytes
+exactly, and `strip_shared_alphabet` is its inverse. Their manifests, and so
+their `manifest_digest` and terminal ids, differ. A default writer never
+emits minor 9 (`container.SCHEMA_MINOR` stays 7;
+`container.SHARED_ALPHABET_SCHEMA_MINOR` is 9 and `SCHEMA_MINORS_READ`
+reaches it).
 
 ## 2. Decisions this schema makes
 

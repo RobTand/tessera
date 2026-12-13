@@ -106,7 +106,7 @@ else:
         contract = import_module(".serving.contract", _namespace)
         return contract.require_part_runtime_names(config, output_keys, **kwargs)
 
-from .checkpoint_files import wire_input_scale_key
+from .checkpoint_files import tensor_header, wire_input_scale_key
 from .window_layout import DENSE_WINDOW_RATE_MAX as NATIVE_DENSE_WINDOW_RATE_MAX
 
 SCHEMA = "tessera.serving-part.v1"
@@ -136,10 +136,12 @@ def _output_payloads(loaded) -> list:
     A part whose index cannot name them contributes nothing here; the merge
     refuses it at its own check.
     """
+    from .shared_alphabet import SIDECAR_NAME
+
     payloads = []
     for _rank, path, _part, _manifest, _config, index in loaded:
         try:
-            payloads.extend([path / _leaf(name) for name in sorted(set(index["weight_map"].values()))])
+            payloads.extend([path / _leaf(name) for name in sorted(set(index["weight_map"].values()) - {SIDECAR_NAME})])
         except Exception:
             continue
     return payloads
@@ -612,11 +614,16 @@ def shared_candidate_pricing(modules: dict, module_groups: dict) -> dict:
     return build_pricing(modules, module_groups)
 
 
-def summarize_modules(modules: dict, passthrough_bytes: int, checkpoint_bytes: int) -> dict:
+def summarize_modules(modules: dict, passthrough_bytes: int, checkpoint_bytes: int,
+                      sidecar_bytes: int = 0) -> dict:
+    """The checkpoint's totals.  ``checkpoint_bytes`` is every safetensors file it holds,
+    and ``sidecar_bytes`` the shared-table sidecar among them (tessera#2934), which
+    ``on_disk_bytes`` charges once beside the containers that no longer hold its tables."""
     roles = [role for module in modules.values() for role in module["roles"]]
     params = sum(r["rows"] * r["cols"] for r in roles)
     wire = sum(m["wire_bytes"] for m in modules.values())
-    containers = sum(m.get("checkpoint_tensor_bytes", m["container_bytes"]) for m in modules.values())
+    containers = sidecar_bytes + sum(m.get("checkpoint_tensor_bytes", m["container_bytes"])
+                                     for m in modules.values())
     resident = sum(m["resident_bytes_resident_mode"] for m in modules.values())
     families = {}
     for family in sorted({m["family"] for m in modules.values()}):
@@ -636,7 +643,8 @@ def summarize_modules(modules: dict, passthrough_bytes: int, checkpoint_bytes: i
             "resident_mode_bpp": resident * 8 / params if params else None,
             "streamed_mode_note": "dense streamed working storage is reader-specific; routed native WINDOW classes require resident mode and do not materialize expert tiles",
             "by_family": families, "passthrough_bytes": passthrough_bytes,
-            "checkpoint_bytes": checkpoint_bytes}
+            "checkpoint_bytes": checkpoint_bytes,
+            **({"shared_alphabet_bytes": sidecar_bytes} if sidecar_bytes else {})}
 
 
 def checkpoint_quant_method(config_groups):
@@ -684,6 +692,14 @@ def source_input_scale_key(tensor: str) -> str:
     return tensor.removesuffix(".weight") + ".input_global_scale"
 
 
+def _module_wires(name: str, module: dict) -> list:
+    """``[(wire, record)]``: each wire tensor a module writes, and the record its input scale
+    binds to -- one per role of a routed stack, one ``.wire_bytes`` for any other module."""
+    if module.get("structure") == "routed_moe":
+        return [(role["tensor"].removesuffix(".weight") + ".wire", role) for role in module["roles"]]
+    return [(name + ".wire_bytes", module)]
+
+
 def _expected_outputs(owned: set[str], modules: dict) -> set[str]:
     consumed, outputs = set(), set()
     for name, module in modules.items():
@@ -691,9 +707,7 @@ def _expected_outputs(owned: set[str], modules: dict) -> set[str]:
         structure = module.get("structure")
         static = requires_input_global_scale(module_activation_contract(module["family"], module, name))
         consumed.update(manifest_role_source(structure, role) for role in roles)
-        wires = ([(r["tensor"].removesuffix(".weight") + ".wire", r) for r in roles]
-                 if structure == "routed_moe" else [(name + ".wire_bytes", module)])
-        for wire, record in wires:
+        for wire, record in _module_wires(name, module):
             scale = wire_input_scale_key(wire)
             if static != ("input_global_scale" in record):
                 raise ValueError(f"{wire}: input_global_scale disagrees with activation_contract")
@@ -1198,7 +1212,12 @@ def _prove_part_contents(rank, count, path, part, manifest, index, whole, source
         raise ValueError(f"partition {rank}: plan disagrees with sealed export identity")
     if set(local_map) != _expected_outputs(owned, modules):
         raise ValueError(f"partition {rank}: written tensor coverage disagrees with source and encoded modules")
+    from .shared_alphabet import SIDECAR_NAME
+
     files = set(local_map.values())
+    if SIDECAR_NAME in files:
+        raise ValueError(f"partition {rank}: the index names {SIDECAR_NAME} as a weight shard; "
+                         "that file name is reserved for the part's shared WINDOW tables")
     if files != set(part["output_sha256"]):
         raise ValueError(f"partition {rank}: output sha256 coverage disagrees with index")
 
@@ -1213,7 +1232,7 @@ def _prove_part_contents(rank, count, path, part, manifest, index, whole, source
                 raise ValueError(f"tensor appears in two files: {name}")
             actual[name] = filename
         payloads.append((payload, filename))
-    if files != {p.name for p in path.glob("*.safetensors")} or (owned and not files):
+    if files != {p.name for p in path.glob("*.safetensors")} - {SIDECAR_NAME} or (owned and not files):
         raise ValueError(f"partition {rank}: output shard coverage disagrees with directory")
     if actual != local_map:
         raise ValueError(f"partition {rank}: index disagrees with actual tensor headers")
@@ -1229,6 +1248,8 @@ def _prove_part_contents(rank, count, path, part, manifest, index, whole, source
                               input_global=input_global)
     _prove_part_embedding(rank, path, manifest, local_map, schemes, options.get("fit_tp_size"))
     validate_explicit_plan(plan, modules, qconfig["config_groups"], partition=(rank, count))
+    tables = _part_tables(rank, path, manifest, options, qconfig,
+                          _routed_wire_tables(f"partition {rank}", path, local_map, modules))
 
     field = "research_selected_moe"
     execution = None
@@ -1239,7 +1260,7 @@ def _prove_part_contents(rank, count, path, part, manifest, index, whole, source
         if (execution is None or not _same_json(qconfig.get(field), execution.config.as_checkpoint())
                 or not _same_json(manifest.get(field), execution.record())):
             raise ValueError(f"partition {rank}: {field} disagrees with sealed export identity")
-    return owned, local_map, payloads, execution
+    return owned, local_map, payloads, execution, tables
 
 
 
@@ -1361,6 +1382,119 @@ def _merged_batch_widths(loaded) -> dict | None:
     return dict(sorted(widths.items(), key=lambda item: int(item[0])))
 
 
+def _routed_wire_tables(label, path: Path, local_map, modules) -> dict:
+    """``{sha256 hex: bytes}`` of each shared table the part's routed wires name (tessera#2934).
+
+    Every routed wire is read once, in file order, and must be a 1-D uint8
+    fused container of Tessera artifacts.  Only each member's header and
+    manifest are parsed (``container.parse_head``), so a part without a
+    minor-9 member resolves no grid.  A minor-9 member's table length is its
+    own grid's ``2^L`` codes (``unit_codec.window_table_bytes``).
+    """
+    from .container import parse_head
+    from .errors import TesseraError
+    from .fused_frame import parse_fused
+
+    by_file = {}
+    for name, module in modules.items():
+        if module.get("structure") == "routed_moe":
+            for wire, _record in _module_wires(name, module):
+                by_file.setdefault(local_map[wire], []).append(wire)
+    referenced = {}
+    for filename, wires in sorted(by_file.items()):
+        start, header = tensor_header(path / filename)
+        with (path / filename).open("rb") as handle:
+            for wire in sorted(wires, key=lambda name: header[name]["data_offsets"][0]):
+                lo, hi = header[wire]["data_offsets"]
+                if header[wire].get("dtype") != "U8" or header[wire].get("shape") != [hi - lo]:
+                    raise ValueError(f"{label}: {wire}: a routed wire is a one-dimensional "
+                                     "uint8 tensor")
+                handle.seek(start + lo)
+                try:
+                    heads = [parse_head(member.blob).manifest for member in parse_fused(handle.read(hi - lo))]
+                    for head in heads:
+                        if head.shared_alphabet_sha256 is not None:
+                            from .unit_codec import window_table_bytes
+
+                            key, nbytes = head.shared_alphabet_sha256.hex(), window_table_bytes(head)
+                            if referenced.setdefault(key, nbytes) != nbytes:
+                                raise ValueError(f"{label}: {wire}: shared table {key} is "
+                                                 f"{nbytes} bytes here and {referenced[key]} elsewhere")
+                except TesseraError as exc:
+                    raise ValueError(f"{label}: {wire}: {exc}") from exc
+    return referenced
+
+
+def _part_tables(rank, path: Path, manifest, options, qconfig, referenced) -> dict:
+    """A part's shared WINDOW tables, proved against its manifest's record, the tables its
+    routed wires name (``referenced``) and its sealed export identity (tessera#2934).
+
+    The sidecar holds exactly the tables the wires name, each at its unit's
+    length (``checkpoint_shared_tables``).  A minor-9 wire needs the sealed
+    ``dedup_window_tables``, and a part declares minor 9 exactly when that is
+    set.  A dedup part whose wires name no table holds no sidecar.
+    """
+    from .container import SHARED_ALPHABET_SCHEMA_MINOR
+
+    if "dedup_window_tables" in options and options["dedup_window_tables"] is not True:
+        raise ValueError(f"partition {rank}: the sealed dedup_window_tables is "
+                         f"{options['dedup_window_tables']!r}; an export seals it only as true")
+    dedup, declared = "dedup_window_tables" in options, qconfig.get("schema_minor")
+    if dedup != (declared == SHARED_ALPHABET_SCHEMA_MINOR):
+        raise ValueError(f"partition {rank}: quantization_config.schema_minor is {declared!r}, and a "
+                         f"part declares minor {SHARED_ALPHABET_SCHEMA_MINOR} exactly when its sealed "
+                         f"export identity sets dedup_window_tables (it {'does' if dedup else 'does not'})")
+    if referenced and not dedup:
+        raise ValueError(f"partition {rank}: its routed wires name shared tables, and its sealed "
+                         "export identity does not set dedup_window_tables")
+    return checkpoint_shared_tables(f"partition {rank}", path, manifest, referenced)[1]
+
+
+def checkpoint_shared_tables(label, path: Path, manifest, referenced) -> tuple:
+    """``(sidecar bytes, tables)`` of the checkpoint or part in ``path``: its sidecar proved
+    against its manifest's ``shared_alphabets`` record, and holding exactly the tables its
+    routed wires name (``referenced``, from ``_routed_wire_tables``; tessera#2934).
+
+    The sidecar is read once, as a regular file and never through a symlink
+    (``shared_alphabet.sidecar_bytes``), and its digest and tables are taken
+    from those same bytes.
+    """
+    from .errors import TesseraError
+    from .shared_alphabet import SIDECAR_NAME, parse_shared_tables, sidecar_bytes
+
+    record = manifest.get("shared_alphabets")
+    try:
+        data = sidecar_bytes(path / SIDECAR_NAME)
+    except TesseraError as exc:
+        raise ValueError(f"{label}: {exc}") from exc
+    if record is None:
+        if data is not None:
+            raise ValueError(f"{label}: {SIDECAR_NAME} is present and its "
+                             "manifest declares no shared_alphabets")
+        tables = {}
+    elif (record.get("file") != SIDECAR_NAME or data is None
+            or hashlib.sha256(data).hexdigest() != record.get("sha256")):
+        raise ValueError(f"{label}: {SIDECAR_NAME} is not the file its manifest's "
+                         "shared_alphabets record names")
+    else:
+        try:
+            tables = parse_shared_tables(data, path / SIDECAR_NAME)
+        except TesseraError as exc:
+            raise ValueError(f"{label}: {exc}") from exc
+        if {key: len(table) for key, table in tables.items()} != record.get("tables"):
+            raise ValueError(f"{label}: {SIDECAR_NAME} holds other tables than its "
+                             "manifest's shared_alphabets record lists")
+    held = {key: len(table) for key, table in tables.items()}
+    if held != referenced:
+        other = sorted((key, held[key], referenced[key]) for key in held.keys() & referenced.keys()
+                       if held[key] != referenced[key])
+        raise ValueError(
+            f"{label}: {SIDECAR_NAME} must hold exactly the shared tables its routed wires "
+            f"name: missing {sorted(referenced.keys() - held.keys())}, unnamed "
+            f"{sorted(held.keys() - referenced.keys())}, of another length (held, named) {other}")
+    return data or b"", tables
+
+
 def merge_serving_parts(paths, out: Path, source: Path, *, move=False,
                         source_digest_cache=None) -> dict:
     """Prove identities, ownership and written tensor coverage before publishing.
@@ -1372,6 +1506,8 @@ def merge_serving_parts(paths, out: Path, source: Path, *, move=False,
     reused. Without it the pass hashes every shard and no ``source_proof`` is
     written. Output shards are always hashed.
     """
+    from .shared_alphabet import SIDECAR_NAME, shared_tables_bytes
+
     out, source = Path(out), Path(source)
     if out.exists():
         raise ValueError(f"merge output already exists: {out}")
@@ -1415,7 +1551,7 @@ def merge_serving_parts(paths, out: Path, source: Path, *, move=False,
     # above one rank rather than reading as permission (tessera#328).
     base_format = base_slicing = research_execution = None
     plan_schema = loaded[0][3].get("plan_schema")
-    modules, groups, weight_map, copies = {}, {}, {}, []
+    modules, groups, weight_map, copies, tables = {}, {}, {}, [], {}
     ignore, covered = set(), set()
     passthrough_bytes = 0
     # Every part's output shards hash ahead on a bounded pool (tessera#499);
@@ -1423,8 +1559,10 @@ def merge_serving_parts(paths, out: Path, source: Path, *, move=False,
     # loop hashed that file, so a refusal names the file it named before.
     with _HashAhead(_output_payloads(loaded)) as hashed:
         for rank, path, part, manifest, config, index in loaded:
-            owned, local_map, payloads, research_execution = _prove_part_contents(
+            owned, local_map, payloads, research_execution, part_tables = _prove_part_contents(
                 rank, count, path, part, manifest, index, whole, source, source_config, hashed.sha256, config=config)
+            # A digest key names its bytes, so two parts that share a table agree on it.
+            tables.update(part_tables)
             if not _same_json(manifest.get("plan_schema"), plan_schema):
                 raise ValueError(f"partition {rank}: the parts disagree on plan_schema")
             if covered & owned:
@@ -1498,7 +1636,10 @@ def merge_serving_parts(paths, out: Path, source: Path, *, move=False,
     moe["disposition"] = ("quantized" if moe["quantized_stacks"] and not moe["modules"]
                           else "mixed" if moe["quantized_stacks"] else "passed_through_bf16")
     size = sum(payload.stat().st_size for payload, _ in copies)
-    manifest["totals"] = summarize_modules(modules, passthrough_bytes, size)
+    # The merged sidecar is priced from the bytes written below, before anything is published.
+    sidecar = shared_tables_bytes(tables) if tables else b""
+    manifest["totals"] = summarize_modules(modules, passthrough_bytes, size + len(sidecar), len(sidecar))
+    manifest.pop("shared_alphabets", None)
     # Each part proved its own embedding module and claims; the merge holds them to one module.
     embedded = [name for name, module in modules.items() if module.get("structure") == "embedding_gather"]
     if len(embedded) > 1:
@@ -1533,6 +1674,12 @@ def merge_serving_parts(paths, out: Path, source: Path, *, move=False,
         # including root-squashed containers on NFS. Copy-mode source parts
         # keep their private modes; only the destination gains read bits.
         make_artifact_readable(destination)
+    if tables:
+        (out / SIDECAR_NAME).write_bytes(sidecar)
+        make_artifact_readable(out / SIDECAR_NAME)
+        manifest["shared_alphabets"] = {
+            "file": SIDECAR_NAME, "sha256": hashlib.sha256(sidecar).hexdigest(),
+            "tables": {key: len(table) for key, table in sorted(tables.items())}}
     for pattern in ("*.json", "*.txt", "*.jinja", "*.model"):
         for aux in source.glob(pattern):
             if aux.name not in ("config.json", "model.safetensors.index.json", "tessera_serving_manifest.json", "tessera_part_config.json"):

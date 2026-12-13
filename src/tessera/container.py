@@ -56,6 +56,7 @@ __all__ = [
     "SCHEMA_MAJOR",
     "SCHEMA_MINOR",
     "MX_SCHEMA_MINOR",
+    "SHARED_ALPHABET_SCHEMA_MINOR",
     "SCHEMA_MINORS_READ",
     "serialize",
     "parse",
@@ -126,9 +127,16 @@ SCHEMA_MAJOR = 1
 #: fresh artifact of this tree's recipes declares, and the number the
 #: checkpoint config records -- stays 7.  ``MX_SCHEMA_MINOR`` names the minor
 #: an opt-in MX unit declares, and ``SCHEMA_MINORS_READ`` reaches it.
+#: Minor 9 (2026-12-13, tessera#2934) appends ``shared_alphabet_sha256``: a
+#: WINDOW unit whose ``2^L`` table lives once per checkpoint
+#: (``shared_alphabet``) and not in the unit, whose ALPHABET plane is then
+#: empty.  Like minor 8 it moves no default writer: only
+#: ``export_serving --dedup-window-tables`` strips a table, so every default
+#: artifact stays minor 7 byte for byte.
 SCHEMA_MINOR = 7
 MX_SCHEMA_MINOR = 8
-SCHEMA_MINORS_READ = (0, 1, 2, 3, 4, 5, 6, 7, 8)
+SHARED_ALPHABET_SCHEMA_MINOR = 9
+SCHEMA_MINORS_READ = (0, 1, 2, 3, 4, 5, 6, 7, 8, 9)
 
 _HEADER = struct.Struct("<8sHHIII")
 

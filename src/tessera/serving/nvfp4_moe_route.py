@@ -30,7 +30,8 @@ from ..errors import GrammarError
 from ..moe_layout import W13_PROJECTIONS, validate_moe_wire_lengths
 from .scheme import MODE_RESIDENT, MODES
 from .residency import layer_resident_tensors
-from .moe_route import SHARD_TO_GROUP, _bind_module_prefix, _packed_group_shard_plan, routed_group_record
+from .moe_route import (SHARD_TO_GROUP, _bind_module_prefix, _packed_group_shard_plan,
+                        checkpoint_shared_tables, routed_group_record)
 from .scheme import (GROUP_SIZE, MOE_GROUPS, ROUTES, ROUTED_FUSED_WINDOW_E2M1_SYMBOL,
                      STRUCTURE_ROUTED_MOE, TESSERA_NVFP4, expert_role_declarations,
                      launch_pairs, moe_census_symbol_base as census_symbol_base,
@@ -121,7 +122,7 @@ class _ExpertIntake:
                                                  stack=self.declared["source_target"])[index]
         validated = parse_compact_tessera_expert_blob(
             blob, declared_role, f"{self.target} {group} expert {expert}",
-            device=device, memo=self._memo)
+            device=device, memo=self._memo, shared_tables=checkpoint_shared_tables())
         if len(validated) != 1:
             raise GrammarError(
                 f"{self.target} {group} expert {expert}: an expert projection container "

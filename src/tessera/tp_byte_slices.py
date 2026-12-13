@@ -30,7 +30,9 @@ column reads ``ceil(window_bits / rate)`` steps; a TCQ column reads ``memory +
 A halo span is the only span on which a rank reads bytes that another rank
 holds exclusively.  The other spans that every rank reads whole are the
 ``header`` (24-byte header and manifest), ``alphabet``, ``descendant`` and the
-diagonal on the uncut axis.
+diagonal on the uncut axis.  A minor-9 unit's ALPHABET plane is empty, so its
+plan has no ``alphabet`` span: the rank reads the shared table once per
+distinct ``shared_alphabet_sha256``, not once per unit (``tp_assemble``).
 
 Integrity: every digest on the wire covers a whole plane or region, so a rank
 that holds part of a plane can verify none of them.  The store verifies the

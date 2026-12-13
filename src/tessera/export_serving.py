@@ -171,7 +171,7 @@ from tessera.cached_unit import (CachedUnitIdentity, HESSIAN_IDENTITY_MODES, den
 from tessera.alphabet import (  # noqa: E402
     BF16_GRID, E2M1_GRID, E4M3_GRID, tuple_grid)
 from tessera.bf16_route import BF16_FAMILY  # noqa: E402
-from tessera.container import SCHEMA_MINOR  # noqa: E402
+from tessera.container import SCHEMA_MINOR, SHARED_ALPHABET_SCHEMA_MINOR, parse_head  # noqa: E402
 from tessera.e2m1_scales import static_global_ratio
 from tessera.slicing import tp_agnostic_at_minor  # noqa: E402
 from tessera.export import (  # noqa: E402
@@ -200,12 +200,14 @@ from tessera.serving.scheme import (  # noqa: E402
 from tessera.stock import (  # noqa: E402
     FLOAT_QUANTIZED, MIXED_PRECISION, NVFP4_PACK_QUANTIZED, materialize_stock,
     _po2, require_untransformed, share_global, stock_bytes, vllm_fp4_predicate)
+from tessera.manifest import BodyKind  # noqa: E402
+from tessera.shared_alphabet import SIDECAR_NAME, shared_tables_bytes, strip_shared_alphabet  # noqa: E402
 from tessera.unit_artifact import parse_unit_artifact  # noqa: E402
 from tessera.unit_codec import parse_unit_metadata, served_table_sha256  # noqa: E402
 from tessera.checkpoint_identity import read_serving_manifest, sha256_files, unique_json_pairs  # noqa: E402
 from tessera.resident_pricing import dense_fused_roles_eligible, pricing_backend  # noqa: E402
 from tessera.serving_parts import (  # noqa: E402
-    BODY_LAYER, RDNA_TILE_ROWS, SCHEMA as PART_SCHEMA, dense_resident_bytes_resident_mode,
+    _leaf, BODY_LAYER, RDNA_TILE_ROWS, SCHEMA as PART_SCHEMA, dense_resident_bytes_resident_mode,
     canonical_required_lanes, export_identity, checkpoint_quant_method, dense_static_scale_bytes, exporter_code_root, git_hash,
     is_rdna_pricing_backend, mtp_draft_duplicates_vocabulary, mtp_draft_embed_head_duplicate_bytes,
     mtp_draft_layers, parse_partition,
@@ -1099,8 +1101,12 @@ def module_of(tensor_name: str) -> str:
     return tensor_name[: -len(".weight")]
 
 
-def serving_quantization_config(config_groups, ignore):
-    """Declare the plugin, wire slicing and owners of one exported checkpoint."""
+def serving_quantization_config(config_groups, ignore, schema_minor=SCHEMA_MINOR):
+    """Declare the plugin, wire slicing and owners of one exported checkpoint.
+
+    ``schema_minor`` is the highest minor this run may write a wire at: 7, or
+    ``SHARED_ALPHABET_SCHEMA_MINOR`` under ``--dedup-window-tables``, in every
+    part of a partitioned run alike, so the merge sees one declaration."""
     return {
         # The field that selects Tessera's own vLLM plugin (entry point
         # ``tessera = tessera.serving:register``).  No serve flag enables it.
@@ -1123,8 +1129,8 @@ def serving_quantization_config(config_groups, ignore):
         # separate question with a separate answer (tessera#330: nothing about
         # the replication rule, deliberately); this is the artifact's own
         # statement about its own bytes.
-        "schema_minor": SCHEMA_MINOR,
-        "tp_agnostic": tp_agnostic_at_minor(SCHEMA_MINOR),
+        "schema_minor": schema_minor,
+        "tp_agnostic": tp_agnostic_at_minor(schema_minor),
         "config_groups": config_groups, "ignore": ignore,
     }
 
@@ -1246,7 +1252,7 @@ def quantizable(src: Path, *, selected=(), config=None, snapshot=None, inspected
         weight_map = read_serving_manifest(index)["weight_map"]
         shards: dict[str, list[str]] = {}
         for tensor, shard in weight_map.items():
-            shards.setdefault(shard, []).append(tensor)
+            shards.setdefault(_leaf(shard), []).append(tensor)
         if snapshot is not None:
             for shard in shards:
                 snapshot.watch(src / shard)
@@ -1997,7 +2003,8 @@ def reprice_routed_tables(manifest: dict, read_wire) -> dict:
         prices.append(price)
     totals = out["totals"]
     out["totals"] = {**totals, **summarize_modules(out["modules"], totals["passthrough_bytes"],
-                                                     totals["checkpoint_bytes"])}
+                                                     totals["checkpoint_bytes"],
+                                                     totals.get("shared_alphabet_bytes", 0))}
     fit = totals["per_rank"]
     tp_size, ranks = fit["tp_size"], [row.get("rank") for row in fit["ranks"]]
     if (type(tp_size) is not int or tp_size < 1 or any(type(rank) is not int for rank in ranks)
@@ -2622,6 +2629,19 @@ def split_by_shared_schedule(prepared, shared=None):
         schedule = tuple(sorted((key, mapping[key]) for key in shared if key in mapping))
         groups.setdefault(schedule, []).append(index)
     return list(groups.values())
+
+
+def strip_fused_tables(blob: bytes, tables: dict) -> bytes:
+    """``blob`` with each WINDOW member's table moved into ``tables`` (sha256 hex -> bytes)."""
+    members = []
+    for member in parse_fused(blob):
+        if parse_head(member.blob).manifest.body is BodyKind.WINDOW:
+            stripped, key, table = strip_shared_alphabet(member.blob)
+            tables[key] = table
+            members.append((member.name, member.rows, stripped))
+        else:
+            members.append((member.name, member.rows, member.blob))
+    return pack_fused(members)
 
 
 def _frame_expert(unit, exported):
@@ -3342,6 +3362,10 @@ def _main(resources):
     ap.add_argument("--allow-unserveable", action="store_true",
                     help="write research checkpoints with an unsupported wire or activation operator. "
                          "The manifest records each refusal in serving_gate.unserveable_overrides.")
+    ap.add_argument("--dedup-window-tables", action="store_true",
+                    help="write each routed WINDOW expert wire at schema minor 9, without its 2^L "
+                         f"table, and each distinct table once in {SIDECAR_NAME} (tessera#2934). "
+                         "Default off: every wire stays a self-contained minor-7 unit.")
     args = ap.parse_args()
     if args.shared_candidate_pricing:
         # No encoder emits replay groups since the dense trellis producer was removed (a5e48082b),
@@ -3505,6 +3529,13 @@ def _main(resources):
     shards, shapes, expert_shapes, routed_shapes = quantizable(
         args.src, selected=selected_names - stock_heads, config=src_config, snapshot=source_snapshot,
         inspected_shapes=inspected_shapes, head_owners=selected_heads)
+    if SIDECAR_NAME in shards:
+        # An exported shard keeps its source name, and the loader reads this
+        # name as the shared-table sidecar with or without the flag
+        # (``moe_route.checkpoint_shared_tables``).
+        raise SystemExit(f"source shard {SIDECAR_NAME}: that file name is reserved for a Tessera "
+                         "checkpoint's shared WINDOW tables (tessera#2934), and an exported shard "
+                         "keeps its source name; rename the source shard")
     source_tensor_names = {name for names in shards.values() for name in names}
     embedding = None
     selected_embeddings = [name for name in sorted(selected_names) if is_embedding_weight(name)]
@@ -4180,6 +4211,10 @@ def _main(resources):
                                   # A location, which differs per checkout; its
                                   # content digest is recorded below instead.
                                   "producer_authority"}}
+        if not options["dedup_window_tables"]:
+            # Absent means self-contained wires, as in every part written
+            # before the flag existed; present, it binds the parts to agree.
+            del options["dedup_window_tables"]
         if research_execution is not None:
             options["research_selected_moe"] = research_execution.record()
         if priced_inputs is not None:
@@ -4542,6 +4577,8 @@ def _main(resources):
     # what actually ran; a width-16 throughput claim cites these, never the
     # requested knob alone.
     encode_batch_observed: list[int] = []
+    # sha256 hex -> table, one entry per distinct table the stripped wires name.
+    shared_tables = {} if args.dedup_window_tables else None
     for shard, names in sorted(shards.items()):
         shard_payload: dict[str, torch.Tensor] = {}
         twin_payload: dict[str, torch.Tensor] = {}
@@ -4632,6 +4669,11 @@ def _main(resources):
                             (exported, blob, payload, own_global,
                              unit_manifest, table_sha256) = _frame_expert(unit, exported)
                             del weight, unit_artifact_, _forests
+                        if shared_tables is not None:
+                            # Before any record prices the blob: the bytes
+                            # written ARE the stripped container (tessera#2934).
+                            blob = strip_fused_tables(blob, shared_tables)
+                            payload = torch.frombuffer(bytearray(blob), dtype=torch.uint8)
                         # ONE container per expert PROJECTION -- the granularity of
                         # the runtime's shard ids and of
                         # ``scheme.expert_role_declarations``.  A packed physical
@@ -5017,7 +5059,9 @@ def _main(resources):
                                if m not in stack_plan}
     config = src_config.copy()
     source_quantization_config = config.get("quantization_config")
-    config["quantization_config"] = serving_quantization_config(config_groups, ignore)
+    config["quantization_config"] = serving_quantization_config(
+        config_groups, ignore,
+        SHARED_ALPHABET_SCHEMA_MINOR if args.dedup_window_tables else SCHEMA_MINOR)
     if research_execution is not None:
         config["quantization_config"]["research_selected_moe"] = research_execution.config.as_checkpoint()
     if not args.partition and not config_groups:
@@ -5031,7 +5075,9 @@ def _main(resources):
     config_name = "tessera_part_config.json" if args.partition else "config.json"
     output_shards = sorted(set(new_weight_map.values()))
     size = sum((args.out / s).stat().st_size for s in output_shards)
-    if sharded_source or args.partition:
+    # A sidecar needs the index: without one, vLLM loads every *.safetensors
+    # file in the folder as weights (``filter_duplicate_safetensors_files``).
+    if sharded_source or args.partition or shared_tables:
         (args.out / "model.safetensors.index.json").write_text(
             json.dumps({"metadata": {"total_size": size}, "weight_map": new_weight_map}, indent=2))
     aux_patterns = () if args.partition else ("*.json", "*.txt", "*.jinja", "*.model")
@@ -5051,9 +5097,18 @@ def _main(resources):
         source_snapshot.require_unchanged()
     if fresh_shards is not None:
         fresh_shards.require_unchanged()
+    shared_record, sidecar = None, b""
+    if shared_tables:
+        sidecar = shared_tables_bytes(shared_tables)
+        (args.out / SIDECAR_NAME).write_bytes(sidecar)
+        shared_record = {"file": SIDECAR_NAME, "sha256": hashlib.sha256(sidecar).hexdigest(),
+                         "tables": {key: len(table) for key, table in sorted(shared_tables.items())}}
     (args.out / config_name).write_text(json.dumps(config, indent=2))
 
-    totals = summarize_modules(module_records, passthrough_bytes, size)
+    # The sidecar is a checkpoint file the weight index does not name: its
+    # bytes are charged to checkpoint_bytes and once to on_disk_bytes, and
+    # the index's total_size stays the weight shards it names.
+    totals = summarize_modules(module_records, passthrough_bytes, size + len(sidecar), len(sidecar))
     # THE PER-RANK FIT BLOCK (tessera#624, #645): what one rank retains of
     # the routed stacks at ``--fit-tp-size`` -- each unit's rank-local cut,
     # so the per-expert tables and bookkeeping a cut does not shrink are
@@ -5218,6 +5273,7 @@ def _main(resources):
         "stock_twin": str(twin) if twin is not None else None,
         "vllm_fp4_predicate": tessera_fp4_predicate,
         "totals": totals, "modules": module_records,
+        **({"shared_alphabets": shared_record} if shared_record is not None else {}),
     }
     if args.target_platform is not None:
         manifest["target_platform"] = args.target_platform

@@ -211,7 +211,7 @@ def test_blob_and_scheme_must_agree_on_span(monkeypatch):
     scheme = _fp8_scheme()
     validate_tessera_scheme(scheme, "t")  # the control parses clean
     monkeypatch.setattr(tessera.unit_codec, "parse_unit_artifact",
-                        lambda raw, device="cpu": _parsed_with_span(span=7))
+                        lambda raw, device="cpu", shared_tables=None: _parsed_with_span(span=7))
     assert ROUTES[TESSERA_FP8]["span"] != 7
     with pytest.raises(ValueError, match="span"):
         parse_tessera_blob_for_scheme(blob, scheme, "t")

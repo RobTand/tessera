@@ -576,6 +576,7 @@ ts_py_library(
         ":serving/scheme",
         ":serving_parts",
         ":serving_plan",
+        ":shared_alphabet",
         ":shared_candidate",
         ":slicing",
         ":source_digest_cache",
@@ -2462,6 +2463,7 @@ ts_py_library(
         ":serving/sharding",
         ":serving/short_conv_profile",
         ":serving/telemetry",
+        ":shared_alphabet",
         ":window_gemm_grouped",
         ":window_layout",
     ],
@@ -3040,6 +3042,7 @@ ts_py_library(
         ":__init__",
         ":checkpoint_files",
         ":checkpoint_identity",
+        ":container",
         ":e2m1_scales",
         ":embedding_layout",
         ":errors",
@@ -3056,6 +3059,7 @@ ts_py_library(
         ":serving/scheme",
         ":serving_plan",
         ":shard_geometry",
+        ":shared_alphabet",
         ":shared_candidate",
         ":unit_codec",
         ":vocab_geometry",
@@ -3090,6 +3094,20 @@ ts_py_library(
         ":manifest",
         ":planes",
         ":trellis",
+    ],
+)
+
+ts_py_library(
+    name = "shared_alphabet",
+    srcs = [
+        "shared_alphabet.py",
+    ],
+    deps = [
+        ":__init__",
+        ":container",
+        ":errors",
+        ":manifest",
+        ":planes",
     ],
 )
 
@@ -3257,6 +3275,7 @@ ts_py_library(
         ":grammar",
         ":manifest",
         ":planes",
+        ":shared_alphabet",
         ":slicing",
         ":tp_byte_slices",
         ":trellis",
@@ -3359,6 +3378,7 @@ ts_py_library(
         ":planes",
         ":scale_channel",
         ":scale_codec",
+        ":shared_alphabet",
         ":trellis",
         ":unit_types",
         ":wire",
@@ -3413,6 +3433,7 @@ ts_py_library(
         ":metadata",
         ":serving_parts",
         ":serving_plan",
+        ":shared_alphabet",
         ":source_digest_cache",
         ":stock",
         ":vocab_geometry",

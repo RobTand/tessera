@@ -9930,7 +9930,8 @@ cut reads one BODY span and one span per output row of each block plane. A
 row cut reads one BODY span per column and one span of each block plane.
 DIAG_SU (DIAG_SV, or a CHANNEL row scale) is one span on the axis it indexes
 and is read whole on the other. `header`, `alphabet` and `descendant` are read
-whole by every rank (`tp_byte_slices.SHARED_PLANES`).
+whole by every rank (`tp_byte_slices.SHARED_PLANES`). A minor-9 unit has no
+`alphabet` span: its table is read once per checkpoint (§3.9a).
 
 **A row cut reads a halo, and the halo is a locked decision (tessera#2918).**
 A whole unit stores no trellis state at any row.
@@ -10086,6 +10087,151 @@ changes a production default: every recipe still writes minor 7.
 A candidate on Tessera's rate axis claims that *choosing* rungs beats
 spending the same bytes at one rung. The sections below are that claim's
 checks, in pipeline order.
+
+### 3.9a Schema minor 9: one WINDOW table per checkpoint (tessera#2934)
+
+Each WINDOW unit carries its `2^L` table on the ALPHABET plane, and the
+routed experts of one recipe carry the same table. On the `v87` Qwen4-35B
+exports that is 31,488 copies: 0.52 GB (16 KB tables) to 1.03 GB (32 KB
+tables) of identical bytes. tessera#2560 already holds each table once in
+VRAM. Minor 9 holds it once on disk.
+
+**The wire.** `Manifest.shared_alphabet_sha256` (32 bytes, appended at minor
+9, unflagged) is the sha256 of the table. The ALPHABET plane of such a unit
+declares zero elements, so the plane region, every terminal's `exact_bytes`,
+`exact_bpp` and `payload_digest`, and the manifest's `payload_digest` cover
+the bytes the artifact holds, and `container.parse` verifies them without the
+table. The manifest refuses the digest on a TCQ body, in the LEGACY layout,
+beside a non-empty ALPHABET plane, or at a length other than 32. A header
+below minor 9 cannot carry it, and a minor-9 header cannot omit it.
+`container.SHARED_ALPHABET_SCHEMA_MINOR` names the minor and
+`SCHEMA_MINORS_READ` reaches it. `SCHEMA_MINOR` stays 7: like minor 8, no
+default writer emits it.
+
+**One home per rule.** `shared_alphabet.verify_table` is the one check of a
+table, whatever store supplied it. It checks the length first, then the
+sha256 against the unit's digest. The length is the unit's `2^L` states of
+its grid's `code_bytes`, `unit_codec.window_table_bytes`, which resolves the
+grid from the profile id. `unit_codec._window_table` reads a table of the same
+length (`unit_codec._table_bytes`). `shared_alphabet` resolves no grid, so its
+callers pass `window_table_bytes`. A table of another length is refused even
+when its sha256 is the unit's digest.
+`shared_alphabet.shared_chunks` puts the verified table on the ALPHABET chunk,
+and `unit_codec._plane_chunks` (both readers) and `tp_assemble` call it. Every
+reader takes `shared_tables` (sha256 hex to bytes): `parse_unit_metadata`,
+`parse_unit_artifact`, `read_unit_artifact`, `parse_compact_wire`,
+`scheme.parse_compact_tessera_expert_blob`, `scheme.parse_tessera_expert_blob`
+and `assemble_rank_unit_from_spans`. A minor-9 unit read without its table,
+or with a table of another length or another digest, is refused with
+`SchemaError` naming `shared_alphabet_sha256`. Units at minors 0 to 8 ignore
+the argument. `strip_shared_alphabet` and `hydrate_shared_alphabet` are exact
+inverses, `hydrate(strip(v1), tables, window_table_bytes) == v1` byte for byte.
+Each one parses its input
+and serializes its output, so neither writes bytes the container did not
+verify. No reader hydrates: that would hash each region three times
+(tessera#503).
+
+**What a rank reads.** A minor-9 unit's plan has no `alphabet` span, so
+`tp_byte_slices` fetches no table per unit. `tier_store.fetch_shared_tables`
+reads each distinct table once from the store unit `alphabet.<sha256 hex>`
+into a host buffer (`device="cpu"`, whatever the default device), and the
+assembler verifies it against each unit that names it. The serving seam
+`serving.sharding.shard_role_from_spans` takes `shared_tables` and passes it
+to `assemble_rank_unit_from_spans`, for a role held whole and for a cut.
+`served_table_sha256` does not change. It keys the served row (`native[codes]`
+on a hardware byte grid, bf16 values on BF16), which is not the raw table that
+the minor-9 digest keys.
+
+**The checkpoint.** `export_serving --dedup-window-tables` (default off)
+strips each routed WINDOW expert wire before any record prices it, so
+`blob_bytes`, `container_bytes` and `wire_stride` are the written bytes.
+`wire_bytes` stays the logical unit, with the table included. The sidecar is
+a checkpoint file. `totals.shared_alphabet_bytes` is its file size, header
+included (`serving_parts.summarize_modules`). `totals.checkpoint_bytes`
+counts it with the weight shards, and `totals.on_disk_bytes` (and
+`on_disk_bpp`) charge it once beside the stripped containers. So a dedup
+export saves the stripped tables less that one file. The writer and the merge
+price the file from the bytes they write (`shared_alphabet.shared_tables_bytes`).
+The index's `metadata.total_size` stays the weight shards that the index
+names. The exporter writes each distinct table once, as a 1-D `uint8`
+tensor keyed by its sha256 hex, to `tessera_shared_alphabets.safetensors`
+(`shared_alphabet.SIDECAR_NAME`). That file name is reserved. An exported
+shard keeps its source name, and the loader reads that name as the sidecar
+with or without the flag. So the exporter refuses a source shard of that name
+before it encodes, with or without the flag. It also refuses an indexed shard
+name that is not a bare file name, because `./tessera_shared_alphabets.safetensors`
+names the same path. A part whose index names it as a weight shard is refused,
+and the merge does not hash that file ahead of the refusal. It records
+`shared_alphabets: {file, sha256, tables: {sha256: bytes}}` in
+`tessera_serving_manifest.json`. It
+declares `quantization_config.schema_minor = 9` in every part of the run.
+Dense wires stay self-contained. The sidecar is not in
+`model.safetensors.index.json`, and the exporter writes that index whenever
+it writes a sidecar, also for a single-shard source. With an index present,
+vLLM's `filter_duplicate_safetensors_files` drops every file that the index
+does not name. Without an index it loads every `*.safetensors` file. That
+was read from vLLM 0.16.0's `weight_utils`, not from the pinned serve image
+(`vllm>=0.28`).
+
+**A part's sidecar is proved against its wires.** `validate_serving_part`
+and `merge_serving_parts` share one proof (`serving_parts._part_tables`). Its sidecar check is
+`serving_parts.checkpoint_shared_tables`.
+`_routed_wire_tables` reads every routed wire once, in file order. Each wire
+must be a 1-D `uint8` fused container of Tessera artifacts, and only each
+member's header and manifest are parsed (`container.parse_head`). It collects
+each `shared_alphabet_sha256` that a member names, with the member's own
+table length (`unit_codec.window_table_bytes`). A part without a minor-9
+member resolves no grid. The sidecar must match its manifest's record (file,
+sha256, table list), and it must hold exactly the tables the wires name, each
+at its unit's length. A minor-9 wire needs `dedup_window_tables` in the sealed
+export identity. A part declares `schema_minor = 9` exactly when that flag is
+sealed, and an export seals it only as `true`. So these parts are refused: a
+minor-9 part whose sidecar and record were both deleted, a sidecar that holds
+a table no wire names, a table missing or of another length, a dedup part at
+minor 7, and minor-9 wires without the flag. A dedup part whose routed wires
+all hold their own tables writes no sidecar and still declares minor 9, as
+every part of the run does. The merge publishes one sidecar that holds each
+distinct table once (`tests/test_serving_parts.py`). `vocab_swap.swap_vocab`
+carries a dedup body's sidecar byte for byte and charges it in the totals.
+It applies `checkpoint_shared_tables` to the body's routed wires and manifest
+record. So it refuses a minor-9 body whose sidecar and record were both
+deleted, a sidecar that the record does not name, and a table that no wire
+names (`tests/test_tied_vocab_serving.py`).
+
+**At load.** `moe_route.checkpoint_shared_tables` reads the sidecar of the
+local model folder once per file (`shared_alphabet.checkpoint_tables`, which
+caches by the open file's device, inode, size and mtime). Every sidecar read
+(`shared_alphabet.sidecar_bytes`, also in `serving_parts`) opens the file with
+`O_NOFOLLOW | O_NONBLOCK` and requires the descriptor's `fstat` to be a
+regular file, the policy of `checkpoint_identity.checkpoint_sidecar_bytes`. A
+symlink, FIFO or directory is refused with `SchemaError`, and the digest and
+the tables come from the same bytes. The routed intakes of `moe_route` and
+`nvfp4_moe_route` pass the tables to the compact reader, so a minor-9 wire
+decodes into the VRAM tensors that its minor-7 twin decodes into. The intake
+checks `wire_stride` against the written (stripped) lengths. A model path
+that is not a local folder, or a missing or corrupt sidecar, refuses the
+first minor-9 wire by its digest before anything is served. The materialising
+`_parsed_experts` / `prepare_tessera_moe_experts` research paths and
+`export_serving.reprice_routed_tables` pass no tables, so they refuse a
+minor-9 wire by name.
+
+**Evidence.** `tests/test_shared_alphabet.py` (torch-free) covers the
+round trip, the exact byte delta, the refusals and the sidecar. The
+`shared_alphabet` matrix of `experiments/audit_byte_baseline.py` covers one
+routed unit per family in `dispatch_spec.MOE_BUILDERS` (BF16, FP8, NVFP4), at
+its served recipe. `tests/test_audit_byte_baseline.py` holds each unit to
+`len(v1) - len(v2) == table - manifest growth`, `hydrate(v2) == v1`,
+`torch.equal` decodes, and, at every rank of both axes on TP=2 and TP=3, the
+`slice_unit` shard of `v2` and the rank's window of `v1`'s weights.
+`tests/test_tp_byte_slices.py` poisons every byte outside a minor-9 rank's
+spans and requires the built `SlicedUnit` to equal the minor-7 one on every
+field except `parent_digest`, the parent manifest's own digest.
+`tests/test_export_moe_write.py` exports one NVFP4 routed stack with and
+without the flag. Every stripped wire hydrates to the default wire, and the
+stripped bytes are `wires x table - manifest growth`. `on_disk_bytes` falls
+by that less the sidecar file, and `checkpoint_bytes` is the sum of the
+`.safetensors` files, the sidecar included. Not measured here: a served
+GPU load of a minor-9 checkpoint, and the download and load time on Qwen4-35B.
 
 ### 4.1 The allocator proposes; nothing here re-prices quality
 
