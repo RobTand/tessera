@@ -583,6 +583,16 @@ pub struct Evidence {
     pub scripts: BTreeMap<String, (Set, Set)>,
 }
 
+/// Map `items` in parallel. The error is that of the first failing item in the
+/// order of `items`, as Python's loop gives it, not of the first in time.
+pub fn ordered<T: Sync, R: Send, C: FromIterator<R>>(
+    items: &[T],
+    map: impl Fn(&T) -> Result<R> + Sync + Send,
+) -> Result<C> {
+    let results: Vec<Result<R>> = items.par_iter().map(map).collect();
+    results.into_iter().collect()
+}
+
 /// One module scan's private state (`self._weak`).
 struct Read<'e> {
     evidence: &'e Evidence,
@@ -639,11 +649,9 @@ impl Evidence {
             facts: FxHashMap::default(),
             scripts: BTreeMap::new(),
         };
-        let facts: Vec<Facts> = evidence
-            .modules
-            .par_iter()
-            .map(|path| evidence.read(path, &evidence.aliases))
-            .collect::<Result<_>>()?;
+        let facts: Vec<Facts> = ordered(&evidence.modules, |path| {
+            evidence.read(path, &evidence.aliases)
+        })?;
         evidence.facts = evidence.modules.iter().cloned().zip(facts).collect();
         let scripts: Vec<String> = evidence
             .files
@@ -651,10 +659,7 @@ impl Evidence {
             .filter(|p| p.ends_with(".sh"))
             .cloned()
             .collect();
-        let read: Vec<(Set, Set)> = scripts
-            .par_iter()
-            .map(|path| evidence.read_script(path))
-            .collect::<Result<_>>()?;
+        let read: Vec<(Set, Set)> = ordered(&scripts, |path| evidence.read_script(path))?;
         evidence.scripts = scripts.into_iter().zip(read).collect();
         evidence.contract()?;
         Ok(evidence)
@@ -1086,10 +1091,7 @@ impl Evidence {
             .iter()
             .filter(|p| !self.facts.contains_key(*p))
             .collect();
-        let read: Vec<Facts> = extra
-            .par_iter()
-            .map(|path| self.read(path, &aliases))
-            .collect::<Result<_>>()?;
+        let read: Vec<Facts> = ordered(&extra, |path| self.read(path, &aliases))?;
         let mut facts = self.facts.clone();
         facts.extend(extra.into_iter().cloned().zip(read));
         modules
@@ -1946,6 +1948,26 @@ mod tests {
             evidence.edges("src/tessera/a.py").unwrap_err().to_string(),
             "src/tessera/a.py imports \".absent\", and no repository module name ends in it (#2591)"
         );
+    }
+
+    #[test]
+    fn the_error_is_that_of_the_first_failing_item_not_of_the_first_in_time() {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .unwrap();
+        let both = std::sync::Barrier::new(2);
+        let failed: Result<Vec<()>> = pool.install(|| {
+            ordered(&["first", "last"], |name| {
+                both.wait();
+                if *name == "first" {
+                    // Only a collect that keeps the first error in time needs this pause.
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+                bail!("{name}")
+            })
+        });
+        assert_eq!(failed.unwrap_err().to_string(), "first");
     }
 
     #[test]

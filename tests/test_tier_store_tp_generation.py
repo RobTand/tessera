@@ -114,8 +114,9 @@ def test_mid_fetch_transport_refresh_cannot_mix_generations():
             return got
 
         def read_generation(self, unit_id, generation, offset, into):
-            super().read_generation(unit_id, generation, offset, into)
+            done = super().read_generation(unit_id, generation, offset, into)
             self.reads += 1
+            return done
 
     transport = _MidFetchRefreshTransport()
     store = TierStore([RdmaRemoteRamdiskTier(

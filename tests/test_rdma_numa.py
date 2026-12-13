@@ -5,6 +5,7 @@ import errno
 import mmap
 import os
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -167,6 +168,67 @@ def test_numa_binding_refuses_a_host_without_the_syscalls_by_name(monkeypatch):
     monkeypatch.setattr(rdma_numa.platform, "machine", lambda: "riscv64")
     with pytest.raises(OSError, match="no mbind/get_mempolicy syscall numbers for machine 'riscv64'"):
         verify_memory_numa_node(0)
+
+
+def _modelled_slab_host(monkeypatch, page_node):
+    """A host whose ``mbind`` succeeds and whose pages are on the nodes that ``page_node(index)`` gives.
+
+    Returns the mappings that ``NumaSlab`` made, so a test can read ``closed`` after a refused constructor.
+    """
+    made, real_mmap, pages = [], mmap.mmap, iter(range(1 << 20))
+    monkeypatch.setattr(rdma_numa, "_syscall_numbers", lambda: (237, 239))
+    monkeypatch.setattr(rdma_numa, "_libc", lambda: SimpleNamespace(syscall=lambda *args: 0))
+    monkeypatch.setattr(rdma_numa, "verify_memory_numa_node", lambda address: page_node(next(pages)))
+    monkeypatch.setattr(rdma_numa.mmap, "mmap", lambda *args: made.append(real_mmap(*args)) or made[-1])
+    return made
+
+
+def test_a_slab_with_a_page_on_another_node_is_refused_and_its_mapping_is_closed(monkeypatch):
+    made = _modelled_slab_host(monkeypatch, lambda index: 3 if index == 1 else 0)
+    with pytest.raises(RuntimeError, match=r"NumaSlab: pages by node are \{0: 2, 3: 1\}; all must be on node 0"):
+        NumaSlab(3 * mmap.PAGESIZE, 0)
+    assert [mm.closed for mm in made] == [True]
+
+
+@pytest.mark.parametrize("failure", [OSError(errno.EFAULT, "get_mempolicy refused"), KeyboardInterrupt()])
+def test_a_failed_page_check_closes_the_mapping(monkeypatch, failure):
+    def page_node(index):
+        raise failure
+
+    made = _modelled_slab_host(monkeypatch, page_node)
+    with pytest.raises(type(failure)) as caught:
+        NumaSlab(mmap.PAGESIZE, 0)
+    assert caught.value is failure and [mm.closed for mm in made] == [True]
+
+
+def test_close_refused_by_a_live_view_closes_the_mapping_on_a_retry(monkeypatch):
+    made = _modelled_slab_host(monkeypatch, lambda index: 1)
+    slab = NumaSlab(2 * mmap.PAGESIZE, 1)
+    assert slab.pages_by_node == {1: 2} and [mm.closed for mm in made] == [False]
+    view = slab.view
+    with pytest.raises(BufferError):
+        slab.close()
+    assert not made[0].closed
+    view.release()
+    slab.close()
+    assert made[0].closed
+    slab.close()
+
+
+def test_a_negative_node_is_refused_before_the_mapping_is_made(monkeypatch):
+    made = _modelled_slab_host(monkeypatch, lambda index: 0)
+    with pytest.raises(ValueError, match="NumaSlab: node must be >= 0, got -1"):
+        NumaSlab(mmap.PAGESIZE, -1)
+    assert made == []
+
+
+def test_a_failed_address_setup_closes_the_mapping(monkeypatch):
+    made = _modelled_slab_host(monkeypatch, lambda index: 0)
+    appending = rdma_numa.mmap.mmap
+    monkeypatch.setattr(rdma_numa.mmap, "mmap", lambda fd, nbytes: appending(fd, nbytes, mmap.MAP_SHARED, mmap.PROT_READ))
+    with pytest.raises(TypeError, match="not writable"):
+        NumaSlab(mmap.PAGESIZE, 0)
+    assert [mm.closed for mm in made] == [True]
 
 
 def _live_mbind_or_skip():

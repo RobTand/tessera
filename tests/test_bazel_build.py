@@ -193,6 +193,31 @@ def test_a_measured_node_holds_the_timeout_of_its_lane(tmp_path):
         assert timeouts == ['moderate', 'long', 'eternal', 'moderate']
 
 
+def _unbounded(build, tmp_path):
+    """A 200 s file whose source bounds no fixture component, and its attributes for a quarantine and a count."""
+    path = 'test_example.py'
+    (tmp_path / path).write_text("import pytest\n@pytest.mark.parametrize('x', cases())\ndef test_x(x): pass\n")
+    assert build.component_limit(tmp_path / path, tmp_path) is None
+    return path, lambda quarantine={}, *count: build.test_attributes(
+        path, 'torch', {'torch': {path: 200}}, quarantine, {'seconds': 80, 'slow': {}}, tmp_path, None,
+        *({'torch': {path: value}} for value in count))
+
+
+def test_the_timeout_class_holds_the_whole_time_of_a_sharded_file(tmp_path):
+    """A Bazel timeout stops a shard, and one fixture component can hold the whole file time (#3032)."""
+    attributes = _unbounded(_load('build_files', 'tools/bazel/build_files.py'), tmp_path)[1]()
+    assert (attributes['shard_count'], attributes['timeout']) == (5, 'long')
+
+
+def test_only_a_positive_integer_component_count_bounds_the_shards(tmp_path):
+    """The collector counts the components where the source gives no bound (#3032)."""
+    path, attributes = _unbounded(_load('build_files', 'tools/bazel/build_files.py'), tmp_path)
+    counts = [1, 2, 9, 0, -1, True, 1.0, '1', None]
+    assert [attributes({}, count)['shard_count'] for count in counts] == [1, 2, 5, 5, 5, 5, 5, 5, 5]
+    # Removing a bridge node can split a component: the count of the whole file is then no bound.
+    assert attributes({'torch': [path + '::test_x[a]']}, 1)['shard_count'] == 5
+
+
 @pytest.fixture
 def evidence(monkeypatch):
     monkeypatch.syspath_prepend(str((ROOT / 'tools/bazel/build_files.py').parent))
@@ -354,7 +379,7 @@ def test_the_bazel_runner_gives_pytest_no_secret(tmp_path):
 
 def test_no_target_timeout_cuts_off_its_slowest_recorded_node():
     build_files = _load('build_files', 'tools/bazel/build_files.py')
-    durations, quarantine, measured = build_files.gate_tables(ROOT)
+    durations, quarantine, measured, counted = build_files.gate_tables(ROOT)
     budget = json.loads((ROOT / build_files.BUDGET).read_text())
     classes = {'moderate': 300, 'long': 900, 'eternal': 3600}
     mismatches = []
@@ -365,7 +390,8 @@ def test_no_target_timeout_cuts_off_its_slowest_recorded_node():
                                             if node.split('::', 1)[0] == relative])
         for lane in build_files.LANES:
             slowest = max([allowed, *measured.get(lane, {}).get(relative, {}).values()])
-            attributes = build_files.test_attributes(relative, lane, durations, quarantine, budget, ROOT, measured)
+            attributes = build_files.test_attributes(relative, lane, durations, quarantine, budget, ROOT, measured,
+                                                     counted)
             if classes[attributes['timeout']] < slowest * 3:
                 mismatches.append(f"{relative} ({lane}): {attributes['timeout']} < {slowest}s x 3")
     assert mismatches == []

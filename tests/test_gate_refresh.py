@@ -95,6 +95,49 @@ def test_refresh_refuses_two_tested_commits_for_one_invocation(tmp_path):
                             {'runs': [run, {**run, 'commit': LATER, 'shard': [2, 2]}]})
 
 
+def counted(tmp_path, invocation, shard, **inventory):
+    """A green run of tests/test_a.py, with the inventory.json tools/bazel/python_runner.py writes when one is given."""
+    name = f'{invocation}-{shard[0]}'
+    run = {'commit': COMMIT, 'invocation': invocation, 'label': '//tests:test_a', 'shard': shard,
+           'junit': junit(tmp_path, name + '.xml', (f'test_{shard[0]}', 1, ''))}
+    if inventory:
+        run['inventory'] = str(tmp_path / (name + '.json'))
+        Path(run['inventory']).write_text(json.dumps({'file': 'tests/test_a.py', 'lane': 'torch', **inventory}))
+    return run
+
+
+def test_refresh_keeps_the_largest_component_count_of_the_inventories(tmp_path):
+    """Each shard counts the whole file, so one inventory of an invocation gives its count (#3032)."""
+    tables = {'lanes': {'torch': {}, 'bytes': {}},
+              'component_count': {'torch': {'tests/test_a.py': 9, 'tests/test_keep.py': 2}}}
+    runs = [counted(tmp_path, 'one', [1, 2], component_count=3), counted(tmp_path, 'one', [2, 2]),
+            counted(tmp_path, 'two', [1, 1], component_count=4)]
+    durations, _ = refresher().refresh(tables, {'torch': [], 'bytes': []}, {'runs': runs})
+    assert durations['component_count'] == {'torch': {'tests/test_a.py': 4, 'tests/test_keep.py': 2}}
+    assert [run.get('inventory_sha256') for run in durations['bazel_source']['torch']['tests/test_a.py']] == [
+        'inventory' in run and hashlib.sha256(Path(run['inventory']).read_bytes()).hexdigest() or None for run in runs]
+    # A refresh replaces a file's entries: with no inventory, the file has no count.
+    durations, _ = refresher().refresh(durations, {'torch': [], 'bytes': []},
+                                       {'runs': [counted(tmp_path, 'three', [1, 1])]})
+    assert durations['component_count'] == {'torch': {'tests/test_keep.py': 2}}
+
+
+@pytest.mark.parametrize(('inventories', 'message'), [
+    *[([{'component_count': count}], 'no positive component_count') for count in (0, -1, True, 1.0, '1', None)],
+    ([{'collected': False}], 'no positive component_count'),
+    ([{'component_count': 2, 'file': 'tests/test_b.py'}], 'no positive component_count of torch tests/test_a.py'),
+    ([{'component_count': 2, 'lane': 'bytes'}], 'no positive component_count of torch tests/test_a.py'),
+    ([{'component_count': 2}, {'component_count': 3}], 'invocation one counts 2 and 3 components'),
+])
+def test_refresh_refuses_an_inventory_without_one_positive_count_of_its_file(tmp_path, inventories, message):
+    runs = [counted(tmp_path, 'one', [index, len(inventories)], **inventory)
+            for index, inventory in enumerate(inventories, 1)]
+    tables = {'lanes': {'torch': {'tests/test_a.py': 80.0}, 'bytes': {}}, 'component_count': {}}
+    with pytest.raises(ValueError, match=re.escape(message)):
+        refresher().refresh(tables, {'torch': [], 'bytes': []}, {'runs': runs})
+    assert tables == {'lanes': {'torch': {'tests/test_a.py': 80.0}, 'bytes': {}}, 'component_count': {}}
+
+
 def test_refresh_writes_the_tables_it_reads(tmp_path, capsys):
     tables = tmp_path / 'tools/ci'
     tables.mkdir(parents=True)

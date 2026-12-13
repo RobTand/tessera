@@ -464,6 +464,24 @@ def test_rust_refuses_a_relative_importer_name_that_ends_no_module_as_python_doe
     assert str(oracle.value) == reason % "'.no_such_part'"
 
 
+def test_rust_names_the_first_failing_file_of_several_as_python_does(tools, rust, tmp_path, monkeypatch):
+    """Python reads the sorted modules in turn, so it stops at the first one that fails. Rust reads them in
+    parallel and names the same file, not the first to fail in time: the first file fails at its last byte (#3043)."""
+    first, last, size = 'src/tessera/pkg/a_bad.py', 'src/tessera/pkg/z_bad.py', 64 << 20
+    (tmp_path / first).parent.mkdir(parents=True)
+    (tmp_path / 'pyproject.toml').write_text('')
+    (tmp_path / first).write_bytes(b'\n' * size + b'\xff')
+    (tmp_path / last).write_bytes(b'\xff')
+    files = ['pyproject.toml', first, last]
+    monkeypatch.setenv('RAYON_NUM_THREADS', '2')  # Two workers, whatever the executor has.
+    with pytest.raises(tools.graph_rs.GraphRsError) as refused:
+        tools.graph_impact_tessera.measure_tree(tmp_path, files)
+    assert first in str(refused.value) and last not in str(refused.value)
+    with pytest.raises(UnicodeDecodeError) as oracle:
+        _python(monkeypatch, lambda: tools.graph_impact_tessera.measure_tree(tmp_path, files))
+    assert oracle.value.start == size
+
+
 def test_rust_parses_this_tree_as_cpython_does(tools, rust):
     files = tools.evidence.repository_files(ROOT)
     trees = tools.graph_rs.run(rust, 'ast', ROOT, files)['result']
@@ -507,23 +525,28 @@ GATE_INPUTS = ('pyproject.toml', 'tools/ci/gate_quarantine.json', 'tools/ci/gate
                'src/tessera/serving/runtime_contract.json')
 
 
+def _shard_tree(root, edge, source, durations):
+    """The gate's tables and one test file with its timing table; returns the tree's files."""
+    for relative in GATE_INPUTS:
+        (root / relative).parent.mkdir(parents=True, exist_ok=True)
+        (root / relative).write_bytes((ROOT / relative).read_bytes())
+    (root / 'tests').mkdir()
+    (root / 'tests/conftest.py').write_text('import pytest\n')
+    (root / edge).write_text('import pytest\n\n' + source)
+    (root / 'tools/ci/gate_durations.json').write_text(json.dumps(durations))
+    return sorted([*GATE_INPUTS, 'tests/conftest.py', 'tools/ci/gate_durations.json', edge])
+
+
 @pytest.mark.parametrize('case', [*SHARD_EDGES, 'node_seconds 0.9999999999999999', 'node_seconds 100',
                                   'node_seconds 100.00000000000001'])
 def test_rust_caps_shards_and_writes_node_seconds_as_python_does(tools, rust, tmp_path, monkeypatch, case):
     """#2198's shard cap and node_seconds budgets: ints of any size, a signed bool, a saturated
     matrix, and a float that only an exact parser keeps. Each case is one sharded test file.
     A measured node above a third of a timeout class moves its lane to the next class (#3006)."""
-    for relative in GATE_INPUTS:
-        (tmp_path / relative).parent.mkdir(parents=True, exist_ok=True)
-        (tmp_path / relative).write_bytes((ROOT / relative).read_bytes())
-    (tmp_path / 'tests').mkdir()
-    (tmp_path / 'tests/conftest.py').write_text('import pytest\n')
     edge = 'tests/test_bool.py' if case.startswith('node_seconds') else case
-    (tmp_path / edge).write_text('import pytest\n\n' + SHARD_EDGES[edge])
     measured = {'test_a[1]': float(case.split()[1]), 'test_a[2]': 12} if case.startswith('node_seconds') else {}
-    (tmp_path / 'tools/ci/gate_durations.json').write_text(json.dumps({
-        'lanes': {'torch': {edge: 100.0}, 'bytes': {edge: 100.0}}, 'node_seconds': {'torch': {edge: measured}}}))
-    files = sorted([*GATE_INPUTS, 'tests/conftest.py', 'tools/ci/gate_durations.json', edge])
+    files = _shard_tree(tmp_path, edge, SHARD_EDGES[edge], {
+        'lanes': {'torch': {edge: 100.0}, 'bytes': {edge: 100.0}}, 'node_seconds': {'torch': {edge: measured}}})
     generated = tools.build_files.generate(tmp_path, files)
     expected = _python(monkeypatch, lambda: tools.build_files.generate(tmp_path, files))
     assert generated['tests'] == expected['tests']
@@ -531,3 +554,17 @@ def test_rust_caps_shards_and_writes_node_seconds_as_python_does(tools, rust, tm
     if measured:
         assert case.split()[1] in expected['tests']
         assert expected['tests'].count('timeout = "long"') == (measured['test_a[1]'] > 100)
+
+
+@pytest.mark.parametrize('count, shards', [(1, 1), (2, 2), (9, 5), (0, 5), (-1, 5), (True, 5), (1.0, 5),
+                                           (2 ** 64, 5), ('1', 5), (None, 5)])
+def test_rust_holds_the_whole_file_time_and_bounds_shards_by_a_component_count_as_python_does(
+        tools, rust, tmp_path, monkeypatch, count, shards):
+    """#3032: a 200 s file whose source bounds no fixture component. Its timeout class holds the whole
+    file time, and only a positive integer count from the collector bounds its shards."""
+    edge = 'tests/test_dynamic.py'
+    files = _shard_tree(tmp_path, edge, "@pytest.mark.parametrize('x', cases())\ndef test_a(x):\n    pass\n", {
+        'lanes': {'torch': {edge: 200.0}, 'bytes': {}}, 'component_count': {'torch': {edge: count}}})
+    generated = tools.build_files.generate(tmp_path, files)
+    assert generated == _python(monkeypatch, lambda: tools.build_files.generate(tmp_path, files))
+    assert f'shard_count = {shards},' in generated['tests'] and generated['tests'].count('timeout = "long"') == 1

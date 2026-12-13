@@ -1057,13 +1057,15 @@ def test_python_runner_warns_without_overriding_assertions_or_timeouts(
     calls = []
     def execute(command, **kwargs):
         calls.append(command)
-        reports = dict(arg.split('=', 1) for arg in command if arg.startswith(('--surface-json=', '--junitxml=')))
+        reports = dict(arg.split('=', 1) for arg in command
+                       if arg.startswith(('--surface-json=', '--junitxml=', '--gate-component-count=')))
         Path(reports['--surface-json']).write_text(json.dumps({
             'schema': 'tessera.test_surface.v3', 'role': 'population', 'not_collected': [],
             'counts': {'failed': int(failure.startswith('<failure>')),
                        'error': int(failure.startswith('<error>'))},
         }))
         Path(kwargs['env']['TESSERA_PYTEST_EXIT_STATUS']).write_text(str(pytest_status))
+        Path(reports['--gate-component-count']).write_text('1')  # The collector counts one test.
         Path(reports['--junitxml']).write_text(
             '<testsuite><testcase file="tests/test_fixture_wire.py" classname="tests.test_fixture_wire" '
             f'name="test_one" time="10000">{failure}</testcase></testsuite>')
