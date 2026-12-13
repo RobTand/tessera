@@ -280,6 +280,7 @@ class _ChannelRefit(NamedTuple):
     global_scale: float
     metric: torch.Tensor | None
     floor: torch.Tensor | None
+    final: bool = False
 
 
 def land_channel_scale(
@@ -477,6 +478,7 @@ def refit_channel_scale(
     global_scale: float,
     metric: "torch.Tensor | None" = None,
     floor: "torch.Tensor | None" = None,
+    final: bool = False,
 ) -> "tuple[torch.Tensor, torch.Tensor]":
     """One least-squares step on the row scales, landed on fp16 words.
 
@@ -494,16 +496,10 @@ def refit_channel_scale(
     ``metric=None``, since the Viterbi's branch metric never sees ``metric``.
     Elsewhere the step is monotone in its own error and the pair is not.
 
-    **A row with ``B <= 0`` keeps the scale it has**, which is the hold the LUT
-    plane's refit (``encode._refit_scales_lut``) and S6b's both carry.  Such a
-    row's codes anti-correlate with its weights, so the parabola has no
-    positive minimiser: it falls all the way to ``s -> 0``, the word floors on
-    fp16's smallest positive value, and the accept test *prefers* it because
-    ``A s^2 - 2 B s`` really is smaller there.  The row then decodes to about
-    nothing, and the next trellis pass sees ``work / scale`` at four orders of
-    magnitude, which is the residual it has to spend the column's shared path
-    on.  A scale that is optimal for frozen codes and ruinous for the codes
-    that follow is not a step this alternation may take.
+    Hold the scale for ``B <= 0`` while another trellis pass can replace
+    the codes. A tiny scale would inflate its normalised target. With
+    ``final=True`` and ``A > 0``, the loss increases for all positive scales
+    in this case. Land the lowest scale that the guards permit.
 
     A vector metric weights columns. A matrix H gives ``A = u H u^T`` and
     ``B = w H u^T``. Both steps must also preserve or reduce the ordinary
@@ -523,7 +519,7 @@ def refit_channel_scale(
     (``initial_channel_scale``).
     """
     return _land_refit(*_refit_quadratic(work, units, metric), stored, floor,
-                       global_scale, _bump_below_floor)
+                       global_scale, final, _bump_below_floor)
 
 
 def _refit_quadratic(work, units, metric):
@@ -545,9 +541,12 @@ def _refit_quadratic(work, units, metric):
     return A, B, A_euc, B_euc
 
 
-def _land_refit(A, B, A_euc, B_euc, stored, floor, global_scale, bump):
+def _land_refit(A, B, A_euc, B_euc, stored, floor, global_scale, final, bump):
     old_eff = stored.float() * global_scale
-    valid = (A > 0) & (B > 0)
+    if final:
+        valid = A > 0
+    else:
+        valid = (A > 0) & (B > 0)
     candidate = torch.where(valid, B / A.clamp_min(1e-30), old_eff)
     if A_euc is not None:
         # Reflect the old scale about the Euclidean minimum. The two
@@ -610,7 +609,7 @@ def _run_channel_inits(reqs):
 
 def _run_channel_refits(reqs):
     inputs = [(*_refit_quadratic(r.work, r.units, r.metric), r.stored, r.floor) for r in reqs]
-    return _land_batch(inputs, [(r.global_scale,) for r in reqs], _land_refit)
+    return _land_batch(inputs, [(r.global_scale, r.final) for r in reqs], _land_refit)
 
 
 def channel_scale_field(

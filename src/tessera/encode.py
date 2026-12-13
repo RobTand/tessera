@@ -4055,10 +4055,10 @@ def _encode_unit_steps(
                 floor = seen.abs().amax(dim=1) / float(body_reach)
             if _batched:
                 channel_rows, effective_rows = yield _ChannelRefit(
-                    work, units, channel_rows, global_scale, metric_now, floor)
+                    work, units, channel_rows, global_scale, metric_now, floor, final=last)
             else:
                 channel_rows, effective_rows = refit_channel_scale(
-                    work, units, channel_rows, global_scale, metric=metric_now, floor=floor)
+                    work, units, channel_rows, global_scale, metric=metric_now, floor=floor, final=last)
         elif scale_plane is ScalePlaneKind.LUT:
             refit_kwargs = dict(
                 metric=metric_now, gauss_seidel=refit_gauss_seidel,

@@ -187,6 +187,51 @@ def test_rank_one_refit_bounds_each_landed_row():
     assert scale[0] > old[0]
 
 
+def test_frozen_channel_codes_take_the_lowest_admissible_word():
+    # H measures column two. Row two has Euclidean optimum 3/4, so
+    # moving below 1/2 would increase its error from the old scale of 1.
+    work = torch.tensor([[-1., -1.], [0., 0.], [2.5, -1.], [1., -1.]])
+    units = torch.ones_like(work)
+    units[-1].zero_()
+    stored = torch.full((4,), 2., dtype=torch.float16)
+    req = _ChannelRefit(work, units, stored, .5, torch.diag(torch.tensor([0., 1.])), None)
+    assert torch.equal(refit_channel_scale(*req)[0], stored)
+    final = req._replace(final=True)
+    requests = [req, final, final._replace(floor=torch.full((4,), .25)),
+                final._replace(metric=None)]
+    low = 2. ** -15
+    expected = [[1.] * 4, [low, low, .5, 1.], [.25, .25, .5, 1.], [low, low, .75, 1.]]
+    for r, target, batch in zip(requests, expected, _run_channel_refits(requests), strict=True):
+        single = refit_channel_scale(*r)
+        assert torch.equal(single[1], torch.tensor(target))
+        assert all(torch.equal(a, b) for a, b in zip(single, batch))
+
+
+def test_only_the_last_channel_pass_can_collapse_a_negative_correlation(monkeypatch):
+    import tessera.encode as enc
+
+    # A table of -1 forces negative correlation on both real trellis passes.
+    table, run = enc.window_table, enc._run_pass
+    monkeypatch.setattr(enc, "window_table", lambda *a, **k: torch.full_like(table(*a, **k), 0xb8))
+    scales = []
+
+    def record(passes, *args, **kwargs):
+        scales.append(torch.stack([p.scale for p in passes]))
+        return run(passes, *args, **kwargs)
+
+    monkeypatch.setattr(enc, "_run_pass", record)
+    w = torch.ones(16, 32)
+    args = E4M3_GRID, (4,) * 32, CODE
+    kw = dict(body=WINDOW, window_bits=8, scale_plane=CHANNEL, scale_refit=2)
+    one = encode_unit(w, *args, **kw)
+    joined = encode_units([w, 2 * w], *args, **kw)
+    assert len(scales) == 4
+    assert torch.equal(scales[0], scales[1]) and torch.equal(scales[2], scales[3])
+    assert _same_encode(one, joined[0])
+    for unit in joined:
+        assert (unit.scale_rows == 2. ** -14).all()
+
+
 @pytest.mark.parametrize("q256", [768, 1024])
 def test_low_rank_channel_encode_preserves_row_error_and_batch_bytes(q256):
     # One LDL block leaves the first pass unchanged. Pick a direction

@@ -7493,7 +7493,13 @@ and its mean-normalised diagonal for `h^ALPHA`. An all-zero capture
 gives uniform diagonal weights. Rate allocation keeps the original
 working diagonal in `hessian_diag`.
 
-For fixed CHANNEL codes, let `c = (w·u)/(u·u)` and let `s0` be the
+For [CHANNEL refits](https://github.com/RobTand/tessera/issues/3102),
+write the row loss as `A s² - 2 B s + C`. If `B <= 0`, keep the old
+scale until the last pass. With frozen codes and `A > 0`, the loss then
+increases for every positive scale. Use the lowest admissible scale,
+starting at `2^-14 * global_scale`.
+
+Let `c = (w·u)/(u·u)` and let `s0` be the
 old effective scale. A weighted refit clips the candidate to the positive
 part of the interval between `s0` and `2c - s0`. If fp16 rounding crosses
 the boundary, the encoder steps one word toward `s0`. It accepts the
