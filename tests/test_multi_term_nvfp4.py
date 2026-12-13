@@ -1,5 +1,6 @@
 import json
 import os
+import re
 
 import pytest
 import torch
@@ -309,8 +310,10 @@ def test_retained_library_needs_the_flags_of_the_jit_build(retained, fault):
     for accepted, (token, row) in enumerate(retained.rows.items(), 1):
         retained.write(row)
         assert nvfp4_quant._load.__wrapped__(token).token == token
-        retained.write(dict(row, cflags=_BAD_FLAGS[fault](row["cflags"], token)))
-        with pytest.raises(RuntimeError, match=f"{row['name']}: retained library platform does not match"):
+        bad = _BAD_FLAGS[fault](row["cflags"], token)
+        retained.write(dict(row, cflags=bad))
+        with pytest.raises(RuntimeError, match=re.escape(
+                f"for {token}: build.json cflags {bad} are not the JIT flags {row['cflags']}")):
             nvfp4_quant._load.__wrapped__(token)
         assert len(retained.recorded()) == accepted
 
