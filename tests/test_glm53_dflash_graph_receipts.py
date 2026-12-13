@@ -8,9 +8,10 @@ from _glm53_nope import Graph, Mode, check_mtp, nope  # noqa: F401
 from graph_receipt_population_support import _verifier_receipt
 
 
-def _case(graph=Graph.FULL_DECODE_ONLY):
+def _case(graph=Graph.FULL_DECODE_ONLY, *, mode=Mode.NONE, **options):
     receipt = _verifier_receipt()
-    cc = dict(mode="NONE", cudagraph_mode=graph.name)
+    options = {"cudagraph_capture_sizes": list(range(1, 9)), "custom_ops": ["all"], **options}
+    cc = dict(mode=mode.name, cudagraph_mode=graph.name, **options)
     receipt["arms"][0]["compilation_config"] = cc
     for arm in receipt["arms"] + receipt["eager_pool"]:
         arm["speculative_tokens"] = 7
@@ -25,8 +26,9 @@ def _case(graph=Graph.FULL_DECODE_ONLY):
             qk_rope_head_dim=0, index_topk=2048, index_kpool=4)
     config = NS(model_config=NS(max_model_len=8448, hf_text_config=hf),
                 parallel_config=NS(tensor_parallel_size=1), scheduler_config=NS(max_num_seqs=8),
-                kernel_config=NS(enable_flashinfer_autotune=False), use_v2_model_runner=True,
-                compilation_config=NS(mode=Mode.NONE, cudagraph_mode=graph, cudagraph_capture_sizes=list(range(1, 9)),
+                kernel_config=NS(enable_flashinfer_autotune=False, ir_op_priority=NS(
+                    rms_norm=["vllm_c"], fused_add_rms_norm=["vllm_c"])), use_v2_model_runner=True,
+                compilation_config=NS(mode=mode, cudagraph_mode=graph, **options,
                                       splitting_ops_contain_attention=lambda: False),
                 speculative_config=NS(method="dflash", num_speculative_tokens=7),
                 additional_config={"tessera_graph_scope": scope})
@@ -128,3 +130,32 @@ def test_runner_refusal_names_dflash_even_with_valid_receipt(nope, monkeypatch):
     config.use_v2_model_runner = False
     reason = nope._config_reason(config)
     assert "dflash" in reason and "V2 model runner" in reason
+
+
+@pytest.mark.parametrize("field,value", [
+    ("cudagraph_capture_sizes", [8, 64]), ("custom_ops", ["none"]),
+    ("pass_config", {"fuse_norm_quant": True}), ("splitting_ops", ["vllm::unified_attention"]),
+    ("decode_cudagraph_capture_request_sizes", [1, 8]), ("max_cudagraph_capture_size", 64),
+    ("max_decode_cudagraph_capture_tokens", 32), ("max_decode_cudagraph_capture_requests", 4),
+    ("use_breakable_cudagraph", True),
+])
+def test_dflash_refuses_undeclared_active_options(nope, monkeypatch, field, value):
+    config, receipt = _case()
+    _compatible(nope, monkeypatch, config, receipt)
+    assert nope._config_reason(config) is None
+    receipt["arms"][0]["compilation_config"].pop(field, None)
+    config.additional_config["tessera_graph_scope"]["compilation_config"].pop(field, None)
+    setattr(config.compilation_config, field, value)
+    _refuses(nope, config)
+
+
+@pytest.mark.parametrize("options,expected", [
+    ({"cudagraph_capture_sizes": [8, 64]}, "target verification and draft prefill: [16, 24, 32, 40, 48, 56]"),
+    ({"mode": Mode.VLLM_COMPILE, "custom_ops": ["none"]}, "custom_ops resolves to ['none']"),
+])
+def test_verified_dflash_still_reports_arithmetic_gaps(nope, monkeypatch, options, expected):
+    config, receipt = _case(**options)
+    _compatible(nope, monkeypatch, config, receipt)
+    assert nope._config_reason(config) is None
+    gap = nope.eager_equivalence_gap(config)
+    assert gap is not None and expected in gap
