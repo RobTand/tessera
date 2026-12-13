@@ -3399,6 +3399,7 @@ ts_py_library(
     ],
     data = [
         "//src/tessera:serving/csrc/dense_schedule.cuh",
+        "//src/tessera:serving/csrc/nvfp4_quant.cuh",
         "//src/tessera:serving/csrc/routed_fused_window.cu",
         "//src/tessera:serving/csrc/two_term_fp8_quant.cuh",
     ],
@@ -3549,6 +3550,7 @@ ts_py_library(
     ],
     data = [
         "//src/tessera:serving/csrc/dense_schedule.cuh",
+        "//src/tessera:serving/csrc/nvfp4_quant.cuh",
         "//src/tessera:serving/csrc/routed_fused_window.cu",
         "//src/tessera:serving/csrc/two_term_fp8_quant.cuh",
     ],
@@ -3669,6 +3671,7 @@ ts_py_library(
     ],
     data = [
         "//src/tessera:serving/csrc/dense_schedule.cuh",
+        "//src/tessera:serving/csrc/nvfp4_quant.cuh",
         "//src/tessera:serving/csrc/routed_fused_window.cu",
         "//src/tessera:serving/csrc/two_term_fp8_quant.cuh",
     ],
@@ -3800,6 +3803,7 @@ ts_py_library(
     ],
     data = [
         "//src/tessera:serving/csrc/dense_schedule.cuh",
+        "//src/tessera:serving/csrc/nvfp4_quant.cuh",
         "//src/tessera:serving/csrc/routed_fused_window.cu",
         "//src/tessera:serving/csrc/two_term_fp8_quant.cuh",
     ],
@@ -3841,6 +3845,7 @@ ts_py_library(
     ],
     data = [
         "//src/tessera:serving/csrc/dense_schedule.cuh",
+        "//src/tessera:serving/csrc/nvfp4_quant.cuh",
         "//src/tessera:serving/csrc/routed_fused_window.cu",
         "//src/tessera:serving/csrc/two_term_fp8_quant.cuh",
     ],
@@ -3935,6 +3940,7 @@ ts_py_library(
     ],
     data = [
         "//src/tessera:serving/csrc/dense_schedule.cuh",
+        "//src/tessera:serving/csrc/nvfp4_quant.cuh",
         "//src/tessera:serving/csrc/routed_fused_window.cu",
         "//src/tessera:serving/csrc/two_term_fp8_quant.cuh",
         "t8r_speed/bench_t8r.sh",
@@ -3985,6 +3991,7 @@ ts_py_library(
     ],
     data = [
         "//src/tessera:serving/csrc/dense_schedule.cuh",
+        "//src/tessera:serving/csrc/nvfp4_quant.cuh",
         "//src/tessera:serving/csrc/routed_fused_window.cu",
         "//src/tessera:serving/csrc/two_term_fp8_quant.cuh",
         "t8r_speed/bench_t8r.py",
@@ -4069,6 +4076,7 @@ ts_py_library(
     ],
     data = [
         "//src/tessera:serving/csrc/dense_schedule.cuh",
+        "//src/tessera:serving/csrc/nvfp4_quant.cuh",
         "//src/tessera:serving/csrc/routed_fused_window.cu",
         "//src/tessera:serving/csrc/two_term_fp8_quant.cuh",
     ],

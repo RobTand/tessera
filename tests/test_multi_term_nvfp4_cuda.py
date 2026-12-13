@@ -46,8 +46,17 @@ def test_packed_gemm(m, k, terms):
                        round_fp64_to_bf16(expected))
 
 
+@pytest.mark.parametrize("terms", [1, 2, 3, 4])
+@pytest.mark.parametrize("k", [8192, 32768, 65536])
+def test_row_quantizer_wide_k(terms, k):
+    """tessera#3092: a row wider than opt-in shared memory recomputes its residual and keeps the reference bits."""
+    x = torch.randn(3, k, generator=torch.Generator().manual_seed(k)).bfloat16()
+    gpu = quantize_nvfp4_multi_term_cuda(x.cuda(), terms)
+    assert all(torch.equal(p.cpu(), ref) for p, ref in zip(gpu, quantize_nvfp4_multi_term(x, terms)))
+
+
 @pytest.mark.parametrize('terms', [1, 2, 3, 4])
-@pytest.mark.parametrize("k", [256, 1024, 1792, 2048, 4096])
+@pytest.mark.parametrize("k", [256, 1024, 1792, 2048, 4096, 7168])
 def test_batched_edges(terms, k):
     x = torch.zeros(8, k, dtype=torch.bfloat16)
     x[0, 1] = -0.0
@@ -159,7 +168,7 @@ def test_sum_above_bf16_midpoint(terms):
     assert y.item() == 1 + 1/128
 
 
-@pytest.mark.parametrize("k", [1024, 1792, 2048, 4096])
+@pytest.mark.parametrize("k", [1024, 1792, 2048, 4096, 7168])
 @pytest.mark.parametrize("value", ["nan", "inf", "-inf"])
 @pytest.mark.parametrize("index", [0, 1], ids=["even", "odd"])
 def test_pairs_reject_nonfinite(k, value, index):
@@ -403,7 +412,7 @@ def test_routed_moe_sass_zero_spills():
         assert "OMMA.SF.16864" in kernel, f"{header} missing OMMA.SF.16864"
         assert not re.search(r"\bLDG\.E\.U8\b", kernel), f"{header} compiled byte loads for packed words"
     quant_vec8 = [s for s in funcs if "quantize_vec8" in s.splitlines()[0]]
-    assert len(quant_vec8) == 4, f"expected 4 quantize_vec8 kernels, found {len(quant_vec8)}"
+    assert len(quant_vec8) == 5, f"expected 5 quantize_vec8 kernels, found {len(quant_vec8)}"
     reduce_vec8 = [s for s in funcs if "reduce_topk_inv_vec8" in s.splitlines()[0]]
     assert len(reduce_vec8) == 2, f"expected 2 reduce_topk_inv_vec8 kernels, found {len(reduce_vec8)}"
     quant_high_occ = [
@@ -501,12 +510,15 @@ def test_routed_moe_grouped_prefill_dispatch():
         (64, 128, 128, 2, 4, 2),
         (64, 384, 256, 2, 4, 2),
         (64, 256, 384, 2, 4, 2),
+        (33, 128, 7168, 1, 1, 2),
     ]):
         x, ids, weights, w13, w2 = make_case(m, k, n, experts, top_k, 52500 + idx)
         names = kernel_names(lambda: nvfp4_multi_term_routed_moe(x, ids, weights, w13, w2, terms))
         assert any("routed_proj_grouped<" in name for name in names), (
             f"expected BK=128 routed_proj_grouped fallback for K={k} N={n}, launched={names}"
         )
+        if n == 7168:
+            assert any("quantize_pairs<7168,448,true" in name.replace(" ", "") for name in names), names
         assert not any("routed_proj_grouped_bk256" in name for name in names), (
             f"unexpected bk256 launch for K={k} N={n}, launched={names}"
         )
@@ -739,8 +751,8 @@ def test_routed_moe_epilogue_exact_boundaries(width, m, terms):
         idx_m89 = silu_vals.index(-89.0)
         assert actual_silu[2 * idx_18, 0].item() == pytest.approx(18.0, rel=0.05)
         assert actual_silu[2 * idx_18 + 1, 0].item() == pytest.approx(-18.0, rel=0.05)
-        assert actual_silu[2 * idx_m89, 0].item() == 0.0
-        assert actual_silu[2 * idx_m89 + 1, 0].item() == 0.0
+        assert actual_silu[2 * idx_m89, 0].item() < 0.0
+        assert actual_silu[2 * idx_m89 + 1, 0].item() == -actual_silu[2 * idx_m89, 0].item()
 
     # Direct synthetic BF16 midpoint tie-flip witness across decode (M=4 with T=1 or width=128)
     # and grouped prefill (M=4 with T=2 & width=256, and M=64 on BK=128 & BK=256):
@@ -771,7 +783,7 @@ def test_routed_moe_epilogue_exact_boundaries(width, m, terms):
     assert torch.equal(actual_mid, expected_mid)
 
 
-@pytest.mark.parametrize("k", [1024, 1792, 2048, 4096])
+@pytest.mark.parametrize("k", [1024, 1792, 2048, 4096, 7168])
 @pytest.mark.parametrize("terms", [1, 2, 3, 4])
 def test_quantize_vec8_prefill_parity_and_edges(k, terms):
     rng = torch.Generator().manual_seed(61000 + k + terms)
@@ -797,6 +809,13 @@ def test_quantize_vec8_prefill_parity_and_edges(k, terms):
     cpu = quantize_nvfp4_multi_term(x, terms)
     gpu = quantize_nvfp4_multi_term_cuda(x_cuda, terms)
     assert all(torch.equal(a.cpu(), b) for a, b in zip(gpu, cpu))
+    if k == 7168:
+        for offset in (1, 2):  # Scalar and bfloat162 loads, neither aligned for uint4.
+            storage = x_cuda.new_empty(x.numel() + offset)
+            view = storage[offset:].view_as(x_cuda).copy_(x_cuda)
+            assert view.data_ptr() % 16 == 2 * offset
+            gpu = quantize_nvfp4_multi_term_cuda(view, terms)
+            assert all(torch.equal(a.cpu(), b) for a, b in zip(gpu, cpu))
 
 
 @pytest.mark.parametrize("m", [1, 4])

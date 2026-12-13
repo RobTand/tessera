@@ -645,7 +645,7 @@ STOCK_NVFP4_T2 = {
         "filename_glob": "tessera_multi_term_nvfp4*.so",
         "match": MATCH_BASENAME_FNMATCH,
         "source": "csrc/multi_term_nvfp4.cu",
-        "source_sha256": "3c345d38703fd8965d8bb98dd63dd1944c71307c26fe2856de831de319e38292"
+        "source_sha256": "2626f9bf94aef7fbce05be0f3a7b0b86c16a163f82b0c7d80c3b28fed9f645a2"
     }
 }
 STOCK_ACTIVATION_OVERRIDES = (STOCK_NVFP4_T2,)

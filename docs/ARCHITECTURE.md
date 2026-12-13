@@ -56,7 +56,9 @@ E2M1. The projection is `tessera::fused_window_dense`
 `tessera::fused_window_gather` or `tessera::fused_window_gather_e2m1`. It reads the
 same words, table, start state, run pair, descriptors and scales, with no Triton
 planes and no decoded copy. Each gather value is the table entry times the row scale. For E2M1 it is e2m1
-times the UE4M3 group scale times the wire's weight global. The value is rounded once to BF16.
+times the product of the UE4M3 group scale and the weight global.
+If that product overflows FP32, the gather multiplies by the group scale first and the global last.
+The gather rounds once to BF16.
 An ID outside the shard writes a zero row and reads no plane. The gather runs in one launch
 that reads IDs only on the device, with no host synchronization and no device assertion, and
 replays under CUDA graph capture. Live NVIDIA GB10 (`sm_121`, `torch 2.13.0+cu130`, `--strict-cuda`)
@@ -1045,17 +1047,38 @@ the engine available, a build or packaging step must provide the library and its
 ## Experimental multi-term NVFP4 projection
 
 `tessera.multi_term_nvfp4` packs one to four activation terms into a Blackwell 16-row MMA tile.
-The fused quantizer reads each active BF16 row once. Each term encodes the FP32 residual with E2M1 nibbles and one UE4M3 scale per 16 values.
+The fused quantizer encodes each active BF16 row in one launch. Each term encodes the FP32 residual with E2M1 nibbles and one UE4M3 scale per 16 values.
 Each term and row has its own FP32 quantization multiplier.
 The activation storage per row is `T * (K/2 + K/16 + 4)` bytes.
-At K = 1024, 1792, 2048 and 4096, full-width CTAs (`512/896/1024` lanes, 8 lanes per 16-element group, 32-bit `bfloat162` loads when 4-byte aligned) handle small batches (`rows <= 32`) in `quantize_pairs`. For larger batches (`rows > 32`), non-SwiGLU 16-byte-aligned inputs dispatch to `quantize_vec8` (`K/8` lanes, `uint4` loads, `uint32_t` packed stores, and lane-pair 4-division E2M1 decode LUT sharing across the 2 lanes per 16-element group), while unaligned non-SwiGLU inputs and larger-batch fused-SwiGLU fallback rows use high-occupancy `quantize_pairs` (`224/256` lanes). Other widths use a shared FP32 residual row.
+At K = 1024, 1792, 2048, 4096 and 7168, `quantize_pairs` handles up to 32 rows with 512, 896 or 1024 lanes.
+At K = 7168 it uses 896 lanes. Each group of 16 values uses eight lanes and aligned pairs use `bfloat162` loads.
+For larger batches, aligned inputs without SwiGLU use `quantize_vec8` with `K/8` lanes, `uint4` loads and `uint32_t` stores.
+Inputs without 16-byte alignment and fused SwiGLU use `quantize_pairs` with 224, 256 or 448 lanes.
+The 448 lanes at K = 7168 keep eight pairs per lane, as at K = 4096.
+The [GB10 kernel tests](measurements/2026-12-13-v89-blackwell-cuda-stack-qualification.md) cover K = 7168 ([issue 3088](https://github.com/RobTand/tessera/issues/3088)).
+Other widths keep the FP32 residual row in shared memory if it fits. Wider rows recompute the residual from earlier terms.
 
 Two terms fit eight routes per expert. Three and four terms fit four routes.
 Larger static buckets in `nvfp4_multi_term_gemm` use term zero. The kernel accepts dense weights and equal-sized expert buckets with row-major scale bytes.
 `nvfp4_multi_term_routed_moe` adds a zero-sync, CUDA-graph-capturable GPU-routed MoE path (`build_group_worklist`, expert-sorted intermediate activations, single-stream `routed_proj` for decode, `routed_proj_grouped_bk256` / `routed_proj_grouped` for prefill, in-register or quantizer-fused SwiGLU, and deterministic FP32 slot-order `reduce_topk` / `reduce_topk_inv_vec8`) that executes all `T` terms on every active route for `1 <= M <= 65535`, with a direct `M=1` specialization that skips the worklist launch.
-Static host dispatch (zero device-to-host sync) selects `routed_proj_grouped_bk256` when `!fast_m1`, `T <= 2`, `K % 256 == 0`, `N % 256 == 0`, all four weight planes are 16-byte aligned, `T * M * top_k <= INT_MAX`, and `2 * M * top_k >= experts * capacity(T)` (i.e., `M >= 32` for `T=2` and `M >= 64` for `T=1` on LFM `E=32, k=4`): each 8-warp CTA owns a `BN=64` output tile (`MW=4, NW=2, NPW=4`) and up to `12` chunks (`96` `T=2` routes or `192` `T=1` routes) in a single-pass `BK=256` pipeline (`38,400` B SMEM, `2` CTAs/SM, `0` spills on GB10) that overlaps `ld.global.cs.L2::256B` weight streaming into registers with `4x` `ldmatrix.x4` `OMMA.SF.16864` steps while staging L2-resident `A` via 1-stage `cp.async.ca`; `w13` loads matching `HALF_BN=32` gate and up rows, applies bit-exact `silu_mul_bf16_exact` in registers, and writes `[R, N]` BF16 (halving intermediate traffic), while `w2` writes contiguous expert-sorted `route_out[pos]` consumed by `uint4`-vectorized `reduce_topk_inv_vec8` via `inv_routes`. Narrower 128-multiple or 4-byte-scale-aligned shapes with `K % 128 == 0`, `N % 128 == 0`, 16-byte-aligned weight code planes, and `2 * M * top_k > experts * capacity(T)` fall back to Wave 5's `BK=128` 2-stage `routed_proj_grouped` (`39,936` B SMEM, `2` CTAs/SM).
+The host selects `routed_proj_grouped_bk256` without a device read when these conditions hold.
+The launch has `!fast_m1`, `T <= 2`, K and N divisible by 256, and four 16-byte aligned weight planes.
+It also requires `T * M * top_k <= INT_MAX` and `2 * M * top_k >= experts * capacity(T)`.
+For LFM with 32 experts and four routes, this means M ≥ 32 for T2 and M ≥ 64 for T1.
+Each eight-warp CTA owns a 64-column tile (`MW=4, NW=2, NPW=4`) and up to 12 chunks (96 T2 or 192 T1 routes).
+It streams weights with `ld.global.cs.L2::256B` and stages activations with `cp.async.ca` for four K64 steps.
+`w13` loads 32 gate rows and 32 up rows, applies `silu_mul_bf16_exact` in registers and writes BF16 `[R, N]`.
+`w2` writes expert-sorted `route_out[pos]` for `reduce_topk_inv_vec8` to read through `inv_routes`.
+The two-stage BK=128 fallback requires K and N divisible by 128, 16-byte aligned codes and `2 * M * top_k > experts * capacity(T)`.
 An optional `[M]` CUDA `is_padding` mask keeps active (`False`) rows fail-closed on nonfinite inputs while skipping and zeroing padded (`True`) capture/replay rows (addressing the uninitialized `causal_conv1d_fn` `NULL_BLOCK_ID=0` capture buffer in [issue 1950](https://github.com/RobTand/tessera/issues/1950)), and an optional `int64[4]` CUDA `call_counter` atomically attests `[active_calls, active_tokens, active_token_terms, all_padded_calls]` inside both eager and full CUDA graph replays.
-The MMA accumulates each term in FP32. `nvfp4_multi_term_gemm` and `T >= 3` routed projections apply global scales and sum terms in FP64 before rounding to BF16; `T <= 2` routed projections use mathematically bounded FP32-fast / FP64-boundary-fallback epilogues (`epilogue_t1_exact`, `epilogue_t2_exact` on decode/`BK=128`, and directed-rounding interval `epilogue_t2_interval` on `BK=256` prefill) that stay bit-for-bit identical to direct FP64 rounding while avoiding SM121's 1/64 FP64 throughput ceiling.
+The hardware chains K64 instructions in FP32 ([issue 3107](https://github.com/RobTand/tessera/issues/3107)).
+A small term between large opposite K64 products can round away.
+T1 and T2 use `epilogue_t1_exact` and `epilogue_t2_exact`. BK=256 T2 uses `epilogue_t2_interval`.
+These epilogues use FP32 when the bounds prove the same BF16 result as FP64 scaling. Otherwise they use FP64.
+T3 and T4 scale and add the FP32 dots in term order in FP64 before BF16 rounding.
+For finite BF16 gates from −186 through −89, SwiGLU uses four FP32 factors of `exp(gate / 4)`.
+It uses FP64 near BF16 rounding boundaries and for small results that can round to a nonzero subnormal.
+Lower finite gates give signed zero for finite BF16 inputs.
 `nvfp4_multi_term_gemm` leaves activation and clipping to the caller; `nvfp4_multi_term_routed_moe` supports `"silu"` and refuses unsupported activations by name.
 The JIT targets sm_120a or sm_121a according to the input device.
 
@@ -1099,7 +1122,7 @@ During profiling, the guard copies returned states into the caller's output. Dur
 An observer can enable per-layer counters before capture. The reducer reports calls and token counts.
 The two projection kernels report `[w13_hi, w13_lo, w2_hi, w2_lo]` for active logical routes.
 One output tile counts each active logical route. Its low counter tests the consuming kernel's low-term predicate (`act1 >= 0`).
-The stock T2 serve retains the device assertion on nonfinite active rows in `multi_term_nvfp4.cu`.
+The stock T2 quantizer checks for nonfinite active rows in `nvfp4_quant.cuh`.
 The uninstrumented kernels omit the votes and atomic additions.
 The [GB10 promotion receipt](measurements/2026-12-02-stock-nvfp4-t2-promotion.md) records each layer's counts during eager execution and full graph replay.
 
@@ -1108,6 +1131,7 @@ The [GB10 promotion receipt](measurements/2026-12-02-stock-nvfp4-t2-promotion.md
 `tessera.regdirect_routed` owns the register-direct routed T-8 kernel (`serving/csrc/regdirect_routed.cu`).
 `tessera.fragment_layout` packs decoded tensor codes. `tessera.fragment_wire` unpacks disk BODY planes before calling the same packer.
 Each warp decodes its own MMA A fragment from the fragment wire and never stages decoded weights in shared memory.
+`KS_MAX = 256` unit k-steps (`fragment_geometry.KS_MAX`, `regdirect_routed.cu`) admits gate/up K up to 8192, so K = 7168 (`ks = 224`) and down K up to 16384 are served ([issue 3088](https://github.com/RobTand/tessera/issues/3088)). The k-step permutation `s_kp[KS_MAX * 2]` takes 1,024 B of static shared memory: `rd_decode` gate/up uses 33,796 B per CTA (two CTAs per SM), and `rd_prefill` down at RT16 uses 91,136 B, under the 99 KiB opt-in block limit of SM120/SM121. `test_regdirect_shared_memory_fits_gb10_at_ks_max` sums these from the source. GB10 occupancy and served parity at K = 7168 are not measured yet (Phase-2 contract `v89`).
 The E4M3 kernel uses a 14-bit window and row scales. It supports R2 through R5 and any two-rate k-step mix, but export and serve admit whole-bit rungs only. `tessera.fragment_rates` owns `FRAGMENT_RATES`, `FRAGMENT_WINDOW` and `history_lanes`. R2 uses 12 history lanes. R3 through R5 use eight.
 The resident FP8 routed loader selects this kernel when the checkpoint declares
 `e4m3_per_row_unfloored_t2` on NVIDIA SM121 at TP1. Legacy FP8 and BF16 use their LUT adapters.
@@ -3312,8 +3336,11 @@ tessera#805). That is the path that already ran by default on both families,
 so no default launch, split or served bit moves. The setting was off by
 default, and no completed decode measurement on the served artifact is
 recorded.
-`routed_fused_window.cu` still holds the in-kernel reduction, which no Python
-caller reaches; Python passes a constant false for it.
+The library code is gone too: `routed_fused_window.cu` no longer has the
+one-term `dense_forward_roles` entry, the in-kernel split reduction (the
+`fixup` flag, the `tile_sem` arrival counts and the `BAR_CONS` barrier) or the
+`fixup` parameter of `dense_forward_roles_t2`. A split launch takes one role
+and `dense_reduce_kernel` or `dense_reduce_t2_kernel` reduces it.
 
 `routed_fused.dense_k_split` is the dispatcher every launch asks, so a forced
 split still binds. No route, rung, cell, served byte or contract field
@@ -9117,13 +9144,14 @@ The `qualified_runtime` object names the measured platform, immutable image and 
 The installer checks the four source files. Weight preparation checks the device. The image reference identifies the measured environment.
 The stock method, operator, runtime and library prefix together identify an override.
 An optional library specifies its source, prefix, basename glob and match rule. Its optional `library.source_sha256` holds the lowercase SHA-256 of the source.
+For stock NVFP4 T2, v88 pins `multi_term_nvfp4.cu`. The SM121 row-term test also pins its shared header `nvfp4_quant.cuh`.
 Distinct activation scopes can share the same library declaration.
 The validator checks for filename collisions across all three library registries.
 
 The required library is `tessera_routed_fused_e2m1`, built from
 `serving/csrc/routed_fused_window.cu` for sm_121a. It uses the block-scaled
 FP4 instruction `mma.sync.kind::mxf4nvf4.block_scale.scale_vec::4X`
-with E2M1 operands, UE4M3 group scales, and FP32 accumulation.
+with E2M1 operands and UE4M3 group scales. Dense and routed T1 and T2 chain K64 MMAs in hardware FP32 within each split.
 T1 preparation copies the activation global and checks that each FP32 weight global / activation global ratio is finite and positive.
 Each routed E2M1 launch creates its own zero counter on the caller's stream; the adapter retains no persistent counter table.
 The BF16, E4M3 and E2M1 SwiGLU clamps preserve NaN in either projection.
@@ -9167,6 +9195,17 @@ The loader refuses those cuts. Contract v74 has no qualification cell for either
 
 The WINDOW library implements the T2 projections for dense and routed weights.
 Dense T2 serving quantizes BF16 rows with `tessera_multi_term_nvfp4` through `src/tessera/serving/nvfp4_quant.py`. Routed T2 serving uses the WINDOW quantizer in `routed_fused_e2m1.py`. Both use the FP32 residual for the second term.
+Both use the same implementation. `serving/csrc/nvfp4_quant.cuh` holds the register-resident row quantizer
+(`quantize_pairs`, `quantize_vec8`, `quantize_row`, `launch_quantize`), and `multi_term_nvfp4.cu` and the E2M1
+library of `routed_fused_window.cu` include it. `fp4::quantize_t2` is one launch with `terms = 2`. It has no FP32
+`[M, K]` residual buffer and no second launch. A width with no register-resident case keeps the residual row in
+shared memory (`quantize_row`). If the `4 * K` bytes exceed available shared memory, as at K = 32768 on GB10,
+`quantize_row<SwiGLU, false>` uses one launch with zero dynamic shared memory and no global scratch.
+It reads x again for each term and subtracts the terms already written in the same `__fsub_rn` order, so it
+writes the same bits. The E2M1
+library builds without `--fmad=false`, so the header writes each product that feeds a division or a subtraction
+as `__fmul_rn`, and each residual as `__fsub_rn`. Only the `--fmad=false` library instantiates the SwiGLU cases.
+The [GB10 receipt](measurements/2026-12-13-v89-blackwell-cuda-stack-qualification.md) records row-term parity, linked SASS and work per joule for the quantizer.
 Each term has one FP32 multiplier per input row and one UE4M3 scale per 16 columns.
 The BF16 dense and routed wrappers compute the multipliers over the columns on their rank.
 A caller that quantizes over full logical K passes the same row multipliers to each rank with its slice of codes and group scales.
@@ -9178,7 +9217,7 @@ The rate-8 gate/up launch still requests 93,648 bytes of dynamic shared memory.
 The consumer multiplies each FP32 dot by its role's weight global and the reciprocal of its term's row multiplier in FP64.
 It processes one accumulator fragment at a time to keep the FP64 epilogue in registers.
 It adds the terms before direct BF16 rounding. Weighted down applies the route weight before rounding the route.
-Split-K stores an FP32 pair per output and reduces both partners in split order before scaling.
+Split-K adds both partials in split order in FP32 before the FP64 epilogue ([issue 3107](https://github.com/RobTand/tessera/issues/3107)).
 Routed T2 quantizes the BF16 SwiGLU output again before down. Token reduction keeps its fixed route order.
 Optional INT64 counters record the high and low terms consumed by the epilogue in `scaled_term`.
 Dense counts each logical row. Routed counts each route once at the gate write and once at down.
@@ -9202,8 +9241,7 @@ Old TCQ cells and T4 attestations remain withdrawn. Contract v68 adds one new IM
 Dispatch support does not prove a serving cell, D41 eligibility, performance,
 or end-to-end quality. The shared qualification harness owns independent
 numerical references, required populations, raw timings, and graph checks.
-The current mainloop still decodes weights per 64-route superblock; this
-cutover does not claim decode-once speed or the projected twofold FP4 gain.
+A work claim covers 64 physical activation rows in one pass. Each consumer warp holds two 16-row tiles.
 
 The graph helper copies each eager output before warmup, capture and replay.
 The reference snapshot must remain independent of any persistent output buffer.
@@ -9302,6 +9340,15 @@ and both widths give the same bits.
   does not cover.
 - Not measured: other devices, K other than 2048, other role row counts and
   launches of more than one role.
+
+**Empty 16-row blocks.** `routed_fused_kernel` skips a consumer warp's 16-row
+MMA blocks that lie wholly past the item's `mb` routes, at every superblock
+width. A warp with no live block skips its A and B fragment loads and its
+`mma.sync`. Before this change the 64-route one-term launch ran every block,
+also at M = 1. The epilogue stores no row at or past `mb`, so the result is
+the same bits. The `BAR_FULL0` waits and `BAR_EMPTY0` arrivals stay outside
+the skip. The skip also removes the B loads of an empty warp in the wide and
+two-term launches. The GB10 routed WINDOW tests passed. The kernel measurements do not establish served decode tokens per joule.
 
 Prefill shapes, whose items fill whole waves or whose partials outweigh the
 idle tail, run the unsplit kernel. Two runs are bitwise equal in both regimes and a captured
@@ -10585,10 +10632,12 @@ GEMV and window decode require contiguous, 8-byte aligned int32 words for their 
 Window decode requires a contiguous CUDA int32 permutation vector with one entry per output column.
 Value-unit preparation copies a misaligned table into aligned storage.
 
-The GEMV applies the FP32 row scale once. When one item covers all columns,
-the kernel scales its completed sum. When items split the columns, they add
-unscaled FP32 partials into the caller's zeroed output and a small in-place
-kernel on the same stream scales each reduced row sum.
+The native GEMV adds warp results in warp order in FP32 ([issue 3107](https://github.com/RobTand/tessera/issues/3107)).
+The reduction uses 64 shared rows at M = 1 and 16 rows per batch element otherwise.
+Each input buffer holds the widest prepared item. At M = 1, a BF16 table and 256 columns use 43,264 bytes in total.
+When items split the columns, each item writes its own FP32 partial.
+A second kernel adds these partials in split order on the same stream.
+Both paths apply the row scale once and store the result in FP32.
 
 **The set has one home, and it is the kernel** (issue #145).
 `csrc/window_gemv.cu` declares `TESSERA_GEMV_RATES(X) X(1) X(2) X(4)` and
