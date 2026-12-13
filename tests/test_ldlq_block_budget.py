@@ -65,9 +65,7 @@ def test_for_unit_at_a_stated_block_is_bit_identical_to_the_old_expression():
 def test_for_unit_transports_the_hessian_into_the_rotated_basis():
     """tessera#231: the exporter rotates the weight before LDLQ, so the
     captured source-coordinate H is the wrong matrix for every derived
-    quantity.  ``for_unit`` told the rotation must hand back ``R^T H R`` as
-    the refit metric and factor the LDL from the *transported* regularised
-    Hessian, so factor and schedule agree in the basis the encode runs in."""
+    quantity. Both the refit and LDL use the regularised rotation of H."""
     from tessera.diagonals import hadamard_block
     from tessera.manifest import RotationState
 
@@ -78,10 +76,10 @@ def test_for_unit_transports_the_hessian_into_the_rotated_basis():
                       scale_plane=ScalePlaneKind.LUT,
                       rotation=RotationState.R_IN_ONLY)
     R = hadamard_block(COLS)
-    want_H = R.T @ H.float() @ R
+    want_H = regularize_hessian(R.T @ H.float() @ R, sigma_reg=1.0)
     assert torch.allclose(kw["refit_metric"], want_H, atol=1e-4)
-    assert not torch.allclose(kw["refit_metric"], H.float(), atol=1e-3)
-    want_ldl = block_ldl(regularize_hessian(want_H, sigma_reg=1.0), 32)
+    assert not torch.allclose(kw["refit_metric"], regularize_hessian(H, sigma_reg=1.0), atol=1e-3)
+    want_ldl = block_ldl(want_H, 32)
     assert torch.allclose(kw["ldl"], want_ldl, atol=1e-4)
 
 
@@ -104,9 +102,9 @@ def test_for_unit_scales_the_metric_by_the_fitted_input_factors():
                       rotation=RotationState.NONE,
                       with_diagonals=True, weight=weight)
     su = fit_diagonals(weight).su.float()
-    want_H = H.float() * su[None, :] * su[:, None]
+    want_H = regularize_hessian(H.float() * su[None, :] * su[:, None], sigma_reg=1.0)
     assert torch.allclose(kw["refit_metric"], want_H, atol=1e-4)
-    want_ldl = block_ldl(regularize_hessian(want_H, sigma_reg=1.0), 32)
+    want_ldl = block_ldl(want_H, 32)
     assert torch.allclose(kw["ldl"], want_ldl, atol=1e-4)
 
 
@@ -134,10 +132,11 @@ def test_the_transported_refit_prices_lower_true_loss_than_the_source_basis():
     work = torch.ones(1, 32)
     units = torch.zeros(1, 32)
     units[0, 0] = 1
+    # Start above the Euclidean minimum of 1. At 1 neither fit can move.
+    stored = torch.tensor([2.], dtype=torch.float16)
     losses = {}
     for name, metric in (("source", Hsource), ("work", Hwork)):
-        _, scale = refit_channel_scale(
-            work, units, torch.ones(1, dtype=torch.float16), 1., metric)
+        _, scale = refit_channel_scale(work, units, stored, 1., metric)
         error = work - scale[:, None] * units
         losses[name] = float(((error @ Hwork) * error).sum())
     assert losses["work"] < losses["source"]
@@ -243,9 +242,7 @@ def test_a_budget_the_hessian_cannot_meet_is_refused_by_the_chooser():
 
 
 def test_a_budget_with_ldlq_off_is_refused_rather_than_ignored():
-    """With ``ldlq_sigma=None`` there is no LDLQ schedule and no regularised
-    Hessian, so a block budget has nothing to price.  Accepting it would let a
-    run believe it derived a block when it encoded weights-only."""
+    """With LDLQ off, a block budget has no schedule to price."""
     with pytest.raises(GrammarError, match="prices nothing"):
         _source({}, ldlq_sigma=None, ldlq_block={"max_penalty": 1.02})
 

@@ -7,7 +7,7 @@ import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from tessera import compensate
-from tessera.activation_source import ActivationSource, column_importance_tensor
+from tessera.activation_source import DEFAULT_LDLQ_SIGMA, ActivationSource, column_importance_tensor
 from tessera.errors import GrammarError
 from tessera.export import HESSIAN_IDENTITY
 from tessera.hessian_capture import ReferenceHessians
@@ -44,14 +44,25 @@ def test_nonfinite_diagonal_power_is_invalid(alpha):
         ActivationSource({}, PROVENANCE, refit_objective=f"h^{alpha}")
 
 
-def test_zero_channel_refuses_negative_power_on_held_unit(tmp_path):
-    H = torch.diag(torch.tensor([0., 1., 2., 3.]))
-    source = _source(build_reference(tmp_path, H={"a": H})[0],
-                     refit_objective_trailing={"lut16": "h^-1", "channel": "hessian"})
-    with source.hessians:
-        source.for_unit("a", 4, scale_plane=ScalePlaneKind.CHANNEL)
-        with pytest.raises(GrammarError, match="refit_metric_trailing.*finite non-negative"):
-            source.for_unit("a", 4, scale_plane=ScalePlaneKind.LUT)
+@pytest.mark.parametrize("sigma", [None, 1., .25])
+def test_rank_one_refits_share_damping_across_planes_and_cache_hits(tmp_path, sigma):
+    x = torch.tensor([0., 1., 2., 3.])
+    H = torch.outer(x, x)
+    expected = compensate.regularize_hessian(H, sigma_reg=sigma or DEFAULT_LDLQ_SIGMA)
+    h = expected.diagonal() / expected.diagonal().mean()
+    settings = dict(ldlq_sigma=sigma, ldlq_block=2,
+                    refit_objective={"lut16": "hessian", "channel": "hessian"},
+                    refit_objective_trailing={"lut16": "h^1.0", "channel": "h^-1"})
+    disk = _source(build_reference(tmp_path, H={"a": H})[0], **settings)
+    with disk.hessians:
+        for source in (ActivationSource({"a": H}, PROVENANCE, **settings), disk):
+            for plane in (ScalePlaneKind.CHANNEL, ScalePlaneKind.LUT):
+                kw = source.for_unit("a", 4, scale_plane=plane)
+                assert torch.equal(kw["refit_metric"], expected)
+                assert torch.equal(kw["refit_metric_trailing"], h if plane is ScalePlaneKind.LUT else h.pow(-1))
+                if sigma is not None:
+                    assert torch.equal(kw["hessian_diag"], H.diagonal())
+                kw["refit_metric"].zero_()
 
 
 @pytest.mark.parametrize("field", ["Hessian", "refit_metric"])
@@ -76,6 +87,7 @@ def test_rotation_removes_capture_skew_before_channels_cancel(ridge):
     source = ActivationSource({"a": H}, PROVENANCE, ldlq_block=2, refit_objective="hessian")
     expected = (H[0, 0] - 2.25) * torch.eye(8)
     expected[4, 4] += 18  # v is the fourth non-constant Hadamard column.
+    expected = compensate.regularize_hessian(expected, sigma_reg=1.)
     assert torch.equal(source.for_unit("a", 8, rotation=RotationState.R_IN_ONLY)["refit_metric"], expected)
     assert H[0, 4] != H[4, 0]
 
@@ -105,7 +117,8 @@ def test_capture_roundoff_does_not_hide_asymmetry_between_quiet_channels():
     H[0, 0] = 2.0**90
     H[1, 2] = 1e-5
     source = ActivationSource({"a": H}, PROVENANCE, ldlq_sigma=None, refit_objective="hessian")
-    assert torch.equal(source.for_unit("a", 4)["refit_metric"], H)
+    assert torch.equal(source.for_unit("a", 4)["refit_metric"],
+                       compensate.regularize_hessian(H, sigma_reg=DEFAULT_LDLQ_SIGMA))
     H[1, 2] = 1e-3
     with pytest.raises(GrammarError, match="Hessian must be symmetric"):
         ActivationSource({"a": H}, PROVENANCE, ldlq_sigma=None).for_unit(

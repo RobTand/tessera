@@ -24,17 +24,20 @@ from fractions import Fraction
 import pytest
 import torch
 
-from tessera.alphabet import E2M1_GRID, E4M3_GRID, build_forest, tuple_grid
+from tessera.alphabet import BF16_GRID, E2M1_GRID, E4M3_GRID, build_forest, tuple_grid
 from tessera.calculator import terminal_rate
 from tessera.container import parse, serialize
 from tessera.decode import materialize_fp8, reconstruct_unit, unit_scale_field
 from tessera.encode import encode_unit, encode_units
 from tessera.errors import GrammarError, ManifestError, TesseraError
 from tessera.export import (
+    ActivationSource,
     TCQ_RECIPE,
     WireRecipe,
     _plan_for,
     encode_linear,
+    encode_linear_planes,
+    encode_linears_planes,
     encode_settings_from_config,
     export_checkpoint,
     read_checkpoint_config,
@@ -44,6 +47,7 @@ from tessera.grammar import bresenham_rate_schedule, root_from_q256
 from tessera.manifest import BodyKind, Manifest, ScalePlane, ScalePlaneKind
 from tessera.planes import PlaneKind, PlaneLayout
 from tessera.scale_channel import (
+    _ChannelRefit, _run_channel_refits,
     _ChannelInit, _initial_targets, _run_channel_inits, channel_global, check_row_weight,
     default_channel_sigma, initial_channel_scale, refit_channel_scale)
 from tessera.trellis import ConvCode
@@ -157,6 +161,57 @@ def test_the_refit_is_monotone_and_the_rows_land_on_stored_words():
     after = ((w - units * new_eff.unsqueeze(1)) ** 2).sum(1)
     assert torch.all(after <= before + 1e-9)
     assert torch.equal(new_eff, new_stored.float() * 0.5)
+
+
+def test_rank_one_refit_bounds_each_landed_row():
+    # u = (1, 0) makes the first column the Euclidean optimum. The
+    # second column sets the independent rank-one optimum via w @ x.
+    x = torch.tensor([1 / 1024, 1.])
+    c = torch.tensor([.0256, -.25, .75, .75, .7504, .75])
+    target = torch.tensor([44.6, 3., .125, 3., 3., -1.])
+    work = torch.stack((c, (target - c) / 1024), dim=1)
+    units = torch.tensor([[1., 0.]]).expand_as(work)
+    stored = torch.tensor([.02, 1., 1., .5, .5, 1.], dtype=torch.float16)
+    req = _ChannelRefit(work, units, stored, 1., torch.outer(x, x), None)
+    requests = [req, req._replace(metric=None), req._replace(metric=torch.tensor([1., 0.]))]
+    for r, batch in zip(requests, _run_channel_refits(requests), strict=True):
+        single = refit_channel_scale(*r)
+        assert all(torch.equal(a, b) for a, b in zip(single, batch))
+    _, scale = refit_channel_scale(*req)
+    old = stored.float()
+    assert torch.all((scale - c).abs() <= (old - c).abs()), scale
+    assert torch.all((work - units * scale[:, None]).square().sum(1)
+                     <= (work - units * old[:, None]).square().sum(1))
+    # The fifth upper endpoint rounds outward. Take the next word inside.
+    assert torch.equal(scale[1:], torch.tensor([1., .5, 1., 1., 1.]))
+    assert scale[0] > old[0]
+
+
+@pytest.mark.parametrize("q256", [768, 1024])
+def test_low_rank_channel_encode_preserves_row_error_and_batch_bytes(q256):
+    # One LDL block leaves the first pass unchanged. Pick a direction
+    # almost orthogonal to its decoded row to amplify the raw refit.
+    weight = (torch.randn(16, 32, generator=torch.Generator().manual_seed(0)) * .02).bfloat16()
+    options = dict(grid=BF16_GRID, q256=q256)
+    initial = encode_linear_planes(weight, scale_refit=0, **options)[0]
+    decoded = read_unit_artifact(initial.blob).double()
+    w, u = weight.double()[0], decoded[0]
+    residual = w - u * (w @ u) / (u @ u)
+    x = residual + u * (residual @ residual) / (128 * (u @ u))
+    inputs = torch.cat((x[None], torch.eye(32)[:7])).float()
+    names = ["r1", "r2", "r4", "r8"]
+    source = ActivationSource(
+        {name: inputs[:n].T @ inputs[:n] for name, n in zip(names, (1, 2, 4, 8))},
+        dict(_PROVENANCE, fit_tokens=8))
+    metrics = [source.for_unit(name, 32, scale_plane=CHANNEL) for name in names]
+    batch = encode_linears_planes([weight] * len(names), names=names, per_unit=metrics,
+                                  scale_refit=1, **options)
+    before = (decoded - weight).norm(dim=1) / weight.double().norm(dim=1)
+    for name, kw, (joined, _, _) in zip(names, metrics, batch, strict=True):
+        one = encode_linear_planes(weight, name=name, scale_refit=1, **kw, **options)[0]
+        assert one.blob == joined.blob
+        after = (read_unit_artifact(one.blob).double() - weight).norm(dim=1) / weight.double().norm(dim=1)
+        assert torch.all(after <= before), (name, after.max().item(), before.max().item())
 
 
 def test_materialize_fp8_is_the_stock_per_channel_tensor():
@@ -607,7 +662,6 @@ def test_a_row_weight_that_is_not_this_units_is_refused_by_name(bad, field):
     ``is_neg`` view was accepted there, and ``bool``/integer/complex weights
     were cast to fp32 instead of refused:
     ``Failed: DID NOT RAISE <class 'tessera.errors.GrammarError'>``."""
-    from tessera.export import ActivationSource
 
     with pytest.raises(GrammarError, match=field):
         check_row_weight(bad, 4)
@@ -632,7 +686,6 @@ def test_an_empty_row_weight_is_none():
 def test_a_row_weight_is_read_at_its_own_precision():
     """Pre-fix (58f6a3713) the check cast to fp32 before comparing, so a
     float64 weight differing below fp32's resolution collapsed to ``None``."""
-    from tessera.export import ActivationSource
 
     fine = torch.tensor([1.0, 1.0 + 2.0 ** -32], dtype=torch.float64)
     assert check_row_weight(fine, 2) is not None
@@ -746,7 +799,7 @@ def test_an_export_with_hout_diags_writes_weighted_bytes_and_says_so(tmp_path):
     the config names the map; without the map the config has no such key.
     Pre-fix: ``TypeError: ActivationSource.__init__() got an unexpected
     keyword argument 'hout_diags'``."""
-    from tessera.export import ActivationSource, load_tessera_weight
+    from tessera.export import load_tessera_weight
 
     w = _weights(rows=32, cols=256, seed=13)
     x = torch.randn(1024, 256, generator=torch.Generator().manual_seed(14))

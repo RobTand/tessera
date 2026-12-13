@@ -96,7 +96,7 @@ def test_zero_count_expert_loads_and_regularizes(zero_count, resident):
         assert torch.equal(regularize_hessian(actual, count=owner.counts['a'], sigma_reg=0.25),
                            1.25 * torch.eye(4))
         channel = source.for_unit('a.weight', 4, scale_plane=ScalePlaneKind.CHANNEL)
-        assert torch.equal(channel['refit_metric'], actual)
+        assert torch.equal(channel['refit_metric'], 1.25 * torch.eye(4))
         kwargs = source.for_unit('a.weight', 4, scale_plane=ScalePlaneKind.LUT)
         assert torch.equal(kwargs['ldl'], torch.eye(4))
         assert torch.equal(kwargs['refit_metric'], torch.ones(4))
@@ -282,7 +282,7 @@ def test_an_interrupt_while_registering_a_reader_cannot_strand_close(kind, fixtu
 
 @pytest.mark.parametrize('H, expected_shapes, expected_weights', [
     pytest.param(torch.diag(torch.tensor([0.0, 1.0, 0.0, 3.0])),
-                 [(4,)], [0.0, 1.0, 0.0, 3.0], id='nonzero-diagonal'),
+                 [(4,)], [1.0, 0.75, 1.0, 1.25], id='nonzero-diagonal'),
     pytest.param(torch.zeros(4, 4), [(4,), (4, 4)], [1.0]*4, id='all-zero'),
     pytest.param(torch.eye(4).flip(0), [(4,), (4, 4)], None, id='off-diagonal'),
 ])
@@ -951,7 +951,7 @@ def test_for_unit_digests_a_reference_hessian_once(reference, monkeypatch):
         'a.weight', H['a'].shape[0], 'cpu', scale_plane=ScalePlaneKind.CHANNEL,
     )
     assert digests.calls == 1
-    assert torch.equal(kwargs['refit_metric'], H['a'].float())
+    assert torch.equal(kwargs['refit_metric'], regularize_hessian(H['a'], sigma_reg=1.))
     source.hessians.close()
 
 
@@ -1052,19 +1052,14 @@ def test_sealing_a_resident_binding_digests_no_unit(resident_binding, monkeypatc
 
 
 def test_consuming_a_bound_unit_reads_no_canonical_payload(resident_binding, monkeypatch):
-    """``for_unit`` serves the caller's object, and touches no source file.
-
-    Before the fix the only source that seals cheaply is one that reads every
-    H back through ``torch.load``.
-    """
+    """Regularise the resident object without reading its source file."""
     handoff, _, H = resident_binding
     loads = counted(monkeypatch, torch, 'load')
     source = bound_source(handoff, H)
     served = source.hessians['a']
     assert served is H['a'], 'the bound owner must serve the caller\'s exact object'
     kwargs = encode_kwargs(source)
-    assert kwargs['refit_metric'] is served, (
-        'the encoder must receive the caller\'s own tensor, not a copy of it')
+    assert torch.equal(kwargs['refit_metric'], regularize_hessian(served, sigma_reg=1.))
     assert loads == [], 'a bound owner must not read the canonical H payloads'
     source.hessians.close()
 
@@ -1148,7 +1143,7 @@ def test_a_resident_cuda_h_is_served_as_itself(resident_binding):
     assert served is device['a']
     assert served.device.type == 'cuda'
     kwargs = encode_kwargs(source, device='cuda')
-    assert kwargs['refit_metric'] is served
+    assert torch.equal(kwargs['refit_metric'], regularize_hessian(served, sigma_reg=1.))
     assert source.hessians.receipt()['loaded_entries'] == 0
     source.hessians.close()
 
