@@ -7548,6 +7548,11 @@ contract correction; no released-schema migration is provided.
 
 ### 3.1b The encoder has a batch axis, and it is the same encoder
 
+The encoder checks the LDL feedback blocks in FP32 before use. The TCQ
+reference, graph, CUDA and Triton paths report invalid branch metrics and
+final costs. The encoder reads the batch flag with the final error and
+refuses the unit before it writes bytes (tessera#2878).
+
 `encode.encode_units` (tessera#385) encodes `B` same-shape units through one
 LDLQ schedule. Each unit keeps its own scale plane, its own LDL feedback
 (`residual @ ldl_factor`, at the same shapes, strides and alignment as alone),

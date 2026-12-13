@@ -197,7 +197,7 @@ class _TCQPlan:
                  "targets", "weights", "tuples", "wrows", "dvals", "subsets",
                  "prev", "subset_of", "roll", "column", "cost_a", "cost_b",
                  "taken", "cost", "end", "choice", "picked", "fold",
-                 "anchors", "bits", "graph", "done")
+                 "anchors", "bits", "graph", "done", "invalid")
 
     def __init__(self, *, device, rows, cols, dtype, weight_dtype, forest,
                  code, completion, span, owns_input):
@@ -251,6 +251,7 @@ class _TCQPlan:
         self.column = torch.arange(cols, device=device)
         self.anchors = torch.empty(steps, cols, dtype=torch.long, device=device)
         self.bits = torch.empty(steps, cols, dtype=torch.long, device=device)
+        self.invalid = torch.empty(cols, dtype=torch.bool, device=device)
         self.graph = None
         # The fence a cache hit waits on before it writes this plan's buffers:
         # recorded after the last call copied ``anchors`` and ``bits`` out.
@@ -292,6 +293,7 @@ class _TCQPlan:
         tuples, wrows = self.tuples, self.wrows
         picked, fold, choice = self.picked, self.fold, self.choice
         cost, spare, taken = self.cost_a, self.cost_b, self.taken
+        self.invalid.zero_()
         cost.fill_(float("inf"))
         cost[:, 0] = 0.0
         flat_subsets = subsets.reshape(-1)
@@ -307,7 +309,9 @@ class _TCQPlan:
                 sq = (target - dvals.unsqueeze(0)) ** 2                # [cols,A,2^c,k]
                 if wrows is not None:
                     sq = sq * wrows[step].t().reshape(cols, 1, 1, arity)
-                err = sq.sum(dim=3).amin(dim=2)                        # [cols,A]
+                metric = sq.sum(dim=3)
+                self.invalid.logical_or_(~metric.isfinite().all(dim=(1, 2)))
+                err = metric.amin(dim=2)                               # [cols,A]
                 by_subset = err[:, flat_subsets].reshape(cols, SUBSET_COUNT, points)
                 best, point = by_subset.min(dim=2)                     # [cols, 4]
                 picked[step] = point.to(self.point_dtype)
@@ -444,8 +448,12 @@ class _TCQPlan:
             else:
                 self.graph.replay()
 
-    def sse(self) -> float:
-        return float(self.cost.gather(1, self.end.unsqueeze(1)).sum())
+    def finish_cost(self, bits, want_sse, nonfinite):
+        from .tcq_fused import _tcq_cost
+
+        final = self.cost.gather(1, self.end.unsqueeze(1)).flatten()
+        final.masked_fill_(self.invalid, torch.inf)
+        return _tcq_cost(final, want_sse, nonfinite, bits)
 
 
 def _tcq_plan(key, *, device, rows, cols, dtype, weight_dtype, forest, code,
@@ -501,6 +509,7 @@ def viterbi_columns(
     weights: "torch.Tensor | None" = None,
     impl: str = "auto",
     want_sse: bool = True,
+    nonfinite: torch.Tensor | None = None,
 ) -> "tuple[torch.Tensor, torch.Tensor, float | None]":
     """Exact Viterbi down every column at once.
 
@@ -536,7 +545,8 @@ def viterbi_columns(
 
     ``want_sse=False`` returns ``None`` for ``sse``: reading the float waits
     for the device, and a caller that recomputes the error from the codes
-    has no use for it.
+    has no use for it. Invalid columns set the optional scalar bool
+    ``nonfinite`` or return body words of -1 when no flag or SSE is requested.
 
     ``impl`` picks the machine, never the answer, exactly as it does on
     ``viterbi_window``.  ``"reference"`` builds a plan for this call alone and
@@ -576,14 +586,24 @@ def viterbi_columns(
             "length to be a multiple of its span"
         )
 
+    if nonfinite is not None and (
+        nonfinite.device != device or nonfinite.dtype != torch.bool or nonfinite.ndim != 0
+    ):
+        raise GrammarError("nonfinite must be a scalar bool tensor on the targets device")
+
+    def checked(result):
+        if want_sse and not math.isfinite(result[2]):
+            raise _invalid_cost(BodyKind.TCQ)
+        return result
+
     if impl == "fused" or (impl == "auto" and device.type == "cuda"
                            and _tcq_fused_wanted()):
         from .tcq_fused import tcq_fused_refusal, viterbi_columns_fused
 
         refusal = tcq_fused_refusal(targets, weights, arity)
         if refusal is None:
-            return viterbi_columns_fused(targets, weights, forest, code,
-                                         completion, span, want_sse=want_sse)
+            return checked(viterbi_columns_fused(targets, weights, forest, code, completion,
+                                                  span, want_sse=want_sse, nonfinite=nonfinite))
         if impl == "fused":
             raise GrammarError(f"the fused TCQ trellis cannot take this call: {refusal}")
 
@@ -614,7 +634,7 @@ def viterbi_columns(
                         span=span, owns_input=False)
         plan.bind(targets, weights)
         plan.run()
-        return plan.anchors, plan.bits, plan.sse() if want_sse else None
+        return checked((plan.anchors, plan.bits, plan.finish_cost(plan.bits, want_sse, nonfinite)))
 
     plan = _tcq_plan(key, device=device, rows=rows, cols=cols,
                      dtype=targets.dtype, weight_dtype=weight_dtype,
@@ -644,7 +664,8 @@ def viterbi_columns(
                     if not isinstance(error, Exception) or isinstance(error, _CaptureUnsyncedError):
                         raise
             plan.replay()
-            result = plan.anchors.clone(), plan.bits.clone(), plan.sse() if want_sse else None
+            anchors, bits = plan.anchors.clone(), plan.bits.clone()
+            result = checked((anchors, bits, plan.finish_cost(bits, want_sse, nonfinite)))
             returned = True
             return result
         finally:
@@ -3175,6 +3196,12 @@ def _constant_stride_slice(listed: "list[int]") -> "slice | None":
     return slice(listed[0], listed[-1] + 1, step)
 
 
+def _invalid_cost(body):
+    if BodyKind(body) is BodyKind.WINDOW:
+        return NonFiniteWindowCost()
+    return GrammarError("TCQ Viterbi has a non-finite metric, path cost or SSE")
+
+
 def encode_units(
     weights: "Sequence[torch.Tensor]",
     forest: "AnchorForest | dict[int, AnchorForest]",
@@ -3340,8 +3367,7 @@ def encode_units(
             unique_ldls = {id(l): l for l in ldl_}
             ldl_checked = ldl_diagonals_match(unique_ldls.values(), ldl_block)
 
-    nonfinite = (torch.zeros((), dtype=torch.bool, device=weights[0].device)
-                 if BodyKind(body) is BodyKind.WINDOW else None)
+    nonfinite = torch.zeros((), dtype=torch.bool, device=weights[0].device)
     deferred_sse: "list[torch.Tensor] | None" = (
         [] if (count > 1 and _LUT_LANDING_SINK is None) else None
     )
@@ -3389,14 +3415,14 @@ def encode_units(
         if deferred_sse is not None:
             sses = torch.stack(deferred_sse).tolist()
             if any(s == -1 for s in sses):
-                raise NonFiniteWindowCost()
+                raise _invalid_cost(body)
             for unit, s in zip(results, sses):
                 unit.sse = float(s)
         return results
     except GrammarError as error:
         # A refit can reject an invalid pass before the final SSE read.
-        if not isinstance(error, NonFiniteWindowCost) and nonfinite is not None and bool(nonfinite):
-            raise NonFiniteWindowCost() from error
+        if not isinstance(error, NonFiniteWindowCost) and bool(nonfinite):
+            raise _invalid_cost(body) from error
         raise
 
 
@@ -3452,6 +3478,8 @@ def _encode_unit_steps(
     if weights.ndim != 2:
         raise GrammarError(f"expected a 2-D weight, got shape {tuple(weights.shape)}")
     rows, cols = weights.shape
+    if _shared_tables is None:
+        _shared_tables = {}
     if len(rates) != cols:
         raise GrammarError(f"{len(rates)} rates for {cols} columns")
     body = BodyKind(body)
@@ -3970,7 +3998,17 @@ def _encode_unit_steps(
         ldl_block=ldl_block, reach_floor=refit_reach_floor,
     )
     planes = (anchors, body_bits, completion_bits, codes)
-    ldl_factor = None if ldl is None else ldl.to(device=device, dtype=torch.float32)
+    ldl_factor = None
+    if ldl is not None:
+        key = ("ldl", id(ldl))
+        if key not in _shared_tables:
+            factor = ldl.to(device=device, dtype=torch.float32)
+            blocks = cols // ldl_block
+            finite = factor.isfinite().reshape(blocks, ldl_block, blocks, ldl_block).all(dim=(1, 3))
+            _shared_tables[key] = factor, ~((~finite).tril(-1).any())
+        ldl_factor, valid = _shared_tables[key]
+        if not ((yield _FiniteCheck(valid)) if _batched else bool(valid)):
+            raise GrammarError("LDL feedback blocks must be finite in float32")
     ldlq_target = None
     units = None
     ldlq_base = work.float() if ldl is not None else None
@@ -4155,7 +4193,7 @@ def _encode_unit_steps(
     else:
         sse = float(squared_error)
         if sse == -1:
-            raise NonFiniteWindowCost()
+            raise _invalid_cost(body)
 
     if _LUT_LANDING_SINK is not None:
         # Debug-only, floats out, no byte in.  In a non-default landing mode
@@ -4646,7 +4684,7 @@ def _run_pass(passes: "list[_Pass]", nonfinite, *, _cache: "dict | None" = None)
             for rate, active, sub, sub_w in rate_groups:
                 forest, level, reachable = s.tcq_rate(rate)
                 a, b, _ = viterbi_columns(
-                    sub, forest, s.code, level, span=s.span, weights=sub_w, want_sse=False,
+                    sub, forest, s.code, level, span=s.span, weights=sub_w, want_sse=False, nonfinite=nonfinite,
                 )
                 if need_planes:
                     offset = 0
@@ -4725,7 +4763,7 @@ def _run_pass(passes: "list[_Pass]", nonfinite, *, _cache: "dict | None" = None)
                 if reachable.ndim == 1:
                     sub, sub_w = joined(local), joined_weights(which, width)
                     a, _, _ = viterbi_columns(
-                        sub, forest, s.code, level, span=s.span, weights=sub_w, want_sse=False,
+                        sub, forest, s.code, level, span=s.span, weights=sub_w, want_sse=False, nonfinite=nonfinite,
                     )
                     return decode_anchors(a, rate, width)
 
@@ -4738,7 +4776,7 @@ def _run_pass(passes: "list[_Pass]", nonfinite, *, _cache: "dict | None" = None)
                 forest, level, reachable = s.tcq_rate(rate)
                 sub, sub_w = joined(local), joined_weights(which, width)
                 a, b, _ = viterbi_columns(
-                    sub, forest, s.code, level, span=s.span, weights=sub_w, want_sse=False,
+                    sub, forest, s.code, level, span=s.span, weights=sub_w, want_sse=False, nonfinite=nonfinite,
                 )
                 if need_planes:
                     anchors[:, :, which] = split(a)
