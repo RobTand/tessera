@@ -9891,18 +9891,28 @@ DIAG_SU (DIAG_SV, or a CHANNEL row scale) is one span on the axis it indexes
 and is read whole on the other. `header`, `alphabet` and `descendant` are read
 whole by every rank (`tp_byte_slices.SHARED_PLANES`).
 
-**A row cut reads a halo.** A whole unit stores no trellis state at any row.
+**A row cut reads a halo, and the halo is a locked decision (tessera#2918).**
+A whole unit stores no trellis state at any row.
 The state at `r0 > 0` is a function of the last rows of each column's stream,
 so a row cut also reads those rows (`plane == "body_halo"`): `ceil(window_bits
 / rate)` steps of a WINDOW column, `memory + 1` super-symbols of a TCQ column
 at the largest memory order a reader resolves (`trellis.replayable_codes`;
 the manifest does not name the code). The halo is the only span on which a
 rank reads bytes that another rank holds exclusively
-(`tests/test_tp_byte_slices.py`). Storing the boundary states instead would
-be a wire change, and it misses the issue's 0.1% target on the census
-shapes: by arithmetic, 7 boundaries x 14 state bits per column against
-`rows x 4.25` body bits is 1.1% of a 2048-row FP8 unit and 36% of a 64-row
-one.
+(`tests/test_tp_byte_slices.py`), so tessera#2912's rule that a rank never
+reads another rank's exclusive bytes holds on every span but the halo. The
+halo moves no wire byte. `tests/test_tp_byte_slice_overhead.py` (BuildBuddy
+`d77897e9-90b4-49ee-bfb6-815eaa375ed1`) measures it at 4096 B per rank on the
+12288x2048 and 1024x2048 row cuts. At TP=8, over the four census recipes,
+that is 0.24-0.27% and 2.4-2.8% of a rank's read. The tables that every
+rank reads whole (17-33 KB) cost more than the halo. The rejected option
+stores the 7 tile-boundary states of a TP=8 cut in the whole unit. That is a
+new plane: a schema minor, a writer change and moved bytes. By arithmetic,
+7 boundaries x 14 state bits per column against `rows x 4.25` body bits adds
+0.19% to a 12288-row unit, 2.3% to a 1024-row expert and 36% to a 64-row
+unit, so it misses tessera#2912's 0.1% target on every census shape. The
+halo percentages are of a rank's read; the stored-state percentages are of
+the unit. A change to this decision is a wire change.
 
 **The column period of a mixed schedule is derived, not the superblock.**
 `shard_geometry.column_period` is the one home. A RELEASE plane keeps the
