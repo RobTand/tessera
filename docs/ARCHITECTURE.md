@@ -8217,7 +8217,12 @@ with a device fill, with no upload and no host sync. `bind` validates every
 source shape before queueing any async copy into the first `cols` of the plan's
 inputs, `viterbi_window_fused` records the completion event in a `finally`
 block even on error exits, and `capture` warms on the call's first
-descriptor. The kernels index columns at the plan's stride and read only
+descriptor. A plan whose capture fails leaves the cache and records no
+completion event, because no cache hit can wait on it. Each call records the
+plan's CUDA buffers on its own stream (`_record_on`), as the capture does for
+its warm stream: the caching allocator orders a freed block after its
+allocating stream only, and a worker that exits drops its cached plans with no
+drain. The kernels index columns at the plan's stride and read only
 active columns, so the columns past a call's own are never read. The 18
 Qwen4 MoE rungs now share 26 native plans across both row counts, not 30.
 Their owned tensors total 406,810,480 bytes at LDLQ width 32 and

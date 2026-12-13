@@ -1187,6 +1187,20 @@ def _join(current, warm):
         raise
 
 
+def _record_on(plan, stream):
+    """Record each CUDA buffer of ``plan`` on ``stream``.
+
+    The caching allocator orders the reuse of a freed block only after the
+    stream that allocated it.  A plan that another stream writes can be freed
+    with no drain: a failed capture's warm-up, or a worker that exits with its
+    plans cached.  Recording makes the free wait for ``stream`` too.
+    """
+    for name in type(plan).__slots__:
+        buffer = getattr(plan, name, None)
+        if getattr(buffer, "is_cuda", False):
+            buffer.record_stream(stream)
+
+
 def _capture_graph(plan, work):
     """Warm ``work`` on a side stream, then capture it as one graph on ``plan.device``.
 
@@ -1204,10 +1218,7 @@ def _capture_graph(plan, work):
         current = torch.cuda.current_stream(plan.device)
         warm = torch.cuda.Stream(device=plan.device)
         warm.wait_stream(current)
-        for name in type(plan).__slots__:
-            buffer = getattr(plan, name, None)
-            if getattr(buffer, "is_cuda", False):
-                buffer.record_stream(warm)
+        _record_on(plan, warm)
         try:
             with torch.cuda.stream(warm):
                 work()             # compiles and warms; capture runs nothing
@@ -1727,6 +1738,9 @@ def viterbi_window_fused(targets, vectors, window_bits: int, rate: int,
     active_chunk = plan.chunk
     plan.wait_previous()      # a cache hit on another stream must not overwrite
     fence = plan.owns_input   # a persistent plan fences the next cache hit
+    if fence and plan.device.type == "cuda":
+        # This call's stream can differ from the one that allocated the plan.
+        _record_on(plan, torch.cuda.current_stream(plan.device))
     try:
         plan.bind(targets, dense_vectors, weights,
                   window_codes=vectors._window_codes if cuda_kind == "a2_u8" else None,

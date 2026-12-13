@@ -590,6 +590,27 @@ def test_an_interrupted_window_capture_drops_the_plan(window, monkeypatch):
                        raises=KeyboardInterrupt)
 
 
+def test_a_window_replay_records_each_plan_buffer_on_the_callers_stream(window, monkeypatch):
+    """A persistent plan's buffers are allocated on the stream of the call that built it,
+    and the caching allocator orders their reuse after that stream only. A later call
+    replays the plan on its own stream, and a worker that exits drops its plans with no
+    drain, so each CUDA buffer of the plan is recorded on the stream of every call."""
+    plan = window.plan
+    for name in ("tuples", "wrows", "table"):
+        setattr(plan, name, Held(window.log))
+    plan.graph, plan.cuda_kind = Graph(), "a1"
+    plan.descs, plan.desc = [(c, c, 1) for c in range(8)], torch.zeros(8, 3, dtype=torch.int32)
+    plan.states_buf = torch.empty(4, 8, dtype=torch.long, device="meta")
+    plan.final_cost = torch.empty(8, device="meta")
+    monkeypatch.setattr(torch.cuda, "Event", Event)
+    side = torch.cuda.Stream()
+    side.name = "side"
+    with torch.cuda.stream(side):
+        states, sse = window_call(monkeypatch, plan)
+    assert states.shape == (4, 8) and sse is None
+    assert [detail for name, _, detail in window.calls if name == "record_stream"] == ["side"] * 4
+
+
 def test_an_interrupted_tcq_capture_drops_the_plan_unrun(tcq, monkeypatch):
     """An interrupt propagates: there is no eager fallback, and the plan leaves the cache."""
     tcq.faults["run", "warm"] = KeyboardInterrupt("interrupt")
