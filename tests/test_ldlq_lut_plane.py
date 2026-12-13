@@ -236,8 +236,7 @@ def test_encode_unit_weights_the_shared_fit_by_the_diagonal_rows(monkeypatch):
     encode_unit(w, forest, (3,) * 64, code, scale_plane=ScalePlaneKind.LUT,
                 refit_metric=H, scale_refit=1)
     assert seen and seen[-1] is None
-    # tessera#2909: an output Fisher weight reaches both refits, times sv^2
-    # under diagonals, and alone without them.
+    # Regularise the source Fisher weights before the change of basis.
     rw = torch.linspace(0.5, 4.0, 16)
     for diagonals, metric in ((True, H), (True, None), (False, None)):
         seen.clear()
@@ -245,9 +244,15 @@ def test_encode_unit_weights_the_shared_fit_by_the_diagonal_rows(monkeypatch):
                            with_diagonals=diagonals, refit_metric=metric, scale_refit=1,
                            row_weight=rw)
         sv2 = unit.diagonals.sv.double().pow(2) if diagonals else 1.0
-        expected = (rw.double() * sv2) / (rw.double() * sv2).max()
+        expected = (3 * rw.double() + rw.double().mean()) * sv2
+        expected /= expected.max()
         assert seen and seen[-1].dtype == torch.float32 and seen[-1].max() == 1
         assert torch.allclose(seen[-1].double(), expected, rtol=2 ** -23, atol=0)
+    rw = torch.full((32,), 1e-35, dtype=torch.float64)
+    rw[0] = 1e300
+    encode_unit(w.repeat(2, 1), forest, (3,) * 64, code, scale_plane=ScalePlaneKind.LUT,
+                scale_refit=1, row_weight=rw)
+    assert seen[-1].tolist() == [1.] + [1 / 64] * 31
 
 
 def test_a_row_weighted_plain_refit_refuses_a_half_across_two_rows():

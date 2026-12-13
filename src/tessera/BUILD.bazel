@@ -436,6 +436,7 @@ ts_py_library(
         ":grammar",
         ":lut_fused",
         ":manifest",
+        ":row_weight",
         ":scale_channel",
         ":scale_codec",
         ":tcq_fused",
