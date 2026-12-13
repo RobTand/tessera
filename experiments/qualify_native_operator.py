@@ -29,7 +29,7 @@ def main():
         unit, fmt = 'fixture.dense', 'TESSERA_BF16_K1_R512'
         torch.manual_seed(376)
         weight = (torch.randn(32, 32, device='cuda') * 0.02).bfloat16()
-        encoded = encode_linear(weight.float(), grid=BF16_GRID, q256=512, name=fmt, verify=True)
+        encoded = encode_linear(weight.float(), grid=BF16_GRID, q256=512, name=unit + '.weight', verify=True)
         identity = encoding_input_identity(weight, unit, BF16_GRID, 512)
         record = make_unit_record(encoded.blob, identity, filename='fixture.tessera')
         rendered = read_unit_artifact(encoded.blob, device='cuda').bfloat16()
