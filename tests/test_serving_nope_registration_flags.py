@@ -7,6 +7,7 @@ def test_zero_tessera_environment(monkeypatch, tmp_path):
     import os
     import sys
     from importlib import reload
+    from importlib.util import find_spec
     from types import ModuleType, SimpleNamespace
 
     import tessera
@@ -88,7 +89,9 @@ def test_zero_tessera_environment(monkeypatch, tmp_path):
     monkeypatch.setitem(sys.modules, config_module, sys.modules.get(config_module))
     del sys.modules[config_module]
     monkeypatch.setattr(serving, "config", None, raising=False)
-    monkeypatch.setitem(sys.modules, "tessera.serving.mla_sparse_sm120", None)
+    mask_module = "tessera.serving.mla_sparse_sm120"
+    stub(mask_module, __spec__=find_spec(mask_module),
+         install=lambda: pytest.fail("stock registration installed the mask override"))
 
     serving.register()
     serving.register()
