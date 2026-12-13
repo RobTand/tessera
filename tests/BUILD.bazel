@@ -998,6 +998,7 @@ ts_py_library(
     ],
     data = [
         "//src/tessera:serving/csrc/dense_schedule.cuh",
+        "//src/tessera:serving/csrc/nvfp4_quant.cuh",
         "//src/tessera:serving/csrc/routed_fused_window.cu",
         "//src/tessera:serving/csrc/two_term_fp8_quant.cuh",
         "data/legacy/e4m3-1024-window-channel-256c.tessera",
@@ -1112,6 +1113,7 @@ ts_py_library(
     ],
     data = [
         "//src/tessera:serving/csrc/dense_schedule.cuh",
+        "//src/tessera:serving/csrc/nvfp4_quant.cuh",
         "//src/tessera:serving/csrc/routed_fused_window.cu",
         "//src/tessera:serving/csrc/two_term_fp8_quant.cuh",
     ],
@@ -1551,6 +1553,7 @@ ts_py_library(
     ],
     data = [
         "//src/tessera:serving/csrc/multi_term_nvfp4.cu",
+        "//src/tessera:serving/csrc/nvfp4_quant.cuh",
         "//src/tessera:serving/csrc/two_term_fp8_quant.cu",
         "//src/tessera:serving/csrc/two_term_fp8_quant.cuh",
     ],
@@ -17455,6 +17458,7 @@ ts_py_library(
     ],
     data = [
         "//src/tessera:serving/csrc/dense_schedule.cuh",
+        "//src/tessera:serving/csrc/nvfp4_quant.cuh",
         "//src/tessera:serving/csrc/routed_fused_window.cu",
         "//src/tessera:serving/csrc/two_term_fp8_quant.cuh",
     ],
@@ -21549,6 +21553,8 @@ ts_py_library(
     ],
     data = [
         "//src/tessera:serving/csrc/dense_schedule.cuh",
+        "//src/tessera:serving/csrc/multi_term_nvfp4.cu",
+        "//src/tessera:serving/csrc/nvfp4_quant.cuh",
         "//src/tessera:serving/csrc/routed_fused_window.cu",
         "//src/tessera:serving/csrc/two_term_fp8_quant.cuh",
     ],
@@ -22008,6 +22014,7 @@ ts_py_library(
     ],
     data = [
         "//src/tessera:serving/csrc/dense_schedule.cuh",
+        "//src/tessera:serving/csrc/nvfp4_quant.cuh",
         "//src/tessera:serving/csrc/routed_fused_window.cu",
         "//src/tessera:serving/csrc/two_term_fp8_quant.cuh",
     ],
@@ -22047,6 +22054,7 @@ ts_py_library(
     ],
     data = [
         "//src/tessera:serving/csrc/dense_schedule.cuh",
+        "//src/tessera:serving/csrc/nvfp4_quant.cuh",
         "//src/tessera:serving/csrc/routed_fused_window.cu",
         "//src/tessera:serving/csrc/two_term_fp8_quant.cuh",
     ],
@@ -22095,6 +22103,7 @@ ts_py_library(
     ],
     data = [
         "//src/tessera:serving/csrc/dense_schedule.cuh",
+        "//src/tessera:serving/csrc/nvfp4_quant.cuh",
         "//src/tessera:serving/csrc/routed_fused_window.cu",
         "//src/tessera:serving/csrc/two_term_fp8_quant.cuh",
     ],
@@ -22129,6 +22138,7 @@ ts_py_library(
     ],
     data = [
         "//src/tessera:serving/csrc/dense_schedule.cuh",
+        "//src/tessera:serving/csrc/nvfp4_quant.cuh",
         "//src/tessera:serving/csrc/routed_fused_window.cu",
         "//src/tessera:serving/csrc/two_term_fp8_quant.cuh",
     ],
@@ -27195,6 +27205,7 @@ ts_py_library(
         "//experiments:configs/stageprev_793_expected.json",
         "//experiments:t8r_speed/ab_arms.sh",
         "//src/tessera:serving/csrc/dense_schedule.cuh",
+        "//src/tessera:serving/csrc/nvfp4_quant.cuh",
         "//src/tessera:serving/csrc/routed_fused_window.cu",
         "//src/tessera:serving/csrc/two_term_fp8_quant.cuh",
     ],
@@ -28924,6 +28935,7 @@ ts_py_library(
     data = [
         "//src/tessera:export.py",
         "//src/tessera:serving/csrc/dense_schedule.cuh",
+        "//src/tessera:serving/csrc/nvfp4_quant.cuh",
         "//src/tessera:serving/csrc/routed_fused_window.cu",
         "//src/tessera:serving/csrc/two_term_fp8_quant.cuh",
         "//src/tessera:structure.py",

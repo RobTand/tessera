@@ -75,8 +75,7 @@
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
 #if TESSERA_ROUTED_FUSED_FP4
-#include <cuda_fp4.h>
-#include <cfloat>
+#include "nvfp4_quant.cuh"
 #endif
 #include <cstdint>
 #include "dense_schedule.cuh"
@@ -2787,55 +2786,7 @@ __device__ __forceinline__ ColMap4 col_map4(const int32_t* d, int n_lo, int w_hi
     return m;
 }
 
-// Quantize one full row per CTA. The second pass reads the FP32 residual.
-template <bool LOW>
-__global__ void quantize_term(const __nv_bfloat16* x, float* residual, uint8_t* q,
-                              uint8_t* sf, float* globals, int k) {
-    constexpr int threads = 256;
-    __shared__ float peaks[threads / 32];
-    const int tid = threadIdx.x;
-    const long start = (long)blockIdx.x * k;
-    auto value = [&](int col) {
-        return LOW ? residual[start + col] : __bfloat162float(x[start + col]);
-    };
-    float peak = 0;
-    for (int i = tid; i < k; i += threads) {
-        float v = value(i);
-        if (!isfinite(v)) __trap();
-        peak = fmaxf(peak, fabsf(v));
-    }
-    for (int d = 16; d; d >>= 1) peak = fmaxf(peak, __shfl_xor_sync(0xffffffff, peak, d));
-    if (!(tid & 31)) peaks[tid >> 5] = peak;
-    __syncthreads();
-    peak = (tid & 31) < threads / 32 ? peaks[tid & 31] : 0.f;
-    for (int d = 4; d; d >>= 1) peak = fmaxf(peak, __shfl_xor_sync(0xffffffff, peak, d, 8));
-    peak = __shfl_sync(0xffffffff, peak, 0);
-    float a = __fdiv_rn(peak, 2688.f) == 0 ? 1.f : fminf(FLT_MAX, __fdiv_rn(2688.f, peak));
-    const long row = (LOW ? (long)gridDim.x : 0) + blockIdx.x;
-    if (!tid) globals[row] = a;
-    for (int pair = tid; pair < k / 2; pair += threads) {
-        float l = value(2 * pair), h = value(2 * pair + 1);
-        float group = fmaxf(fabsf(l), fabsf(h));
-        for (int d = 4; d; d >>= 1) group = fmaxf(group, __shfl_xor_sync(0xffffffff, group, d, 8));
-        __nv_fp8_e4m3 scale(__fmul_rn(__fdiv_rn(group, 6.f), a));
-        float f = float(scale);
-        long index = row * (k / 2) + pair;
-        if (!(pair & 7)) sf[index / 8] = scale.__x;
-        float2 v = f ? make_float2(__fdiv_rn(l * a, f), __fdiv_rn(h * a, f)) : make_float2(0, 0);
-        uint8_t bits = __nv_cvt_float2_to_fp4x2(v, __NV_E2M1, cudaRoundNearest);
-        q[index] = bits;
-        if constexpr (!LOW) {
-            auto subtract = [&](float input, uint8_t nibble) {
-                __nv_fp4_e2m1 code;
-                code.__x = nibble;
-                return __fsub_rn(input, fminf(FLT_MAX, fmaxf(-FLT_MAX, __fdiv_rn(float(code) * f, a))));
-            };
-            residual[start + 2 * pair] = subtract(l, bits & 15);
-            residual[start + 2 * pair + 1] = subtract(h, bits >> 4);
-        }
-    }
-}
-
+// Both terms in one launch of the shared register-resident quantizer.
 std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> quantize_t2(torch::Tensor x) {
     TORCH_CHECK(x.is_cuda() && x.dim() == 2 && x.scalar_type() == torch::kBFloat16,
                 "x must be CUDA bf16 [M, K]");
@@ -2847,17 +2798,11 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> quantize_t2(torch::Tenso
     auto q = torch::empty({2, m, k / 2}, x.options().dtype(torch::kUInt8));
     auto sf = torch::empty({2, m, k / 16}, q.options());
     auto a = torch::empty({2, m}, x.options().dtype(torch::kFloat32));
-    if (m) {
-        auto residual = torch::empty({m, k}, a.options());
-        auto stream = at::cuda::getCurrentCUDAStream();
-        auto input = reinterpret_cast<const __nv_bfloat16*>(x.data_ptr());
-        quantize_term<false><<<m, 256, 0, stream>>>(input, residual.data_ptr<float>(), q.data_ptr<uint8_t>(),
-                                                   sf.data_ptr<uint8_t>(), a.data_ptr<float>(), k);
-        C10_CUDA_KERNEL_LAUNCH_CHECK();
-        quantize_term<true><<<m, 256, 0, stream>>>(input, residual.data_ptr<float>(), q.data_ptr<uint8_t>(),
-                                                  sf.data_ptr<uint8_t>(), a.data_ptr<float>(), k);
-        C10_CUDA_KERNEL_LAUNCH_CHECK();
-    }
+    if (m)
+        tessera::nvfp4_quant::launch_quantize<false>(
+            reinterpret_cast<const __nv_bfloat16*>(x.data_ptr()), q.data_ptr<uint8_t>(), sf.data_ptr<uint8_t>(),
+            a.data_ptr<float>(), nullptr, nullptr, nullptr, (int)m, 1, (int)k, 2, x.get_device(),
+            at::cuda::getCurrentCUDAStream());
     return {q, sf, a};
 }
 

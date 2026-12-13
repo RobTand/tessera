@@ -1614,6 +1614,7 @@ ts_py_library(
     ],
     data = [
         "serving/csrc/dense_schedule.cuh",
+        "serving/csrc/nvfp4_quant.cuh",
         "serving/csrc/routed_fused_window.cu",
         "serving/csrc/two_term_fp8_quant.cuh",
     ],
@@ -2024,6 +2025,7 @@ ts_py_library(
         "serving/csrc/mhc_fused.cu",
         "serving/csrc/mla_prefill_mg.cu",
         "serving/csrc/multi_term_nvfp4.cu",
+        "serving/csrc/nvfp4_quant.cuh",
         "serving/csrc/rdna_quant.cu",
         "serving/csrc/rdna_quant.cuh",
         "serving/csrc/rdna_regdirect.cu",
@@ -2163,6 +2165,7 @@ ts_py_library(
         "serving/csrc/mhc_fused.cu",
         "serving/csrc/mla_prefill_mg.cu",
         "serving/csrc/multi_term_nvfp4.cu",
+        "serving/csrc/nvfp4_quant.cuh",
         "serving/csrc/rdna_quant.cu",
         "serving/csrc/rdna_quant.cuh",
         "serving/csrc/rdna_regdirect.cu",
