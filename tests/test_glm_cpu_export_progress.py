@@ -100,6 +100,31 @@ def _bindings(tmp_path,inputs):
     return _bound(tmp_path/'bindings.json',json.dumps(doc).encode())
 
 
+def test_cpu_export_forwards_selected_manifest_pin(tmp_path, monkeypatch):
+    module = driver()
+    binding = _bindings(tmp_path, module.INPUTS)
+    doc = json.loads(Path(binding["path"]).read_bytes())
+    doc.update(output=str(tmp_path / "out"), source_digest_cache=str(tmp_path / "cache"),
+               progress_directory=str(tmp_path / "progress"))
+    inputs = doc["inputs"]
+    selected = inputs["selected_manifest"] = _bound(tmp_path / "selected.json", json.dumps({
+        "schema": "tessera.cached_units.v2", "source": {"files": {}}, "served_activation_policy": {}}).encode())
+    inputs["selected_manifest_receipt"] = _bound(tmp_path / "receipt.json", json.dumps({
+        "schema": "prismaquant.tessera_selected_cache_handoff.v1", "manifest_sha256": selected["sha256"],
+        "assignment_sha256": inputs["assignment"]["sha256"]}).encode())
+    binding = _bound(tmp_path / "bindings.json", json.dumps(doc).encode())
+    module.__file__ = str(tmp_path / "tools/runner.py")
+    module.sys = SimpleNamespace(path=[])
+    monkeypatch.setattr(module.os, "sched_getaffinity", lambda _: range(doc["intake_threads"] + 1))
+    exporter = tmp_path / "src/tessera/export_serving.py"
+    exporter.parent.mkdir(parents=True)
+    exporter.write_text("save_serving_shard = None\ndef main(): raise SystemExit('dispatch')\n")
+    with pytest.raises(SystemExit, match="dispatch"):
+        module.main(["--bindings", binding["path"], "--bindings-sha256", binding["sha256"]])
+    argv = module.sys.argv
+    assert argv[argv.index("--cached-units-sha256") + 1] == selected["sha256"]
+
+
 def _repo(path):
     import subprocess
     path.mkdir()

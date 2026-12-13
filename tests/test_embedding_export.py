@@ -239,7 +239,9 @@ def test_partition_cached_manifest_uses_one_snapshot(tmp_path, monkeypatch):
                "--partition", "0/1", "--partition-runtime-image", "tessera/test@sha256:" + "0" * 64)
     assert swapped == [True]
     part_manifest = json.loads((part_out / export_serving.WIRE_MANIFEST_NAME).read_text())
-    assert part_manifest["export_partition"]["identity"]["options"]["cached_units_sha256"] == expected_raw_sha256
+    options = part_manifest["export_partition"]["identity"]["options"]
+    assert options["cached_units_sha256"] == expected_raw_sha256
+    assert options["cached_units_trust"] == "pinned"
     assert part_manifest["cached_units"]["manifest_sha256"] == expected_canonical_sha256
     assert part_manifest["cached_units"]["manifest_raw_sha256"] == expected_raw_sha256
     assert part_manifest["cached_units"]["manifest_trust"] == "pinned"

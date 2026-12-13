@@ -482,7 +482,7 @@ def test_cached_packaging_never_calls_encoder(encoded, monkeypatch):
     assert accepted.blob == encoded[1]
 
 
-@pytest.mark.parametrize("historical,pinned", [(False, False), (True, False), (True, True)])
+@pytest.mark.parametrize("historical,pinned", [(False, False), (True, False), (False, True)])
 def test_export_consumes_complete_bundle_without_encoder(tmp_path, encoded, monkeypatch, historical, pinned):
     from safetensors import safe_open
     from safetensors.torch import save_file
