@@ -421,8 +421,9 @@ the enclosing Flux job's broker URI and job identity are not test inputs.
 Re-stamped 2026-11-10 for the Flux migration at `d6b30853`.
 `experiments/ts91_chain.sh` and
 `experiments/submit_gb_d1_producer.sh` use `tools/_flux_gpu_jobspec.py` to
-submit and collect through `--submit`, with an explicit preview mode. Their
-retained 45/60-minute requests and the 48 GiB D1 request are refused under
+submit and collect through `--submit`, with an explicit preview mode. Each
+caller accepts only its named modes and refuses any other value with exit 2.
+Their retained 45/60-minute requests and the 48 GiB D1 request are refused under
 the current 10-minute, 32 GiB cap. The renderer remains available for review.
 The gate writes `tessera.gate_result.v2` and `tessera.gate_aggregate.v2`.
 Job metadata uses `tessera.job_meta.v2`; graph arms use `tessera.graph_arm.v2`.
@@ -10870,7 +10871,9 @@ The caller requires both selectors by name and never derives them from the curre
 The exporter owner authenticates the producer before constructing the commands.
 `tools/_flux_gpu_jobspec.py` submits and collects the three Flux GPU requests
 by default through this caller; `SUBMIT=render` prints them for review.
+`SUBMIT` accepts only `0`, `1` and `render`.
 `experiments/ts91_chain.sh` also submits by default and previews with `FLUX_SUBMIT=0`.
+`FLUX_SUBMIT` accepts only `0` and `1`.
 The retained 45/60-minute and 48 GiB requests exceed the launcher's current
 submission limits and are refused. Transport evidence does not qualify the
 producer workload or its numerical results.

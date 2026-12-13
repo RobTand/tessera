@@ -8,11 +8,12 @@
 # Every submission also carries the explicit genuine producer source.
 # usage: TESSERA_PRODUCER_PYTHON=/abs/venv/bin/python \
 #        TESSERA_PRODUCER_SOURCE=/abs/frozen/src/tessera \
-#        [SUBMIT=0] submit_gb_d1_producer.sh
+#        [SUBMIT=0|1|render] submit_gb_d1_producer.sh
 # Run with cwd = the Tessera checkout. Optional overrides: CENSUS_ROOT,
 # PRODUCER_AUTHORITY, PART_IMAGE, ROUTED_CACHE, INPUT_SCALES, PROFILE.
-# SUBMIT=render previews three Flux GPU commands; SUBMIT=1 submits and
-# collects each bounded job. Current requests need size/duration decisions.
+# SUBMIT=render previews three Flux GPU commands; SUBMIT=1 (the default)
+# submits and collects each bounded job. Any other SUBMIT value is refused.
+# Current requests need size/duration decisions.
 # The preflight imports
 # torch and hashes the installed package. Run SUBMIT=0 as a Flux CPU job for processor proof.
 #
@@ -53,12 +54,13 @@ ROUTED_CACHE=${ROUTED_CACHE:-/mnt/shared/tessera-measurements/t16-coverage-20260
 U=/mnt/shared/tessera-measurements/glm-canonical-census-20260908/activation-runtime-allocation-20260911/union-a4a8a16-01/cache
 SCALES=${INPUT_SCALES:-$U/input_scales.safetensors}
 PROFILE=${PROFILE:-0}
-SUBMIT=${SUBMIT:-1}
+SUBMIT=${SUBMIT-1}
 RENDER="$(cd "$(dirname "$0")/.." && pwd)/tools/_flux_gpu_jobspec.py"
 TESSERA_HEAD_HISTORICAL=414e5a257a76887aea754041a9fe019707da9e1a
 
 refuse() { echo "[submit_gb_d1_producer] refuse: $*" >&2; exit 2; }
 
+case "$SUBMIT" in 0|1|render) ;; *) refuse "SUBMIT=$SUBMIT must be 0, 1, or render";; esac
 [ -n "$PY" ] || refuse "TESSERA_PRODUCER_PYTHON is not set: name the producer interpreter that will run the exporter"
 case "$PY" in
   /*) ;;

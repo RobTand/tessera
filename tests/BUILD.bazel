@@ -31329,7 +31329,6 @@ ts_py_test(
         "//src/tessera:serving/runtime_image",
         "//src/tessera:serving/tied_vocab",
         "//src/tessera:source_digest_cache",
-        "//tools:_flux_gpu_jobspec",
     ],
     lane = "torch",
     args = [
@@ -31359,7 +31358,6 @@ ts_py_test(
         "//src/tessera:serving/runtime_image",
         "//src/tessera:serving/tied_vocab",
         "//src/tessera:source_digest_cache",
-        "//tools:_flux_gpu_jobspec",
     ],
     lane = "bytes",
     args = [
@@ -31374,6 +31372,7 @@ ts_py_library(
         "test_ts944_caller_forwarding.py",
     ],
     data = [
+        "//experiments:runtime_image.sh",
         "//experiments:submit_gb_d1_producer.sh",
         "//experiments:t16_census/export_census_stub.sh",
         "//experiments:t8_census/export_routed_part.sh",
@@ -31382,6 +31381,7 @@ ts_py_library(
     ],
     deps = [
         "//src/tessera:producer_authority",
+        "//tools:_flux_gpu_jobspec",
         ":box_artifacts",
     ],
 )
