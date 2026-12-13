@@ -100,10 +100,13 @@ on a machine with no GPU.
 """
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
+import os
 import re
 from functools import lru_cache
+from operator import is_not
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Mapping
@@ -3988,15 +3991,40 @@ def _validate_construction_disagreements(entry: Mapping[str, Any], where: str) -
             "regenerate the block with tools/tessera_update_construction_block.py")
 
 
+_PACKAGED_LOADERS = (load_serving_contract, contract_path, validate_serving_contract)
+
+
+@lru_cache(maxsize=1)
+def _packaged_construction(_file_state):
+    """The validated ``construction`` block for one on-disk state of the packaged file."""
+    return load_serving_contract().get("construction")
+
+
 def _construction_entries(architectures, contract=None):
-    payload = contract if contract is not None else load_serving_contract()
-    block = payload.get("construction")
+    """Entries of ``contract``, else of the packaged file, parsed once per file state.
+
+    A replaced loader, path or validator (a test, a producer) reads uncached.
+    The cached block is shared, so its entries are yielded as deep copies.
+    """
+    loaders = (load_serving_contract, contract_path, validate_serving_contract)
+    if contract is not None or any(map(is_not, loaders, _PACKAGED_LOADERS)):
+        payload = contract if contract is not None else load_serving_contract()
+        block, fresh = payload.get("construction"), lambda entry: entry
+    else:
+        path = contract_path()
+        if isinstance(path, os.PathLike):
+            st = os.stat(path)
+            block = _packaged_construction(
+                (os.fspath(path), st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size))
+        else:
+            block = cached_serving_contract().get("construction")
+        fresh = copy.deepcopy
     if not block:
         return
     wanted = [architectures] if isinstance(architectures, str) else list(architectures or ())
     for entry in block["architectures"]:
         if entry["architecture"] in wanted:
-            yield entry
+            yield fresh(entry)
 
 
 def construction_entry(architectures, contract: Mapping[str, Any] | None = None):

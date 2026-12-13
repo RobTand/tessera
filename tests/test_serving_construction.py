@@ -6,11 +6,15 @@ available, but do not add a second active row for an architecture.
 """
 from __future__ import annotations
 
+import copy
 import json
+import os
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
+from tessera.serving import contract
 from tessera.serving.contract import (
     CONSTRUCTION_CENSUS_SCHEMA, CONSTRUCTION_SCHEMA, classify_construction,
     construction_entry, construction_entry_from_receipt, load_serving_contract,
@@ -86,6 +90,54 @@ def test_lfm_routes_the_routed_expert_stack():
         entry, "model.layers.2.feed_forward.experts")
     assert verdict == "offered", (verdict, pattern)
     assert pattern == "model.layers.*.feed_forward.experts"
+
+
+@pytest.fixture
+def parses(monkeypatch):
+    """Each JSON parse during the test: the packaged contract costs one per load."""
+    calls, real = [], json.loads
+    monkeypatch.setattr(json, "loads", lambda *args, **kwargs: (calls.append(1), real(*args, **kwargs))[1])
+    return calls
+
+
+def test_construction_entry_parses_an_unchanged_packaged_contract_once(parses):
+    expected = construction_entry(["Qwen3ForCausalLM"])
+    parses.clear()
+    assert [construction_entry(["Qwen3ForCausalLM"]) for _ in range(3)] == [expected] * 3
+    assert parses == [], "an unchanged packaged contract was parsed and validated again"
+
+
+def test_a_changed_packaged_file_state_is_parsed_again_once(parses, monkeypatch):
+    expected = construction_entry(["Qwen3ForCausalLM"])
+    packaged, real = os.fspath(contract.contract_path()), os.stat
+    def touched(path, *args, **kwargs):
+        st = real(path, *args, **kwargs)
+        return st if os.fspath(path) != packaged else SimpleNamespace(
+            st_dev=st.st_dev, st_ino=st.st_ino, st_mtime_ns=st.st_mtime_ns + 1, st_size=st.st_size)
+    monkeypatch.setattr(os, "stat", touched)
+    parses.clear()
+    assert [construction_entry(["Qwen3ForCausalLM"]) for _ in range(2)] == [expected] * 2
+    assert parses == [1], "a new file state must be parsed exactly once"
+
+
+def test_mutating_a_returned_entry_does_not_change_the_next_answer():
+    entry = construction_entry(["Qwen3ForCausalLM"])
+    expected = copy.deepcopy(entry)
+    for value in entry.values():
+        if isinstance(value, (dict, list)):
+            value.clear()
+    entry.clear()
+    assert construction_entry(["Qwen3ForCausalLM"]) == expected
+
+
+@pytest.mark.parametrize("name", ["load_serving_contract", "contract_path", "validate_serving_contract"])
+def test_a_replaced_contract_loader_is_called_on_every_lookup(name, monkeypatch):
+    construction_entry(["Qwen3ForCausalLM"])
+    calls, real = [], getattr(contract, name)
+    monkeypatch.setattr(contract, name, lambda *args, **kwargs: (calls.append(1), real(*args, **kwargs))[1])
+    construction_entry(["Qwen3ForCausalLM"])
+    construction_entry(["Qwen3ForCausalLM"])
+    assert calls == [1, 1], f"a replaced {name} was bypassed by the construction cache"
 
 
 def test_an_uncensused_architecture_answers_none_rather_than_yes():
