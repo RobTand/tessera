@@ -424,9 +424,11 @@ the enclosing Flux job's broker URI and job identity are not test inputs.
 Re-stamped 2026-11-10 for the Flux migration at `d6b30853`.
 `experiments/ts91_chain.sh` and
 `experiments/submit_gb_d1_producer.sh` use `tools/_flux_gpu_jobspec.py` to
-submit and collect through `--submit`, with an explicit preview mode. Their
-retained 45/60-minute requests and the 48 GiB D1 request are refused under
-the current 10-minute, 32 GiB cap. The renderer remains available for review.
+submit and collect through `--submit`, with an explicit preview mode. Each
+caller accepts only its named modes and refuses any other value with exit 2.
+Their retained 45/60-minute requests and the 48 GiB D1 request are above the
+10-core, 32 GiB, 10-minute limits. Render and submission both refuse them
+unless `FLEET_MASTER_APPROVED` names the fleet-master approval.
 The gate writes `tessera.gate_result.v2` and `tessera.gate_aggregate.v2`.
 Job metadata uses `tessera.job_meta.v2`; graph arms use `tessera.graph_arm.v2`.
 These job and arm records carry `flux_job_id`. Readers use `pb_action` only
@@ -6078,8 +6080,14 @@ The GPU command includes a
 job name, cwd, null input and separate shared output/error paths. It requires
 a positive explicit-unit walltime and an owned directory below `/mnt/shared`,
 seeds HOME and the suite thread limits, and prints `RENDERED, NOT SUBMITTED`
-on stderr. Requests above 10 cores or 32 GiB require
-`--fleet-master-approved <approval reference>`. GPU placement has no implicit
+on stderr. A request above 10 cores, 32 GiB or 10 minutes requires
+`--fleet-master-approved <approval reference>`. `require_approved_limits` is
+the one owner of this rule. Render and `--submit` both call it, and a refusal
+exits 2 with the exceeded bound. Submission also refuses an argv that is not
+a render line for the checked request: it accepts only the options that
+render emits, with one `--resources-shape` and one `-t` equal to the checked
+values. `submission.json` and `receipt.json` record
+the approval reference, or `null`. GPU placement has no implicit
 host pin. The renderer never submits or changes a caller's declared size.
 
 `launch.json` records the selected URI and client, SHA256 of the exact
@@ -10891,10 +10899,13 @@ The caller requires both selectors by name and never derives them from the curre
 The exporter owner authenticates the producer before constructing the commands.
 `tools/_flux_gpu_jobspec.py` submits and collects the three Flux GPU requests
 by default through this caller; `SUBMIT=render` prints them for review.
+`SUBMIT` accepts only `0`, `1` and `render`.
 `experiments/ts91_chain.sh` also submits by default and previews with `FLUX_SUBMIT=0`.
-The retained 45/60-minute and 48 GiB requests exceed the launcher's current
-submission limits and are refused. Transport evidence does not qualify the
-producer workload or its numerical results.
+`FLUX_SUBMIT` accepts only `0` and `1`.
+The retained 45/60-minute and 48 GiB requests are above the launcher's limits.
+Render and submission refuse them unless `FLEET_MASTER_APPROVED` names the approval.
+Each caller forwards that value unchanged as `--fleet-master-approved`.
+Transport evidence does not qualify the producer workload or its numerical results.
 The preflight imports torch and hashes the installed package, so run it in an admitted job.
 
 `SUBMIT=0` authenticates the producer without submission or GPU work. Run this CPU entry as a Flux CPU job.
