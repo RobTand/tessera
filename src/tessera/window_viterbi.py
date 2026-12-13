@@ -1050,8 +1050,9 @@ class _CaptureUnsyncedError(RuntimeError):
 def _join(current, warm):
     """Order ``current`` after ``warm``, or else drain ``warm``.
 
-    The caller of a failed capture runs the plan eagerly on ``current``, over
-    the buffers that the warm-up writes on ``warm``.  When neither step
+    After a failed capture the caller's stream can run work over the
+    buffers that the warm-up writes on ``warm``: the TCQ plan's eager
+    fallback, or a later call that reuses their memory.  When neither step
     works, those buffers can still be written, and the caller must drop the
     plan without running it.
     """
