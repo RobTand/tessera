@@ -7569,6 +7569,13 @@ fixture outputs do too. New shipping structures still add ordinary fixtures
 and re-base the identity; baseline-neutral witnesses are only for newly found
 blind spots inside a structure the live identity already claimed to cover.
 
+Two witnesses pass a seeded output diagonal through `ActivationSource.hout_diags`
+(#2914). Row zero has more weight than all other rows together. Both witnesses
+weight the trellis. E4M3 q1024 uses the weighted CHANNEL median without a refit.
+E2M1x2 q768 uses one plain LUT refit. Both disable LDLQ to isolate row weighting.
+Each contribution adds zero bytes to the identity hash while it matches its
+SHA-256 at `30dccb581`. A change to either encoded contribution changes the ID.
+
 The E2M1x2 identity fixtures cover the research WINDOW L12 recipe at q768 and
 the research TCQ recipe at q896. The served q896 witness uses `served_recipe`
 to encode the A4 WINDOW L14 wire with LUT16 scales. Its §1g
