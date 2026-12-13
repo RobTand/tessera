@@ -22,7 +22,7 @@ from tessera.serving.scheme import FUSED_WINDOW_DENSE_SYMBOL
 from tessera.serving.storage import storage_identity
 from tessera.serving.telemetry import (DECODER_NATIVE_FUSED_WINDOW_DENSE_BF16, DECODER_TORCH_STOCK,
                                        DECODER_TORCH_WINDOW, emit_route)
-from tools.served_kl import full_vocab_kl_rows, summarize
+from tools.served_kl import LOGIT_SCHEMA, WINDOW_STORAGE, full_vocab_kl_rows, load_corpus, load_window, summarize
 from tools.tessera_served_kl import main
 
 
@@ -133,7 +133,7 @@ def write_schemes(checkpoint, fault):
 
 
 def run_window(tmp_path, fault="", *, explicit=False, limit=1, engine=None, platform="gfx1201", pairs=None,
-               probed=None):
+               probed=None, compact=False):
     """Score one synthetic window; ``probed`` is the device platform when it differs from ``--platform``."""
     gate = tmp_path / "gate.safetensors"
     ids = torch.tensor([[0, 1, 0], [0, 1, 0]])
@@ -149,6 +149,8 @@ def run_window(tmp_path, fault="", *, explicit=False, limit=1, engine=None, plat
         teacher = teacher.astype("float32")
     if fault == "teacher rows":
         teacher = teacher[:1]
+    if compact:
+        teacher = teacher.astype("<f4")
     records = []
     for name in ("first.npy", "other.npy"):
         path = tmp_path / name
@@ -156,6 +158,8 @@ def run_window(tmp_path, fault="", *, explicit=False, limit=1, engine=None, plat
         record = {"path": name, "sha256": digest(path), "byte_count": path.stat().st_size}
         if explicit:
             record.update(shape=[2, 2], dtype="float64")
+        if compact:
+            record.update(dtype="float32")
         records.append(record)
     if fault == "unscored window SHA":
         records[1]["sha256"] = "0" * 64
@@ -165,6 +169,8 @@ def run_window(tmp_path, fault="", *, explicit=False, limit=1, engine=None, plat
     header = ({"model": "bf16-teacher", "model_dtype": "bfloat16", "vocab_size": 2} if explicit
               else {"shape": [2, 2, 2], "stored_dtype": "float64"})
     header.update(windows=records, model_sha256="1" * 64, gate_ids_sha256=digest(gate))
+    if compact:
+        header.update(schema=LOGIT_SCHEMA, stored_dtype="float32")
     if fault == "partial dtype":
         header["model_dtype"] = "float16"
     elif fault == "partial bfloat16":
@@ -274,9 +280,12 @@ def run_window(tmp_path, fault="", *, explicit=False, limit=1, engine=None, plat
     return json.loads(args.out.read_bytes())
 
 
+@pytest.mark.parametrize("compact", [False, True], ids=["fp64-logp", "compact-fp32"])
 @pytest.mark.parametrize("explicit", [False, True])
-def test_receipt(tmp_path, explicit):
-    receipt = run_window(tmp_path, explicit=explicit)
+def test_receipt(tmp_path, explicit, compact):
+    receipt = run_window(tmp_path, explicit=explicit, compact=compact)
+    assert receipt["teacher"]["stored_dtype"] == ("float32" if compact else "float64")
+    assert {w["dtype"] for w in receipt["teacher"]["windows"]} == {receipt["teacher"]["stored_dtype"]}
     assert receipt["status"] == "pass" and receipt["schema"] == "tessera.served-kl/1"
     assert receipt["gate_ids"]["scored_positions"] == receipt["positions"] == 2
     assert receipt["teacher"]["model"] == "bf16-teacher"
@@ -373,6 +382,54 @@ def test_refuses_receipt(tmp_path, fault, message):
     with pytest.raises(ValueError, match="^" + message.format(root=re.escape(str(tmp_path))) + "$"):
         run_window(tmp_path, fault)
     assert not (tmp_path / "out.json").exists()
+
+
+def compact_window(tmp_path, dtype, *, schema=LOGIT_SCHEMA, record_dtype=None, storage=None, fill=None):
+    """Write one PrismaQuant teacher window of raw head logits and read it back."""
+    gate = tmp_path / "gate.safetensors"
+    save_file({"input_ids": torch.tensor([[0, 1, 0]])}, str(gate))
+    logits = (torch.randn(2, 5, generator=torch.Generator().manual_seed(6186)) * 8).to(getattr(torch, dtype))
+    if fill is not None:
+        logits[0, 0] = fill
+    raw = logits.view(torch.int16).numpy().view("<u2") if dtype == "bfloat16" else logits.numpy()
+    path = tmp_path / "w.npy"
+    np.save(path, raw.astype(storage or WINDOW_STORAGE[dtype]))
+    record = {"path": "w.npy", "sha256": digest(path), "byte_count": path.stat().st_size, "shape": [2, 5],
+              "dtype": record_dtype or dtype}
+    header = {"model": "bf16-teacher", "model_dtype": "bfloat16", "vocab_size": 5, "shape": [1, 2, 5],
+              "stored_dtype": dtype, "windows": [record], "model_sha256": "1" * 64, "gate_ids_sha256": digest(gate)}
+    if schema is not None:
+        header["schema"] = schema
+    manifest = tmp_path / "teacher_logits.json"
+    manifest.write_text(json.dumps(header))
+    _, _, teacher, records = load_corpus(manifest, gate)
+    return logits, teacher, *load_window(tmp_path, records[0], (2, 5))
+
+
+@pytest.mark.parametrize("dtype", ["bfloat16", "float16", "float32"])
+def test_compact_window_is_fp64_logp_of_its_logits(tmp_path, dtype):
+    logits, teacher, window, identity = compact_window(tmp_path, dtype)
+    logp = logits.double().log_softmax(-1)
+    assert window.dtype == torch.float64 and torch.equal(window, logp)
+    student = torch.randn(2, 5, generator=torch.Generator().manual_seed(2))
+    assert full_vocab_kl_rows(window, student, targets=[1, 0]) == full_vocab_kl_rows(logp, student, targets=[1, 0])
+    assert teacher["stored_dtype"] == identity["dtype"] == dtype and identity["shape"] == [2, 5]
+
+
+@pytest.mark.parametrize(("dtype", "change", "message"), [
+    ("float64", {}, "teacher schema or stored_dtype"),
+    ("bfloat16", {"schema": None}, "teacher schema or stored_dtype"),
+    ("float32", {"schema": "prismaquant.pact_teacher_logits.v3"}, "teacher schema or stored_dtype"),
+    ("float64", {"schema": "prismaquant.pact_teacher_logits.v3"}, "teacher schema or stored_dtype"),
+    ("bfloat16", {"record_dtype": "float16"}, "teacher window dtype differs from stored_dtype"),
+    ("bfloat16", {"storage": ">u2"}, "{root}/w\\.npy: dtype"),
+    ("bfloat16", {"storage": "<f4"}, "{root}/w\\.npy: dtype"),
+    ("float16", {"fill": float("nan")}, "{root}/w\\.npy: nonfinite teacher logits"),
+    ("bfloat16", {"fill": float("inf")}, "{root}/w\\.npy: nonfinite teacher logits"),
+])
+def test_compact_window_refusals(tmp_path, dtype, change, message):
+    with pytest.raises(ValueError, match="^" + message.format(root=re.escape(str(tmp_path))) + "$"):
+        compact_window(tmp_path, dtype, **change)
 
 
 @pytest.mark.parametrize("limit", [-1, 0, 3])
