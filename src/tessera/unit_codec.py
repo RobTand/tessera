@@ -840,7 +840,7 @@ class ParsedMetadata:
     code: "ConvCode | None"
     grid: PayloadGrid
     chunks: "dict[PlaneKind, bytes]"
-    completion_limit: int
+    completion_limit: int | None
     widths: "tuple[int, ...]"
     n_released: int
     release_counts: tuple[int, ...] | None

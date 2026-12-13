@@ -36,7 +36,7 @@ import weakref
 import torch
 
 from .errors import GrammarError
-from .manifest import RotationState
+from .manifest import RotationState, rotation_block_for
 
 __all__ = [
     "Diagonals",
@@ -268,38 +268,6 @@ def hadamard_block(size: int, device=None) -> torch.Tensor:
     return matrix / (size ** 0.5)
 
 
-def _block_size(columns: int, cap: int = 128) -> int:
-    """Largest power of two that divides ``columns``, capped.
-
-    Real hidden sizes are rarely powers of two (5120 = 2^10 x 5), so a full
-    Hadamard does not fit and the transform is applied blockwise.  The cap
-    keeps the block small enough that the rotation stays cheap and local.
-    """
-    size = 1
-    while size * 2 <= cap and columns % (size * 2) == 0:
-        size *= 2
-    return size
-
-
-def rotation_block_for(state: RotationState, columns: int) -> int:
-    """The rotation block a ``columns``-wide artifact carries: derived, never
-    stored.
-
-    The wire has no rotation-block field, so writer and reader must agree on
-    it as a pure function of what the wire does carry -- the rotation state
-    and the geometry's width.  This is ``apply_rotation``'s own default
-    (``_block_size``: the largest power of two dividing the width, capped at
-    128) stated once, read by ``unit_artifact``'s writer to refuse any unit
-    rotated at a block the wire cannot represent, and by both body parsers to
-    rebuild the block instead of assuming 128 (tessera#210 -- below 128
-    columns the assumption was a reshape error in the reader; elsewhere it
-    substituted a rotation the encoder never applied).
-    """
-    if state is RotationState.NONE:
-        return 1
-    return _block_size(columns)
-
-
 def apply_rotation(
     weights: torch.Tensor, state: RotationState, block: int | None = None
 ) -> "tuple[torch.Tensor, int]":
@@ -319,7 +287,7 @@ def apply_rotation(
             "consumer, which is a model-level contract, not a per-unit branch."
         )
     cols = weights.shape[1]
-    size = block or _block_size(cols)
+    size = block or rotation_block_for(state, cols)
     if size == 1:
         return weights.to(torch.float32), 1
     if cols % size:
@@ -382,7 +350,7 @@ def transport_metric(
     work = metric.to(torch.float32)
     if state is not RotationState.NONE:
         cols = work.shape[-1]
-        size = block if block is not None else _block_size(cols)
+        size = block if block is not None else rotation_block_for(state, cols)
         if size > 1:
             if cols % size:
                 raise GrammarError(

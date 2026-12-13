@@ -3086,7 +3086,6 @@ ts_py_library(
     deps = [
         ":__init__",
         ":alphabet",
-        ":diagonals",
         ":errors",
         ":manifest",
         ":planes",

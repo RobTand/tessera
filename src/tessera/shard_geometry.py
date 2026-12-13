@@ -5,7 +5,7 @@ from fractions import Fraction
 from math import lcm
 
 from .errors import GrammarError
-from .manifest import ArrangementMode, BodyKind, RotationState, scale_block_columns
+from .manifest import ArrangementMode, BodyKind, RotationState, rotation_block_for, scale_block_columns
 from .planes import PlaneKind
 
 
@@ -41,8 +41,6 @@ def unsliceable_reason(rotation, block, columns) -> "str | None":
     """
     state = RotationState(rotation)
     if state is not RotationState.NONE:
-        from .diagonals import rotation_block_for   # imports torch: only to name the block
-
         return (
             f"refusing to slice a rotated unit: {state.name} rotation is a "
             f"{rotation_block_for(state, columns)}-column block structure a "

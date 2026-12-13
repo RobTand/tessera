@@ -50,6 +50,7 @@ from .planes import (
 __all__ = [
     "SCHEMA_ID",
     "RotationState",
+    "rotation_block_for",
     "ContainerClass",
     "ArrangementMode",
     "BranchIdentity",
@@ -89,6 +90,17 @@ class RotationState(IntEnum):
 
     NONE = 0
     R_IN_ONLY = 1
+
+
+def rotation_block_for(state: RotationState, columns: int) -> int:
+    """The wire derives the rotation block from the state and column count.
+
+    The lowest set bit gives the largest power of two that divides the width.
+    The Hadamard block has a maximum width of 128 columns.
+    """
+    if state is RotationState.NONE:
+        return 1
+    return min(128, columns & -columns) if columns else 128
 
 
 class ContainerClass(IntEnum):
