@@ -1009,6 +1009,60 @@ def test_a_source_shard_named_as_the_sidecar_is_refused_before_any_encode(
     assert not (tmp_path / "out" / "config.json").exists()
 
 
+def test_a_minor_9_role_is_cut_from_its_store_spans_and_its_fetched_table():
+    """Codex R1 P1-6 on #3086: ``serving.sharding.shard_role_from_spans`` took no
+    ``shared_tables``, so the serving seam refused every minor-9 role.  A rank fetches the
+    role's spans and its one table from a ``TierStore`` (``fetch_shared_tables``) and builds
+    the shard that the self-contained unit builds, held whole and cut on both axes: the
+    decoded weights are bit-exact, and only the parent digest names the other parent."""
+    from tessera.container import parse_head
+    from tessera.decode import reconstruct_unit
+    from tessera.export import encode_linear
+    from tessera.serving.sharding import (AXIS_COLUMNS, AXIS_ROWS, RoleShard, ShardPlan, role_byte_spans,
+                                          shard_role_from_spans)
+    from tessera.serving.tier_store import (LoopbackRdmaTransport, RdmaRemoteRamdiskTier, TierStore,
+                                            fetch_shared_tables)
+    from tessera.shared_alphabet import strip_shared_alphabet
+    from tessera.tp_byte_slices import verified_generations
+
+    weights = torch.randn(48, 96, generator=torch.Generator().manual_seed(3))
+    v1 = encode_linear(weights, grid=E4M3_GRID, q256=1024, scale_refit=0, trellis_weighting="scale").blob
+    v2, key, table = strip_shared_alphabet(v1)
+    uid = parse_head(v2).manifest.branch.unit_id
+    store = TierStore([RdmaRemoteRamdiskTier(
+        LoopbackRdmaTransport({uid: v2, f"alphabet.{key}": table}, generations=verified_generations({uid: v2})),
+        memoryview(bytearray(max(len(v2), len(table)))), bandwidth_bytes_per_s=1.0)])
+    tables = fetch_shared_tables(store, {key: len(table)})
+    assert tables == {key: table}
+
+    def fetch(blob, spans, read=None):
+        fetched = {}
+        for span in spans:
+            if read is None:
+                fetched[span] = blob[span.offset_bytes:span.offset_bytes + span.length_bytes]
+            else:
+                buffer = torch.empty(span.length_bytes, dtype=torch.uint8)
+                read(span, buffer)
+                fetched[span] = buffer.numpy().tobytes()
+        return fetched
+
+    plans = [ShardPlan("m", 48, 96, 48, 96, 0, 1, None, (RoleShard("weight", 48, 0, 48, 1),)),
+             ShardPlan("m", 48, 96, 24, 96, 1, 2, AXIS_ROWS, (RoleShard("weight", 48, 24, 48, 2),)),
+             ShardPlan("m", 48, 96, 48, 32, 2, 3, AXIS_COLUMNS, (RoleShard("weight", 96, 64, 96, 3),))]
+    for plan in plans:
+        (role,) = plan.roles
+        spans = role_byte_spans(v2, plan, role)
+        got = shard_role_from_spans(v2, fetch(v2, spans, store.read_into), plan, role, shared_tables=tables)
+        want = shard_role_from_spans(v1, fetch(v1, role_byte_spans(v1, plan, role)), plan, role)
+        assert torch.equal(reconstruct_unit(got.unit, got.forests, got.code),
+                           reconstruct_unit(want.unit, want.forests, want.code)), plan.axis
+        if plan.axis is None:
+            assert got.manifest.shared_alphabet_sha256.hex() == key
+        else:
+            assert got.unit.parent_digest == parse_head(v2).manifest.manifest_digest()
+            assert got.manifest.payload_digest == want.manifest.payload_digest, plan.axis
+
+
 def test_validate_nvfp4_routed_input_scales_uses_logical_expert_and_source_projection():
     """Preflight resolves logical donor keys (including LFM w1/w3/w2 spellings)
     to storage sidecar keys and refuses missing or non-finite/non-positive donor scales."""

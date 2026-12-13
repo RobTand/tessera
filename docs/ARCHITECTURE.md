@@ -10081,8 +10081,11 @@ verify. No reader hydrates: that would hash each region three times
 
 **What a rank reads.** A minor-9 unit's plan has no `alphabet` span, so
 `tp_byte_slices` fetches no table per unit. `tier_store.fetch_shared_tables`
-reads each distinct table once from the store unit `alphabet.<sha256 hex>`,
-and the assembler verifies it against each unit that names it.
+reads each distinct table once from the store unit `alphabet.<sha256 hex>`
+into a host buffer (`device="cpu"`, whatever the default device), and the
+assembler verifies it against each unit that names it. The serving seam
+`serving.sharding.shard_role_from_spans` takes `shared_tables` and passes it
+to `assemble_rank_unit_from_spans`, for a role held whole and for a cut.
 `served_table_sha256` does not change. It keys the served row (`native[codes]`
 on a hardware byte grid, bf16 values on BF16), which is not the raw table that
 the minor-9 digest keys.

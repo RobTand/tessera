@@ -431,3 +431,21 @@ def test_each_shared_table_is_read_once_whatever_number_of_units_names_it():
     absent = hashlib.sha256(b"absent").hexdigest()
     with pytest.raises(KeyError, match=f"alphabet.{absent}"):
         fetch_shared_tables(store, {absent: 4096})
+
+
+def test_shared_tables_are_fetched_into_host_memory_whatever_the_default_device():
+    """Codex R1 P1-6 on #3086: ``fetch_shared_tables`` returns host bytes, so its transfer
+    buffer is host memory even when the process's default device is not the CPU."""
+    import hashlib
+
+    table = b"\x03" * 4096
+    key = hashlib.sha256(table).hexdigest()
+    store = TierStore([RdmaRemoteRamdiskTier(
+        LoopbackRdmaTransport({f"alphabet.{key}": table}), memoryview(bytearray(4096)),
+        bandwidth_bytes_per_s=12.5e9)])
+    previous = torch.get_default_device()
+    torch.set_default_device("meta")
+    try:
+        assert fetch_shared_tables(store, {key: len(table)}) == {key: table}
+    finally:
+        torch.set_default_device(previous)

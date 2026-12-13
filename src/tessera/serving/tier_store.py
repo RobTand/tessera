@@ -344,10 +344,12 @@ class TierStore:
 
 def fetch_shared_tables(store: TierStore, sizes: Mapping[str, int]) -> dict[str, bytes]:
     """Each shared table in ``sizes`` (sha256 hex -> bytes) read once from the store unit
-    ``alphabet.<hex>``.  The reader verifies each one against the unit that names it."""
+    ``alphabet.<hex>``.  The reader verifies each one against the unit that names it.
+    The tables are host bytes, so the transfer buffer is host memory whatever the
+    default device."""
     tables = {}
     for key, nbytes in sizes.items():
-        out = torch.empty(int(nbytes), dtype=torch.uint8)
+        out = torch.empty(int(nbytes), dtype=torch.uint8, device="cpu")
         store.read_into(ByteSlice(f"alphabet.{key}", "whole", 0, 1, 0, int(nbytes)), out)
         tables[key] = out.numpy().tobytes()
     return tables
