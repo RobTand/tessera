@@ -8,13 +8,15 @@
 # Every submission also carries the explicit genuine producer source.
 # usage: TESSERA_PRODUCER_PYTHON=/abs/venv/bin/python \
 #        TESSERA_PRODUCER_SOURCE=/abs/frozen/src/tessera \
-#        [SUBMIT=0|1|render] submit_gb_d1_producer.sh
+#        [SUBMIT=0|1|render] [FLEET_MASTER_APPROVED=<approval reference>] \
+#        submit_gb_d1_producer.sh
 # Run with cwd = the Tessera checkout. Optional overrides: CENSUS_ROOT,
 # PRODUCER_AUTHORITY, PART_IMAGE, ROUTED_CACHE, INPUT_SCALES, PROFILE.
 # SUBMIT=render previews three Flux GPU commands; SUBMIT=1 (the default)
 # submits and collects each bounded job. Any other SUBMIT value is refused.
-# Current requests need size/duration decisions.
-# The preflight imports
+# The 45-minute requests and the 48 GiB D1 request are above the launcher
+# limits. Render and submission refuse them unless FLEET_MASTER_APPROVED
+# names the fleet-master approval. The preflight imports
 # torch and hashes the installed package. Run SUBMIT=0 as a Flux CPU job for processor proof.
 #
 # The producer (#944): TESSERA_PRODUCER_PYTHON names the interpreter that
@@ -117,9 +119,9 @@ fi
 
 SUBMIT_ARGS=(--submit)
 [ "$SUBMIT" != render ] || SUBMIT_ARGS=()
+# The launcher owns the limits and decides if the approval reference is valid.
+[ -z "${FLEET_MASTER_APPROVED:-}" ] || SUBMIT_ARGS+=(--fleet-master-approved "$FLEET_MASTER_APPROVED")
 [ -f "$SCALES" ] || refuse "INPUT_SCALES=$SCALES is not a file"
-# SUBMIT=render previews the requests. Submission refuses the retained
-# 45-minute duration and 48 GiB D1 size until the fleet master decides.
 for spec in "GB 3" "GB 4"; do
   set -- $spec
   python3 "$RENDER" "${SUBMIT_ARGS[@]}" --cores 8 --memory-gib 16 --walltime 45m \

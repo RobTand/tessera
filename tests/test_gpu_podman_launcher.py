@@ -204,6 +204,7 @@ elif args[:2]==['job','info']: print(json.dumps({'execution':{'R_lite':[{'rank':
     assert module['submit_and_collect'](argv, out, cores=1, memory_gib=8, walltime='10m') == 0
     receipt = json.loads((out / 'receipt.json').read_text())
     assert receipt['job_id'] == 'f123' and receipt['returncode'] == 0
+    assert receipt['fleet_master_approved'] is None
     assert (out / 'R.json').is_file() and (out / 'eventlog.jsonl').is_file()
     calls = [json.loads(line) for line in (tmp_path / 'flux-calls').read_text().splitlines()]
     assert sum(call[0] == 'submit' for call in calls) == 1
@@ -211,13 +212,38 @@ elif args[:2]==['job','info']: print(json.dumps({'execution':{'R_lite':[{'rank':
     assert '--env=-*' in next(call for call in calls if call[0] == 'submit')
 
 
-def test_submit_refuses_caps_before_any_native_boundary(tmp_path):
-    import runpy
-    module = runpy.run_path(str(LAUNCHER))
-    with pytest.raises(ValueError, match='10 minutes'):
-        module['submit_and_collect'](['flux', 'submit'], tmp_path / 'out', cores=4,
-                                     memory_gib=8, walltime='45m')
-    assert not (tmp_path / 'out').exists()
+@pytest.mark.parametrize('over,named', [
+    ({'cores': 11}, '11 cores'), ({'memory_gib': 48}, '48 GiB'), ({'walltime': '11m'}, '10 minutes'),
+    ({'walltime': '45m'}, '10 minutes'), ({'walltime': '60m'}, '10 minutes')])
+@pytest.mark.parametrize('absent', [None, '', '   '])
+def test_render_and_submit_refuse_one_unapproved_request_with_one_message(tmp_path, monkeypatch, over, named, absent):
+    module, argv, out = controlled_submission(tmp_path, monkeypatch)
+    request = {'cores': 1, 'memory_gib': 8, 'walltime': '10m', **over, 'fleet_master_approved': absent}
+    refusals = []
+    # The limit refusal comes before each path reads its directory.
+    for entry in (lambda: module['render'](['true'], directory=str(out), **request),
+                  lambda: module['submit_and_collect'](argv, out, **request)):
+        with pytest.raises(ValueError, match='--fleet-master-approved') as refusal:
+            entry()
+        refusals.append(str(refusal.value))
+    assert refusals[0] == refusals[1] and named in refusals[0]
+    assert not out.exists() and not (tmp_path / 'flux-calls').exists()
+
+
+@pytest.mark.parametrize('over,evidence,code', [
+    ({'memory_gib': 48}, 'ok', 0), ({'walltime': '45m'}, 'ok', 0), ({'walltime': '60m'}, 'ok', 0),
+    # The controlled allocation holds one core, so an approval does not hide the core-count evidence error.
+    ({'cores': 11}, 'ok', 2),
+    ({'walltime': '45m'}, 'unknown', 2)])
+def test_approved_request_submits_once_and_receipts_attest_the_approval(tmp_path, monkeypatch, over, evidence, code):
+    module, argv, out = controlled_submission(tmp_path, monkeypatch, evidence=evidence)
+    request = {'cores': 1, 'memory_gib': 8, 'walltime': '10m', **over}
+    assert module['submit_and_collect'](argv, out, **request,
+                                        fleet_master_approved='  fleet-master decision 2026-12-13/fixture  ') == code
+    calls = [json.loads(line) for line in (tmp_path / 'flux-calls').read_text().splitlines()]
+    assert sum(call[0] == 'submit' for call in calls) == 1
+    for name in ('submission.json', 'receipt.json'):
+        assert json.loads((out / name).read_text())['fleet_master_approved'] == 'fleet-master decision 2026-12-13/fixture'
 
 
 def test_launcher_converts_the_native_job_id_at_one_boundary(tmp_path):

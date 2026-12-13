@@ -22,13 +22,28 @@ from _flux_shape import THREADS, duration_seconds, resource_shape, memory_peak_r
 
 BASE_ENV = {"PATH": "/usr/bin:/bin", "HOME": "/home/rob", "FLUX_F58_FORCE_ASCII": "1", **THREADS}
 CONTAINER_ENV = {'TMPDIR': '/tessera-scratch/tmp', 'CUDA_VISIBLE_DEVICES': '', **THREADS}
+MAX_UNAPPROVED_CORES, MAX_UNAPPROVED_MEMORY_GIB, MAX_UNAPPROVED_WALLTIME_S = 10, 32, 600
+
+
+def require_approved_limits(*, cores, memory_gib, walltime, fleet_master_approved=None):
+    """Return the approval reference, or None. Refuse a request above a bound that names no approval."""
+    seconds = duration_seconds(walltime)
+    exceeded = [text for over, text in (
+        (cores > MAX_UNAPPROVED_CORES, f"{cores} cores is above {MAX_UNAPPROVED_CORES}"),
+        (memory_gib > MAX_UNAPPROVED_MEMORY_GIB, f"{memory_gib} GiB is above {MAX_UNAPPROVED_MEMORY_GIB} GiB"),
+        (seconds > MAX_UNAPPROVED_WALLTIME_S, f"walltime {walltime} is above {MAX_UNAPPROVED_WALLTIME_S // 60} minutes"),
+    ) if over]
+    approval = (fleet_master_approved or "").strip() or None
+    if exceeded and approval is None:
+        raise ValueError("GPU request needs --fleet-master-approved naming the approval: "
+                         + "; ".join(exceeded) + "; not rendered, not submitted")
+    return approval
 
 
 def render(command, *, cores, memory_gib, walltime, env=(), hosts=None, directory=None, cwd=None, fleet_master_approved=None):
     """Return the flux submit argv for ``command``. Nothing is executed."""
-    duration_seconds(walltime)
-    if (cores > 10 or memory_gib > 32) and not (fleet_master_approved or "").strip():
-        raise ValueError("GPU request above 10 cores / 32 GiB requires --fleet-master-approved naming the approval")
+    require_approved_limits(cores=cores, memory_gib=memory_gib, walltime=walltime,
+                            fleet_master_approved=fleet_master_approved)
     if not command or cores < 1 or memory_gib < 1:
         raise ValueError("a GPU jobspec needs a command, a walltime, cores >= 1 and memory >= 1")
     if directory is None or not Path(directory).is_absolute() or not Path(directory).resolve().is_relative_to("/mnt/shared") or Path(directory).resolve() == Path("/mnt/shared"):
@@ -65,22 +80,21 @@ def main(argv=None):
     parser.add_argument("--memory-gib", type=int, required=True)
     parser.add_argument("--walltime", required=True, help="explicit walltime, e.g. 45m")
     parser.add_argument("--out", required=True, help="unique owned shared output directory; create it before using the line")
-    parser.add_argument("--fleet-master-approved", help="fleet master approval reference for an oversized request")
+    parser.add_argument("--fleet-master-approved", help="fleet master approval reference; required above a core, memory or walltime bound")
     parser.add_argument("--cwd", default=str(Path.cwd()), help="payload working directory")
     parser.add_argument("--env", action="append", default=[], help="NAME=VALUE allowed into the job")
     parser.add_argument("command", nargs=argparse.REMAINDER)
     args = parser.parse_args(argv)
     command = args.command[1:] if args.command[:1] == ["--"] else args.command
-    rendered = render(command, cores=args.cores, memory_gib=args.memory_gib,
-                      walltime=args.walltime, env=args.env, directory=args.out, cwd=args.cwd,
-                      fleet_master_approved=args.fleet_master_approved)
-    if args.submit:
-        try:
-            return submit_and_collect(rendered, args.out, cores=args.cores,
-                                      memory_gib=args.memory_gib, walltime=args.walltime)
-        except (ValueError, OSError, subprocess.SubprocessError) as exc:
-            print(str(exc), file=sys.stderr)
-            return 2
+    request = dict(cores=args.cores, memory_gib=args.memory_gib, walltime=args.walltime,
+                   fleet_master_approved=args.fleet_master_approved)
+    try:
+        rendered = render(command, env=args.env, directory=args.out, cwd=args.cwd, **request)
+        if args.submit:
+            return submit_and_collect(rendered, args.out, **request)
+    except (ValueError, OSError, subprocess.SubprocessError) as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
     print(shlex.join(rendered))
     print("RENDERED, NOT SUBMITTED", file=sys.stderr)
     return 0
@@ -116,12 +130,10 @@ def decimal_job_id(value):
     return decimal
 
 
-def submit_and_collect(argv, directory, *, cores, memory_gib, walltime):
+def submit_and_collect(argv, directory, *, cores, memory_gib, walltime, fleet_master_approved=None):
     """Submit one request and wait for its native terminal records, never retry."""
-    if duration_seconds(walltime) > 600:
-        raise ValueError('GPU runs over 10 minutes need a fleet-master duration decision; not submitted')
-    if cores > 10 or memory_gib > 32:
-        raise ValueError('GPU request exceeds 10 cores / 32 GiB; needs a size decision; not submitted')
+    approval = {'fleet_master_approved': require_approved_limits(
+        cores=cores, memory_gib=memory_gib, walltime=walltime, fleet_master_approved=fleet_master_approved)}
     directory = Path(directory)
     directory.mkdir(parents=True, exist_ok=False)
     client, client_environment = flux_client()
@@ -158,18 +170,18 @@ export FLUX_MEMORY_GIB=$memory
     args = [*argv[2:split], f'--env=XDG_RUNTIME_DIR=/run/user/{os.getuid()}',
             '--', '/bin/bash', str(payload), str(directory), str(memory_gib), str(Path(__file__).resolve()),
             *argv[split + 1:]]
-    (directory / 'submission.json').write_text(json.dumps({'state': 'unknown'}))
+    (directory / 'submission.json').write_text(json.dumps({'state': 'unknown', **approval}))
     submitted = native(['submit', *args], 'submit')
     job = submitted.stdout.strip()
     if submitted.returncode or not re.fullmatch(r'[fƒ][1-9A-HJ-NP-Za-km-z]+|[0-9]+', job):
         error = 'submission unknown; reconcile this directory, never resubmit blindly'
         (directory / 'receipt.json').write_text(json.dumps({
-            'job_id': None, 'returncode': submitted.returncode,
+            'job_id': None, 'returncode': submitted.returncode, **approval,
             'evidence_errors': [error]}, indent=2) + '\n')
         print(error, file=sys.stderr)
         return 2
     (directory / 'jobid').write_text(job + '\n')
-    (directory / 'submission.json').write_text(json.dumps({'state': 'submitted', 'job_id': job}))
+    (directory / 'submission.json').write_text(json.dumps({'state': 'submitted', 'job_id': job, **approval}))
     status = native(['job', 'status', '--json', '--exception-exit-code=125', job], 'status')
     native(['job', 'wait-event', job, 'clean'], 'wait-clean')
     events = native(['job', 'eventlog', '--format=json', job], 'eventlog')
@@ -199,7 +211,7 @@ export FLUX_MEMORY_GIB=$memory
         errors.append('unreadable native terminal/allocation evidence')
     if events.returncode or allocation.returncode:
         errors.append('native evidence query failed')
-    receipt = {'job_id': job, 'returncode': status.returncode,
+    receipt = {'job_id': job, 'returncode': status.returncode, **approval,
                'declared_memory_gib': memory_gib, 'memory_peak_bytes': None,
                'evidence_errors': errors}
     try:

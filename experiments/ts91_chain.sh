@@ -25,14 +25,16 @@ SUF=${1:-before}
 RENDER="$WT/tools/_flux_gpu_jobspec.py"
 RUNS=${RUNS:-/home/rob/tessera-runs/ts91}
 # Submit and collect one Flux job. FLUX_SUBMIT=0 renders a preview.
-# Any other value than 0 or 1 is refused.
-# The retained 60-minute workload is refused until its duration is approved.
+# Any other value than 0 or 1 is refused. The 60-minute request is above the
+# launcher limit. Render and submission refuse it unless FLEET_MASTER_APPROVED
+# names the fleet-master approval. The launcher decides if the reference is valid.
 SUBMIT_ARGS=(--submit)
 case "${FLUX_SUBMIT-1}" in
   0) SUBMIT_ARGS=();;
   1) ;;
   *) echo "[ts91_chain] refuse: FLUX_SUBMIT=$FLUX_SUBMIT must be 0 or 1" >&2; exit 2;;
 esac
+[[ -z "${FLEET_MASTER_APPROVED:-}" ]] || SUBMIT_ARGS+=(--fleet-master-approved "$FLEET_MASTER_APPROVED")
 # The serve pin, resolved HERE and handed to the body, so a before-arm that
 # predates issue #100 runs the same bytes as the after-arm.
 source "$WT/experiments/runtime_image.sh"

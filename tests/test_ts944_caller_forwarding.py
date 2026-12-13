@@ -10,8 +10,9 @@ requires both selector variables by name, authenticates the selected
 producer through the existing exporter owner before anything submits,
 and forwards both values unchanged into each submission action.
 
-The submission test uses a stub producer and the real render-only Flux tool.
-The mode tests replace the launcher with a recorder, so a typo never reaches Flux.
+The render tests use a stub producer and the real launcher, which renders or
+refuses and submits nothing. The mode and forwarding tests replace the launcher
+with a recorder, so an approved submission never reaches Flux.
 The refusal tests also call the real authentication owner.
 These CPU control tests make no native byte claim.
 """
@@ -32,6 +33,7 @@ import pytest
 CHECKOUT = Path(__file__).resolve().parents[1]
 CALLER = CHECKOUT / "experiments" / "submit_gb_d1_producer.sh"
 CHAIN = CHECKOUT / "experiments" / "ts91_chain.sh"
+APPROVAL = "fleet-master fixture decision"
 IMAGE = "localhost/prismaquant/spark-vllm-nccl230@sha256:" + "ab" * 32
 
 
@@ -40,7 +42,7 @@ def _caller_env(tmp_path, **over):
            if not k.startswith("TESSERA_PRODUCER")
            and k not in ("INPUT_SCALES", "PART_BOUND_S", "ENCODE_BATCH",
                          "PROFILE", "PRODUCER_AUTHORITY",
-                         "PART_IMAGE", "CENSUS_ROOT", "SUBMIT",
+                         "PART_IMAGE", "CENSUS_ROOT", "SUBMIT", "FLEET_MASTER_APPROVED",
                          "TESSERA_ENV_DUMP", "PRISMAQUANT_DEV_MODE")}
     authority = tmp_path / "producer_authority.py"
     authority.write_text("authority-placeholder\n")
@@ -180,10 +182,12 @@ def _recording_launcher(tmp_path, script):
 
 
 def _launches(calls):
-    """Return (payload, submits) for each recorded launch."""
+    """Return (payload, submits, approval reference or None) for each recorded launch."""
     result = []
     for argv in ([json.loads(line) for line in calls.read_text().splitlines()] if calls.exists() else []):
-        result.append((argv[argv.index("--") + 1:], "--submit" in argv[:argv.index("--")]))
+        options = argv[:argv.index("--")]
+        approval = options[options.index("--fleet-master-approved") + 1] if "--fleet-master-approved" in options else None
+        result.append((argv[argv.index("--") + 1:], "--submit" in options, approval))
     return result
 
 
@@ -202,41 +206,25 @@ PRODUCER_COMMANDS = [
 ]
 
 
-@pytest.mark.parametrize("approved", [False, True])
-@pytest.mark.parametrize("submit", [False, True])
-def test_caller_preserves_selectors_in_all_submissions(tmp_path, approved, submit):
-    """Capture the real caller's three actions without GPU work."""
-    env, capture, producer, source = _selected_producer(tmp_path, SUBMIT="1" if submit else "render")
+@pytest.mark.parametrize("mode,approved", [("render", False), ("1", False), ("render", True)])
+def test_caller_preserves_selectors_in_all_submissions(tmp_path, mode, approved):
+    """Drive the real caller into the real launcher. No case reaches submission."""
+    env, capture, producer, source = _selected_producer(tmp_path, SUBMIT=mode)
     if approved:
-        # Exercise forwarding through the real renderer with a named test approval.
-        # The unchanged caller intentionally has no approval for its 48 GiB D1 row.
-        client_bin = tmp_path / "client-bin"
-        client_bin.mkdir()
-        client = client_bin / "python3"
-        client.write_text(
-            f"#!{sys.executable}\n"
-            "import os, sys\n"
-            "args = sys.argv[1:]\n"
-            "if '--memory-gib' in args and args[args.index('--memory-gib') + 1] == '48':\n"
-            "    args[1:1] = ['--fleet-master-approved', 'fleet-master fixture decision']\n"
-            f"os.execv({sys.executable!r}, [{sys.executable!r}, *args])\n")
-        client.chmod(0o755)
-        env['PATH'] = str(client_bin) + os.pathsep + env['PATH']
+        env["FLEET_MASTER_APPROVED"] = APPROVAL
     done = _run_caller(tmp_path, env)
-    if submit:
-        assert done.returncode == 2, done.stdout + done.stderr
-        assert '10 minutes' in done.stderr
-        assert not any(line.startswith('flux submit ') for line in done.stdout.splitlines())
-        return
-    assert (done.returncode == 0) == approved, done.stdout + done.stderr
-    if not approved:
-        assert '--fleet-master-approved' in done.stderr
     events = [json.loads(line) for line in capture.read_text().splitlines()]
     assert events == [{"event": "authenticate", "python": str(producer), "source": str(source)}]
     lines = [shlex.split(line) for line in done.stdout.splitlines() if line.startswith("flux submit ")]
-    assert len(lines) == (3 if approved else 2), done.stdout
-    for argv, command in zip(lines, PRODUCER_COMMANDS):
-        assert argv[argv.index("--") + 1:] == command
+    if not approved:
+        # The first 45-minute request is above the launcher limit in render and in submission.
+        assert done.returncode == 2, done.stdout + done.stderr
+        assert "--fleet-master-approved" in done.stderr and "10 minutes" in done.stderr
+        assert lines == []
+        return
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert [argv[argv.index("--") + 1:] for argv in lines] == PRODUCER_COMMANDS
+    for argv in lines:
         assert "--env=-*" in argv and not any(token.startswith("--requires=") for token in argv)
         assert "--cwd" in argv and "--input=/dev/null" in argv
         assert any(token.startswith(f"--output={FLUX_RENDER_ROOT}/producer-render-fixture/") for token in argv)
@@ -248,22 +236,24 @@ def test_caller_preserves_selectors_in_all_submissions(tmp_path, approved, submi
 
 
 @pytest.mark.parametrize("mode", [None, "1", "render"])
-def test_caller_forwards_named_mode_to_each_launch(tmp_path, mode):
-    """SUBMIT selects --submit for the three launches; unset means 1."""
+@pytest.mark.parametrize("approval", ["", APPROVAL])
+def test_caller_forwards_mode_and_approval_to_each_launch(tmp_path, mode, approval):
+    """SUBMIT selects --submit and FLEET_MASTER_APPROVED travels unchanged; no approval is invented."""
     caller, calls = _recording_launcher(tmp_path, CALLER)
-    env = _selected_producer(tmp_path, SUBMIT=mode, LAUNCHER_CALLS=calls)[0]
+    env = _selected_producer(tmp_path, SUBMIT=mode, FLEET_MASTER_APPROVED=approval, LAUNCHER_CALLS=calls)[0]
     if mode is None:
         del env["SUBMIT"]
     done = _run_caller(tmp_path, env, caller)
     assert done.returncode == 0, done.stdout + done.stderr
-    assert _launches(calls) == [(command, mode != "render") for command in PRODUCER_COMMANDS]
+    assert _launches(calls) == [(command, mode != "render", approval or None) for command in PRODUCER_COMMANDS]
 
 
 @pytest.mark.parametrize("mode", ["dryrun", "yes", "", "true", "preview", "no", "RENDER", "1 "])
 def test_caller_refuses_unnamed_submit_mode_before_any_work(tmp_path, mode):
-    """A typo must not submit: no authentication and no launch."""
+    """A typo must not submit, even with an approval: no authentication and no launch."""
     caller, calls = _recording_launcher(tmp_path, CALLER)
-    env, capture, _, _ = _selected_producer(tmp_path, SUBMIT=mode, LAUNCHER_CALLS=calls)
+    env, capture, _, _ = _selected_producer(tmp_path, SUBMIT=mode, FLEET_MASTER_APPROVED=APPROVAL,
+                                            LAUNCHER_CALLS=calls)
     done = _run_caller(tmp_path, env, caller)
     assert done.returncode == 2, done.stdout + done.stderr
     assert f"SUBMIT={mode} must be 0, 1, or render" in done.stderr
@@ -273,7 +263,7 @@ def test_caller_refuses_unnamed_submit_mode_before_any_work(tmp_path, mode):
 
 def test_ts91_chain_renders_a_stock_shape_flux_gpu_line_and_runs_nothing(tmp_path):
     """The chain's former pbrun --gpu exec is a rendered, never-run flux submit line."""
-    done = _run_chain(tmp_path, FLUX_SUBMIT="0")
+    done = _run_chain(tmp_path, FLUX_SUBMIT="0", FLEET_MASTER_APPROVED=APPROVAL)
     assert done.returncode == 0, done.stdout + done.stderr
     (line,) = [x for x in done.stdout.splitlines() if x.startswith("flux submit ")]
     argv = shlex.split(line)
@@ -292,32 +282,31 @@ def test_ts91_chain_renders_a_stock_shape_flux_gpu_line_and_runs_nothing(tmp_pat
     assert not (tmp_path / "runs").exists(), "rendering must not create run directories"
 
 
-def test_ts91_default_refuses_unapproved_hour_before_submission(tmp_path):
-    result = subprocess.run(['bash', str(CHECKOUT / 'experiments/ts91_chain.sh')],
-                            env={**os.environ, 'IMG': 'inert-image',
-                                 'FLUX_OUT': str(FLUX_RENDER_ROOT / 'duration-refusal'),
-                                 'FLUX_SUBMIT': '1'}, cwd=CHECKOUT,
-                            capture_output=True, text=True, timeout=30)
-    assert result.returncode == 2
-    assert '10 minutes' in result.stderr
-    assert 'flux submit ' not in result.stdout
+@pytest.mark.parametrize("mode", [None, "1", "0"])
+def test_ts91_refuses_unapproved_hour_in_render_and_submission(tmp_path, mode):
+    """The real launcher refuses the 60-minute request in each named mode, the default included."""
+    done = _run_chain(tmp_path, FLUX_SUBMIT=mode)
+    assert done.returncode == 2, done.stdout + done.stderr
+    assert "--fleet-master-approved" in done.stderr and "10 minutes" in done.stderr
+    assert "flux submit " not in done.stdout
 
 
 @pytest.mark.parametrize("mode", [None, "1", "0"])
-def test_ts91_forwards_named_mode_to_the_launch(tmp_path, mode):
+@pytest.mark.parametrize("approval", ["", APPROVAL])
+def test_ts91_forwards_mode_and_approval_to_the_launch(tmp_path, mode, approval):
     caller, calls = _recording_launcher(tmp_path, CHAIN)
-    done = _run_chain(tmp_path, caller, FLUX_SUBMIT=mode, LAUNCHER_CALLS=str(calls))
+    done = _run_chain(tmp_path, caller, FLUX_SUBMIT=mode, FLEET_MASTER_APPROVED=approval, LAUNCHER_CALLS=str(calls))
     assert done.returncode == 0, done.stdout + done.stderr
-    ((command, submits),) = _launches(calls)
+    ((command, submits, forwarded),) = _launches(calls)
     assert command[:2] == ["bash", str(caller.parent / "ts91_chain_body.sh")] and command[-1] == "inert-image"
-    assert submits == (mode != "0")
+    assert (submits, forwarded) == (mode != "0", approval or None)
 
 
 @pytest.mark.parametrize("mode", ["render", "dryrun", "2", "", "yes", "0 "])
 def test_ts91_refuses_unnamed_submit_mode_before_the_launcher(tmp_path, mode):
-    """A typo must not submit: the launcher never starts."""
+    """A typo must not submit, even with an approval: the launcher never starts."""
     caller, calls = _recording_launcher(tmp_path, CHAIN)
-    done = _run_chain(tmp_path, caller, FLUX_SUBMIT=mode, LAUNCHER_CALLS=str(calls))
+    done = _run_chain(tmp_path, caller, FLUX_SUBMIT=mode, FLEET_MASTER_APPROVED=APPROVAL, LAUNCHER_CALLS=str(calls))
     assert done.returncode == 2, done.stdout + done.stderr
     assert f"FLUX_SUBMIT={mode} must be 0 or 1" in done.stderr
     assert _launches(calls) == []

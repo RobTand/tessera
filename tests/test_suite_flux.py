@@ -180,7 +180,7 @@ def test_nonadjacent_target_overlap_refuses(suite, targets):
 
 def test_gpu_jobspec_is_rendered_in_the_stock_shape_and_never_run():
     spec = load("flux_gpu_jobspec", ROOT / "tools/_flux_gpu_jobspec.py")
-    argv = spec.render(["bash", "x.sh", "a b"], cores=8, memory_gib=16, walltime="45m", env=["PROFILE=0"], directory=str(FLUX_RENDER_ROOT / "render-fixture"))
+    argv = spec.render(["bash", "x.sh", "a b"], cores=8, memory_gib=16, walltime="10m", env=["PROFILE=0"], directory=str(FLUX_RENDER_ROOT / "render-fixture"))
     assert argv[:3] == ["flux", "submit", "--env=-*"]
     assert "--env=PATH=/usr/bin:/bin" in argv and "--env=PROFILE=0" in argv
     assert "--resources-shape=slot/[core=8;memory=16;gpu=1]" in argv
@@ -189,7 +189,7 @@ def test_gpu_jobspec_is_rendered_in_the_stock_shape_and_never_run():
     assert f"--output={FLUX_RENDER_ROOT}/render-fixture/stdout" in argv
     assert f"--error={FLUX_RENDER_ROOT}/render-fixture/stderr" in argv
     assert "--cwd" in argv
-    assert argv[argv.index("-t") + 1] == "45m"
+    assert argv[argv.index("-t") + 1] == "10m"
     assert argv[argv.index("--") + 1:] == ["bash", "x.sh", "a b"]
     assert not any("perf" in part or "core-type" in part for part in argv)
     for bad in ({"command": []}, {"walltime": ""}, {"cores": 0}, {"memory_gib": 0}, {"env": ["NOVALUE"]}):
@@ -217,15 +217,55 @@ def test_gpu_renderer_refuses_unbounded_walltime(walltime):
                     directory=str(FLUX_RENDER_ROOT / "render-fixture"))
 
 
-@pytest.mark.parametrize("cores,memory", [(11, 8), (4, 48)])
-def test_gpu_renderer_requires_named_size_approval(cores, memory):
+@pytest.mark.parametrize("over,named", [
+    (dict(cores=11), ["11 cores"]), (dict(memory_gib=33), ["33 GiB"]), (dict(memory_gib=48), ["48 GiB"]),
+    (dict(walltime="601s"), ["walltime 601s"]), (dict(walltime="11m"), ["walltime 11m"]),
+    (dict(walltime="45m"), ["walltime 45m"]), (dict(walltime="60m"), ["walltime 60m"]),
+    (dict(walltime="1h"), ["walltime 1h"]),
+    (dict(cores=11, memory_gib=48, walltime="45m"), ["11 cores", "48 GiB", "walltime 45m"])])
+def test_gpu_renderer_requires_named_approval_above_each_bound(over, named):
     spec = load("flux_gpu_jobspec", ROOT / "tools/_flux_gpu_jobspec.py")
-    kwargs = dict(cores=cores, memory_gib=memory, walltime="10m",
-                  directory=str(FLUX_RENDER_ROOT / "render-fixture"))
-    with pytest.raises(ValueError, match="--fleet-master-approved"):
-        spec.render(["true"], **kwargs)
+    kwargs = dict(cores=spec.MAX_UNAPPROVED_CORES, memory_gib=spec.MAX_UNAPPROVED_MEMORY_GIB,
+                  walltime=f"{spec.MAX_UNAPPROVED_WALLTIME_S}s", directory=str(FLUX_RENDER_ROOT / "render-fixture"))
+    assert spec.render(["true"], **kwargs)[1] == "submit", "a request at each bound needs no approval"
+    kwargs.update(over)
+    for absent in (None, "", "   "):
+        with pytest.raises(ValueError, match="--fleet-master-approved") as refusal:
+            spec.render(["true"], **kwargs, fleet_master_approved=absent)
+        assert all(text in str(refusal.value) for text in named), refusal.value
     argv = spec.render(["true"], **kwargs, fleet_master_approved="fleet-master decision 2026-11-10/fixture")
-    assert f"--resources-shape=slot/[core={cores};memory={memory};gpu=1]" in argv
+    assert f"--resources-shape=slot/[core={kwargs['cores']};memory={kwargs['memory_gib']};gpu=1]" in argv
+    assert argv[argv.index("-t") + 1] == kwargs["walltime"]
+
+
+@pytest.mark.parametrize("submit", [[], ["--submit"]])
+@pytest.mark.parametrize("memory,walltime", [("48", "10m"), ("8", "45m")])
+def test_gpu_cli_refuses_unapproved_request_with_exit_2_in_render_and_submit(capsys, submit, memory, walltime):
+    spec = load("flux_gpu_jobspec", ROOT / "tools/_flux_gpu_jobspec.py")
+    request = ["--cores", "4", "--memory-gib", memory, "--walltime", walltime,
+               "--out", str(FLUX_RENDER_ROOT / "render-fixture"), "--", "true"]
+    for absent in ([], ["--fleet-master-approved", "   "]):
+        assert spec.main([*submit, *absent, *request]) == 2
+        captured = capsys.readouterr()
+        assert captured.out == "" and "--fleet-master-approved" in captured.err
+        assert "RENDERED" not in captured.err
+    if not submit:
+        assert spec.main(["--fleet-master-approved", "fleet-master fixture decision", *request]) == 0
+        assert capsys.readouterr().out.startswith("flux submit ")
+
+
+@pytest.mark.parametrize("memory,walltime", [("48", "10m"), ("8", "45m")])
+def test_gpu_cli_hands_the_approved_request_to_submission(monkeypatch, memory, walltime):
+    """A recorder replaces submission, so the approved request never reaches Flux."""
+    spec = load("flux_gpu_jobspec", ROOT / "tools/_flux_gpu_jobspec.py")
+    seen = []
+    monkeypatch.setattr(spec, "submit_and_collect",
+                        lambda argv, directory, **request: seen.append((argv[:2], directory, request)))
+    out = str(FLUX_RENDER_ROOT / "render-fixture")
+    spec.main(["--submit", "--fleet-master-approved", "fleet-master fixture decision", "--cores", "4",
+               "--memory-gib", memory, "--walltime", walltime, "--out", out, "--", "true"])
+    assert seen == [(["flux", "submit"], out, dict(cores=4, memory_gib=int(memory), walltime=walltime,
+                                                     fleet_master_approved="fleet-master fixture decision"))]
 
 
 @pytest.mark.parametrize("directory", [str(FLUX_RENDER_ROOT.parent / ".." / "escape"), "/mnt/shared"])
