@@ -10115,7 +10115,7 @@ beside a non-empty ALPHABET plane, or at a length other than 32. A header
 below minor 9 cannot carry it, and a minor-9 header cannot omit it.
 `container.SHARED_ALPHABET_SCHEMA_MINOR` names the minor and
 `SCHEMA_MINORS_READ` reaches it. Standalone units keep `SCHEMA_MINOR = 7`.
-Serving checkpoints use Wire v2 (minor 9) for every WINDOW unit (#3094).
+Serving checkpoints use Wire v2 (minor 9) for every WINDOW unit.
 
 **One home per rule.** `shared_alphabet.verify_table` is the one check of a
 table, whatever store supplied it. It checks the length first, then the
