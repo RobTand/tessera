@@ -36,7 +36,8 @@ from .errors import SchemaError
 from .manifest import BodyKind, Manifest
 from .planes import PlaneKind
 
-__all__ = ["SIDECAR_NAME", "checkpoint_sidecar", "checkpoint_tables", "stored_unit", "hydrate_shared_alphabet", "parse_shared_tables",
+__all__ = ["SIDECAR_NAME", "checkpoint_shared_tables", "checkpoint_sidecar", "checkpoint_tables",
+           "stored_unit", "hydrate_shared_alphabet", "parse_shared_tables",
            "read_shared_tables", "shared_chunks", "shared_tables_bytes", "sidecar_bytes",
            "strip_shared_alphabet", "verify_table", "write_shared_tables"]
 
@@ -236,6 +237,16 @@ def checkpoint_tables(folder) -> "Mapping[str, bytes]":
         if key not in _TABLES:
             _TABLES[key] = MappingProxyType(parse_shared_tables(handle.read(), folder))
         return _TABLES[key]
+
+
+def checkpoint_shared_tables() -> Mapping[str, bytes]:
+    """Read the shared tables for the local checkpoint vLLM is loading."""
+    try:
+        from vllm.config import get_current_vllm_config_or_none
+    except ImportError:
+        return {}
+    model = getattr(getattr(get_current_vllm_config_or_none(), "model_config", None), "model", None)
+    return checkpoint_tables(model) if isinstance(model, str) and os.path.isdir(model) else {}
 
 
 def read_shared_tables(path) -> "dict[str, bytes]":

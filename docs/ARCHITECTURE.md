@@ -10210,7 +10210,7 @@ including the old tied vocabulary. It keeps each table that the remaining
 modules use. It adds the new vocabulary table and updates the sidecar digest,
 table sizes, weight index and totals.
 
-**At load.** `scheme.checkpoint_shared_tables` reads the sidecar of the
+**At load.** `shared_alphabet.checkpoint_shared_tables` reads the sidecar of the
 local model folder once per file (`shared_alphabet.checkpoint_tables`, which
 caches by the open file's device, inode, size and mtime). Every sidecar read
 (`shared_alphabet.sidecar_bytes`, also in `serving_parts`) opens the file with
@@ -10218,8 +10218,9 @@ caches by the open file's device, inode, size and mtime). Every sidecar read
 regular file, the policy of `checkpoint_identity.checkpoint_sidecar_bytes`. A
 symlink, FIFO or directory is refused with `SchemaError`, and the digest and
 the tables come from the same bytes. The dense, vocabulary and routed
-loaders pass the tables to the compact reader. A minor-9 wire
-decodes into the VRAM tensors that its minor-7 twin decodes into. The intake
+loaders pass the tables to the compact reader. The NVFP4 projection adapter
+passes the same tables to the decoder for the MLA and indexer weight caches.
+A minor-9 wire decodes into the VRAM tensors that its minor-7 twin decodes into. The intake
 checks `wire_stride` against the written (stripped) lengths. A model path
 that is not a local folder, or a missing or corrupt sidecar, refuses the
 first minor-9 wire by its digest before anything is served. The materialising

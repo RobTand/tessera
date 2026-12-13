@@ -61,7 +61,6 @@ covers it (principle 14); absence resolves ``unattested``.
 """
 from __future__ import annotations
 
-import os
 from types import SimpleNamespace
 from typing import Any, Mapping
 
@@ -75,6 +74,7 @@ from ..metadata import (
     dense_native_library, module_activation_contract, routed_native_library,
 )
 from ..rdna_regdirect_launch import RDNA_REGDIRECT_PLATFORMS
+from ..shared_alphabet import checkpoint_shared_tables
 from .dispatch_spec import (
     A4_DENSE_GEMM_SYMBOL, A4_GROUPED_GEMM_SYMBOL,
     DENSE_WINDOW_FP8_F16, DENSE_WINDOW_FP8_T2, DENSE_WINDOW_FP8_E4M3MMA_T2, FUSED_WINDOW_DENSE_T2_SYMBOL,
@@ -1268,23 +1268,6 @@ def _dense_unit_ids(source, roles):
     if len(expected) != len(roles):
         raise ValueError(f"{source}: role order must follow {members}, got {roles}")
     return expected
-
-
-def checkpoint_shared_tables() -> Mapping[str, bytes]:
-    """The shared WINDOW tables of the checkpoint vLLM is loading (tessera#2934).
-
-    Read once per sidecar file from the local model folder.  Empty when there
-    is none: a self-contained wire needs none, and a minor-9 wire is then
-    refused by its digest (``shared_alphabet.verify_table``).
-    """
-    from ..shared_alphabet import checkpoint_tables
-
-    try:
-        from vllm.config import get_current_vllm_config_or_none
-    except ImportError:  # vLLM is optional off the serve path; no checkpoint is loading
-        return {}
-    model = getattr(getattr(get_current_vllm_config_or_none(), "model_config", None), "model", None)
-    return checkpoint_tables(model) if isinstance(model, str) and os.path.isdir(model) else {}
 
 
 def _parse_container(blob: bytes, declared: Mapping, target: str, device="cpu",
