@@ -669,6 +669,30 @@ def test_an_undeclared_ctypes_loader_reachable_from_serving_is_still_undeclared(
     assert _undeclared(sites, [*_declared_libraries(), published]) == []
 
 
+def test_only_proven_noload_cdll_calls_leave_the_inventory(tmp_path):
+    def scan(body):
+        (tmp_path / "loader.py").write_text("import ctypes, os\nfrom os import RTLD_NOLOAD\n" + body)
+        return [s["name"] for s in scan_jit_extension_loads(tmp_path, ["loader"])]
+
+    lookup = 'ctypes.CDLL("libamdhip64.so", mode=os.RTLD_NOLOAD | os.RTLD_LAZY)'
+    direct = 'ctypes.CDLL("libamdhip64.so", RTLD_NOLOAD | os.RTLD_LOCAL | ctypes.RTLD_LOCAL)'
+    assert scan(lookup) == []
+    assert scan(direct) == []
+    for mode in ("os.RTLD_LAZY", "os.RTLD_NOLOAD | os.RTLD_GLOBAL", "os.RTLD_NOLOAD | os.RTLD_NOW",
+                 "flags", "4", "os.RTLD_NOLOAD & os.RTLD_LAZY"):
+        assert scan(f'ctypes.CDLL("libamdhip64.so", mode={mode})') == ["libamdhip64"], mode
+    for site in (
+        'ctypes.CDLL("libamdhip64.so")', 'ctypes.cdll.LoadLibrary("libamdhip64.so")',
+        lookup.replace("CDLL", "LoadLibrary"), lookup.replace("ctypes.CDLL", "torch.ops.load_library"),
+        lookup.replace("ctypes", "other"), "os.RTLD_NOLOAD = 0\n" + lookup,
+        "def f(os):\n    " + lookup, "def f(ctypes):\n    " + lookup,
+        "from other import *\n" + lookup, "from other import os\n" + lookup,
+        "def f():\n    RTLD_NOLOAD = 0\n    " + direct,
+        "[(os := other) for i in items]\n" + lookup,
+    ):
+        assert scan(site) == ["libamdhip64"], site
+
+
 def _memfd_loader(tmp_path, body: str):
     root = tmp_path / "src" / "tessera"
     (root / "serving").mkdir(parents=True)
