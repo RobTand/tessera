@@ -12695,9 +12695,13 @@ both call `graph_receipt.verify` (tessera#1226). The drafter key selects a
 full v2 receipt from `_SPECULATIVE_GRAPH_RECEIPTS`. A key alone cannot admit
 DFlash. A compatible launcher must supply the image, model config digest, Tessera source
 digest, original compilation config and fabric in
-`additional_config["tessera_graph_scope"]`. The gate checks the compilation
-options against vLLM. It reads speculative tokens, model length, sequence
-limit and TP size from the active configuration. Eager execution needs no
+`additional_config["tessera_graph_scope"]`. Every declared option must match
+vLLM. The launch must also name every active compilation option that controls
+graph selection, operators or replay, including defaults that vLLM resolved.
+The gate reads speculative tokens, model length, sequence limit and TP size
+from the active configuration. Even with a valid receipt, `eager_equivalence_gap`
+checks DFlash graphs for operator changes and padded replay. This includes
+explicit operator overrides in compilation mode NONE. Eager execution needs no
 graph receipt. Other drafters retain their existing verdicts. The table is
 empty and no DFlash graph path has qualified.
 `docs/measurements/2026-09-28-glm53-drafter-graphs-695.md` has the step-1

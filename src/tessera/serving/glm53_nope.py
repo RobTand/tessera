@@ -9,6 +9,7 @@ from __future__ import annotations
 import functools
 import hashlib
 import sys
+from dataclasses import asdict, is_dataclass
 from pathlib import Path
 
 import torch
@@ -28,7 +29,7 @@ from vllm.v1.attention.backends.mla.sparse_utils import (
 
 from .. import graph_receipt
 from .backend import probed_platform_token
-from .graph_equivalence import (graph_mode, num_draft_tokens, op_implementation_gap,
+from .graph_equivalence import (graph_mode, graph_options, num_draft_tokens, op_implementation_gap,
                                 padded_families, padded_token_counts)
 
 # Compatibility guards, not device qualification. These are the unmodified
@@ -160,10 +161,18 @@ def _dflash_graph_reason(config, key) -> str | None:
     options = serve["compilation_config"]
     if not isinstance(options, dict) or not {"mode", "cudagraph_mode"} <= options.keys():
         return "dflash compilation_config must name mode and cudagraph_mode"
+    missing = graph_options(config.compilation_config).keys() - options.keys()
+    if missing:
+        return f"dflash compilation_config omits active options {sorted(missing)}"
     for name, value in options.items():
         active = getattr(config.compilation_config, name, object())
-        active = getattr(active, "name", active)
-        if type(active) is not type(value) or active != value:
+        try:
+            active = asdict(active) if is_dataclass(active) else getattr(active, "name", active)
+            matches = (type(active) is type(value)
+                       and graph_receipt.canonical(active) == graph_receipt.canonical(value))
+        except (TypeError, ValueError):
+            matches = False
+        if not matches:
             return f"dflash compilation_config.{name} differs from the active configuration"
     return None
 
@@ -212,18 +221,21 @@ def eager_equivalence_gap(config) -> str | None:
     compilation = config.compilation_config
     gaps = []
     drafter = _speculative_key(config)
+    check_ops = compilation.mode != CompilationMode.NONE
     # drafter[4] is the CUDA-graph mode; [-1] is max_model_len (tessera#695).
     # Comparing [-1] to the enum demanded a receipt of every drafter serve,
     # eager included, from the commit that appended max_model_len to the key.
     if drafter is not None and drafter[4] != CUDAGraphMode.NONE:
         if drafter[0] == "dflash":
-            return _speculative_reason(config)
-        if drafter not in _SPECULATIVE_GRAPH_RECEIPTS:
+            check_ops = True
+            if why := _speculative_reason(config):
+                gaps.append(why)
+        elif drafter not in _SPECULATIVE_GRAPH_RECEIPTS:
             gaps.append(f"no receipt compares this drafter graph path with eager "
                         f"({_describe_drafter(drafter)}, tessera#695)")
         elif _SPECULATIVE_GRAPH_RECEIPTS[drafter] is not None:
             gaps.append(_SPECULATIVE_GRAPH_RECEIPTS[drafter])
-    if compilation.mode != CompilationMode.NONE:
+    if check_ops:
         ops = _op_implementation_gap(config)
         if ops:
             gaps.append(
