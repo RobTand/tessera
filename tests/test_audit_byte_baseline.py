@@ -453,7 +453,6 @@ def test_rank_span_rows_build_the_shard_the_cutter_writes():
     from the whole blob, byte for byte.  The rows reach both axes, every world
     in ``RANK_SPAN_WORLDS`` and both bodies, read off ``BodyKind``.
     """
-    from tessera.container import parse_head
     from tessera.manifest import BodyKind
     from tessera.slicing import slice_unit
     from tessera.trellis import ConvCode
@@ -464,7 +463,6 @@ def test_rank_span_rows_build_the_shard_the_cutter_writes():
     for case in module._rank_span_cases():
         parts = module.encode_rank_span_case(case)
         parsed = parse_unit_artifact(parts["parent"])
-        bodies.add(parse_head(parts["parent"]).manifest.body)
         rows, cols = parsed.manifest.geometry.rows, parsed.manifest.geometry.columns
         for key, payload in parts.items():
             if not key.endswith("/shard") or isinstance(payload, str):
@@ -479,6 +477,7 @@ def test_rank_span_rows_build_the_shard_the_cutter_writes():
                                        fixture_id=None)[2]
             assert payload == want, f"{case.label} {key}: the rank built a different shard"
             reached.add((axis, tp))
+            bodies.add(parsed.manifest.body)
     assert reached == {(axis, tp) for axis in ("row", "column") for tp in module.RANK_SPAN_WORLDS}
     assert bodies == set(BodyKind)
 
