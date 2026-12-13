@@ -28,10 +28,10 @@ from .rdna_routing import RdnaRoutingMethod, routing_model_config
 from .short_conv_profile import install_short_conv_profile_output
 from ..errors import GrammarError
 from ..moe_layout import W13_PROJECTIONS, validate_moe_wire_lengths
-from .scheme import MODE_RESIDENT, MODES
+from .scheme import MODE_RESIDENT, MODES, checkpoint_shared_tables
 from .residency import layer_resident_tensors
 from .moe_route import (SHARD_TO_GROUP, _bind_module_prefix, _packed_group_shard_plan,
-                        checkpoint_shared_tables, routed_group_record)
+                        routed_group_record)
 from .scheme import (GROUP_SIZE, MOE_GROUPS, ROUTES, ROUTED_FUSED_WINDOW_E2M1_SYMBOL,
                      STRUCTURE_ROUTED_MOE, TESSERA_NVFP4, expert_role_declarations,
                      launch_pairs, moe_census_symbol_base as census_symbol_base,

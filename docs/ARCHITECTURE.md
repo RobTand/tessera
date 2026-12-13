@@ -8,6 +8,7 @@ It refuses duplicate embedding targets before it writes the checkpoint.
 With `--cached-units`, each selected dense and expert unit is required. The same manifest may include the selected untied embedding under its full module name without `.weight`. An embedding-only cache must include that unit. If a complete dense or expert bundle omits the embedding, the exporter encodes it fresh. `--cached-expert-units` accepts only expert records and encodes the selected embedding fresh.
 The embedding receipt binds the original source dtype, shape and values, the served recipe, the encoder and the wire bytes. Its wire unit ID is the checkpoint weight name including `.weight`. Its calibration is null even when other units use a Hessian. Rooted and composed bundles apply their normal producer and source-proof checks, exclude weight-only embedding adoptions from served-activation policy evaluation, and refuse any `served_activations` entry naming an embedding. Bound authority and child documents open component-wise with `O_NOFOLLOW | O_NONBLOCK` and require regular files before hashing; partitioned exports read `--cached-units` / `--cached-expert-units` once as a single regular-file snapshot shared by the partition digest and bundle loader. The exporter frames the verified unit under the same role as a fresh encode. Verification decodes the unit, and the stock twin uses that decode when requested.
 Partition 0 writes the non-body embedding tensor. Every part proof (`validate_serving_part` and `merge_serving_parts`) checks its wire (#2766): an embedding weight is served only as `embedding_gather` (a part refuses `tied_vocab`), the module, scheme and role must match the parsed container, `resident_bytes_resident_mode` and `resident_bytes_by_rank` must equal the export's own `EmbeddingLayout` prices, and the part's `totals.per_rank` must claim exactly those `embedding_gather_bytes` on the part that wrote the module and 0 for every other embedding key. A part with the module must carry `totals.per_rank`.
+A gather reads token IDs. It has no activation scale, including on the NVFP4 route.
 Without a quantized entry, the exporter copies the source embedding.
 The sidecar declares `embedding_gather` and one `embed_tokens` role in a standard fused container.
 
@@ -10120,6 +10121,7 @@ when its sha256 is the unit's digest.
 and `unit_codec._plane_chunks` (both readers) and `tp_assemble` call it. Every
 reader takes `shared_tables` (sha256 hex to bytes): `parse_unit_metadata`,
 `parse_unit_artifact`, `read_unit_artifact`, `parse_compact_wire`,
+`scheme.parse_compact_blob_for_scheme`, `scheme.parse_tessera_blob_for_scheme`,
 `scheme.parse_compact_tessera_expert_blob`, `scheme.parse_tessera_expert_blob`
 and `assemble_rank_unit_from_spans`. A minor-9 unit read without its table,
 or with a table of another length or another digest, is refused with
@@ -10143,9 +10145,18 @@ on a hardware byte grid, bf16 values on BF16), which is not the raw table that
 the minor-9 digest keys.
 
 **The checkpoint.** `export_serving --dedup-window-tables` (default off)
-strips each routed WINDOW expert wire before any record prices it, so
-`blob_bytes`, `container_bytes` and `wire_stride` are the written bytes.
-`wire_bytes` stays the logical unit, with the table included. The sidecar is
+moves each WINDOW table into the sidecar before it prices the stored bytes.
+This includes dense projections, output heads, routed experts, `embedding_gather`
+and `tied_vocab` (tessera#3087). Cached units keep the original encoding.
+The cache digest identifies the inline unit. The stock twin uses that same unit.
+
+The scheme's `wire_bytes` and the module's `container_bytes` measure the stored
+container for dense and vocabulary modules. Each role's `blob_bytes` measures
+its stored member. A routed role has its own container. Its `blob_bytes`
+includes the frame, and `wire_stride` is the largest container in the group.
+Manifest `wire_bytes` measures the logical payload with the table included
+(`ParsedMetadata.logical_wire_bytes`). Resident prices include the same tables
+as the inline export. The sidecar is
 a checkpoint file. `totals.shared_alphabet_bytes` is its file size, header
 included (`serving_parts.summarize_modules`). `totals.checkpoint_bytes`
 counts it with the weight shards, and `totals.on_disk_bytes` (and
@@ -10165,7 +10176,7 @@ and the merge does not hash that file ahead of the refusal. It records
 `shared_alphabets: {file, sha256, tables: {sha256: bytes}}` in
 `tessera_serving_manifest.json`. It
 declares `quantization_config.schema_minor = 9` in every part of the run.
-Dense wires stay self-contained. The sidecar is not in
+The sidecar is absent from
 `model.safetensors.index.json`, and the exporter writes that index whenever
 it writes a sidecar, also for a single-shard source. With an index present,
 vLLM's `filter_duplicate_safetensors_files` drops every file that the index
@@ -10176,7 +10187,7 @@ was read from vLLM 0.16.0's `weight_utils`, not from the pinned serve image
 **A part's sidecar is proved against its wires.** `validate_serving_part`
 and `merge_serving_parts` share one proof (`serving_parts._part_tables`). Its sidecar check is
 `serving_parts.checkpoint_shared_tables`.
-`_routed_wire_tables` reads every routed wire once, in file order. Each wire
+`_module_wire_tables` reads each module wire in file order. Each wire
 must be a 1-D `uint8` fused container of Tessera artifacts, and only each
 member's header and manifest are parsed (`container.parse_head`). It collects
 each `shared_alphabet_sha256` that a member names, with the member's own
@@ -10188,26 +10199,28 @@ export identity. A part declares `schema_minor = 9` exactly when that flag is
 sealed, and an export seals it only as `true`. So these parts are refused: a
 minor-9 part whose sidecar and record were both deleted, a sidecar that holds
 a table no wire names, a table missing or of another length, a dedup part at
-minor 7, and minor-9 wires without the flag. A dedup part whose routed wires
+minor 7, and minor-9 wires without the flag. A dedup part whose wires
 all hold their own tables writes no sidecar and still declares minor 9, as
 every part of the run does. The merge publishes one sidecar that holds each
-distinct table once (`tests/test_serving_parts.py`). `vocab_swap.swap_vocab`
-carries a dedup body's sidecar byte for byte and charges it in the totals.
-It applies `checkpoint_shared_tables` to the body's routed wires and manifest
-record. So it refuses a minor-9 body whose sidecar and record were both
-deleted, a sidecar that the record does not name, and a table that no wire
-names (`tests/test_tied_vocab_serving.py`).
+distinct table once (`tests/test_serving_parts.py`). The partition verifier
+uses the verified tables to parse output heads and input embeddings.
 
-**At load.** `moe_route.checkpoint_shared_tables` reads the sidecar of the
+`vocab_swap.swap_vocab` verifies every source wire against the sidecar,
+including the old tied vocabulary. It keeps each table that the remaining
+modules use. It adds the new vocabulary table and updates the sidecar digest,
+table sizes, weight index and totals.
+
+**At load.** `shared_alphabet.checkpoint_shared_tables` reads the sidecar of the
 local model folder once per file (`shared_alphabet.checkpoint_tables`, which
 caches by the open file's device, inode, size and mtime). Every sidecar read
 (`shared_alphabet.sidecar_bytes`, also in `serving_parts`) opens the file with
 `O_NOFOLLOW | O_NONBLOCK` and requires the descriptor's `fstat` to be a
 regular file, the policy of `checkpoint_identity.checkpoint_sidecar_bytes`. A
 symlink, FIFO or directory is refused with `SchemaError`, and the digest and
-the tables come from the same bytes. The routed intakes of `moe_route` and
-`nvfp4_moe_route` pass the tables to the compact reader, so a minor-9 wire
-decodes into the VRAM tensors that its minor-7 twin decodes into. The intake
+the tables come from the same bytes. The dense, vocabulary and routed
+loaders pass the tables to the compact reader. The NVFP4 projection adapter
+passes the same tables to the decoder for the MLA and indexer weight caches.
+A minor-9 wire decodes into the VRAM tensors that its minor-7 twin decodes into. The intake
 checks `wire_stride` against the written (stripped) lengths. A model path
 that is not a local folder, or a missing or corrupt sidecar, refuses the
 first minor-9 wire by its digest before anything is served. The materialising
@@ -10219,7 +10232,8 @@ minor-9 wire by name.
 round trip, the exact byte delta, the refusals and the sidecar. The
 `shared_alphabet` matrix of `experiments/audit_byte_baseline.py` covers one
 routed unit per family in `dispatch_spec.MOE_BUILDERS` (BF16, FP8, NVFP4), at
-its served recipe. `tests/test_audit_byte_baseline.py` holds each unit to
+its served recipe. `tests/test_audit_byte_baseline.py` reads each shared unit
+through both dense and embedding schemes. It holds each unit to
 `len(v1) - len(v2) == table - manifest growth`, `hydrate(v2) == v1`,
 `torch.equal` decodes, and, at every rank of both axes on TP=2 and TP=3, the
 `slice_unit` shard of `v2` and the rank's window of `v1`'s weights.

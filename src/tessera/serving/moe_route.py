@@ -14,7 +14,6 @@ the actual class operation; it does not qualify an artifact or promote a cell.
 """
 from __future__ import annotations
 
-import os
 from dataclasses import dataclass, replace
 from typing import Mapping, Sequence
 
@@ -25,14 +24,13 @@ from ..errors import GrammarError
 from ..expert_classes import storage_expert_ids
 from ..moe_execution import ResearchSelectedMoeConfig
 from ..moe_layout import W13_PROJECTIONS, validate_moe_wire_lengths
-from ..shared_alphabet import checkpoint_tables
 from .glm53_shared_fold import native_call
 from .padding_mask import local_routed_inputs, require_routing_shape
 from .rdna_routing import RdnaRoutingMethod, ResidentRdnaMoE, routing_model_config
 from .residency import named_resident_tensors
 from .scheme import (MODE_RESIDENT, MODES, MOE_GROUP_SHARDS, MOE_GROUPS, ROUTES, TESSERA_BF16, TESSERA_FP8,
                      moe_census_symbol_base as census_symbol_base,
-                     expert_rungs_mixed, expert_role_declarations,
+                     checkpoint_shared_tables, expert_rungs_mixed, expert_role_declarations,
                      stack_effective_rungs,
                      parse_tessera_expert_blob,
                      require_activation_execution, validate_tessera_moe_scheme)
@@ -357,21 +355,6 @@ def prepare_tessera_packed_bf16_moe_experts(blobs, declared, target, device=None
                                                          device=device))
         prepared[group] = axis.finish()
     return PreparedTesseraPackedBf16MoeExperts(prepared['w13'], prepared['w2'])
-
-
-def checkpoint_shared_tables() -> Mapping[str, bytes]:
-    """The shared WINDOW tables of the checkpoint vLLM is loading (tessera#2934).
-
-    Read once per sidecar file from the local model folder.  Empty when there
-    is none: a self-contained wire needs none, and a minor-9 wire is then
-    refused by its digest (``shared_alphabet.verify_table``).
-    """
-    try:
-        from vllm.config import get_current_vllm_config_or_none
-    except ImportError:  # vLLM is optional off the serve path; no checkpoint is loading
-        return {}
-    model = getattr(getattr(get_current_vllm_config_or_none(), "model_config", None), "model", None)
-    return checkpoint_tables(model) if isinstance(model, str) and os.path.isdir(model) else {}
 
 
 def _compact_role_units(blob, declared_role, target, device, shared_tables=None):

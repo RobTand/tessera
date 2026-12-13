@@ -96,7 +96,8 @@ def test_tied_vocab_short_conv(monkeypatch, short_conv, contract, grid, wrapped)
     if grid == "E2M1x2":
         keys.append("model.embed_tokens.trellis_input_global_scale")
     monkeypatch.setattr(tied_vocab, "source_inventory", lambda _: keys)
-    monkeypatch.setattr(tied_vocab, "prepare_tied_vocab", lambda *args: SimpleNamespace(named_tensors=lambda: ()))
+    monkeypatch.setattr(tied_vocab, "prepare_tied_vocab",
+                        lambda *args, shared_tables=None: SimpleNamespace(named_tensors=lambda: ()))
     model = SimpleNamespace(model=".", hf_text_config=SimpleNamespace(vocab_size=64, hidden_size=16))
     scheme = dict(rows=64, columns=16, grid=grid, wire_bytes=1, activation_contract=contract)
     head, embed = Head(), Embed()

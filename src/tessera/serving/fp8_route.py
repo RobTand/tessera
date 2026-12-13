@@ -44,7 +44,8 @@ from . import e4m3_prefill
 from .native_window import prepare_dense_native_module
 from .residency import layer_resident_tensors
 from .scheme import (DECODE_ONCE_DENSE_SYMBOL, FUSED_WINDOW_DENSE_SYMBOL, ROUTES, TESSERA_FP8, WINDOW_GEMM_SYMBOL,
-                     parse_compact_blob_for_scheme, require_full_activation_k, validate_tessera_scheme, window_fp8_two_term)
+                     checkpoint_shared_tables, parse_compact_blob_for_scheme, require_full_activation_k,
+                     validate_tessera_scheme, window_fp8_two_term)
 from .sharding import AXIS_COLUMNS, plan_shard_for_layer, require_axis_supported
 from .telemetry import (DECODER_NATIVE_FUSED_WINDOW_DENSE,
                         DECODER_NATIVE_FUSED_WINDOW_DENSE_E4M3MMA, DECODER_NATIVE_WINDOW_GEMM,
@@ -425,7 +426,8 @@ def build_tessera_fp8_method(scheme, prefix: str, mode: str):
             if device.type != "cuda":
                 device = torch.device("cuda")
             roles = parse_compact_blob_for_scheme(
-                blob.contiguous().numpy().tobytes(), scheme, prefix, device=device)
+                blob.contiguous().numpy().tobytes(), scheme, prefix, device=device,
+                shared_tables=checkpoint_shared_tables())
             prepared = prepare_dense_native_module(
                 roles, layer.tessera_shard_plan, family=TESSERA_FP8, device=device, two_term=two_term,
                 native_library=declared.get("native_library"))

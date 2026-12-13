@@ -604,6 +604,39 @@ def test_fused_vocabulary_apply_normalizes_noncontiguous_and_negative_activation
     assert seen == [(4, 8), (2, 8)]
 
 
+def test_swap_shared_vocab_replaces_only_its_table(tmp_path, monkeypatch):
+    from tessera.serving.tied_vocab import prepare_tied_vocab
+    from tessera.shared_alphabet import SIDECAR_NAME, read_shared_tables
+    from tessera.vocab_swap import swap_vocab
+
+    src, out = export_checkpoint(tmp_path, monkeypatch, CHOICES[0], "sm_121", options=("--dedup-window-tables",))
+    swapped = tmp_path / "swapped"
+    swap_vocab(out, src / "model.safetensors", swapped, CHOICES[1], device="cpu")
+    assert (out / SIDECAR_NAME).is_file()
+    assert read_shared_tables(out / SIDECAR_NAME).keys().isdisjoint(read_shared_tables(swapped / SIDECAR_NAME))
+    cpu_repack(monkeypatch, "sm_121")
+    for path in (out, swapped):
+        wire = load_file(path / "model.safetensors")[WIRE]
+        member, = parse_fused(wire.numpy().tobytes())
+        assert member.blob[10] == 9
+        tables = read_shared_tables(path / SIDECAR_NAME)
+        assert len(tables) == 1
+        reference = read_unit_artifact(member.blob, shared_tables=tables).bfloat16()
+        group, = json.loads((path / "config.json").read_text())["quantization_config"]["config_groups"].values()
+        prepared = prepare_tied_vocab(wire.numpy().tobytes(), group["scheme"], (0, 128), wire.device, None,
+                                      shared_tables=tables)
+        assert torch.equal(prepared.gather(torch.arange(128)), reference)
+        manifest = json.loads((path / "tessera_serving_manifest.json").read_text())
+        assert manifest["shared_alphabets"]["tables"] == {k: len(v) for k, v in tables.items()}
+        assert manifest["totals"]["on_disk_bytes"] == wire.nbytes + (path / SIDECAR_NAME).stat().st_size
+    (out / SIDECAR_NAME).unlink()
+    manifest = json.loads((out / "tessera_serving_manifest.json").read_text())
+    del manifest["shared_alphabets"]
+    (out / "tessera_serving_manifest.json").write_text(json.dumps(manifest))
+    with pytest.raises(ValueError, match="missing"):
+        swap_vocab(out, src / "model.safetensors", tmp_path / "bad", CHOICES[1], device="cpu")
+
+
 def test_swap_vocab_accepts_default_cuda_export_without_target_platform(tmp_path, monkeypatch):
     from tessera.vocab_swap import swap_vocab
 
@@ -630,11 +663,7 @@ def test_swap_vocab_accepts_default_cuda_export_without_target_platform(tmp_path
     with pytest.raises(ValueError, match="platform token"):
         swap_vocab(out, src / "model.safetensors", tmp_path / "swapped_bad", CHOICES[1], device="cpu")
 
-    # tessera#2934: a dedup body's shared-table sidecar is part of the body.  A dedup
-    # export always writes the weight index, which does not name the sidecar.  The swap
-    # carries the sidecar byte for byte and charges it to the totals, and refuses a
-    # sidecar other than the tables its routed minor-9 wires and its manifest record name
-    # (Codex R3 P0-2 on #3086: also when both the sidecar and the record are removed).
+    # The new vocabulary uses the same E4M3 table as the expert. The sidecar stays byte-identical.
     import hashlib
 
     from safetensors import safe_open

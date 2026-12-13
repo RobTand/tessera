@@ -509,6 +509,8 @@ def test_shared_alphabet_rows_save_the_table_and_serve_the_same_weights_at_every
     import hashlib
     import struct
 
+    from tessera.fused import pack_fused
+    from tessera.serving.scheme import parse_compact_blob_for_scheme, parse_tessera_blob_for_scheme
     from tessera.manifest import BodyKind
     from tessera.serving.dispatch_spec import MOE_BUILDERS
     from tessera.serving_plan import family_for
@@ -534,6 +536,14 @@ def test_shared_alphabet_rows_save_the_table_and_serve_the_same_weights_at_every
         shared = parse_unit_artifact(v2, shared_tables=tables)
         assert shared.manifest.body is BodyKind.WINDOW
         rows, cols = shared.manifest.geometry.rows, shared.manifest.geometry.columns
+        for structure, role in (("dense", "down_proj"), ("embedding_gather", "embed_tokens")):
+            blob = pack_fused([(role, rows, v2)])
+            scheme = dict(structure=structure, family=family_for(case.grid), grid=case.grid.name,
+                          body="WINDOW", plane=shared.manifest.scale_plane.kind.name, q256=case.q256,
+                          rows=rows, columns=cols, roles=[[role, rows]], wire_bytes=len(blob))
+            for reader in (parse_compact_blob_for_scheme, parse_tessera_blob_for_scheme):
+                (name, parsed), = reader(blob, scheme, role, device="cpu", shared_tables=tables)
+                assert name == role and getattr(parsed, "metadata", parsed).manifest == shared.manifest
         reached = set()
         for key, payload in parts.items():
             if not key.endswith("/shard"):

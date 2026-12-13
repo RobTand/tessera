@@ -74,6 +74,7 @@ from ..metadata import (
     dense_native_library, module_activation_contract, routed_native_library,
 )
 from ..rdna_regdirect_launch import RDNA_REGDIRECT_PLATFORMS
+from ..shared_alphabet import checkpoint_shared_tables
 from .dispatch_spec import (
     A4_DENSE_GEMM_SYMBOL, A4_GROUPED_GEMM_SYMBOL,
     DENSE_WINDOW_FP8_F16, DENSE_WINDOW_FP8_T2, DENSE_WINDOW_FP8_E4M3MMA_T2, FUSED_WINDOW_DENSE_T2_SYMBOL,
@@ -140,6 +141,7 @@ __all__ = [
     "DECODE_ONCE_DENSE_SYMBOL",
     "EAGER_ONLY_LAUNCHES",
     "experimental_launch_pairs",
+    "checkpoint_shared_tables",
     "parse_compact_blob_for_scheme",
     "parse_compact_tessera_expert_blob",
     "MOE_GEMM_SYMBOL",
@@ -1312,11 +1314,12 @@ def _parse_container(blob: bytes, declared: Mapping, target: str, device="cpu",
     return parsed
 
 
-def parse_tessera_blob_for_scheme(blob: bytes, scheme: Mapping, target: str, device="cpu") -> list:
+def parse_tessera_blob_for_scheme(blob: bytes, scheme: Mapping, target: str, device="cpu", *, shared_tables=None) -> list:
     """Parse a module's fused container and refuse it unless it IS what the
     scheme declared.  Returns ``[(role, ParsedUnit)]`` in stacking order."""
     declared = validate_tessera_scheme(scheme, target)
-    return _parse_container(blob, declared, target, device, expect_bytes=declared["wire_bytes"])
+    return _parse_container(blob, declared, target, device, expect_bytes=declared["wire_bytes"],
+                            shared_tables=shared_tables)
 
 
 def _require_expert_identity(unit_id: str, logical: int, role: str, target: str,
@@ -1345,7 +1348,7 @@ def _require_expert_identity(unit_id: str, logical: int, role: str, target: str,
 
 
 def parse_compact_blob_for_scheme(blob: bytes, scheme: Mapping, target: str,
-                                  device="cuda", *, lm_head: bool = False) -> list:
+                                  device="cuda", *, lm_head: bool = False, shared_tables=None) -> list:
     """The compact twin of ``parse_tessera_blob_for_scheme``: a module's fused
     container, validated against the scheme it declares, with no weight plane
     expanded and no reference decode.  ``[(role, CompactWire)]``.
@@ -1354,7 +1357,8 @@ def parse_compact_blob_for_scheme(blob: bytes, scheme: Mapping, target: str,
     function and the module stays torch-free at import.)
     """
     declared = validate_tessera_scheme(scheme, target, lm_head=lm_head)
-    return _parse_container(blob, declared, target, device, declared["wire_bytes"], compact=True)
+    return _parse_container(blob, declared, target, device, declared["wire_bytes"], compact=True,
+                            shared_tables=shared_tables)
 
 
 def parse_compact_tessera_expert_blob(blob: bytes, declared_role: Mapping, target: str,

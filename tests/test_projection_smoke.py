@@ -239,7 +239,7 @@ _MLA = "model.layers.3.self_attn.kv_b_proj"
 
 
 def _serve_nvfp4(monkeypatch, prefix, roles, *, columns=256, tp=(0, 1), axis=None, prepared=None,
-                 wire_roles=None):
+                 wire_roles=None, members=None):
     """Load one NVFP4 layer through the direct-consumer adapter; return it and its members."""
     from tessera.fused_frame import pack_fused
     from tessera.metadata import TESSERA_NVFP4
@@ -247,8 +247,9 @@ def _serve_nvfp4(monkeypatch, prefix, roles, *, columns=256, tp=(0, 1), axis=Non
     from tessera.serving.scheme import MODE_RESIDENT
 
     q256 = 448
-    members = [(name, rows, _e2m1x2_member(name, rows, columns, q256, seed))
-               for seed, (name, rows) in enumerate(wire_roles or roles)]
+    if members is None:
+        members = [(name, rows, _e2m1x2_member(name, rows, columns, q256, seed))
+                   for seed, (name, rows) in enumerate(wire_roles or roles)]
     wire = pack_fused(members)
     scheme = {"family": TESSERA_NVFP4, "grid": "E2M1x2", "body": "WINDOW", "plane": "LUT",
               "span": 1, "q256": q256, "rows": sum(rows for _, rows in roles), "columns": columns,
@@ -309,6 +310,33 @@ def test_nvfp4_direct_consumer_serves_the_priced_wire(monkeypatch, prefix, roles
     assert served.shape == producer.shape
     assert torch.equal(served, reference.to(served.dtype))
     assert torch.equal(served, producer)
+
+
+@pytest.mark.parametrize("prefix,roles,buffer", [
+    (_INDEXER, (("wk", 64), ("weights_proj", 32)), "tessera_indexer_weights"),
+    (_MLA, (("kv_b_proj", 64),), "tessera_projection_weight"),
+], ids=["indexer", "mla"])
+def test_nvfp4_direct_consumer_reads_shared_alphabet(monkeypatch, tmp_path, prefix, roles, buffer):
+    from tessera.errors import SchemaError
+    from tessera.shared_alphabet import SIDECAR_NAME, strip_shared_alphabet, write_shared_tables
+
+    model = types.SimpleNamespace(model=str(tmp_path))
+    config = types.ModuleType("vllm.config")
+    config.get_current_vllm_config_or_none = lambda: types.SimpleNamespace(model_config=model)
+    monkeypatch.setitem(sys.modules, "vllm.config", config)
+
+    inline, members = _serve_nvfp4(monkeypatch, prefix, roles)
+    stripped, tables = [], {}
+    for name, rows, blob in members:
+        wire, digest, table = strip_shared_alphabet(blob)
+        stripped.append((name, rows, wire))
+        tables[digest] = table
+
+    with pytest.raises(SchemaError, match=rf"shared_alphabet_sha256 {next(iter(tables))}: .*no table"):
+        _serve_nvfp4(monkeypatch, prefix, roles, members=stripped)
+    write_shared_tables(tmp_path / SIDECAR_NAME, tables)
+    shared, _ = _serve_nvfp4(monkeypatch, prefix, roles, members=stripped)
+    assert torch.equal(getattr(shared, buffer), getattr(inline, buffer))
 
 
 def _cuda_roles(device):

@@ -17,7 +17,7 @@ from .embedding import check_global_ids
 from . import rdna_target
 from .short_conv_profile import install_short_conv_profile_output
 from .storage import storage_identity
-from .scheme import parse_compact_blob_for_scheme
+from .scheme import checkpoint_shared_tables, parse_compact_blob_for_scheme
 from .telemetry import emit_route
 
 FUSED_GATHER_SYMBOL = "tessera::fused_window_gather"
@@ -304,7 +304,7 @@ def _require_gather_entry(lib, entry, library):
                          "rebuild it from this source (a TESSERA_LOAD_BUILT binary predates tessera#2434)")
 
 
-def prepare_tied_vocab(blob, scheme, cut, device, scale):
+def prepare_tied_vocab(blob, scheme, cut, device, scale, *, shared_tables=None):
     on_rdna = rdna_target.is_rdna_device(device)
     priced = scheme.get("native_library")
     if on_rdna == (priced is not None):
@@ -312,7 +312,8 @@ def prepare_tied_vocab(blob, scheme, cut, device, scale):
                          f"but the device is {'RDNA' if on_rdna else 'not RDNA'}; re-export for this platform")
     if on_rdna:
         rdna_target.require_rdna_device(device, VOCAB_OWNER)
-    (name, wire), = parse_compact_blob_for_scheme(blob, scheme, VOCAB_OWNER, device=device)
+    (name, wire), = parse_compact_blob_for_scheme(blob, scheme, VOCAB_OWNER, device=device,
+                                                shared_tables=shared_tables)
     meta = wire.metadata
     require_no_post_decode_transforms(release_positions=meta.release_positions,
                                       diagonals=meta.has_diagonals, rotation=meta.rotation)
@@ -434,7 +435,8 @@ def build_tied_method(scheme, head, model):
             wire = layer.wire_bytes
             scale = getattr(layer, "trellis_input_global_scale", None)
             layer.prepared = prepare_tied_vocab(wire.detach().cpu().numpy().tobytes(), scheme,
-                                                partition(layer), wire.device, None if scale is None else scale.item())
+                                                partition(layer), wire.device, None if scale is None else scale.item(),
+                                                shared_tables=checkpoint_shared_tables())
             layer.tied_storage_id = storage_identity(layer.prepared.named_tensors())
             for field in fields:
                 delattr(layer, field)

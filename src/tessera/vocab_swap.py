@@ -17,10 +17,11 @@ from .source_digest_cache import SourceDigestCache
 from .checkpoint_files import auxiliary_files
 from .embedding_export import EMBEDDING_WEIGHT, OWNER, encode_embedding, plan_embedding
 from .metadata import SUPPORTED_QUANT_METHODS, requires_input_global_scale
-from .serving_parts import (_routed_wire_tables, checkpoint_quant_method, checkpoint_shared_tables, git_hash,
+from .serving_parts import (_module_wire_tables, checkpoint_quant_method, checkpoint_shared_tables, git_hash,
                             summarize_modules)
 from .serving_plan import validate_serving_plan
-from .shared_alphabet import SIDECAR_NAME
+from .container import SHARED_ALPHABET_SCHEMA_MINOR
+from .shared_alphabet import SIDECAR_NAME, checkpoint_sidecar
 from .stock import vllm_fp4_predicate
 from .vocab_geometry import require_vocab_keys
 
@@ -52,9 +53,6 @@ def swap_vocab(src, bf16, out, spec, *, device, input_global_scale=None):
     inventory = source_inventory(src, snapshot=snapshot)
     if set(inventory.values()) != {WEIGHTS}:
         raise ValueError("vocabulary swap requires one monolithic model.safetensors")
-    # A dedup body's wires name tables its sidecar holds (tessera#2934): the
-    # body is carried with exactly the tables its wires and its manifest name, or not at all.
-    sidecar = checkpoint_shared_tables("source", src, manifest, _routed_wire_tables("source", src, inventory, modules))[0]
     quant = cfg.get("quantization_config")
     if quant is None and not modules:
         from .export_serving import ignored_modules, serving_quantization_config
@@ -66,7 +64,15 @@ def swap_vocab(src, bf16, out, spec, *, device, input_global_scale=None):
     if not isinstance(quant, dict) or quant.get("quant_method") not in SUPPORTED_QUANT_METHODS:
         raise ValueError("vocabulary swap requires a Tessera or source-precision body")
     groups = quant["config_groups"]
-    previous = modules.get(OWNER)
+    previous = modules.pop(OWNER, None)
+    retained = _module_wire_tables("source", src, inventory, modules)
+    referenced = (retained if previous is None else
+                  _module_wire_tables("source", src, inventory, {OWNER: previous}, retained))
+    _, tables = checkpoint_shared_tables("source", src, manifest, referenced)
+    shared = None
+    if "shared_alphabets" in manifest or quant.get("schema_minor") == SHARED_ALPHABET_SCHEMA_MINOR:
+        quant["schema_minor"] = SHARED_ALPHABET_SCHEMA_MINOR
+        shared = {key: tables[key] for key in retained}
     if "lm_head" in modules or any("lm_head" in group["targets"] for group in groups.values()):
         raise ValueError("independent lm_head declaration in fixed body")
     previous_keys = [EMBEDDING_WEIGHT]
@@ -95,7 +101,8 @@ def swap_vocab(src, bf16, out, spec, *, device, input_global_scale=None):
         weight = handle.get_tensor(EMBEDDING_WEIGHT)
         source_fact = _tensor_fact(weight)
         blob, scheme, record, _ = encode_embedding(weight.to(device), plan, verify=True, fit_tp=tp, stock_twin=False,
-                                                   input_global_scale=None if scale is None else scale.item())
+                                                   input_global_scale=None if scale is None else scale.item(),
+                                                   shared_tables=shared)
 
     additions = {OWNER + ".wire_bytes": blob}
     if scale is not None:
@@ -106,8 +113,7 @@ def swap_vocab(src, bf16, out, spec, *, device, input_global_scale=None):
         dest.mkdir()
         with safe_open(str(src / WEIGHTS), framework="pt") as body:
             require_vocab_keys(body.keys(), previous_keys)
-            if (src / INDEX).exists():
-                index = json.loads((src / INDEX).read_text())
+            index = json.loads((src / INDEX).read_text()) if (src / INDEX).exists() else {}
             payload = {key: body.get_tensor(key) for key in body.keys() if key not in previous_keys}
             before = {key: _tensor_fact(t) for key, t in payload.items()}
             passthrough = manifest["totals"]["passthrough_bytes"]
@@ -118,8 +124,10 @@ def swap_vocab(src, bf16, out, spec, *, device, input_global_scale=None):
                 passthrough -= old.nbytes
             save_file(dict(payload, **additions), dest / WEIGHTS, metadata=body.metadata())
         file_size = (dest / WEIGHTS).stat().st_size
+        sidecar, shared_record = checkpoint_sidecar(shared)
         if sidecar:
             (dest / SIDECAR_NAME).write_bytes(sidecar)
+            manifest["shared_alphabets"] = shared_record
         with safe_open(str(dest / WEIGHTS), framework="pt") as saved:
             if set(saved.keys()) != set(before) | set(additions):
                 raise ValueError("vocabulary swap changed checkpoint keys")
@@ -127,7 +135,7 @@ def swap_vocab(src, bf16, out, spec, *, device, input_global_scale=None):
                 fact = before[key] if key in before else _tensor_fact(additions[key])
                 if _tensor_fact(saved.get_tensor(key)) != fact:
                     raise ValueError(f"vocabulary swap verification failed for {key}")
-            if (src / INDEX).exists():
+            if index or sidecar:
                 index["weight_map"] = dict.fromkeys(saved.keys(), WEIGHTS)
                 index.setdefault("metadata", {})["total_size"] = file_size
                 _write_json(dest / INDEX, index)

@@ -569,8 +569,8 @@ SHARED_ALPHABET_WORLDS = (2, 3)
 
 
 def _shared_alphabet_cases():
-    """One unit per routed family (``dispatch_spec.MOE_BUILDERS``): BF16, FP8, NVFP4."""
-    return [SharedAlphabetCase(f"shared-{grid.name.lower()}-{q256}", grid, q256, 48, 768)
+    """Use 48 tuples per column so dense E2M1 has complete 32-row tiles at the module boundary."""
+    return [SharedAlphabetCase(f"shared-{grid.name.lower()}-{q256}", grid, q256, 48 * grid.arity, 768)
             for grid, q256 in ((BF16_GRID, 1024), (E4M3_GRID, 1024), (tuple_grid(E2M1_GRID, 2), 896))]
 
 
