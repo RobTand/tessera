@@ -270,7 +270,7 @@ class ReferenceHessians(Mapping):
         # Freshness stats run outside ``_lock``; ``close()`` waits for them.
         self._lock = threading.RLock()
         self._idle = threading.Condition(self._lock)
-        self._readers = 0
+        self._readers = {}  # thread ident -> open reader windows
         self._canonical_capture = normalize_canonical_capture(canonical_capture)
         self._verified = set()
         self._identity_unit = None
@@ -393,19 +393,29 @@ class ReferenceHessians(Mapping):
 
     @contextmanager
     def _current(self):
-        """Check freshness outside the lock; ``close()`` waits for the body."""
-        with self._lock:
-            if self._closed:
-                raise GrammarError('Hessian reference owner is closed')
-            self._readers += 1
+        """Check freshness outside the lock; ``close()`` waits for the body.
+
+        The count is registered and released inside one ``try``, and the
+        release compares against the count before registration, so an
+        interrupt at any point between them cannot strand a reader.
+        """
+        tid, before = threading.get_ident(), None
         try:
+            with self._lock:
+                if self._closed:
+                    raise GrammarError('Hessian reference owner is closed')
+                before = self._readers.get(tid, 0)
+                self._readers[tid] = before + 1
             for held in self._held:
                 held.check()
             yield
         finally:
             with self._idle:
-                self._readers -= 1
-                self._idle.notify_all()
+                if before is not None and self._readers.get(tid, 0) > before:
+                    self._readers[tid] = before
+                    if not before:
+                        del self._readers[tid]
+                    self._idle.notify_all()
 
     def require_current(self):
         with self._current():
@@ -747,6 +757,9 @@ class ReferenceHessians(Mapping):
 
     def close(self):
         with self._idle:
+            # This thread's own reader window would wait for itself forever.
+            if self._readers.get(threading.get_ident()):
+                raise RuntimeError('cannot close the Hessian reference owner from inside its own reader window')
             self._closed = True
             self._resident = None
             self._idle.wait_for(lambda: not self._readers)

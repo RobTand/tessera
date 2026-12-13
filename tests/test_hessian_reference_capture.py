@@ -230,6 +230,54 @@ def test_close_waits_for_an_in_flight_commitment_then_refuses(reference, monkeyp
     assert owner.receipt()['committed_units_served'] == ['a']
 
 
+def _returns(call):
+    """Run ``call`` on a daemon thread so a deadlock fails the test, not pytest."""
+    outcome = []
+    worker = threading.Thread(target=lambda: outcome.append(call()), daemon=True)
+    worker.start()
+    worker.join(5)
+    assert not worker.is_alive(), f'{call} deadlocked'
+    return outcome[0]
+
+
+def test_close_from_inside_a_reader_window_is_refused_not_deadlocked(reference):
+    """A close() re-entered from a commitment's own reader window must refuse."""
+    handoff, payload, *_ = reference
+    owner = ReferenceHessians(handoff, canonical_capture=CANONICAL_CAPTURE)
+    class Closing(str):
+        def __hash__(self):
+            owner.close()
+    def reenter():
+        with pytest.raises(RuntimeError, match='from inside its own reader window') as caught:
+            owner.commitment(Closing('a'))
+        return caught
+    _returns(reenter)
+    assert not owner.receipt()['closed']
+    assert owner.commitment('a') == payload['hessians']['a']
+    _returns(owner.close)
+    assert owner.receipt()['closed']
+
+
+def test_an_interrupt_while_registering_a_reader_cannot_strand_close(reference):
+    """An interrupt as the registering lock exits must still release the reader."""
+    handoff, *_ = reference
+    owner = ReferenceHessians(handoff, canonical_capture=CANONICAL_CAPTURE)
+    lock = owner._lock
+    class Interrupting:
+        def __enter__(self):
+            return lock.__enter__()
+        def __exit__(self, *exc):
+            lock.__exit__(*exc)
+            owner._lock = lock
+            raise KeyboardInterrupt
+    owner._lock = Interrupting()
+    with pytest.raises(KeyboardInterrupt):
+        owner.commitment('a')
+    assert owner._lock is lock
+    _returns(owner.close)
+    assert owner.receipt()['closed']
+
+
 @pytest.mark.parametrize('H, expected_shapes, expected_weights', [
     pytest.param(torch.diag(torch.tensor([0.0, 1.0, 0.0, 3.0])),
                  [(4,)], [0.0, 1.0, 0.0, 3.0], id='nonzero-diagonal'),
