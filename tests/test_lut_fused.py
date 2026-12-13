@@ -33,22 +33,21 @@ def _bits(x) -> int:
 
 def _unit(n, dist, seed):
     """``(targets, weights)`` of a unit's ``n`` halves, on the GPU."""
-    g = torch.Generator(device="cuda").manual_seed(seed)
+    g = torch.Generator(device="cpu").manual_seed(seed)
     if dist == "halves":        # per-half LUT targets and energies over a few octaves
-        t = torch.exp(torch.randn(n, device="cuda", generator=g) * 0.7)
-        w = torch.exp(torch.randn(n, device="cuda", generator=g) * 1.2)
+        t = torch.exp(torch.randn(n, device=g.device, generator=g) * 0.7)
+        w = torch.exp(torch.randn(n, device=g.device, generator=g) * 1.2)
     elif dist == "wide":        # a bracket as wide as the grid allows
-        t = torch.exp(torch.randn(n, device="cuda", generator=g) * 2.0)
-        w = torch.rand(n, device="cuda", generator=g) * 50 + 1e-3
+        t = torch.exp(torch.randn(n, device=g.device, generator=g) * 2.0)
+        w = torch.rand(n, device=g.device, generator=g) * 50 + 1e-3
     elif dist == "lattice":     # targets on grid-commensurate points, few weight levels
-        t = torch.randint(1, 200, (n,), device="cuda", generator=g).float() / 32
-        w = torch.randint(1, 4, (n,), device="cuda", generator=g).float()
+        t = torch.randint(1, 200, (n,), device=g.device, generator=g).float() / 32
+        w = torch.randint(1, 4, (n,), device=g.device, generator=g).float()
     else:                       # "dead": a quarter of the halves carry no energy
-        t = torch.exp(torch.randn(n, device="cuda", generator=g) * 0.7)
-        w = torch.exp(torch.randn(n, device="cuda", generator=g))
-        w = torch.where(torch.rand(n, device="cuda", generator=g) < 0.25,
-                        torch.zeros_like(w), w)
-    return t.contiguous(), w.contiguous()
+        t = torch.exp(torch.randn(n, device=g.device, generator=g) * 0.7)
+        w = torch.exp(torch.randn(n, device=g.device, generator=g))
+        w = torch.where(torch.rand(n, device=g.device, generator=g) < 0.25, torch.zeros_like(w), w)
+    return t.to(device="cuda").contiguous(), w.to(device="cuda").contiguous()
 
 
 def _global_scale(t):
