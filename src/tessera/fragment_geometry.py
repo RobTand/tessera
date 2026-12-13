@@ -8,7 +8,7 @@ from .structure import STRUCTURE_ROUTED_MOE
 
 TILE_ROWS = 128
 KSTEP = 32
-KS_MAX = 128
+KS_MAX = 256
 ZERO_PAGE_BYTES = 4096
 
 

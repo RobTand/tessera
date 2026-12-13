@@ -1107,6 +1107,7 @@ The [GB10 promotion receipt](measurements/2026-12-02-stock-nvfp4-t2-promotion.md
 `tessera.regdirect_routed` owns the register-direct routed T-8 kernel (`serving/csrc/regdirect_routed.cu`).
 `tessera.fragment_layout` packs decoded tensor codes. `tessera.fragment_wire` unpacks disk BODY planes before calling the same packer.
 Each warp decodes its own MMA A fragment from the fragment wire and never stages decoded weights in shared memory.
+`KS_MAX = 256` unit k-steps (`fragment_geometry.KS_MAX`, `regdirect_routed.cu`) admits gate/up K up to 8192, so K = 7168 (`ks = 224`) and down K up to 16384 are served ([issue 3088](https://github.com/RobTand/tessera/issues/3088)). The k-step permutation `s_kp[KS_MAX * 2]` takes 1,024 B of static shared memory: `rd_decode` gate/up uses 33,796 B per CTA (two CTAs per SM), and `rd_prefill` down at RT16 uses 91,136 B, under the 99 KiB opt-in block limit of SM120/SM121. `test_regdirect_shared_memory_fits_gb10_at_ks_max` sums these from the source. GB10 occupancy and served parity at K = 7168 are not measured yet (Phase-2 contract `v89`).
 The E4M3 kernel uses a 14-bit window and row scales. It supports R2 through R5 and any two-rate k-step mix, but export and serve admit whole-bit rungs only. `tessera.fragment_rates` owns `FRAGMENT_RATES`, `FRAGMENT_WINDOW` and `history_lanes`. R2 uses 12 history lanes. R3 through R5 use eight.
 The resident FP8 routed loader selects this kernel when the checkpoint declares
 `e4m3_per_row_unfloored_t2` on NVIDIA SM121 at TP1. Legacy FP8 and BF16 use their LUT adapters.

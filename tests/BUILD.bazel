@@ -20138,6 +20138,8 @@ ts_py_library(
         "//src/tessera:__init__",
         "//src/tessera:decode",
         "//src/tessera:errors",
+        "//src/tessera:fragment_geometry",
+        "//src/tessera:fragment_rates",
         "//src/tessera:fragment_wire",
         "//src/tessera:regdirect_routed",
         "//src/tessera:window_gemm_grouped",

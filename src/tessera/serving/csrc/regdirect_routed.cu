@@ -57,7 +57,7 @@ constexpr int WIN = 14;
 constexpr int TAB = 1 << WIN;
 constexpr int MIN_RATE = 2;
 constexpr int MAX_RATE = 5;
-constexpr int KS_MAX = 128;                     // unit k-steps per expert (K = 4096 gate/up)
+constexpr int KS_MAX = 256;                     // unit k-steps per expert (K = 8192 gate/up; K = 7168 is 224)
 constexpr int XKC = 4;                          // prefill: unit k-steps per staged activation chunk
 constexpr uint32_t FULL = 0xffffffffu;
 
