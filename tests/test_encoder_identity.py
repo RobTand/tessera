@@ -319,6 +319,56 @@ def test_a_compatibility_witness_contributes_exactly_when_its_bytes_moved(
     assert identity == hashlib.sha256(ei._DOMAIN + payload).digest()
     prior = b"".join(value for case, value in contributions if not case.fp64_cutoff)
     assert identity == hashlib.sha256(ei._DOMAIN + prior).digest()
+    prior = b"".join(value for case, value in contributions if not case.label.endswith("+hout-diag"))
+    assert identity == hashlib.sha256(ei._DOMAIN + prior).digest()
+
+
+@pytest.mark.parametrize("label, branch", [
+    ("e4m3-1024/channel+hout-diag", "median"),
+    ("e4m3-1024/channel+hout-diag", "trellis"),
+    ("e2m1x2-768/lut+hout-diag", "trellis"),
+    ("e2m1x2-768/lut+hout-diag", "refit"),
+])
+def test_identity_sees_hout_diag(label, branch, identity, monkeypatch, fixture_blobs):
+    """Remove the output weights from one operation. Keep the other two intact."""
+    import tessera.encode as enc
+    import tessera.scale_channel as sc
+
+    if branch == "median":
+        globals_ = sc._channel_globals
+        monkeypatch.setattr(sc, "_channel_globals", lambda scales, row_weights=None: globals_(scales))
+    elif branch == "refit":
+        refit = enc._refit_scales_lut_steps
+
+        def plain(*args, metric=None, row_weight=None, **kwargs):
+            assert metric is None and row_weight is not None
+            return refit(*args, **kwargs)
+
+        monkeypatch.setattr(enc, "_refit_scales_lut_steps", plain)
+    else:
+        run = enc._run_pass
+
+        def scale_only(passes, *args, **kwargs):
+            p, = passes
+            weights = (p.scale / p.scale.amax(dim=0, keepdim=True)).square()
+            assert not torch.equal(p.weights, weights)
+            return run([dataclasses.replace(p, weights=weights)], *args, **kwargs)
+
+        monkeypatch.setattr(enc, "_run_pass", scale_only)
+
+    # Rebuild only this witness so the other trellis cannot move the ID for it.
+    build = ei._fixture_blob
+
+    def isolated(case):
+        return build(case) if case.label == label else fixture_blobs[case.label][1]
+
+    monkeypatch.setattr(ei, "_fixture_blob", isolated)
+    monkeypatch.setattr(ei, "_MEMO", [])
+    moved = ei.encoder_fixture_id()
+    assert moved != identity, f"{label} {branch} left encoder_fixture_id at {identity.hex()}"
+    digest = ei.fixture_digests()[label]
+    print(label, branch, "digest", digest, "IDs", identity.hex(), moved.hex())
+    assert digest != fixture_blobs[label][0].compatibility_baseline
 
 
 def test_the_identity_sees_fp32_column_squares(identity, monkeypatch, replay_baseline_solves):
