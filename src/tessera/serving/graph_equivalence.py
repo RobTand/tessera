@@ -35,7 +35,7 @@ import bisect
 from typing import Any
 
 __all__ = ["EAGER_IR_OPS", "branch_bound", "branch_capture_bounds", "graph_mode",
-           "num_draft_tokens", "op_implementation_gap", "padded_families",
+           "graph_options", "num_draft_tokens", "op_implementation_gap", "padded_families",
            "padded_token_counts"]
 
 #: The op implementations compilation mode NONE resolves, which the eager
@@ -49,6 +49,19 @@ EAGER_IR_OPS = ("rms_norm", "fused_add_rms_norm")
 
 def _name(member: Any) -> str | None:
     return getattr(member, "name", None)
+
+
+def graph_options(compilation: Any) -> dict[str, Any]:
+    """Live compilation inputs to graph selection, operator choice and replay.
+
+    Keep resolved defaults, including False and empty lists. Only unset options
+    can be absent from the launch that a receipt describes.
+    """
+    fields = ("mode", "cudagraph_mode", "splitting_ops", "use_breakable_cudagraph",
+              "custom_ops", "pass_config", "cudagraph_capture_sizes", "max_cudagraph_capture_size",
+              "decode_cudagraph_capture_request_sizes", "max_decode_cudagraph_capture_requests",
+              "max_decode_cudagraph_capture_tokens")
+    return {name: value for name in fields if (value := getattr(compilation, name, None)) is not None}
 
 
 def graph_mode(compilation: Any) -> Any:
@@ -104,7 +117,8 @@ def padded_families(config: Any, graph: Any) -> list[tuple[str, list[int]]]:
     for method ``mtp``.  Where vLLM resolved ``decode_cudagraph_capture_request_sizes``
     (``dae9b505a``), the decode family is that request grid.
     """
-    sizes = sorted(set(config.compilation_config.cudagraph_capture_sizes or ()))
+    options = graph_options(config.compilation_config)
+    sizes = sorted(set(options.get("cudagraph_capture_sizes", ())))
     name = _name(graph)
     if not sizes or name in (None, "NONE"):
         return []
@@ -113,12 +127,11 @@ def padded_families(config: Any, graph: Any) -> list[tuple[str, list[int]]]:
     query = 1 + draft
     families = []
     full = name in ("FULL_DECODE_ONLY", "FULL_AND_PIECEWISE")
-    requests = getattr(config.compilation_config, "decode_cudagraph_capture_request_sizes", None)
+    requests = options.get("decode_cudagraph_capture_request_sizes")
     if full and requests is not None:
         # vLLM dae9b505a keys decode graphs by the resolved request grid; the token list
         # also holds prefill sizes, which no decode batch replays.
-        captured = _captured_decode_requests(config.compilation_config, requests,
-                                             max_num_seqs, query)
+        captured = _captured_decode_requests(options, requests, max_num_seqs, query)
         if captured:
             families.append(("target verification and draft prefill" if draft else "decode",
                              [n * query for n in range(1, captured[-1]) if n not in captured]))
@@ -140,7 +153,7 @@ def padded_families(config: Any, graph: Any) -> list[tuple[str, list[int]]]:
     return [(family, counts) for family, counts in families if counts]
 
 
-def _captured_decode_requests(compilation: Any, requests: Any, max_num_seqs: int,
+def _captured_decode_requests(options: dict, requests: Any, max_num_seqs: int,
                               query: int) -> list[int]:
     """The request counts vLLM dae9b505a captures decode graphs at, for one query length.
 
@@ -150,8 +163,8 @@ def _captured_decode_requests(compilation: Any, requests: Any, max_num_seqs: int
     captured at it, and larger ones are unreachable, so their batches run
     eager, unpadded.
     """
-    cap = getattr(compilation, "max_cudagraph_capture_size", None) or max_num_seqs * query
-    cap = min(cap, getattr(compilation, "max_decode_cudagraph_capture_tokens", None) or cap)
+    cap = options.get("max_cudagraph_capture_size") or max_num_seqs * query
+    cap = min(cap, options.get("max_decode_cudagraph_capture_tokens") or cap)
     limit = min(max_num_seqs, cap // query)
     sizes = sorted(set(requests))
     reachable = sizes[: bisect.bisect_left(sizes, limit) + 1]
@@ -165,7 +178,7 @@ def padded_token_counts(config: Any, graph: Any) -> list[int]:
 
 def op_implementation_gap(config: Any) -> str | None:
     """How this configuration's op implementations differ from eager's, or None."""
-    custom = list(config.compilation_config.custom_ops or ())
+    custom = list(graph_options(config.compilation_config).get("custom_ops", ()))
     gaps = []
     if "all" not in custom or any(str(op).startswith("-") for op in custom):
         gaps.append(f"custom_ops resolves to {custom}, not ['all']")

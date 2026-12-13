@@ -3909,15 +3909,13 @@ execution mode: the pinned vLLM cannot load a DFlash drafter for GLM5-next. Its
 V2 runner calls `set_eagle3_aux_hidden_state_layers` for dflash, and neither
 GLM5-next class implements `SupportsEagle3`; and `_get_kv_cache_groups_glm5_next`
 returns None for the DFlash2 drafter's sliding-window layers. An in-image test
-reads both facts off the runtime. A drafter under CUDA graphs is no longer
-refused wholesale: `glm53_nope._SPECULATIVE_GRAPH_RECEIPTS` admits a drafter
-graph path by receipt, keyed by method, draft tokens, whether later draft
-steps reuse the first step's sparse indices (`index_share_for_mtp_iteration`),
-compilation mode, CUDA-graph mode and the serve's `max_model_len`, whose value
-the captured indexer branch follows (a receipt measured at one
-`max_model_len` does not speak for another). The table is empty, so every drafter
-still serves eager, and the refusal names the configuration and what is
-measured. `eager_equivalence_gap` now checks the drafter's graph families for
+reads both facts off the runtime. For a compatible runtime, DFlash graph
+admission also requires a verified v2 receipt (tessera#1226, §5.1.1).
+`glm53_nope._SPECULATIVE_GRAPH_RECEIPTS` selects evidence by method, draft
+tokens, sparse index reuse (`index_share_for_mtp_iteration`), compilation
+mode, CUDA-graph mode and `max_model_len`. The captured indexer branch
+depends on `max_model_len`. The table is empty.
+For MTP, `eager_equivalence_gap` checks the drafter's graph families for
 padding: target verification and the drafter's first step, at whole requests
 of 1 + k tokens; the drafter's later steps, at one token per request; and
 mixed batches. With a drafter, the reference is an eager serve of the same
@@ -12710,16 +12708,25 @@ block-table row by absolute position, and past the table in a long prefill),
 STOCK_TORCH_COMPILE (it fails to start), graphs under DYNAMO_TRACE_ONCE
 (measured without graphs only), piecewise graphs under VLLM_COMPILE (they need
 vLLM's breakable graph, which forces mode NONE), the V1 runner, and a
-drafter graph path without a receipt (tessera#695). Drafters are admitted
-under CUDA graphs only through `_SPECULATIVE_GRAPH_RECEIPTS`, keyed by method,
-draft tokens, sparse-index sharing across draft steps, compilation mode,
-CUDA-graph mode and the serve's `max_model_len` (a FULL capture builds its
-attention metadata at it, so the indexer branch the captured graphs freeze --
-and with it eager equivalence -- follows it); the table is empty, so drafters
-serve eager. Speculative
-method `dflash` is refused in every mode, eager included: the pinned vLLM
-cannot load it for GLM5-next (no `SupportsEagle3` on either GLM5-next class,
-and no KV cache grouping for sliding-window drafter layers).
+drafter graph path without a receipt (tessera#695). The pinned vLLM cannot
+load `dflash` for GLM5-next in any mode, including eager. Neither GLM5-next
+class implements `SupportsEagle3`. KV cache grouping also fails for the
+drafter's sliding-window layers.
+
+On a compatible runtime, DFlash graph admission and `eager_equivalence_gap`
+both call `graph_receipt.verify` (tessera#1226). The drafter key selects a
+full v2 receipt from `_SPECULATIVE_GRAPH_RECEIPTS`. A key alone cannot admit
+DFlash. A compatible launcher must supply the image, model config digest, Tessera source
+digest, original compilation config and fabric in
+`additional_config["tessera_graph_scope"]`. Every declared option must match
+vLLM. The launch must also name every active compilation option that controls
+graph selection, operators or replay, including defaults that vLLM resolved.
+The gate reads speculative tokens, model length, sequence limit and TP size
+from the active configuration. Even with a valid receipt, `eager_equivalence_gap`
+checks DFlash graphs for operator changes and padded replay. This includes
+explicit operator overrides in compilation mode NONE. Eager execution needs no
+graph receipt. Other drafters retain their existing verdicts. The table is
+empty and no DFlash graph path has qualified.
 `docs/measurements/2026-09-28-glm53-drafter-graphs-695.md` has the step-1
 drafter measurements on the four-layer stub, which add no receipt.
 
@@ -12843,10 +12850,10 @@ ship-card check) can import it without the serving plugin. An arm is equal
 when every choice of both tessera#508 equality passes is bit-identical to a
 choice from an eager run of the same batch. Each captured FULL descriptor also
 requires a successful replay in the same rank, process, owner, and capture
-bound. Every eager and graph arm must also be one measurement: each carries the same
-`SHARED_ARM_SCOPE` (speculative tokens, `max_model_len`, `max_num_seqs`, TP size), and each
-arm's image and Tessera source digest equal the header's (`ARM_HEADER_FIELDS`). Only the
-compilation config separates a graph arm from its eager pool (tessera#1226).
+bound. Both `finish` and `verify` require all arms to share every field in
+`SCOPE_FIELDS` except `compilation_config` (tessera#1226). Each arm repeats
+the image and Tessera source digest. The v2 header also supplies the model
+config digest and fabric. Any copy on an arm must match the header.
 `verify` re-applies the rule and matches the serve's
 image, model config digest, Tessera source digest, compilation config,
 speculative tokens, `max_model_len`, `max_num_seqs`, TP size and fabric
