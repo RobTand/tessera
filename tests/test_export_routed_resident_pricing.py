@@ -144,7 +144,7 @@ def _native_reference_bytes(units, experts, metadata, library):
     held = sum(rows for p, (rows, owner) in enumerate(routed_fused.routed_table_plan(keys.values())) if owner == p)
     return (sum(_retained_unit_bytes(unit) + 4 * 8 + 4 * routed_fused.BDESC_INTS * (unit.cols // routed_fused.BK)
                 for unit in units.values()) + held * (1 << WINDOW_BITS) * element_bytes
-            + 4 * experts + 8 * len(metadata["expert_classes"]))
+            + 4 * experts)
 
 
 def _unit(family, rows, rates, bits=WINDOW_BITS, row=None):
@@ -249,7 +249,7 @@ def test_different_expert_class_schedules_retain_all_native_storage(monkeypatch,
         unit = _unit(FAMILY_OF[family], cut["rows"], cut["rates"])
         planes += _retained_unit_bytes(unit)
         tables += 4 * 8 + 4 * routed_fused.BDESC_INTS * (cut["cols"] // routed_fused.BK)
-    assert priced == (planes, tables + 4 * 2 + 8 * 2)
+    assert priced == (planes, tables + 4 * 2)
 
 
 def _distinct_storage_bytes(tensors):
@@ -429,7 +429,7 @@ def test_a_mixed_rate_stack_is_priced_with_the_fused_lane_tables(monkeypatch):
         table = (1 << WINDOW_BITS) * (1 if routed_fused.library_mma8(library) else 2)
         tables = sum(routed_fused_unit_bytes(WINDOW_BITS, layout["cols"], table_element_bytes=table >> WINDOW_BITS)
                      for layout in layouts) - (len(layouts) - 1) * table
-        assert priced[1] == tables + 4 * EXPERTS + 8 * len(metadata["expert_classes"])
+        assert priced[1] == tables + 4 * EXPERTS
     record = {"family": family, "stack": STACK, "expert_classes": metadata["expert_classes"],
               "groups": {"w13": {"rows_each": INTER, "columns": HIDDEN},
                          "w2": {"rows_each": HIDDEN, "columns": INTER}}}
@@ -607,7 +607,7 @@ def test_glm_per_rank_pricing_matches_the_measured_load_bench():
 
     The old TP2 load retained raw grid, run, permutation and offset planes.
     Add those retired inputs to the current unit price to recover both measured figures.
-    Native tables, inverse maps and class counters have separate owner proofs above.
+    Native tables and inverse maps have separate owner proofs above.
     """
     experts, hidden, inter, tp = 288, 4096, 2048, 2
 

@@ -126,8 +126,7 @@ def _finish(method, layer, wires):
         _callback(layer, storage, shard, blob)
     method.process_weights_after_loading(layer)
     assert not dict(layer.named_parameters())
-    assert method._native.counters.dtype == torch.int32
-    assert method._native.counters.shape == (len(method._native.classes), 2)
+    assert not hasattr(method._native, "counters")
 
 
 def _independent_packed(scheme, wires, degree, rank):
@@ -443,8 +442,7 @@ def test_routed_fp8_t2_serving(monkeypatch):
     from tessera.fragment_geometry import regdirect_stack_resident_bytes
     assert sum(regdirect_stack_resident_bytes(EXPERTS, layouts)) == live
     legacy_bytes = resident_storage_bytes(legacy.resident_tensors(legacy_layer))
-    assert sum(lut_stack_resident_bytes("TESSERA_FP8", EXPERTS, layouts, class_count=len(scheme["expert_classes"]),
-                                        tile_rows=TILE_ROWS, table_element_bytes=1,
+    assert sum(lut_stack_resident_bytes("TESSERA_FP8", EXPERTS, layouts, tile_rows=TILE_ROWS, table_element_bytes=1,
                                         table_plan=rf.routed_table_plan)) == legacy_bytes
     print(f"resident bytes: fragment T1={fragment_t1_bytes}, fragment T2={live}, LUT T1={legacy_bytes}")
     gu, down, gs, ds, resources, key = bind(True)

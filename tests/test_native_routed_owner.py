@@ -156,7 +156,7 @@ def storage_union(tensors):
 
 
 @pytest.mark.parametrize('library', ['e4m3mma', 'e4m3', 'value'])
-def test_owner_bytes_charge_selected_storage_once_and_include_counters(
+def test_owner_bytes_charge_selected_storage_once(
         native_constructor, monkeypatch, library):
     family = 'value' if library == 'value' else 'e4m3'
     roles = [projection() for _ in range(3)]
@@ -170,13 +170,14 @@ def test_owner_bytes_charge_selected_storage_once_and_include_counters(
     expected_dtype = torch.uint8 if library == 'e4m3mma' else torch.int16
     assert adapter.table_gate.dtype == expected_dtype
     # The complete caller-held owner still has its compact inputs. Aliased
-    # BF16 table views hold one allocation, and counters are native storage.
-    expected = storage_union([t for _, t in packed.named_tensors()] + [adapter.counters])
+    # BF16 table views hold one allocation.
+    expected = storage_union([t for _, t in packed.named_tensors()])
     assert packed.resident_bytes() == expected
     owner = native_owner(packed)
-    expected = storage_union([t for _, t in owner.named_tensors()] + [adapter.counters])
+    expected = storage_union([t for _, t in owner.named_tensors()])
     assert owner.resident_bytes() == expected
-    assert dict(adapter.named_tables())['routed_classes.counters'] is adapter.counters
+    assert 'routed_classes.counters' not in dict(adapter.named_tables())
+    assert not hasattr(adapter, 'counters')
 
 
 def test_a_retained_slice_charges_the_whole_backing_allocation():
