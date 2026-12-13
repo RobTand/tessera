@@ -1490,9 +1490,9 @@ def viterbi_window_fused(targets, vectors, window_bits: int, rate: int,
     if wants_graph and plan.graph is None:
         try:
             plan.capture()
-        except Exception:
+        except BaseException:
             # The warm stream may still write this plan's buffers, so no later
-            # call may bind them: the plan leaves the cache.
+            # call may bind them: the plan leaves the cache, on an interrupt too.
             plans = _window_maps()[0]
             plans.pop(next((key for key, cached in plans.items() if cached is plan), None), None)
             raise

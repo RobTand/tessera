@@ -494,6 +494,7 @@ def test_a_tcq_plan_that_cannot_be_ordered_or_drained_is_dropped_unrun(tcq, monk
 def window_call(monkeypatch, plan):
     """``viterbi_window_fused`` with ``plan`` as the cached plan of the call's shape."""
     plans = window_viterbi._window_maps()[0]
+    plans["other shape"] = OTHER
     monkeypatch.setattr(window_viterbi, "_plan_for_call", lambda **kwargs: (plans.setdefault("shape", plan), True))
     monkeypatch.setattr(window_viterbi, "_select_cuda_kind", lambda *args: None)
     monkeypatch.setattr(window_viterbi._WindowPlan, "bind", lambda plan, *args, **kwargs: None)
@@ -501,14 +502,19 @@ def window_call(monkeypatch, plan):
     return window_viterbi.viterbi_window_fused(targets, vectors, 4, 1, chunk=8, want_sse=False)
 
 
-def failed_window_call(monkeypatch, window, match, tail=()):
+#: A cached plan of another shape, which a failed capture must leave in the cache.
+OTHER = types.SimpleNamespace(drain=lambda: None)
+
+
+def failed_window_call(monkeypatch, window, match, tail=(), raises=RuntimeError):
     """The call raises ``match`` and ends its log with ``tail``.  The caller has
-    its stream back, and no plan is left in the cache."""
-    with pytest.raises(RuntimeError, match=match) as raised:
+    its stream back, and only the failed plan has left the cache."""
+    with pytest.raises(raises, match=match) as raised:
         window_call(monkeypatch, window.plan)
     cuda1 = window.plan.device
     assert window.calls[len(window.calls) - len(tail):] == [(name, cuda1, detail) for name, detail in tail]
-    assert window.stream() == "main" and window.plan.graph is None and not window_viterbi._window_maps()[0]
+    assert window.stream() == "main" and window.plan.graph is None
+    assert list(window_viterbi._window_maps()[0].items()) == [("other shape", OTHER)]
     return raised.value
 
 
@@ -546,3 +552,20 @@ def test_a_window_plan_that_cannot_be_ordered_or_drained_is_dropped(window, monk
     assert type(error) is window_viterbi._CaptureUnsyncedError and error.__cause__ is drain
     names = [name for name, _, _ in window.calls]
     assert names.index("record_stream") < names.index("run") and names.count("run") == 1
+
+
+def test_an_interrupted_window_capture_drops_the_plan(window, monkeypatch):
+    """An interrupt is not an ``Exception``, and it must still take the plan out
+    of the cache before it propagates."""
+    window.faults["run", "warm"] = KeyboardInterrupt("interrupt")
+    failed_window_call(monkeypatch, window, "interrupt", [("run", "warm"), ("wait", ("main", "warm"))],
+                       raises=KeyboardInterrupt)
+
+
+def test_an_interrupted_tcq_capture_drops_the_plan_unrun(tcq, monkeypatch):
+    """An interrupt propagates: there is no eager fallback, and the plan leaves the cache."""
+    tcq.faults["run", "warm"] = KeyboardInterrupt("interrupt")
+    with pytest.raises(KeyboardInterrupt):
+        graph_call(monkeypatch, tcq.plan)
+    names = [name for name, _, _ in tcq.calls]
+    assert names.count("run") == 1 and tcq.stream() == "main" and not enc._tcq_maps()[0]

@@ -571,15 +571,16 @@ def viterbi_columns(
     if plan.graph is None:
         try:
             plan.capture()
-        except Exception as error:
+        except BaseException as error:
             from .window_viterbi import _CaptureUnsyncedError
 
             # A capture that will not take is a performance loss, never a
             # wrong answer: the eager replay below is the same ops on the same
             # tensors.  The plan is dropped so the next call does not retry,
-            # and a plan whose warm stream can still write is never run.
+            # and a plan whose warm stream can still write is never run.  An
+            # interrupt drops the plan and propagates.
             _tcq_maps()[0].pop(key, None)
-            if isinstance(error, _CaptureUnsyncedError):
+            if not isinstance(error, Exception) or isinstance(error, _CaptureUnsyncedError):
                 raise
     plan.replay()
     return plan.anchors.clone(), plan.bits.clone(), plan.sse() if want_sse else None
