@@ -12,6 +12,7 @@ from window_lut_reference import window_blob
 from window_nvfp4_serving_support import install_moe_protocol
 
 from tessera import regdirect_op, routed_class_dispatch, routed_fused, routed_fused_e2m1
+from tessera.compact_prep import parse_compact_expert
 from tessera.errors import GrammarError
 from tessera.export_serving import routed_stack_resident_bytes
 from tessera.fused_frame import pack_fused
@@ -19,6 +20,7 @@ from tessera.metadata import FP8_T2, NVFP4_T2, REGDIRECT_LIBRARY, routed_native_
 from tessera.serving import backend, moe_route, native_ops, nvfp4_moe_route
 from tessera.serving.dispatch_spec import e2m1_rank_shape_reason
 from tessera.serving.residency import resident_storage_bytes
+from tessera.unit_codec import served_table_sha256
 
 FAMILIES = ("nvfp4", NVFP4_T2, "e4m3", "value", FP8_T2)
 
@@ -106,12 +108,17 @@ def test_rank_load_and_dispatch(kind, size):
     weights = torch.tensor([[.25, .75], [.5, .25], [1., .5], [.5, .5], [1., 1.]])
     x = torch.arange(1, 6).bfloat16()[:, None].expand(-1, HIDDEN).contiguous()
     result = torch.zeros_like(x)
-    for rank in range(size):
-        n = EXPERTS // size
+    ranks = [(size, r) for r in range(size)]
+    for degree, rank in [*ranks, (1, 0)]:
+        n = EXPERTS // degree
         owned = list(range(rank * n, (rank + 1) * n))
-        placement = torch.full((EXPERTS,), -1, dtype=torch.int32)
-        placement[owned] = torch.arange(n, dtype=torch.int32)
-        method, layer = build(kind, size, rank, placement=placement)
+        placement = None
+        if degree in (2, 8):
+            if degree == 2:
+                owned = ([7, 0, 2, 5], [6, 1, 4, 3])[rank]
+            placement = torch.full((EXPERTS,), -1, dtype=torch.int32)
+            placement[owned] = torch.arange(n, dtype=torch.int32)
+        method, layer = build(kind, degree, rank, placement=placement)
         load(kind, method, layer, owned)
         assert not method.is_monolithic and not method.supports_eplb
         with pytest.raises(ValueError, match="external top-k"):
@@ -146,13 +153,19 @@ def test_rank_load_and_dispatch(kind, size):
                 patch.setattr(regdirect_op, "routed_regdirect_classes", dispatch)
             else:
                 patch.setattr(type(owner), "__call__", kernel)
+            if degree == 1:
+                unpadded = weights.masked_fill(ids == -1, 0)
+                expected = method.apply(layer, x, unpadded, ids.clamp_min(0), None, None)
+                assert torch.equal(result, expected)
+                continue
+
             def apply(routes):
                 return method.apply(layer, x, weights, routes, None, None)
 
             for bad in (-2, EXPERTS):
                 with pytest.raises(ValueError, match="expert"):
                     apply(torch.full_like(ids, bad))
-            remote = torch.full_like(ids, (owned[-1] + 1) % EXPERTS)
+            remote = torch.full_like(ids, next(e for e in range(EXPERTS) if e not in owned))
             assert torch.equal(apply(remote), torch.zeros_like(x)) and not calls
             assert torch.equal(apply(torch.full_like(ids, -1)), torch.zeros_like(x)) and not calls
             apply(torch.full_like(ids, owned[0], dtype=torch.int32))
@@ -209,6 +222,9 @@ def test_map_and_class_projection():
     classes, storage, inverse = ep_slice_expert_classes(scheme["expert_classes"], scheme["expert_ids"], owned)
     assert [(c["start"], c["end"]) for c in classes] == [(0, 2), (2, 4)]
     assert storage == inverse == [0, 1, 2, 3]
+    single, order, inverse = ep_slice_expert_classes(
+        scheme["expert_classes"], scheme["expert_ids"], {7: 0, 5: 1, 3: 2, 1: 3})
+    assert len(single) == 1 and order == inverse == [3, 2, 1, 0]
     for bad in (mapping[None], mapping.float(), mapping[:-1], mapping.clamp_max(2),
                 mapping.clamp_min(0), mapping + 1, mapping - 1, mapping.masked_fill(mapping == 3, -1)):
         with pytest.raises(ValueError, match="expert_map"):
@@ -219,23 +235,36 @@ def test_map_and_class_projection():
 
 @pytest.mark.parametrize("kind", FAMILIES)
 def test_rank_price_matches_held_storage(kind):
-    scheme, _ = checkpoint(kind)
+    scheme, wires = checkpoint(kind)
     family = scheme["family"]
     fields = dict(native_library=routed_native_library(family, scheme, "experts"),
                   expert_classes=scheme["expert_classes"], activation_contract=scheme.get("activation_contract"))
     layouts = []
     for slot in range(EXPERTS):
-        for group, i, _, name, rows, cols in ROLES:
-            q = scheme["groups"][group]["q256"][slot][i]
-            rate = q * (2 if scheme["grid"] == "E2M1x2" else 1)
-            rates = (rate // 256, ) * cols if rate % 256 == 0 else (3, 4) * (cols // 2)
-            key = 0 if scheme["grid"] == "E2M1x2" else len(layouts)
+        for group, _, shard, name, rows, cols in ROLES:
+            wire, = parse_compact_expert(wires[slot, shard], device="cpu")
+            meta = wire.metadata
             layouts.append(dict(expert=slot, group=group, projection=name, rows=rows, cols=cols,
-                                rates=rates, window_bits=14, table_sha256=f"{key:064x}"))
+                                rates=tuple(meta.rates), window_bits=meta.manifest.window_bits,
+                                table_sha256=served_table_sha256(meta)))
+
     def price(**kwargs):
         return routed_stack_resident_bytes(family, EXPERTS, layouts, **fields, **kwargs)
 
     assert price(ep_size=1) == price()
+    with pytest.raises(ValueError, match="ep_rank"):
+        price(ep_size=2, ep_rank=2)
+    n = EXPERTS // 2
+    for rank in (0, 1):
+        # The default price splits storage in half. An explicit map selects those same experts by global ID.
+        owned = scheme["expert_ids"][n * rank:n * (rank + 1)]
+        mapping = torch.full((EXPERTS,), -1, dtype=torch.int32)
+        mapping[owned] = torch.arange(n, dtype=torch.int32)
+        method, layer = build(kind, rank=rank, placement=mapping)
+        load(kind, method, layer, owned)
+        by_map = price(ep_size=2, ep_rank=rank, expert_ids=scheme["expert_ids"], expert_map=mapping)
+        assert price(ep_size=2, ep_rank=rank) == by_map
+        assert sum(by_map) == resident_storage_bytes(method.resident_tensors(layer))
     for size in (2, 4, 8):
         for rank in range(size):
             n = EXPERTS // size

@@ -7354,6 +7354,7 @@ ts_py_library(
     ],
     deps = [
         "//src/tessera:__init__",
+        "//src/tessera:compact_prep",
         "//src/tessera:errors",
         "//src/tessera:expert_parallel",
         "//src/tessera:export_serving",
@@ -7370,6 +7371,7 @@ ts_py_library(
         "//src/tessera:serving/native_ops",
         "//src/tessera:serving/nvfp4_moe_route",
         "//src/tessera:serving/residency",
+        "//src/tessera:unit_codec",
         ":_routed_classes_plugin_fixture",
         ":serving_nvfp4_moe_route_support",
         ":window_lut_reference",

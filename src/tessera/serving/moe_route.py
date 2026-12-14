@@ -2,9 +2,9 @@
 
 Every routed scheme declares storage-to-global expert IDs and a contiguous class
 partition. Load callbacks place storage-named projection wires directly into the
-exact packed axes. The plugin constructs one inverse on the load device and
-maps the router's IDs to local storage. The runtime owns the expert map. The native class adapter owns the existing quantization, SwiGLU,
-route boundary and fixed-order token sum.
+local packed axes. The plugin maps global router IDs to local storage.
+The runtime owns the expert map. The native class adapter owns quantization,
+SwiGLU and the token sum for each batch it receives.
 
 There is one routed WINDOW execution path, not a materializing compatibility
 reader. Standalone CPU materialization helpers remain reference/measurement
@@ -794,7 +794,6 @@ class _RoutedMethod(RdnaRoutingMethod):
     """Share rank ownership, storage order and external top-k dispatch."""
 
     def _init_experts(self, declared):
-        self._routing_config = routing_model_config()
         parallel = self.moe.moe_parallel_config
         self._ep_size = int(getattr(parallel, "ep_size", 1))
         self._ep_rank = int(getattr(parallel, "ep_rank", 0) or 0)
@@ -802,11 +801,12 @@ class _RoutedMethod(RdnaRoutingMethod):
         self._use_ep = self._ep_size > 1
         if bool(getattr(parallel, "use_ep", self._use_ep)) != self._use_ep:
             raise ValueError(f"use_ep disagrees with ep_size={self._ep_size}")
+        self._routing_config = None if self._use_ep else routing_model_config()
         self._global_experts = self._local_experts = declared["experts"]
         self._local_classes = declared["expert_classes"]
-        self._inverse = inverse_expert_ids(declared["expert_ids"])
-        if declared["family"] not in (TESSERA_FP8, TESSERA_BF16) and len(self._local_classes) == 1:
-            self._inverse = None
+        self._inverse = None
+        if not self._use_ep and (len(self._local_classes) > 1 or declared["family"] in (TESSERA_FP8, TESSERA_BF16)):
+            self._inverse = inverse_expert_ids(declared["expert_ids"])
         self._expert_inverse = None
 
     @property
@@ -847,6 +847,7 @@ class _RoutedMethod(RdnaRoutingMethod):
             self._expert_inverse = torch.tensor(self._inverse, dtype=torch.int32, device=device)
 
     def _run_experts(self, owner, layer, x, ids, weights, limit):
+        """Pass only valid storage IDs to native kernels. A negative ID traps on CUDA."""
         mapping = getattr(layer, "expert_map", None)
         mapped = self._use_ep or mapping is not None
         if mapped:
@@ -854,15 +855,15 @@ class _RoutedMethod(RdnaRoutingMethod):
                 raise ValueError("expert IDs must be int32 or int64 and routing weights must be floating point")
             if ids.device != x.device or weights.device != x.device:
                 raise ValueError("expert IDs, routing weights and inputs must share a device")
-            invalid = (ids < -1) | (ids >= self._global_experts)
+            if getattr(layer, "apply_router_weight_on_input", False) and ids.shape[1] != 1:
+                raise ValueError("apply_router_weight_on_input requires topk=1")
+            invalid = ((ids < -1) | (ids >= self._global_experts)).any()
             if not self._use_ep and ids.is_cuda and torch.cuda.is_current_stream_capturing():
                 # A full stack has no remote routes. Keep EP1 replay independent of token values.
-                torch._assert_async(~invalid.any(), "invalid global expert ID")
+                torch._assert_async(~invalid, "invalid global expert ID")
                 weights = weights.masked_fill(ids < 0, 0)
-                ids = ids.clamp_min(0)
+                ids = ids.clamp(0, self._global_experts - 1)
                 mapped = False
-            elif invalid.any():
-                raise ValueError(f"expert IDs must be -1 or in [0, {self._global_experts})")
         x, ids, weights = local_routed_inputs(self.moe, x, ids, weights)
 
         def run(rows, local, scores):
@@ -880,11 +881,17 @@ class _RoutedMethod(RdnaRoutingMethod):
             local = ids - self._owned_global_ids[0]
             local = local.masked_fill(local >= self._local_experts, -1)
         else:
-            local = torch.where(ids >= 0, mapping.to(ids.device)[ids.clamp_min(0)], -1)
+            safe = ids.clamp(0, self._global_experts - 1)
+            local = torch.where(ids >= 0, mapping.to(ids.device)[safe], -1)
+            invalid |= ((local < -1) | (local >= self._local_experts)).any()
         valid = local >= 0
-        if not valid.any():
+        # Read the bounds verdict and route count together before any native lookup.
+        bad, count = torch.stack((invalid, valid.sum())).tolist()
+        if bad:
+            raise ValueError(f"invalid expert_map or expert IDs outside [-1, {self._global_experts})")
+        if not count:
             return torch.zeros_like(x)
-        if valid.all():
+        if count == local.numel():
             return run(x, local, weights)
         tokens, slots = torch.nonzero(valid, as_tuple=True)
         partial = run(x[tokens], local[tokens, slots, None], weights[tokens, slots, None])
@@ -1060,8 +1067,8 @@ def build_tessera_moe_method(scheme: Mapping, prefix: str, mode: str, layer, *,
                 from ..regdirect_op import ResidentRegDirect
                 from .short_conv_profile import install_short_conv_profile_output
 
-                self._native = self._packed = ResidentRegDirect(
-                    prepared, self.moe.experts_per_token, self._use_ep or getattr(layer, "expert_map", None) is not None)
+                compact = self._use_ep or getattr(layer, "expert_map", None) is not None
+                self._native = self._packed = ResidentRegDirect(prepared, self.moe.experts_per_token, compact)
                 install_short_conv_profile_output()
             else:
                 self._native = prepared.adapter()

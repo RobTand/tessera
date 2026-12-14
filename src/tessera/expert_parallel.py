@@ -24,9 +24,9 @@ def validate_ep_topology(global_experts: int, ep_size: int, ep_rank: int, *,
     return ep_rank * count, (ep_rank + 1) * count
 
 
-def ep_map_from_layer(expert_map, global_experts: int, local_experts: int, ep_rank: int,
+def ep_map_from_layer(expert_map, global_experts: int, local_experts: int | None, ep_rank: int,
                       ep_size: int) -> tuple[dict[int, int], tuple[int, ...]]:
-    """Return ownership in both directions. A map can distribute a remainder."""
+    """Return ownership in both directions. Pricing infers the count from the map."""
     if expert_map is None:
         start, end = validate_ep_topology(global_experts, ep_size, ep_rank, local_experts=local_experts)
         ids = tuple(range(start, end))
@@ -35,16 +35,17 @@ def ep_map_from_layer(expert_map, global_experts: int, local_experts: int, ep_ra
     import torch
 
     require_ep_rank(ep_size, ep_rank)
-    if (type(global_experts) is not int or global_experts < ep_size
-            or type(local_experts) is not int or not 0 < local_experts <= global_experts):
-        raise ValueError("invalid global_experts or local_experts for expert_map")
-    count, remainder = divmod(global_experts, ep_size)
-    if local_experts not in (count, count + bool(remainder)):
-        raise ValueError(f"local_experts={local_experts} disagrees with {global_experts} experts at EP{ep_size}")
+    if type(global_experts) is not int or global_experts < ep_size:
+        raise ValueError(f"global_experts={global_experts!r} must cover ep_size={ep_size}")
     if (not isinstance(expert_map, torch.Tensor) or expert_map.shape != (global_experts,)
             or expert_map.dtype not in (torch.int32, torch.int64)):
         raise ValueError(f"expert_map must be an int32 or int64 vector of length {global_experts}")
     owned = {eid: local for eid, local in enumerate(expert_map.tolist()) if local != -1}
+    if local_experts is None:
+        local_experts = len(owned)
+    count, remainder = divmod(global_experts, ep_size)
+    if type(local_experts) is not int or local_experts not in (count, count + bool(remainder)):
+        raise ValueError(f"local_experts={local_experts} disagrees with {global_experts} experts at EP{ep_size}")
     if sorted(owned.values()) != list(range(local_experts)):
         raise ValueError("expert_map must contain each local ID exactly once and -1 for every remote expert")
     return owned, tuple(sorted(owned, key=owned.get))
@@ -56,8 +57,8 @@ def ep_declared_slots(expert_ids, owned) -> dict[int, int]:
     return {slot: local for local, slot in enumerate(slots)}
 
 
-def ep_slice_expert_classes(declared_classes, declared_expert_ids, owned_global_to_local
-                            ) -> tuple[list[dict], list[int], list[int] | None]:
+def ep_slice_expert_classes(declared_classes, declared_expert_ids,
+                            owned_global_to_local: dict[int, int]) -> tuple[list[dict], list[int], list[int] | None]:
     """Keep class order. Both permutations use rank-local coordinates."""
     inverse_expert_ids(declared_expert_ids)
     classes = normalize_expert_classes(declared_classes, len(declared_expert_ids))
@@ -79,12 +80,7 @@ def ep_slice_expert_classes(declared_classes, declared_expert_ids, owned_global_
 def ep_filter_layouts(layouts, ep_size: int, ep_rank: int, global_experts: int, *,
                       expert_ids=None, expert_map=None) -> tuple[list[dict], dict[int, int]]:
     """Relabel checkpoint storage slots after selecting by global router ID."""
-    if expert_map is None:
-        start, end = validate_ep_topology(global_experts, ep_size, ep_rank)
-        count = end - start
-    else:
-        count = int((expert_map >= 0).sum())
-    owned, _ = ep_map_from_layer(expert_map, global_experts, count, ep_rank, ep_size)
+    owned, _ = ep_map_from_layer(expert_map, global_experts, None, ep_rank, ep_size)
     ids = list(range(global_experts)) if expert_ids is None else expert_ids
     if len(inverse_expert_ids(ids)) != global_experts:
         raise ValueError("expert_ids must cover global_experts")
