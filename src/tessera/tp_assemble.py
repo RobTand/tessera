@@ -11,7 +11,7 @@ At ``tp_size == 1`` the one span is the whole blob, read by
 ``parse_unit_artifact`` with every digest.  Above it the digests cannot be
 checked (see ``tp_byte_slices``); the window-local checks run here.
 
-A minor-9 unit's ALPHABET is no span: the table comes from ``shared_tables``
+A shared ALPHABET has no span. The table comes from ``shared_tables``
 (sha256 hex -> bytes, fetched once per table, ``tier_store.fetch_shared_tables``)
 and is held to the unit's table length and digest before any state indexes it.
 """
@@ -30,7 +30,7 @@ from .container import ParsedHead, parse_head
 from .diagonals import Diagonals
 from .errors import GrammarError
 from .grammar import completion_limit_from_elements, validate_rate_schedule
-from .manifest import BodyKind, Manifest
+from .manifest import BodyKind, Manifest, lut_span
 from .planes import PlaneKind
 from .shared_alphabet import shared_chunks
 from .slicing import _initial_state
@@ -142,6 +142,8 @@ def assemble_rank_unit_from_spans(head, fetched, *, axis: str, tp_rank: int, tp_
     _require_plane_grid(plane.kind, grid)
     validate_rate_schedule(manifest.rates, manifest.branch.root, cap)
     _require_scale_words(plane, chunks, geometry)
+    if manifest.scale_grid and lut_span(plane.table, chunks[PlaneKind.SCALE_REFINE]) > manifest.max_span:
+        raise GrammarError("rank SCALE_REFINE span exceeds the parent max_span")
     # The planner admits only empty COMPLETION planes. Recover the parent depth
     # from all its rates, even when this rank holds only a column window.
     limit = 0 if code is None else completion_limit_from_elements(

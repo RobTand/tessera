@@ -125,7 +125,7 @@ def shard_granularity(unit, superblock: int = 256, arity: int = 1,
 
     **Columns.**  A block scale plane is indexed by ``(row * cols + col) //
     block``, so a column cut must fall on a block: 32 weights under S6b (which
-    carries a base plane per 32 and a refinement per 16), 16 under LUT.  A
+    carries a base plane per 32 and a refinement per 16), K under LUT. A
     CHANNEL plane has no column structure at all -- its scale is one word per
     output row -- so its column granularity is 1, which is what makes the
     served FP8 route the cheapest one to shard.  The rate schedule raises it
@@ -560,6 +560,7 @@ def slice_unit(unit, rows=None, cols=None, *, arity: int = 1, code=None,
         span=span,
         scale_plane=kind,
         scale_lut=unit.scale_lut,
+        scale_grid=unit.scale_grid, body_recipe=unit.body_recipe,
         scale_global=unit.scale_global,
         body=body_kind,
         window_bits=int(getattr(unit, "window_bits", 0)),

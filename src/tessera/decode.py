@@ -46,6 +46,7 @@ __all__ = [
     "release_order",
     "replay_body",
     "decode_codes",
+    "unpack_mxfp4",
     "decode_codes_mixed",
     "dequantize",
     "materialize_nvfp4",
@@ -867,6 +868,20 @@ def _replay_window_codes(unit, table, code_dtype):
         )
         codes[:, which] = table[states]
     return codes
+
+
+def unpack_mxfp4(parsed) -> tuple[torch.Tensor, torch.Tensor]:
+    """Recover the two source byte tensors from a verified identity-v1 unit."""
+    if parsed.manifest.body_recipe != "identity-v1":
+        raise GrammarError("MXFP4 recovery requires identity-v1")
+    unit = parsed.unit
+    pairs = unit.body_bits
+    even, odd = pairs[:, ::2], pairs[:, 1::2]
+    packed = torch.stack(((even >> 4) | (odd & 0xf0), (even & 15) | (odd << 4)), 1).flatten(0, 1)
+    ratio = parsed.manifest.scale_plane.global_scale
+    g = ratio.numerator.bit_length() - ratio.denominator.bit_length()
+    words = (unit.scale_lut[unit.scale_refine.long()] >> 3) + (127 + g - 7)
+    return packed, words.view(packed.shape[0], -1)
 
 
 def decode_codes(

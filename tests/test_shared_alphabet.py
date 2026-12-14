@@ -15,7 +15,7 @@ import struct
 import pytest
 
 from artifact_fixtures import ALPHABET_BLOB, make_artifact
-from tessera.container import (SCHEMA_MINOR, SCHEMA_MINORS_READ, SHARED_ALPHABET_SCHEMA_MINOR,
+from tessera.container import (SCALE_GRID_SCHEMA_MINOR, SCHEMA_MINOR, SCHEMA_MINORS_READ, SHARED_ALPHABET_SCHEMA_MINOR,
                                parse, serialize)
 from tessera.errors import CanonicalEncodingError, ManifestError, SchemaError
 from tessera.manifest import BodyKind, Manifest
@@ -53,7 +53,7 @@ def test_strip_then_hydrate_is_the_identity_and_moves_exactly_the_table():
     assert two.shared_alphabet_sha256.hex() == key and one.shared_alphabet_sha256 is None
     assert [t.exact_bytes for t in one.terminals] == [t.exact_bytes + len(table) for t in two.terminals]
     assert two.plane(PlaneKind.ALPHABET).element_count == 0
-    assert SCHEMA_MINORS_READ == tuple(range(SHARED_ALPHABET_SCHEMA_MINOR + 1))
+    assert SCHEMA_MINORS_READ == tuple(range(SCALE_GRID_SCHEMA_MINOR + 1))
 
 
 def test_a_minor_9_blob_verifies_its_own_bytes_without_its_table():
