@@ -839,7 +839,7 @@ def _decode_window(unit: "EncodedUnit", grid: PayloadGrid, code_dtype) -> torch.
 def _replay_window_codes(unit, table, code_dtype):
     bits, start = unit.body_bits, getattr(unit, "initial_state", None)
     if bits.is_cuda:
-        return _window_codes_cuda(unit, table.to(code_dtype), start)
+        return _window_codes_torch(unit, table.to(code_dtype), start)
     rows, cols = bits.shape
     width = index(unit.window_bits)
     if not 1 <= width <= native_wire._MAX_WINDOW_BITS:
@@ -852,15 +852,31 @@ def _replay_window_codes(unit, table, code_dtype):
             raise GrammarError(f"rate {rate} does not fit a {width}-bit window")
     if not rows * cols:
         return torch.empty((rows, cols), dtype=code_dtype, device=bits.device)
+    table = table.to(device=bits.device, dtype=code_dtype)
+    if max(rates) > 8:
+        # ABI 3 reads one byte per symbol, even for an int32 code table.
+        if table.shape != (1 << width,) or (start is not None and start.shape != (cols,)):
+            raise GrammarError("invalid window table or start state shape")
+        return _window_codes_torch(unit, table, start)
+    if bits.dtype != torch.uint8:
+        if bits.is_floating_point() or bits.is_complex() or bits.dtype == torch.bool:
+            raise GrammarError(f"window BODY bits must be an integer tensor, got {bits.dtype}")
+        # Torch lacks CPU min/max kernels for unsigned integers wider than a byte.
+        values = bits.detach().resolve_neg().numpy()
+        low, high = int(values.min()), int(values.max())
+        if low < 0 or high > 255:
+            raise GrammarError(f"window BODY bits out of uint8 range: [{low}, {high}]")
+        bits = bits.to(torch.uint8)
     if start is not None:
         start = start.to(device=bits.device, dtype=torch.int64)
-    codes = native_wire.window_codes(bits.byte(), rates, width, start, table.to(device=bits.device, dtype=code_dtype))
+    codes = native_wire.window_codes(bits, rates, width, start, table)
     if codes is None:
         raise GrammarError("tessera-wire-rs declined window table or start state")
     return codes
 
 
-def _window_codes_cuda(unit, table, start):
+def _window_codes_torch(unit, table, start):
+    assert unit.body_bits.is_cuda or max(unit.rates) > 8
     device = unit.body_bits.device
     rows, cols = unit.body_bits.shape
     code_dtype = table.dtype

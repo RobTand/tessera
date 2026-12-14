@@ -157,8 +157,8 @@ def _check(lib: ctypes.CDLL, path: str) -> ctypes.CDLL:
 
 
 def load(path: "str | None" = None, sha256: "str | None" = None) -> "Engine":
-    """Explicit arguments select a library. Otherwise try the package, checkout and environment."""
-    if path is None and sha256 is None:
+    """Select the library by arguments, environment, platform wheel, then checkout."""
+    if path is None and sha256 is None and PATH_ENV not in os.environ and PIN_ENV not in os.environ:
         selected = rust.locate(__file__, "tessera-alphabet-rs", SOURCE_SHA256, ABI_VERSION,
                                lambda name: _read(name.split("/")[1:], name), AlphabetEngineError)
         if selected:

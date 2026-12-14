@@ -9,7 +9,7 @@ import sys
 import pytest
 import torch
 
-from _wire_reference import reference_engines as _reference
+from _wire_reference import reference_engines as _reference, reference_window_codes
 from _wire_rs_fixtures import calls, served  # noqa: F401
 from tessera import native_wire
 
@@ -98,10 +98,10 @@ def test_a_body_value_that_does_not_fit_raises_the_reference_message(served, val
     assert served == calls()
 
 
-def _window_unit(rng, rates, window_bits, rows, start):
+def _window_unit(rng, rates, window_bits, rows, start, dtype=torch.uint8):
     from types import SimpleNamespace
 
-    body = torch.stack([torch.randint(0, 1 << r, (rows,), generator=rng) for r in rates], 1).to(torch.uint8)
+    body = torch.stack([torch.randint(0, 1 << r, (rows,), generator=rng) for r in rates], 1).to(dtype)
     return SimpleNamespace(body_bits=body, rates=rates, window_bits=window_bits,
                            initial_state=start)
 
@@ -123,6 +123,50 @@ def test_window_codes_match_the_reference(served, rates, window_bits, rows, with
     assert got.dtype == want.dtype == code_dtype and torch.equal(got, want)
     symbol = "twr_window_codes_u8" if code_dtype is torch.uint8 else "twr_window_codes_i32"
     assert served == calls(**{symbol: 1})
+
+
+@pytest.mark.parametrize("rates", [(8, 9, 10, 11, 12, 13, 14, 15), (14,)])
+@pytest.mark.parametrize("code_dtype", [torch.uint8, torch.int32])
+def test_wide_window_codes_keep_the_high_bits(served, rates, code_dtype):
+    from tessera.decode import _replay_window_codes
+
+    rng = torch.Generator().manual_seed(18)
+    table = torch.randint(0, 1 << 16, (1 << 18,), generator=rng)
+    for start in (None, torch.arange(1, len(rates) + 1)):
+        unit = _window_unit(rng, rates, 18, 4, start, torch.int32)
+        want = reference_window_codes(unit.body_bits, rates, 18, start, table.to(code_dtype))
+        got = _replay_window_codes(unit, table, code_dtype)
+        assert got.dtype == code_dtype and torch.equal(got, want)
+    assert served == calls()
+
+
+@pytest.mark.parametrize("dtype", [torch.int16, torch.int32, torch.int64, torch.uint16, torch.uint32, torch.uint64])
+def test_integer_window_symbols_must_fit_a_byte(served, dtype):
+    from tessera.decode import _replay_window_codes
+    from tessera.errors import GrammarError
+
+    unit = _window_unit(torch.Generator().manual_seed(8), (8,), 8, 2, None)
+    table = torch.arange(256)
+    unit.body_bits = torch.tensor([[0], [255]], dtype=dtype)
+    assert _replay_window_codes(unit, table, torch.int32).tolist() == [[0], [255]]
+    unit.body_bits = torch.tensor([[0], [256]], dtype=dtype)
+    with pytest.raises(GrammarError, match="out of uint8 range"):
+        _replay_window_codes(unit, table, torch.int32)
+    assert served == calls(twr_window_codes_i32=1)
+
+
+@pytest.mark.parametrize("value,reason", [
+    (-1, "out of uint8 range"),
+    (1.0, "integer tensor"), (1j, "integer tensor"), (True, "integer tensor")])
+def test_window_codes_validate_before_narrowing(served, value, reason):
+    from tessera.decode import _replay_window_codes
+    from tessera.errors import GrammarError
+
+    unit = _window_unit(torch.Generator().manual_seed(8), (8,), 8, 1, None)
+    unit.body_bits = torch.tensor([[value]])
+    with pytest.raises(GrammarError, match=reason):
+        _replay_window_codes(unit, torch.arange(256), torch.int32)
+    assert served == calls()
 
 
 def test_a_window_rate_outside_the_window_raises_the_reference_message(served):

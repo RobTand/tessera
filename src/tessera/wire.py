@@ -251,7 +251,7 @@ def _column_cursors(rates, rows: int, span: int) -> "tuple[np.ndarray, np.ndarra
 
 
 def _unpack_wide_body(packed, rates, rows, span, widest):
-    """ABI 3 returns bytes. Only wider, synthetic fields need an int32 reader."""
+    """ABI 3 returns bytes. Wider fields, including BF16 window symbols, need int32."""
     assert widest > 8
     bits = np.unpackbits(packed, bitorder="big")
     out = np.zeros((rows, len(rates)), dtype=np.int32)

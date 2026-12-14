@@ -885,7 +885,7 @@ Held, failed, unsupported and pending results keep their refusal status and carr
 
 ## Required Rust wire engine (tessera-wire-rs, #2255)
 
-The CPU uses `tessera-wire-rs` ABI 3 for the S6b census, BODY packing, narrow BODY unpacking and window code replay.
+The CPU uses `tessera-wire-rs` ABI 3 for the S6b census, BODY packing, and byte-sized BODY unpacking and window replay.
 The independent Python implementations live in `tests/_wire_reference.py`.
 The CUDA kernels and the public `decode.replay_window` state calculation remain available.
 The wire bytes, plane layout and legal set digest stay the same.
@@ -919,10 +919,12 @@ The engine serves four ops:
 - BODY unpack and pack: the CPU expansion and packing of the BODY plane in `wire.unpack_body` and
   `wire.pack_body`. Python still computes every column's cursor (`wire._column_cursors`) and runs the size, slack and
   bool-rate refusals before the engine is called. A packing range error identifies the column and its values.
-  ABI 3 packs fields up to 32 bits and unpacks to bytes. Only synthetic fields wider than eight bits
-  use the separate int32 reader. All serializable grids fit the byte reader.
+  ABI 3 packs fields up to 32 bits and unpacks to bytes. Wider fields, including BF16 window symbols,
+  use the separate int32 reader.
 - window replay in `decode._replay_window_codes`. The CPU accepts window widths from 1 to 24 bits.
-  Each rate must fit the window. A malformed table or start vector fails before the code reaches the C ABI.
+  Each rate must fit the window. If any rate exceeds eight bits, Torch replays the full symbols and shard start state.
+  Otherwise the CPU checks that each symbol is an integer in 0..255 before it passes bytes to Rust.
+  Both paths reject a table or start vector with the wrong shape.
 
 These run on the crate's own Rayon pool (`pool.rs`), never Rayon's global one. Its size is `RAYON_NUM_THREADS` when
 that is a positive count, else the CPUs the process may run on (`available_parallelism`: the affinity mask and any
@@ -1000,8 +1002,9 @@ loader. A serving process therefore never maps the library, and `runtime_contrac
 (`tests/test_serving_native_extensions.py` checks this). A producer, a benchmark or a test opts in explicitly:
 `_alphabet_rs.enable()` installs the engine process-wide, `use_alphabet_rs()` scopes it to a `with` body through
 `use_alphabet_engine`, and `load()` returns it without installing it.
-Explicit arguments select a library. With no arguments the loader checks the bundle, then the checkout,
-then `TESSERA_ALPHABET_RS` and `TESSERA_ALPHABET_RS_SHA256`. The Python alphabet never imports the loader.
+Explicit arguments take precedence over `TESSERA_ALPHABET_RS` and `TESSERA_ALPHABET_RS_SHA256`.
+With no arguments, either variable requires a complete, valid pair. Only when both variables are absent
+does the loader check the platform wheel, then the current checkout.
 
 **Load contract.** The loader validates the selected path and pin before it opens the library.
 
@@ -5775,7 +5778,7 @@ fields on the CPU before the device transfer. Only wider fields use NumPy.
 MSB-first packed-word readers shared with `kernel_window`. This changes reader
 execution and source identity, without changing wire bytes or serving gates.
 
-Host BODY decode (tessera#2661). Rust reads the packed plane directly for all serializable fields.
+Host BODY decode (tessera#2661). Rust reads the packed plane directly when each field fits in one byte.
 A zero-rate column stores no bits at span one. Both ends reject it at larger spans.
 The size and slack checks run before dispatch. `decode.dequantize` gathers each
 tuple component into its own rows, and the window replay gathers codes in the

@@ -137,10 +137,18 @@ def test_reject_foreign_dependencies_or_machine(tmp_path, release, arch, system,
 def test_built_engines_run_from_installed_wheel(tmp_path, release):
     from tools import build_platform_wheel, build_rust_engines
 
-    paths = {"tessera-wire-rs": Path(os.environ["TESSERA_WIRE_RS_BUILT"]),
-             "tessera-alphabet-rs": Path(os.environ["TESSERA_ALPHABET_RS"])}
-    manifest = tmp_path / "engines.json"
-    build_rust_engines.write_manifest(paths, manifest)
+    try:
+        paths = {"tessera-wire-rs": Path(os.environ["TESSERA_WIRE_RS_BUILT"]),
+                 "tessera-alphabet-rs": Path(os.environ["TESSERA_ALPHABET_RS"])}
+    except KeyError:
+        if os.environ.get("TESSERA_RUST_ENGINES"):
+            raise
+        manifest = build_rust_engines.TARGET / "engines.json"
+        if not manifest.is_file():
+            pytest.skip("Build both Rust engines with tools/build_rust_engines.py")
+    else:
+        manifest = tmp_path / "engines.json"
+        build_rust_engines.write_manifest(paths, manifest)
     wheel = build_platform_wheel.add_engines(release[0], manifest, tmp_path)
     assert check_wheel.main(["check_wheel", "--platform-wheel", str(wheel)]) == 0
     with ZipFile(wheel) as archive:
