@@ -28,7 +28,7 @@
 
 ## Experiment E8 — Clock-Locked 4-Arm Isolated-Cache ABBA (`A1 -> B1 -> B2 -> A2`)
 
-All cases verified `prepared_bytes == resident_bytes == rdna_regdirect_stack_bytes` and bit-exact GPU `dump()` == CPU `decode_a4_fragment()` before timing. `cold_M1` rotates through disjoint GPU weight-pool clones totaling `>= 160 MiB` (`> 2.5x` the `64 MiB` Infinity Cache on `gfx1201`).
+All cases verified `prepared_bytes == resident_bytes == rdna_regdirect_stack_bytes` and bit-exact GPU `dump()` == CPU `decode_a4_fragment()` before timing. `cold_M1` rotates through disjoint GPU weight-pool clones totaling `>= 135 MiB` (`> 2.1x` the `64 MiB` Infinity Cache on `gfx1201`; `>= 160 MiB` on routed cases).
 
 | Case | Seeds Base -> Cand | Total VRAM Base -> Cand (Saved) | Metric | Base A (us) | Cand B (us) | B/A | Pwr A (W) | Pwr B (W) | Energy B/A |
 |---|---|---|---:|---:|---:|---:|---:|---:|---:|
