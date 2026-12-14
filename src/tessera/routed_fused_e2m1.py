@@ -599,6 +599,8 @@ class FusedRoutedE2M1MoE:
         if activation != "silu":
             raise GrammarError(f"activation {activation!r} is not served; the fused lane computes silu")
         e = int(down.experts)
+        if any(b.codes_all is None for b in (gate, up, down)):
+            raise GrammarError("codes_all is unavailable outside its classes. Use the prepared E2M1 owner.")
         if expert_classes is None:
             views = [(0, e, gate, up, down)]
         else:
@@ -694,15 +696,19 @@ class FusedRoutedE2M1MoE:
             value = getattr(self, field.name)
             if isinstance(value, torch.Tensor):
                 yield field.name, value
+        yield from self._class_tables("classes.")
+
+    def _class_tables(self, prefix):
         for i, c in enumerate(self.classes):
             for name, tensor in c.named_tensors():
-                yield f"classes.{i}.{name}", tensor
+                yield f"{prefix}{i}.{name}", tensor
+            for part in ("gate", "up", "down"):
+                if len(self.classes) > 1 and getattr(self, part).codes_all is None:
+                    yield f"{prefix}{i}.{part}.codes", getattr(c, part).codes
 
     def named_tables(self):
-        """The tensors this lane holds BEYOND the bundles' own planes."""
-        for i, c in enumerate(self.classes):
-            for name, tensor in c.named_tensors():
-                yield f"routed_fused.class_{i}.{name}", tensor
+        """The tensors this lane holds beyond the bundles' own planes."""
+        yield from self._class_tables("routed_fused.class_")
         if not self.two_term_act:
             for part in ("gate", "up", "down"):
                 yield f"routed_fused.ratio_{part}", getattr(self, f"ratio_{part}")

@@ -7085,7 +7085,9 @@ Without class ranges the plan treats the stack as one class.
 
 `routed_fused.shared_tables` handles a single class. For several classes,
 `class_table_banks` compares the actual integer rows and packs only the rows each projection owns.
-The launch reads its class views. A single row sets the expert stride to zero.
+The launch reads its class views. A projection retains a reusable stack table
+only when one broadcast row or one ordered row per expert covers the full stack.
+Otherwise the class views own the rows. A single row sets the expert stride to zero.
 The CTA loads that row once. Gate and up share one table when their views match.
 `resident_pricing.held_table_bytes` and `lut_stack_resident_bytes` take the same plan
 and optional `expert_classes`. Supply the same storage ranges and the

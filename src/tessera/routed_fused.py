@@ -771,19 +771,28 @@ def class_table_banks(tables, experts, classes):
     Never keep a slice that pins the full loader allocation.
     """
     plan = routed_table_plan(_table_keys(tables, experts), expert_classes=classes)
-    banks, held = [], {}
+    width = len(tables)
+    complete, held = {}, {}
     for p, table in enumerate(tables):
-        slots = [i for i in range(p, len(plan), len(tables)) if plan[i][1] == i]
+        slots = tuple(i for i in range(p, len(plan), width) if plan[i][1] == i)
         if not slots:
-            banks.append(banks[plan[p][1]])
             continue
-        parts = [table.expand(experts, -1).narrow(0, classes[i // len(tables)]["start"], plan[i][0])
-                 for i in slots]
+        parts = [table.expand(experts, -1).narrow(0, classes[i // width]["start"], plan[i][0]) for i in slots]
         bank = torch.cat(parts)
-        banks.append(bank)
+        if len(bank) == experts:
+            complete[slots] = bank
         held.update(zip(slots, bank.split([plan[i][0] for i in slots])))
+
+    def stack_table(column):
+        # Only expose a reusable loader table if it covers the whole projection in order.
+        owners = tuple(owner for _, owner in column)
+        if column[0][0] == 1 and len(set(owners)) == 1:
+            return held[owners[0]]
+        return complete.get(owners)
+
+    stacks = tuple(stack_table(plan[p::width]) for p in range(width))
     operands = [held[owner] for _, owner in plan]
-    return tuple(banks), [operands[i:i + len(tables)] for i in range(0, len(plan), len(tables))]
+    return stacks, [operands[i:i + width] for i in range(0, len(plan), width)]
 
 
 def words_by_expert(bundle) -> torch.Tensor:
@@ -1290,9 +1299,9 @@ class FusedRoutedWindowMoE:
     library: str
     expert_classes: list
     classes: tuple
-    table_gate: torch.Tensor
-    table_up: torch.Tensor
-    table_down: torch.Tensor
+    table_gate: torch.Tensor | None
+    table_up: torch.Tensor | None
+    table_down: torch.Tensor | None
     operands: dict
     class_issue_order: tuple
     dispatch_resources: _DispatchResources | None
@@ -1399,7 +1408,9 @@ class FusedRoutedWindowMoE:
 
     def named_tables(self):
         for role in ("gate", "up", "down"):
-            yield f"routed_classes.table_{role}", getattr(self, f"table_{role}")
+            table = getattr(self, f"table_{role}")
+            if table is not None:
+                yield f"routed_classes.table_{role}", table
         for i, c in enumerate(self.classes):
             for field in dataclasses.fields(c):
                 value = getattr(c, field.name)

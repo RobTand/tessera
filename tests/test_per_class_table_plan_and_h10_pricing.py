@@ -146,8 +146,9 @@ def test_crossed_tables_cannot_rebuild_as_a_single_broadcast(monkeypatch):
     # One physical row in each bank is not a stack-wide broadcast.
     for part in (owner.gate, owner.up, owner.down):
         assert part.codes_all is None
-    held = {t.untyped_storage().data_ptr() for _, t in owner.named_tensors()}
-    assert {first.gate.codes.data_ptr(), first.up.codes.data_ptr()} <= held
+    for tensors in (owner.named_tensors(), owner.named_tables()):
+        held = {t.untyped_storage().data_ptr() for _, t in tensors}
+        assert {first.gate.codes.data_ptr(), first.up.codes.data_ptr()} <= held
     with pytest.raises(fe.GrammarError, match="codes_all"):
         build(owner.gate, owner.up, owner.down, expert_classes=descriptors(), two_term_act=True)
 
@@ -159,9 +160,10 @@ def test_three_class_banks_match_the_384_expert_price():
     classes = _classes(128, 128, 128)
     rows = torch.arange(384) // 128
     tables = [(rows == p).byte()[:, None].expand(-1, rf.TABLE_ENTRIES).clone() for p in range(3)]
-    banks, views = rf.class_table_banks(tables, 384, classes)
+    stacks, views = rf.class_table_banks(tables, 384, classes)
+    assert stacks == (None, None, None)
     keys = [[B if flag else A for flag in t[:, 0].tolist()] for t in tables]
-    physical = {t.untyped_storage().data_ptr(): t.untyped_storage().nbytes() for t in banks}
+    physical = {t.untyped_storage().data_ptr(): t.untyped_storage().nbytes() for row in views for t in row}
     assert sum(physical.values()) == 2 << 14
     assert price.held_table_bytes(_layouts(keys), 384, element_bytes=1, table_plan=routed_table_plan,
                                   expert_classes=classes) == sum(physical.values())
