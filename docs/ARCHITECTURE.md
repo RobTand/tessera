@@ -7741,9 +7741,11 @@ the stacked tensor once with `repeat_interleave(sr, dim=2)` when
 so in-place mutations invalidate immediately, bypassing the versioned cache
 whenever any `p.base` is an inference tensor (`is_inference()`) so
 `torch.inference_mode()` and pre-built inference weights stay safe.
-`ActivationSource` checks each new LDL factor for identity diagonal blocks before caching it.
-Single and batched encodes skip this check for a registered factor while its block size, tensor metadata and version still match.
-`encode_units` checks each distinct untrusted factor in the batch. Matching-dtype LDL updates write via
+`diagonals.checked_ldl_for_encode` checks the identity diagonal blocks and
+the finiteness of the FP32 blocks below the diagonal (tessera#3119).
+Private clones inherit both checks. `encode.encode_units` reuses them only
+while the factor, block size, tensor metadata and version match.
+It checks each distinct untrusted factor in the batch. Matching-dtype LDL updates write via
 `torch.sub(..., out=residual[:, :, start:stop])`
 (`tests/test_pass_memory_perf.py`; `experiments/audit_byte_baseline.py` adds
 the joined `batch-e2m1x2-896-64c-b2-ldlq` LUT+TCQ+LDLQ multi-refit matrix row).
@@ -8671,13 +8673,21 @@ unweighted bytes. `tests/test_channel_plane.py` pins this for every
 serving contract and `encoder_profile_id` do not move: no fixture encode passes
 a row weight.
 
+**Selected output diagonals (tessera#3119).** `activation_source` and
+`export` expose `build_hout_diags_index` and `load_hout_diags_subset`.
+Build the index once from the trusted safetensors file. The loader checks
+the header and reads only the requested vectors against their indexed digests.
+Without an index, supply the file SHA-256. The loader then checks the entire
+file. Both paths return a `HoutDiagsSubset` with private bytes and per-unit
+identities. Only an indexed subset can supply the whole-map digest.
+
 The producer interface is `ActivationSource.hout_diags`: one `[out_features]`
 vector per unit name, the same keys as `hessians` (PACT Stage 1's per-Linear
 output Fisher diagonal). The source checks each vector by the same rule, then copies
 it once to private CPU storage at its own dtype, so the bytes it digests are the
 bytes the encode reads.
 `for_unit` returns the vector as `row_weight`, and refuses a unit that the map
-does not name. When the map is present, `config_block` records
+does not name. With a full map or an indexed subset, `config_block` records
 `hout_diag_sha256` over the whole map. The cached-unit identity
 (`encoding_input_identity`, digested and committed modes) drops that map digest
 from its settings, as it drops `capture_sha256`, and binds the unit's own
@@ -8770,9 +8780,13 @@ the bytes object against private verifier state. It isolates the checked
 metadata from caller changes and shares the immutable plane bytes. The reader
 discards the binding if decode fails. Dense export releases the handle when
 decode ends, including on failure.
-`ObservedWire` computes SHA-256 and binds the digest to the exact immutable
-bytes object. The verifier can reuse this digest and still checks the receipt,
-identity, container, and planes. Both capabilities keep their bindings private
+`container.ObservedWire` binds one SHA-256 and one checked parse to the
+exact immutable bytes object (tessera#3119). Only the parser can supply
+the checked metadata. `ExportedUnit.observed_wire` exposes the handle after
+the entire batch passes decode verification. Pass it to `make_unit_record`,
+`verify_cached_unit`, `strip_shared_alphabet` or `stored_unit`. A copied
+blob cannot use the handle. The verifier still checks the receipt, identity
+and planes. Both capabilities keep their bindings private
 to the loaded Tessera namespace. They trust Python code in the process that
 can inspect closures, replace functions, or change shared enum constants
 such as scale kinds.
@@ -10531,6 +10545,24 @@ Use unchanged weights with a PyTorch version counter. Inference tensors and
 external diagonal fits cannot use this option. Writes through raw storage,
 `.data` or NumPy can bypass PyTorch version tracking. Do not use those writes
 while a snapshot is live.
+
+**Column importance (tessera#3119).** `linear_encoding` and `export` expose
+`prepare_column_importance_scores`. Pass the returned `ColumnImportanceScores`
+handles as `column_importance` across fractional rates. Each handle binds
+the weight, metrics, LDL factor, row weights, transform and block size.
+Integer rates check the binding and keep their original schedule.
+
+**Gate C pilot (tessera#3119).** `tools/gate_c_pilot.py refit-screen` pairs
+each projection and q256 with its four-refit control. It reverses the
+alternatives on alternate experts. By default it compares the optimized
+control with uncached single-unit encodes, including the FP32 decode bits.
+The five-minute budget excludes preparation and the uncached control.
+An incomplete screen or a missing loss limit keeps four refits.
+The limit bounds the relative increase in each normalized loss against
+the captured H, with and without output weights when available.
+`scale-grid-screen` holds refits fixed and pairs each K and grid with
+K16 `ue4m3`. `compare` requires matching inputs and checks both wire
+digests and the decoded bits. These screens cannot establish served KL.
 
 `max_span` measures the difference between the largest and smallest exponent
 fields in use. It excludes unused entries and padding. The po2 grid permits
