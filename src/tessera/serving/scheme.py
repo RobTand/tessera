@@ -69,7 +69,7 @@ from ..errors import GrammarError
 from ..grammar import require_column_groups, vocab_parallel_rows
 
 from ..metadata import (
-    BF16_ACTIVATION_CONTRACT, FP8_ACTIVATION_CONTRACT, FP8_T2, NVFP4_ACTIVATION_CONTRACT, NVFP4_T2,
+    BF16_ACTIVATION_CONTRACT, FP8_ACTIVATION_CONTRACT, FP8_T1_UNFLOORED, FP8_T2, NVFP4_ACTIVATION_CONTRACT, NVFP4_T2,
     DECODE_ONCE_MIN_M, FUSED, GLM_FUSED, QWEN4_FUSED, TESSERA_FAMILIES, decide_lane_requirements,
     dense_native_library, module_activation_contract, module_activation_operators, routed_native_library,
 )
@@ -947,7 +947,7 @@ def require_head_source_shape(name, shape, config) -> None:
 def require_head_admission(scheme, prefix, grid, source_shape, *, body, plane, span, window_bits,
                            fit_tp_size, target_platform, runtime_image, required_lanes, wire_facts) -> int:
     """Check the planned or parsed head and return its row count per rank."""
-    from .contract import (PAYLOAD_FAMILY_BY_ROUTE, cached_serving_contract, cell_activation_contract,
+    from .contract import (PAYLOAD_FAMILY_BY_ROUTE, cached_serving_contract,
                            cell_covers_rung, cell_matches_runtime_image, format_entry, platform_backs,
                            require_lane_route)
 
@@ -983,11 +983,10 @@ def require_head_admission(scheme, prefix, grid, source_shape, *, body, plane, s
     if (isinstance(target_platform, str) and target_platform in RDNA_REGDIRECT_PLATFORMS
             and not platform_backs(payload, target_platform, contract)):
         raise ValueError(f"{prefix}: platform {target_platform!r} does not back {payload} in runtime_contract.json")
-    for cell in attested_cells(payload, STRUCTURE_DENSE, contract):
+    platforms = None if target_platform is None else frozenset((target_platform,))
+    for cell in attested_cells(payload, STRUCTURE_DENSE, contract, platforms=platforms, activation_contract=operator):
         platform = cell["platform"]
-        if (cell_activation_contract(cell) != operator
-                or (target_platform is not None and platform != target_platform)
-                or not cell_covers_rung(cell, q256, entry)
+        if (not cell_covers_rung(cell, q256, entry)
                 or not cell_matches_runtime_image(cell, runtime_image, allow_portable=True)):
             continue
         if target_platform is None:
@@ -1011,11 +1010,16 @@ def checked_activation_map(family, fields, target, contract=None):
     from .contract import PAYLOAD_FAMILY_BY_ROUTE, cached_serving_contract
 
     bindings = module_activation_operators(family, fields, target)
+    tied = fields.get("structure") == STRUCTURE_TIED_VOCAB
+    if tied and NVFP4_T2 in (bindings.values() if bindings else (fields.get("activation_contract"),)):
+        raise ValueError(f"{target}: tied_vocab does not support activation_contract {NVFP4_T2!r}")
     if bindings:
         platforms = (contract if contract is not None else cached_serving_contract())["lane_eligibility"]["platforms"]
         payload = PAYLOAD_FAMILY_BY_ROUTE[family]
         for token, operator in bindings.items():
-            if operator not in platforms.get(token, {}).get("activation_contracts", {}).get(payload, ()):
+            # The tied projection takes the high term from the T2 quantizer on both backends.
+            required = FP8_T2 if tied and operator == FP8_T1_UNFLOORED else operator
+            if required not in platforms.get(token, {}).get("activation_contracts", {}).get(payload, ()):
                 raise ValueError(f"{target}: platform {token!r} does not support {operator!r} for {payload}")
     return bindings
 
@@ -1050,7 +1054,7 @@ def validate_tessera_scheme(scheme: Mapping, target: str, *, lm_head: bool = Fal
     declared = _validate_group(scheme, family, target, byte_field="wire_bytes")
     if "tp_axis" in scheme:
         declared["tp_axis"] = declared_tp_axis(scheme, target, vocab=lm_head)
-    if "activation_operators" in scheme:
+    if "activation_operators" in scheme or structure == STRUCTURE_TIED_VOCAB:
         checked_activation_map(family, scheme, target)
     declared["activation_contract"] = module_activation_contract(family, scheme, target, platform=platform)
     if structure == STRUCTURE_DENSE and "native_library" in scheme:
@@ -1058,8 +1062,7 @@ def validate_tessera_scheme(scheme: Mapping, target: str, *, lm_head: bool = Fal
     if structure == STRUCTURE_TIED_VOCAB:
         if target != VOCAB_OWNER or declared["roles"] != [("embed_tokens", declared["rows"])]:
             raise ValueError(f"{target}: tied_vocab requires {VOCAB_OWNER} with one embed_tokens role")
-        if (not ("activation_contract" in scheme or "activation_operators" in scheme)
-                or NVFP4_T2 in scheme.get("activation_operators", {}).values() or declared["activation_contract"] == NVFP4_T2):
+        if "activation_contract" not in scheme and "activation_operators" not in scheme:
             raise ValueError(f"{target}: tied_vocab requires a supported explicit activation_contract")
         if declared["columns"] % 16:
             raise ValueError(f"{target}: tied_vocab requires complete 16-column groups on every platform")
@@ -1372,7 +1375,7 @@ def _require_expert_identity(unit_id: str, logical: int, role: str, target: str,
 
 
 def parse_compact_blob_for_scheme(blob: bytes, scheme: Mapping, target: str,
-                                  device="cuda", *, lm_head: bool = False, shared_tables=None) -> list:
+                                  device="cuda", *, lm_head: bool = False, shared_tables=None, platform=None) -> list:
     """The compact twin of ``parse_tessera_blob_for_scheme``: a module's fused
     container, validated against the scheme it declares, with no weight plane
     expanded and no reference decode.  ``[(role, CompactWire)]``.
@@ -1380,7 +1383,7 @@ def parse_compact_blob_for_scheme(blob: bytes, scheme: Mapping, target: str,
     (It imports ``unit_artifact``, which imports torch, so it lives here as a
     function and the module stays torch-free at import.)
     """
-    declared = validate_tessera_scheme(scheme, target, lm_head=lm_head)
+    declared = validate_tessera_scheme(scheme, target, lm_head=lm_head, platform=platform)
     return _parse_container(blob, declared, target, device, declared["wire_bytes"], compact=True,
                             shared_tables=shared_tables)
 

@@ -9066,11 +9066,18 @@ The compile identity includes the SHA-256 digest of the sorted mapping from chec
 
 **Closed platform maps.** A plan entry can give `activation_operators`, a nonempty map from platform tokens to operator IDs.
 For example, a module can select `e2m1_group16_ue4m3_dynamic_t2` on `sm_121` and `e2m1_group16_ue4m3_static` on `gfx1201`.
-Every pair must appear in the runtime contract for that family. Fused members and expert groups must agree on the map.
-The exporter copies the map into the manifest and the scheme. The singular field records the operator used for the resident price.
+Each platform must support the selected quantizer for the payload family. Fused members and expert groups must agree on the map.
+The exporter checks every binding before it encodes a head, an embedding or a tied vocabulary.
+For a head, export and part assembly check the dense cell, rank shape and required lanes on each platform.
+Assembly also checks the sealed map and each platform's layout against the wire.
+A tied FP8 projection can use both terms of the T2 quantizer or only its high term. The map keeps the exact operator ID.
+A tied NVFP4 projection requires the static operator.
+The exporter copies the map into the manifest and the scheme. Both part records must include
+`activation_contract` for the operator used to price resident bytes.
 Different operators require an explicit `--target-platform` for pricing. Offline readers can omit the platform if all values agree.
 The plugin probes the serving device and requires an exact key, even for a one-entry map.
-It checks that participating TP ranks agree on the operator for each mapped target. EP ranks also check routed targets.
+Once vLLM initializes its parallel groups, the plugin checks that participating TP ranks agree on the operator for each mapped target.
+EP ranks also check routed targets.
 The checkpoint requires `tessera_activation_v1` if any declared operator requires it.
 Existing single-operator checkpoints keep their original fields and defaults.
 

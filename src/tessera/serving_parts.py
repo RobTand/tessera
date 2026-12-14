@@ -698,7 +698,7 @@ def _validate_part_schemes(qconfig, modules, rank, options):
         platform = options.get("target_platform")
         if isinstance(selection, dict):
             priced = module_activation_contract(module["family"], module, target, platform=platform)
-            if any(record.get("activation_contract", priced) != priced for record in (scheme, module)):
+            if any(record.get("activation_contract") != priced for record in (scheme, module)):
                 raise ValueError(f"partition {rank}: {target} activation_contract disagrees with {platform}")
         structure = module.get("structure", "dense")
         if _part_axes(scheme, target) != _part_axes(module, target):
@@ -1081,7 +1081,7 @@ def _prove_head_input_scale(shard, key, declared):
     return stored
 
 
-def _require_dense_head_layout(meta, local_rows, family, operator, options):
+def _require_dense_head_layout(meta, local_rows, family, operator, platform, lanes):
     from .errors import GrammarError
     from .kernel_roster import require_gemv_window_bits
     from .rdna_regdirect_launch import (
@@ -1099,8 +1099,6 @@ def _require_dense_head_layout(meta, local_rows, family, operator, options):
     require_window_rates(meta.rates, rate_max=WINDOW_GEMM_RATE_MAX if fp4 else NATIVE_DENSE_WINDOW_RATE_MAX)
     if not fp4:
         require_gemv_window_bits(window_bits)
-    platform = options.get("target_platform")
-    lanes = options.get("require_lane") or ()
     required = route_launches(family, platform=platform, activation_contract=operator,
                               lanes=lanes, include_experimental=True) if lanes else ()
     native_only = fp4 or operator == FP8_T2
@@ -1131,6 +1129,8 @@ def _prove_head_container(shard, scheme, module, target, source_shard, source_na
                                  require_head_source_shape)
     from .shard_geometry import require_compact_cut, require_no_post_decode_transforms
     key = f"{target}.wire_bytes"
+    options = identity["options"]
+    platform, lanes = options.get("target_platform"), options.get("require_lane")
     try:
         with safe_open(str(shard), framework="pt") as handle:
             tensor = handle.get_slice(key)
@@ -1138,7 +1138,7 @@ def _prove_head_container(shard, scheme, module, target, source_shard, source_na
                 raise ValueError(f"{key}: expected a one-dimensional uint8 tensor")
             blob = handle.get_tensor(key).numpy().tobytes()
         wires = parse_compact_blob_for_scheme(blob, scheme, target, device="cpu", lm_head=True,
-                                              shared_tables=shared_tables)
+                                              shared_tables=shared_tables, platform=platform)
     except (SafetensorError, TesseraError) as exc:
         raise ValueError(f"{key}: {exc}") from exc
     roles = module["roles"]
@@ -1164,27 +1164,25 @@ def _prove_head_container(shard, scheme, module, target, source_shard, source_na
     except SafetensorError as exc:
         raise ValueError(f"{source_name}: {exc}") from exc
     require_head_source_shape(source_name, source_shape, source_config)
-    options = identity["options"]
     plane = meta.manifest.scale_plane.kind
     window_bits = meta.manifest.window_bits
-    operator = module_activation_contract(scheme["family"], scheme, target)
-    local_rows = require_head_admission(
-        {**scheme, "rows": meta.rows, "columns": meta.columns, "source_rows": roles[0]["source_rows"],
-         "padding_rows": roles[0]["padding_rows"],
-         "activation_contract": operator},
-        target, meta.grid, source_shape, body=meta.body, plane=plane,
-        span=meta.span, window_bits=window_bits, fit_tp_size=options.get("fit_tp_size"),
-        target_platform=options.get("target_platform"), runtime_image=identity.get("runtime_image"),
-        required_lanes=options.get("require_lane"),
-        wire_facts={"rates": meta.rates, "grid_arity": meta.grid.arity, "window_bits": window_bits,
-                    "body": meta.body.name, "plane": plane.name, "rotation": meta.rotation.name,
-                    "release_overrides": meta.release_positions, "diagonals": meta.has_diagonals,
-                    "start_state": meta.shard_state is not None},
-    )
+    facts = {"rates": meta.rates, "grid_arity": meta.grid.arity, "window_bits": window_bits,
+             "body": meta.body.name, "plane": plane.name, "rotation": meta.rotation.name,
+             "release_overrides": meta.release_positions, "diagonals": meta.has_diagonals,
+             "start_state": meta.shard_state is not None}
+    selection = _selection(scheme, target)
+    bindings = selection if isinstance(selection, dict) else {platform: selection}
     try:
+        for token, operator in bindings.items():
+            local_rows = require_head_admission(
+                dict(scheme, rows=meta.rows, columns=meta.columns, source_rows=roles[0]["source_rows"],
+                     padding_rows=roles[0]["padding_rows"], activation_contract=operator),
+                target, meta.grid, source_shape, body=meta.body, plane=plane, span=meta.span, window_bits=window_bits,
+                fit_tp_size=options.get("fit_tp_size"), target_platform=token, runtime_image=identity.get("runtime_image"),
+                required_lanes=lanes, wire_facts=facts)
+            _require_dense_head_layout(meta, local_rows, scheme["family"], operator, token, lanes)
         if input_global is not None:
             static_global_ratio(meta.manifest.scale_plane.global_scale, input_global, f"role {name!r}")
-        _require_dense_head_layout(meta, local_rows, scheme["family"], operator, options)
         memo = {}
         for start in range(0, meta.rows, local_rows):
             require_compact_cut(wire, rows=(start, start + local_rows), memo=memo)

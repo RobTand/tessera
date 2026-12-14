@@ -8,7 +8,6 @@ BYTES_UNCOLLECTABLE = {
     "tests/test_activation_attestation_row_terms_cuda.py": "skips without torch",
     "tests/test_activation_attestation_row_terms_rocm.py": "skips without torch",
     "tests/test_activation_attestation_runtime.py": "skips without torch",
-    "tests/test_activation_operator_map.py": "skips without torch",
     "tests/test_activation_source_multirate_cache.py": "imports torch",
     "tests/test_adjimp_fractional_rates.py": "imports torch",
     "tests/test_audit_byte_baseline.py": "imports torch",

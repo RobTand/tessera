@@ -264,6 +264,8 @@ def _bind_scheme(scheme, target, platform):
     bound.pop("load_input_global_scale", None)
     if bindings := bound.pop("activation_operators", None):
         bound["load_input_global_scale"] = requires_input_global_scale(bindings)
+        if declared["structure"] == STRUCTURE_TIED_VOCAB and platform.startswith("gfx"):
+            bound.pop("native_library", None)
         if declared["structure"] == STRUCTURE_ROUTED_MOE:
             bound["native_library"] = declared["native_library"]
             bound["groups"] = {name: {k: v for k, v in group.items()
@@ -540,15 +542,18 @@ class TesseraConfig(QuantizationConfig):
         if self._declared:
             return
         if self._portable:
+            from vllm import distributed
+
             # A worker can inherit a config parsed on a different device. All mapped views share these dicts.
             platform = backend.platform_of_this_process() or ""
             if platform != self._platform:
                 for name, scheme in self._portable.items():
-                    self._source_target_scheme[name].update(_bind_scheme(scheme, name, platform))
+                    bound = _bind_scheme(scheme, name, platform)
+                    self._source_target_scheme[name].clear()
+                    self._source_target_scheme[name].update(bound)
                 self._platform = platform
-            if torch.distributed.is_initialized():
-                from vllm import distributed
-
+            state = getattr(distributed, "parallel_state", None)
+            if torch.distributed.is_initialized() and getattr(state, "model_parallel_is_initialized", lambda: True)():
                 local = {name: self._source_target_scheme[name]["activation_contract"] for name in self._portable}
                 _check_rank_operators(distributed.get_tp_group(), local)
                 routed = {name: op for name, op in local.items()

@@ -2,25 +2,31 @@
 import json
 import sys
 from functools import partial
+from importlib.util import find_spec
 from types import SimpleNamespace
 
 import pytest
-torch = pytest.importorskip("torch")
-from safetensors.torch import load_file, save_file
 
-from export_serving_support import activation_checkpoint, written_scheme
-from serving_dispatch_support import (
-    TARGET, TESSERA_MODE_ENV, _config, _moe_scheme, _scheme, runtime_modules as runtime_modules,
-)
-from serving_nvfp4_moe_route_support import _layer
-from window_nvfp4_serving_support import install_moe_protocol
-from tessera import activation_operators as ops, export_serving as export, metadata
+from tessera import activation_operators as ops, metadata, serving_parts
 from tessera.activation_operators import FP8_T2, NVFP4_ACTIVATION_CONTRACT as STATIC, NVFP4_T2
 from tessera.metadata import TESSERA_NVFP4 as FAMILY, module_activation_contract
-from tessera.serving import backend, lane, nvfp4_moe_route, nvfp4_route
-from tessera.serving.scheme import validate_tessera_scheme
+from tessera.serving import backend, lane
+from tessera.serving.scheme import TESSERA_MODE_ENV, validate_tessera_scheme
 from tessera.serving_parts import merge_serving_parts, static_input_scale_bytes
-from tessera.shared_alphabet import checkpoint_tables
+
+HAS_TORCH = find_spec("torch") is not None
+needs_torch = pytest.mark.skipif(not HAS_TORCH, reason="export and worker fixtures need torch")
+if HAS_TORCH:
+    import torch
+    from safetensors.torch import load_file, save_file
+    from _tied_vocab import CUDA_CONFIG, KEY, OWNER, source
+    from export_serving_support import _write, activation_checkpoint, written_scheme
+    from serving_dispatch_support import TARGET, _config, _moe_scheme, _scheme, runtime_modules as runtime_modules
+    from serving_nvfp4_moe_route_support import SHARDS, _layer, _load_wires, _stack
+    from window_nvfp4_serving_support import install_moe_protocol
+    from tessera import embedding_export, export_serving as export, routed_fused_e2m1
+    from tessera.serving import native_ops, nvfp4_moe_route, nvfp4_quant, nvfp4_route
+    from tessera.shared_alphabet import checkpoint_tables
 
 PORTABLE = {"sm_121": NVFP4_T2, "gfx1201": STATIC}
 DYNAMIC = {"sm_121": NVFP4_T2}
@@ -40,6 +46,7 @@ def resident(monkeypatch):
     ({}, STATIC, 4, "tessera"), ({"activation_contract": STATIC}, STATIC, 4, "tessera"),
     ({"activation_contract": NVFP4_T2}, NVFP4_T2, 0, V1),
 ])
+@needs_torch
 def test_legacy_singleton(fields, expected, price, method, runtime_modules):
     scheme = _scheme(**fields)
     raw = export.serving_quantization_config(_config(scheme)["config_groups"], [])
@@ -57,9 +64,10 @@ def test_legacy_singleton(fields, expected, price, method, runtime_modules):
                                  {"sm_121": None}, {"sm_121": "unknown"}, {"sm_121": FP8_T2}])
 def test_invalid_map(raw):
     with pytest.raises(ValueError, match="activation_operators"):
-        module_activation_contract(FAMILY, {"activation_operators": raw}, TARGET)
+        module_activation_contract(FAMILY, {"activation_operators": raw}, "dense")
 
 
+@needs_torch
 def test_closed_lookup_and_consistency():
     fields = {"activation_operators": PORTABLE, "activation_contract": STATIC}
     declared = metadata.module_activation_operators(FAMILY, fields, TARGET)
@@ -82,6 +90,7 @@ def test_closed_lookup_and_consistency():
         ops.normalize_activation_operator_map({"sm_121": "unknown"}, allowed_operators=["unknown"], target=TARGET)
 
 
+@needs_torch
 def test_routed_plan_checks_each_binding():
     stack = "model.layers.0.mlp.experts"
     shapes = {f"{stack}.0.{role}.weight": (256, 256) for role in export.EXPERT_PROJECTIONS}
@@ -104,8 +113,116 @@ def test_routed_plan_checks_each_binding():
         plan(DYNAMIC, "gfx1201")
 
 
+@pytest.mark.parametrize("rung", [512, 896])
+@needs_torch
+def test_head_checks_each_platform_before_encoding_and_at_merge(tmp_path, monkeypatch, rung):
+    name = "lm_head.weight"
+    src = _write(tmp_path, {name: torch.ones(256, 256, dtype=torch.bfloat16)},
+                 dict(architectures=["Qwen4MoeForConditionalGeneration"], tie_word_embeddings=False,
+                      text_config=dict(vocab_size=256, hidden_size=256, num_hidden_layers=1)))
+    plan, part, scales = (tmp_path / p for p in ("plan.json", "part", "scales.safetensors"))
+    plan.write_text(json.dumps({name: dict(grid="E2M1x2", q256=rung, activation_operators=PORTABLE)}))
+    save_file({"lm_head.input_global_scale": torch.tensor([2.])}, scales)
+    cell = export.attested_cells(export.PAYLOAD_FAMILY_BY_ROUTE[FAMILY], "dense",
+                                 platforms={"sm_121"}, activation_contract=NVFP4_T2)[0]
+    monkeypatch.setattr(sys, "argv", ["export", str(src), str(part), "--device", "cpu", "--no-verify",
+                        "--plan-json", str(plan), "--input-scales", str(scales), "--fit-tp-size", "1",
+                        "--target-platform", "sm_121", "--layers", "0", "--partition", "0/1",
+                        "--partition-runtime-image", cell["runtime"]["image"]])
+    if rung == 512:
+        monkeypatch.setattr(export, "encode_dense_role", lambda *a, **kw: pytest.fail("encoded unqualified head"))
+        with pytest.raises(SystemExit, match="no qualified dense cell on gfx1201.*q256=512"):
+            export.main()
+        assert not part.exists()
+        return
+    monkeypatch.setattr(export, "encode_linear_planes", partial(export.encode_linear_planes, scale_refit=0))
+    export.main()
+    manifest = merge_serving_parts([part], tmp_path / "merged", src)
+    record, = manifest["modules"].values()
+    assert record["activation_operators"] == PORTABLE and record["activation_contract"] == NVFP4_T2
+
+
+def test_head_compares_full_selection_and_priced_operator():
+    name, target = "lm_head.weight", "language_model.lm_head"
+    choice = dict(grid="E2M1x2", q256=896, activation_operators=PORTABLE)
+    scheme = dict(choice, family=FAMILY, activation_contract=NVFP4_T2)
+    role = dict(tensor=name, grid="E2M1x2", q256=896, activation_contract=NVFP4_T2)
+    config = dict(architectures=["Qwen4MoeForConditionalGeneration"], tie_word_embeddings=False)
+    check = partial(serving_parts.require_part_runtime_names, config, [target + ".wire_bytes"],
+                    source_keys=[name], plan={name: choice}, schemes={target: scheme},
+                    modules={target: dict(family=FAMILY, roles=[role])})
+    assert check() == {target: name}
+    for record, field, value in ((choice, "activation_operators", DYNAMIC), (role, "activation_operators", DYNAMIC),
+                                 (choice, "activation_contract", STATIC), (role, "activation_contract", STATIC),
+                                 (scheme, "activation_contract", STATIC)):
+        original = record.copy()
+        record[field] = value
+        with pytest.raises(ValueError, match="LM head scheme activation_contract"):
+            check()
+        record.clear()
+        record.update(original)
+
+
+@pytest.mark.parametrize("tied", [False, True])
+@pytest.mark.parametrize("mixed", [False, True])
+@needs_torch
+def test_embedding_plan_preserves_bindings(tmp_path, monkeypatch, runtime_modules, tied, mixed):
+    config = CUDA_CONFIG if tied else dict(CUDA_CONFIG, architectures=["Qwen3ForCausalLM"], tie_word_embeddings=False)
+    weight = source(tmp_path, config)
+    tensors = {KEY: weight}
+    if not tied:
+        tensors["lm_head.weight"] = weight.flip(0)
+        save_file(tensors, tmp_path / "model.safetensors")
+    shards = {"model.safetensors": list(tensors)}
+    other = ops.FP8_T1_UNFLOORED if tied else ops.FP8_ACTIVATION_CONTRACT
+    bindings = {"sm_121": FP8_T2, "gfx1201": other if mixed else FP8_T2}
+    spec = dict(grid="E4M3", q256=1024, activation_operators=bindings)
+    priced = "gfx1201" if mixed else "sm_121"
+    plan = export.plan_embedding(tmp_path, shards, config, spec, 2, platform=priced)
+    monkeypatch.setattr(embedding_export, "encode_linear", partial(embedding_export.encode_linear, scale_refit=0))
+    _, scheme, record, _ = export.encode_embedding(weight, plan, verify=False, fit_tp=2, stock_twin=False)
+    raw = _config(scheme, [OWNER], quant_method=V1)
+    export.validate_explicit_plan({KEY: spec}, {OWNER: record}, raw["config_groups"])
+    for fields in (scheme, record):
+        assert fields["activation_operators"] == bindings and fields["activation_contract"] == bindings[priced]
+    copied = runtime_modules.from_config(raw)
+    for platform, operator in bindings.items():
+        monkeypatch.setattr(backend, "probed_platform_token", lambda *a, **kw: platform)
+        bound = runtime_modules.from_config(raw).target_scheme[OWNER]
+        assert bound["activation_contract"] == operator
+        if tied:
+            assert ("native_library" in bound) == (platform == "sm_121")
+    copied._declare_once()
+    assert copied.target_scheme[OWNER] == bound
+    spec["activation_operators"] = {"sm_121": FP8_T2, "gfx1151": FP8_T2}
+    with pytest.raises(ValueError, match="gfx1151"):
+        export.plan_embedding(tmp_path, shards, config, spec, 2, platform="sm_121")
+
+
+@pytest.mark.parametrize("fields", [dict(activation_operators=DYNAMIC), dict(activation_contract=NVFP4_T2)])
+@needs_torch
+def test_tied_plan_refuses_dynamic_nvfp4(tmp_path, fields):
+    source(tmp_path, CUDA_CONFIG)
+    spec = dict(grid="E2M1x2", q256=896, **fields)
+    with pytest.raises(ValueError, match="tied_vocab"):
+        export.plan_embedding(tmp_path, {"model.safetensors": [KEY]}, CUDA_CONFIG, spec, 2, platform="sm_121")
+
+
+@pytest.mark.parametrize("missing", ["scheme", "manifest"])
+def test_part_requires_priced_contract(missing):
+    scheme = dict(family=FAMILY, activation_operators=PORTABLE, activation_contract=NVFP4_T2)
+    module = dict(scheme)
+    config = dict(quant_method=V1, config_groups={"group": dict(targets=["dense"], scheme=scheme)})
+    args = config, {"dense": module}, 0, {"target_platform": "sm_121"}
+    serving_parts._validate_part_schemes(*args)
+    del (scheme if missing == "scheme" else module)["activation_contract"]
+    with pytest.raises(ValueError, match="activation_contract.*sm_121"):
+        serving_parts._validate_part_schemes(*args)
+
+
 @pytest.mark.parametrize("routed", [False, True])
 @pytest.mark.parametrize("bindings,platform", [(PORTABLE, "sm_121"), (PORTABLE, "gfx1201"), (DYNAMIC, "sm_121")])
+@needs_torch
 def test_export_portable_scales(tmp_path, monkeypatch, routed, bindings, platform):
     source = tmp_path / "source"
     source.mkdir()
@@ -144,6 +261,7 @@ def test_export_portable_scales(tmp_path, monkeypatch, routed, bindings, platfor
         assert priced["modules"][module] == manifest["modules"][module]
 
 
+@needs_torch
 def test_plugin_resolves_only_the_probed_platform(runtime_modules, monkeypatch):
     scheme = _scheme(activation_operators=PORTABLE, activation_contract=NVFP4_T2)
     monkeypatch.setenv("TESSERA_PLATFORM_TOKEN", "sm_121")
@@ -165,6 +283,7 @@ def test_plugin_resolves_only_the_probed_platform(runtime_modules, monkeypatch):
         runtime_modules.from_config(_config(_scheme(activation_operators=DYNAMIC), quant_method=V1))
 
 
+@needs_torch
 def test_worker_uses_its_device_when_config_was_copied(runtime_modules, monkeypatch):
     cfg = runtime_modules.from_config(_config(_scheme(activation_operators=PORTABLE), quant_method=V1))
     assert cfg.target_scheme[TARGET]["activation_contract"] == NVFP4_T2
@@ -173,17 +292,30 @@ def test_worker_uses_its_device_when_config_was_copied(runtime_modules, monkeypa
     assert cfg.target_scheme[TARGET]["activation_contract"] == STATIC
 
 
+@needs_torch
+def test_torch_without_vllm_parallel_state(runtime_modules, monkeypatch):
+    cfg = runtime_modules.from_config(_config(_scheme(activation_operators=PORTABLE), quant_method=V1))
+    distributed = sys.modules["vllm.distributed"]
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
+    state = SimpleNamespace(model_parallel_is_initialized=lambda: False)
+    monkeypatch.setattr(distributed, "parallel_state", state, raising=False)
+    monkeypatch.setattr(distributed, "get_tp_group", lambda: pytest.fail("TP group is not ready"), raising=False)
+    cfg._declare_once()
+    assert cfg._declared
+
+
 def test_rank_agreement():
-    assert ops.require_rank_operator_agreement(TARGET, [STATIC, STATIC]) == STATIC
-    assert ops.require_rank_operator_agreement(TARGET, {2: NVFP4_T2, 5: NVFP4_T2}) == NVFP4_T2
+    assert ops.require_rank_operator_agreement("dense", [STATIC, STATIC]) == STATIC
+    assert ops.require_rank_operator_agreement("dense", {2: NVFP4_T2, 5: NVFP4_T2}) == NVFP4_T2
     with pytest.raises(ValueError, match="rank"):
-        ops.require_rank_operator_agreement(TARGET, [])
+        ops.require_rank_operator_agreement("dense", [])
     with pytest.raises(ValueError) as error:
-        ops.require_rank_operator_agreement(TARGET, {2: STATIC, 5: NVFP4_T2})
-    assert all(text in str(error.value) for text in (TARGET, "2", "5", STATIC, NVFP4_T2))
+        ops.require_rank_operator_agreement("dense", {2: STATIC, 5: NVFP4_T2})
+    assert all(text in str(error.value) for text in ("dense", "2", "5", STATIC, NVFP4_T2))
 
 
 @pytest.mark.parametrize("group", ["tp", "ep"])
+@needs_torch
 def test_worker_refuses_divergent_ranks(runtime_modules, monkeypatch, group):
     distributed = sys.modules["vllm.distributed"]
     scheme = _moe_scheme(hidden=512, inter=512, family=FAMILY, grid="E2M1x2", plane="LUT", activation_operators=PORTABLE)
@@ -203,6 +335,7 @@ def test_worker_refuses_divergent_ranks(runtime_modules, monkeypatch, group):
 
 
 @pytest.mark.parametrize("routed", [False, True])
+@needs_torch
 def test_t2_loads_only_portable_scales(runtime_modules, monkeypatch, routed):
     install_moe_protocol(monkeypatch)
     for bindings in (DYNAMIC, PORTABLE):
@@ -234,7 +367,46 @@ def test_t2_loads_only_portable_scales(runtime_modules, monkeypatch, routed):
                     method.process_weights_after_loading(layer)
 
 
+@needs_torch
+def test_t2_releases_portable_scales_and_skips_remote_experts(runtime_modules, monkeypatch):
+    install_moe_protocol(monkeypatch)
+    monkeypatch.setattr(native_ops, "require_window_nvfp4_t2_device", lambda *_: None)
+    monkeypatch.setattr(nvfp4_quant, "extension", lambda *_: None)
+    monkeypatch.setattr(routed_fused_e2m1, "_ext", lambda: None)
+    monkeypatch.setattr(routed_fused_e2m1, "fused_routed_e2m1_supported", lambda *_: None)
+    wires, raw, _ = _stack()
+
+    def bind(scheme):
+        return runtime_modules.from_config(_config(dict(scheme, activation_operators=PORTABLE),
+                                                   quant_method=V1)).target_scheme[TARGET]
+
+    blob = wires[0, "w1"]
+    dense = _layer()
+    dense.tp_size, dense.tp_rank = 1, 0
+    scheme = _scheme(rows=512, columns=512, roles=[["gate_proj", 512]], wire_bytes=len(blob))
+    method = nvfp4_route.build_tessera_nvfp4_method(bind(scheme), TARGET, "resident")
+    method.create_weights(dense, 512, [512], 512, 512, torch.bfloat16)
+    dense.wire_bytes.data.copy_(torch.frombuffer(bytearray(blob), dtype=torch.uint8))
+    dense.trellis_input_global_scale.data.fill_(2.)
+    method.process_weights_after_loading(dense)
+    assert not hasattr(dense, "trellis_input_global_scale")
+
+    layer = _layer()
+    vars(layer.moe_config.moe_parallel_config).update(use_ep=True, ep_size=2, ep_rank=1)
+    method = nvfp4_moe_route.build_tessera_nvfp4_moe_method(bind(raw), "model.mlp.experts", "resident", layer)
+    method.create_weights(layer, 1, 512, 512, torch.bfloat16)
+    _load_wires(method, layer, wires)
+    for shard in SHARDS:
+        param = layer.w2_input_global_scale if shard == "w2" else layer.w13_input_global_scale
+        for expert in (0, 1):
+            assert param.weight_loader(param, torch.tensor([2.]), "input_global_scale", shard, expert,
+                                       return_success=True) is (expert == 1)
+    method.process_weights_after_loading(layer)
+    assert not hasattr(layer, "w13_input_global_scale") and not hasattr(layer, "w2_input_global_scale")
+
+
 @pytest.mark.parametrize("library", [metadata.REGDIRECT_LIBRARY, "e4m3mma"])
+@needs_torch
 def test_fp8_routed_library_follows_the_operator(library):
     bindings = {"sm_121": FP8_T2, "gfx1201": ops.FP8_ACTIVATION_CONTRACT}
     raw = _moe_scheme(activation_operators=bindings, native_library=library)

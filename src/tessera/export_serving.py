@@ -4054,14 +4054,14 @@ def _main(resources):
             grid, q256, rows, cols = plan[name]
             recipe = served_recipe(grid, q256)
             scheme = {"family": family_for(grid), "q256": q256, "rows": part.rows, "columns": cols,
-                      "padding_rows": part.padding_rows, "source_rows": part.source_rows,
-                      "activation_contract": dense_activations[name]["activation_contract"]}
+                      "padding_rows": part.padding_rows, "source_rows": part.source_rows}
             try:
-                require_head_admission(scheme, module, grid, (rows, cols), body=recipe.body,
-                                       plane=recipe.scale_plane, span=recipe.span, window_bits=recipe.window_bits,
-                                       fit_tp_size=args.fit_tp_size,
-                                       target_platform=args.target_platform, runtime_image=args.partition_runtime_image,
-                                       required_lanes=required_lanes, wire_facts=None)
+                for token, operator in _activation_bindings(dense_activations[name], args.target_platform).items():
+                    require_head_admission(
+                        dict(scheme, activation_contract=operator), module, grid, (rows, cols), body=recipe.body,
+                        plane=recipe.scale_plane, span=recipe.span, window_bits=recipe.window_bits,
+                        fit_tp_size=args.fit_tp_size, target_platform=token, runtime_image=args.partition_runtime_image,
+                        required_lanes=required_lanes, wire_facts=None)
             except ValueError as exc:
                 raise SystemExit(f"{name}: {exc}") from exc
             partitions[module] = parts
