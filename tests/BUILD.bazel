@@ -9445,11 +9445,14 @@ ts_py_library(
     deps = [
         "//src/tessera:__init__",
         "//src/tessera:cached_unit",
+        "//src/tessera:errors",
         "//src/tessera:export",
+        "//src/tessera:hessian_capture",
         "//src/tessera:tensor_digest",
         "//tools:__init__",
         "//tools:gate_c_pilot",
         ":hessian_reference_support",
+        ":reuse_authority_fixture",
     ],
 )
 

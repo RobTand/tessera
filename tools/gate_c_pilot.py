@@ -83,12 +83,17 @@ def loss_verdict(pairs, limit, weighted=True):
 
 
 def _index(receipt):
-    if (receipt.get("schema") != SCHEMA or receipt.get("command") not in (REFIT, GRID)
-            or receipt.get("complete") is not True or not receipt.get("rows")
+    if (not isinstance(receipt, dict) or receipt.get("schema") != SCHEMA
+            or receipt.get("command") not in (REFIT, GRID) or receipt.get("complete") is not True
+            or not isinstance(receipt.get("rows"), list) or not receipt["rows"]
+            or not isinstance(receipt.get("settings"), dict)
             or receipt.get("exactness_passed") is False or receipt["settings"].get("verify") is False):
         raise ValueError("expected a complete Gate C screen")
     result = {}
     for r in receipt["rows"]:
+        if (not isinstance(r, dict) or type(r.get("q256")) is not int
+                or any(not isinstance(r.get(k), str) or not r[k] for k in ("expert", "projection", "unit", "arm"))):
+            raise ValueError("invalid screen row")
         key = (r["expert"], r["projection"], r["unit"], r["q256"], r["arm"])
         if key in result or r["verified"] is not True:
             raise ValueError(f"duplicate or unverified row {key}")
@@ -140,15 +145,19 @@ def _weight_reader(path):
     from safetensors import safe_open
     path = Path(path)
     root = path if path.is_dir() else path.parent
-    if path.is_dir() and (path / "model.safetensors.index.json").exists():
+    if path.is_dir():
         inventory = files.source_inventory(path)
     else:
-        model = path / "model.safetensors" if path.is_dir() else path
-        if model.suffix != ".safetensors":
+        if path.suffix != ".safetensors":
             raise ValueError("checkpoint must name a safetensors file or a checkpoint directory")
-        inventory = dict.fromkeys(files.tensor_names(model), model.name)
+        inventory = dict.fromkeys(files.tensor_names(path), path.name)
     config = root / "config.json"
-    quant = files.read_serving_manifest(config).get("quantization_config") if config.exists() else None
+    metadata = files.read_serving_manifest(config) if config.exists() else {}
+    if not isinstance(metadata, dict):
+        raise ValueError("checkpoint config must be a JSON object")
+    quant = metadata.get("quantization_config")
+    if quant is not None and not isinstance(quant, dict):
+        raise ValueError("quantization_config must be a JSON object or null")
 
     def read(key):
         with safe_open(root / inventory[key], framework="pt", device="cpu") as handle:
@@ -167,9 +176,9 @@ def _weight_reader(path):
 
 
 def _diagonals(cfg, names, check):
-    from safetensors.torch import load_file
+    import torch
     from tessera import export
-    from tessera.checkpoint_identity import sha256_file
+    from tessera.activation_source import _HOUT_DTYPES, _hout_file, _read_range
 
     path, pin, index = (cfg.get(k) for k in ("hout_diags", "hout_diags_sha256", "hout_diags_index"))
     if path is None:
@@ -178,12 +187,18 @@ def _diagonals(cfg, names, check):
         return None, None
     if index is not None:
         index = files.read_serving_manifest(index)
-    elif pin is None:
-        index = export.build_hout_diags_index(path)
     subset = export.load_hout_diags_subset(path, names, index=index, expected_file_sha256=pin)
-    if check and sha256_file(Path(path)) != (pin or index["file_sha256"]):
-        raise ValueError("full hout_diags SHA-256 differs from the selected source")
-    return subset, load_file(path) if check else None
+    if not check:
+        return subset, None
+    # Hash and read the oracle through one held regular file. Never reopen a checked path.
+    full = {}
+    with _hout_file(path) as (held, prefix, header, entries, _):
+        held.read(expected=pin or index["file_sha256"])
+        for name in names:
+            lo, hi = entries[name]["data_offsets"]
+            data = _read_range(held, len(prefix) + len(header) + lo, hi - lo)
+            full[name] = torch.frombuffer(bytearray(data), dtype=_HOUT_DTYPES[entries[name]["dtype"]])
+    return subset, full
 
 
 class Profile:
@@ -191,9 +206,10 @@ class Profile:
 
     def __init__(self, device, size):
         import torch
+        self.device = device
         self.cuda = torch.cuda if device.type == "cuda" else None
         if self.cuda:
-            self.cuda.reset_peak_memory_stats()
+            self.cuda.reset_peak_memory_stats(device)
         self.values = dict.fromkeys((name + "_ms" for name in PHASES), None)
         self.values.update(active_batch_size=size, peak_alloc_bytes=None, peak_reserved_bytes=None)
         self.events = []
@@ -207,21 +223,26 @@ class Profile:
             first.record()
             self.events.append((key, first, last))
         start = perf_counter_ns()
-        yield
-        self.values[key] = (self.values[key] or 0) + (perf_counter_ns() - start) / 1e6
-        if self.cuda:
-            last.record()
+        try:
+            yield
+        finally:
+            self.values[key] = (self.values[key] or 0) + (perf_counter_ns() - start) / 1e6
+            if self.cuda:
+                last.record()
 
     def finish(self):
         if self.cuda:
-            self.cuda.synchronize()
-            self.values.update(peak_alloc_bytes=self.cuda.max_memory_allocated(),
-                               peak_reserved_bytes=self.cuda.max_memory_reserved())
+            self.cuda.synchronize(self.device)
+            self.values.update(peak_alloc_bytes=self.cuda.max_memory_allocated(self.device),
+                               peak_reserved_bytes=self.cuda.max_memory_reserved(self.device))
+        self.values["wall_ms"] = (perf_counter_ns() - self.start) / 1e6
+
+    def report(self):
+        if self.cuda and "device_ms" not in self.values:
             device = Counter()
             for key, a, b in self.events:
                 device[key] += a.elapsed_time(b)
             self.values["device_ms"] = dict(device)
-        self.values["wall_ms"] = (perf_counter_ns() - self.start) / 1e6
         return self.values
 
 
@@ -316,9 +337,9 @@ def _observe(encoded, ident, reuse, device, profile):
                         codes_sha256=_sha(unit.codes), body_sha256=_sha(unit.body_bits),
                         framed_sha256=record["blob_sha256"], stripped_sha256=hashlib.sha256(stripped).hexdigest(),
                         decoded_sha256=_sha(host.view(torch.int32)), verified=True)
-    return decoded, host, dict(evidence, exact_bytes=wire.exact_bytes, bpp=float(wire.bpp),
-                         framed_bytes=len(blob), stripped_bytes=len(stripped), schema_minor=m.schema_minor,
-                         half_weights=m.geometry.half_weights, scale_grid=m.scale_grid, max_span=m.max_span)
+    return host, dict(evidence, exact_bytes=wire.exact_bytes, bpp=float(wire.bpp),
+                      framed_bytes=len(blob), stripped_bytes=len(stripped), schema_minor=m.schema_minor,
+                      half_weights=m.geometry.half_weights, scale_grid=m.scale_grid, max_span=m.max_span)
 
 
 @dataclass
@@ -329,6 +350,16 @@ class Unit:
     weight: object
     planes: str | None
     source: dict
+
+
+@dataclass
+class _Sample:
+    row: dict
+    decoded: object
+    profile: Profile
+    weight: object
+    h: object
+    hout: object
 
 
 def _groups(units, size):
@@ -348,7 +379,7 @@ def _derive(weight, name, unit, grid, q256, **options):
     return encoding_input_identity(weight, name, grid, q256, **options)
 
 
-def _run_arm(cfg, units, base, grid, scales, counts, *, fresh=False, full=None, deadline=None):
+def _encode_arm(cfg, units, base, grid, scales, counts, fresh, full, deadline):
     from tessera import cached_unit, export
     from tessera.hessian_capture import REFERENCE_OWNER_TYPES
     from tessera.wire_recipes import _recipe_kwargs
@@ -357,12 +388,13 @@ def _run_arm(cfg, units, base, grid, scales, counts, *, fresh=False, full=None, 
     identity = cached_unit.CachedUnitIdentity(_derive, source)
     reference = isinstance(source.hessians, REFERENCE_OWNER_TYPES)
     verify = cfg.verify
+    pending = []
     with _measure(source, counts) as meter:
         for batch in _groups(units, 1 if fresh else cfg.batch_size):
             weights = [u.weight for u in batch]
             names = [u.name + ".weight" for u in batch]
             device = weights[0].device
-            prepared, scorers = None, {}
+            prepared = None
             for q in cfg.rates:
                 recipe = export.served_recipe(grid, q)
                 profile = meter.profile = Profile(device, len(batch))
@@ -370,7 +402,8 @@ def _run_arm(cfg, units, base, grid, scales, counts, *, fresh=False, full=None, 
                     with profile.phase("h_verify"):
                         if fresh:
                             name = batch[0].name
-                            plain = replace(base, hessians={name: base.hessians[name]}, hout_diags=full)
+                            plain = replace(base, hessians={name: base.hessians[name]},
+                                            hout_diags=None if full is None else {name: full[name]})
                             identity = cached_unit.CachedUnitIdentity(_derive, plain)
                         activation = plain if fresh else source
                         per_unit = [activation.for_unit(name, w.shape[1], device, scale_plane=recipe.scale_plane)
@@ -397,24 +430,57 @@ def _run_arm(cfg, units, base, grid, scales, counts, *, fresh=False, full=None, 
                     else:
                         encoded = export.encode_linears_planes(weights, names=names, per_unit=per_unit,
                                                                **prepared, **options)
-                rows = []
                 for u, ident, factor, item, output in zip(batch, ids, factors, per_unit, encoded, strict=True):
-                    decoded, host, row = _observe(output, ident, verify and not fresh, device, profile)
+                    host, row = _observe(output, ident, verify and not fresh, device, profile)
                     row.update(unit=u.name, expert=u.expert, projection=u.projection, q256=q, identity=ident,
                                scale_refit=scales["scale_refit"], source_planes_sha256=u.planes, factor_sha256=factor)
-                    if not fresh:
-                        with profile.phase("quality"):
-                            if u.name not in scorers:
-                                h = meter.raw[row["h_sha256"]] if reference else source.hessians[u.name]
-                                scorers[u.name] = scorer(u.weight, h, item.get("row_weight"))
-                            row.update(scorers[u.name](decoded))
-                    rows.append((row, host))
-                timing = profile.finish()
-                for row, decoded in rows:
-                    row["profile"] = timing
-                    yield row, decoded
+                    h = None if fresh else (meter.raw[row["h_sha256"]] if reference else source.hessians[u.name])
+                    pending.append(_Sample(row, host, profile, u.weight, h, item.get("row_weight")))
+                profile.finish()
                 if deadline is not None and perf_counter_ns() >= deadline:
-                    return
+                    return pending
+    return pending
+
+
+def _score_arm(pending):
+    """Score the exact FP32 host copies that supplied the bit digests."""
+    import torch
+
+    groups = {}
+    for sample in pending:
+        row = sample.row
+        groups.setdefault(row["h_sha256"], {}).setdefault(row["unit"], []).append(sample)
+    for group in groups.values():
+        h = None
+        for rates in group.values():
+            score = None
+            for sample in rates:
+                device = sample.weight.device
+                with sample.profile.phase("quality"):
+                    if h is None:
+                        h = sample.h.to(device=device, dtype=torch.float64)
+                    if score is None:
+                        score = scorer(sample.weight, h, sample.hout)
+                    sample.row.update(score(sample.decoded.to(device)))
+            del score
+        del h
+
+
+def _run_arm(cfg, units, base, grid, scales, counts, *, fresh=False, full=None, deadline=None):
+    import torch
+
+    device = units[0].weight.device
+    if device.type == "cuda":
+        # Start every arm without idle blocks from the previous encode or FP64 scoring.
+        torch.cuda.empty_cache()
+    pending = _encode_arm(cfg, units, base, grid, scales, counts, fresh, full, deadline)
+    if not fresh:
+        _score_arm(pending)
+        if device.type == "cuda":
+            torch.cuda.synchronize(device)
+    for sample in pending:
+        sample.row["profile"] = sample.profile.report()
+        yield sample.row, sample.decoded
 
 
 def _proof(row, decoded, original):
@@ -571,13 +637,16 @@ def _experts(data):
         raise ValueError("supply exactly one of experts or units")
     if "units" in data:
         units = data.pop("units")
-        if not isinstance(units, list) or len(set(units)) != len(units):
+        if (not isinstance(units, list) or not all(isinstance(u, str) for u in units)
+                or len(set(units)) != len(units)):
             raise ValueError("units must be a list of unique names")
         data["experts"] = [dict(expert="units", projections={u: u for u in units})]
     groups, seen = {}, set()
     if not isinstance(data["experts"], list) or not data["experts"]:
         raise ValueError("experts must be a nonempty list")
     for item in data["experts"]:
+        if not isinstance(item, dict):
+            raise ValueError("each expert must be a JSON object")
         expert, projections = item["expert"], item["projections"]
         if not isinstance(expert, str) or not expert.strip() or expert in groups:
             raise ValueError("invalid or duplicate expert")
@@ -585,7 +654,7 @@ def _experts(data):
             raise ValueError("projections must map labels to weights")
         group = groups[expert] = []
         for label, tensor in projections.items():
-            if not label.strip() or not isinstance(tensor, str):
+            if not isinstance(label, str) or not label.strip() or not isinstance(tensor, str):
                 raise ValueError("invalid projection name")
             name = tensor.removesuffix(".weight")
             if not name.strip() or name in seen:

@@ -284,3 +284,187 @@ def test_invalid_config(pilot, inputs, bad, tmp_path):
     with pytest.raises(SystemExit, match="2"):
         pilot.main(["refit-screen", "--config", write(tmp_path / "bad.json", inputs | bad),
                     "--out-json", str(tmp_path / "out.json")])
+
+
+def siblings(cfg):
+    cfg.pop("experts")
+    return dict(cfg, units=["layer.experts.0.w1", "layer.experts.0.w3"], rates=[384, 448], refits=[4])
+
+
+def test_oracle_diagonal_scope(pilot, inputs, tmp_path, monkeypatch):
+    from tessera.export import ActivationSource
+
+    cfg = siblings(inputs)
+    _, full = pilot._diagonals(cfg, cfg["units"], True)
+    assert set(full) == set(cfg["units"])
+    seen = []
+    init = ActivationSource.__post_init__
+
+    def observe(source):
+        if isinstance(source.hessians, dict):
+            seen.append(tuple(source.hout_diags))
+        init(source)
+
+    monkeypatch.setattr(ActivationSource, "__post_init__", observe)
+    assert run(pilot, tmp_path, cfg)["exactness_passed"]
+    assert seen == [(name,) for name in cfg["units"] for _ in cfg["rates"]]
+
+
+def test_diagonal_trust(pilot, inputs, tmp_path, capsys):
+    cfg = siblings(inputs)
+    path, index, pin = (cfg.pop(k) for k in ("hout_diags", "hout_diags_index", "hout_diags_sha256"))
+    args = ["refit-screen", "--config", write(tmp_path / "pilot.json", cfg), "--hout-diags", path,
+            "--out-json", str(tmp_path / "receipt.json"), "--require-exact"]
+    assert pilot.main([*args, "--hout-diags-sha256", pin]) == 0
+    tampered = json.loads(Path(index).read_text())
+    tampered["units"][cfg["units"][0]]["sha256"] = "0"*64
+    bad = write(tmp_path / "tampered.json", tampered)
+    for flags in (["--hout-diags-sha256", "0"*64], ["--hout-diags-index", bad], []):
+        with pytest.raises(SystemExit, match="2"):
+            pilot.main(args + flags)
+    assert "hout_diags requires a trusted index or expected_file_sha256" in capsys.readouterr().err
+
+
+def test_diagonal_path_replaced_after_subset(pilot, inputs, monkeypatch):
+    from tessera import export
+    from tessera.errors import GrammarError
+
+    cfg = siblings(inputs)
+    path = Path(cfg["hout_diags"])
+    load = export.load_hout_diags_subset
+
+    def swap(*args, **kwargs):
+        subset = load(*args, **kwargs)
+        path.symlink_to(path.rename(path.with_suffix(".original")))
+        return subset
+
+    monkeypatch.setattr(export, "load_hout_diags_subset", swap)
+    with pytest.raises((GrammarError, ValueError, OSError), match="symlink|changed|replaced|symbolic"):
+        pilot._diagonals(cfg, cfg["units"], True)
+
+
+def test_encode_peaks_precede_shared_quality(pilot, inputs, tmp_path, monkeypatch):
+    import weakref
+    import torch
+    from safetensors.torch import load_file
+    from tessera import export
+
+    cfg = dict(siblings(inputs), check_exactness=False, refits=[4, 3])
+    weights = load_file(tmp_path / "model.safetensors")
+    encode, finish, score, decode = export.encode_linears_planes, pilot.Profile.finish, pilot.scorer, pilot.decode_wire
+    events, live, hessians, decoded = [], [], [], []
+
+    def encoding(*args, **kwargs):
+        events.append("encode")
+        assert all(obj() is None for obj in live)
+        return encode(*args, **kwargs)
+
+    def snapshot(profile):
+        events.append("peak")
+        return finish(profile)
+
+    def scoring(w, h, hout):
+        if len(hessians) % 2 == 0:
+            assert events[-4:] == ["encode", "peak", "encode", "peak"]
+        events.append("score")
+        assert h.dtype == torch.float64
+        if len(hessians) % 2:
+            assert hessians[-1]() is h
+        hessians.append(weakref.ref(h))
+        fn = score(w, h, hout)
+        live.extend((weakref.ref(fn), weakref.ref(h)))
+        return fn
+
+    def observe(*args):
+        result = decode(*args)
+        decoded.append(result)
+        return result
+
+    monkeypatch.setattr(export, "encode_linears_planes", encoding)
+    monkeypatch.setattr(pilot.Profile, "finish", snapshot)
+    monkeypatch.setattr(pilot, "scorer", scoring)
+    monkeypatch.setattr(pilot, "decode_wire", observe)
+    rows = run(pilot, tmp_path, cfg)["rows"]
+    assert events == ["encode", "peak", "encode", "peak", "score", "score"] * 2
+    assert all(obj() is None for obj in live)
+    diag, hout = torch.arange(1., 65, dtype=torch.float64), torch.tensor([1., 2.], dtype=torch.float64)
+    controls = {}
+    for row, actual in zip(rows, decoded, strict=True):
+        assert row["profile"]["quality_ms"] is not None
+        w = weights[row["unit"] + ".weight"].double()
+        error = actual.double() - w
+        num, den = ((x * diag * x).sum(1) for x in (error, w))
+        for k, expected in (("h_error", float(num.sum() / den.sum())),
+                            ("output_loss", float((num @ hout) / (den @ hout)))):
+            base = controls.setdefault((row["unit"], row["q256"], k), expected)
+            assert row[k] == expected
+            assert row["paired"][k] == dict(delta=expected - base, ratio=expected / base)
+
+
+def test_profile_device_and_exception(pilot, monkeypatch):
+    torch = pytest.importorskip("torch")
+    from types import SimpleNamespace
+
+    device, calls = torch.device("cuda:1"), []
+
+    def metric(name):
+        def read(target=None):
+            calls.append((name, target))
+            return 0
+        return read
+
+    event = SimpleNamespace(record=lambda: calls.append("record"), elapsed_time=lambda other: 0.)
+    monkeypatch.setattr(torch, "cuda", SimpleNamespace(
+        Event=lambda **kwargs: event, reset_peak_memory_stats=metric("reset"), synchronize=metric("sync"),
+        max_memory_allocated=metric("allocated"), max_memory_reserved=metric("reserved")))
+    profile = pilot.Profile(device, 1)
+    with pytest.raises(ValueError, match="interrupted"):
+        with profile.phase("encode"):
+            raise ValueError("interrupted")
+    profile.finish()
+    assert calls == [("reset", device), "record", "record", ("sync", device),
+                     ("allocated", device), ("reserved", device)]
+
+
+def test_collection_authority_and_unindexed_shards(pilot, tmp_path, monkeypatch):
+    torch = pytest.importorskip("torch")
+    from safetensors.torch import save_file
+    from hessian_reference_support import build_reference, PROVENANCE
+    from reuse_authority_fixture import PATH
+    from tessera.export import ActivationSource
+    from tessera.hessian_capture import COLLECTION_SCHEMA, ReferenceHessianCollection
+
+    h = {"a": torch.eye(32), "b": 2 * torch.eye(32)}
+    refs = []
+    for name, matrix in h.items():
+        save_file({name + ".weight": torch.ones(2, 32)}, tmp_path / f"{name}.safetensors")
+        child = build_reference(tmp_path / name, H={name: matrix})[0]
+        refs.append(dict(path=str(child), sha256=hashlib.sha256(child.read_bytes()).hexdigest()))
+    path = write(tmp_path / "both.collection.references.json", dict(schema=COLLECTION_SCHEMA,
+                 references=refs, units=list(h), capture_sha256=ActivationSource(h, PROVENANCE).capture_sha256()))
+    cfg = dict(checkpoint=str(tmp_path), hessian=path, units=list(h), rates=[384], refits=[4])
+    receipts = []
+    close = ReferenceHessianCollection.close
+
+    def record(owner):
+        close(owner)
+        receipts.append(owner.receipt())
+
+    monkeypatch.setattr(ReferenceHessianCollection, "close", record)
+    result = run(pilot, tmp_path, cfg, "refit-screen", "--producer-authority", str(PATH))
+    assert result["exactness_passed"] and receipts[0]["closed"]
+    children = receipts[0]["references"]
+    assert [c["loaded_entries"] for c in children if c["closed"]] == [2, 2]
+    for counts in result["counters"].values():
+        assert counts["physical_h_reads"] == 2
+        assert counts["source_read_bytes"] == sum((tmp_path / n / "capture" / "inputs" / f"{n}.pt").stat().st_size
+                                                  for n in h)
+
+
+def test_invalid_json_types(pilot, tmp_path):
+    path = write(tmp_path / "bad.json", [])
+    with pytest.raises(SystemExit, match="2"):
+        pilot.main(["compare", path, path])
+    for data in (dict(units=[1]), dict(experts=[None]), dict(experts=[dict(expert="x", projections={"a": 1})])):
+        with pytest.raises((ValueError, TypeError)):
+            pilot._experts(data)

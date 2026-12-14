@@ -381,10 +381,10 @@ ts_py_library(
     ],
     deps = [
         "//src/tessera:__init__",
+        "//src/tessera:activation_source",
         "//src/tessera:alphabet",
         "//src/tessera:cached_unit",
         "//src/tessera:checkpoint_files",
-        "//src/tessera:checkpoint_identity",
         "//src/tessera:compensate",
         "//src/tessera:container",
         "//src/tessera:decode",
