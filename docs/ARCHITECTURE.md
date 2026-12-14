@@ -2144,7 +2144,8 @@ This data-dependent path requires eager execution. CPU checks do not qualify a G
 
 `routed_stack_resident_bytes` prices the same local slots and shared tables.
 Pass `expert_ids` for class-sorted storage and `expert_map` for custom placement.
-An EP rank holds one int32 inverse per local expert if it has multiple classes or a nonidentity storage order.
+An EP rank holds one int32 entry per local expert if it has multiple classes or a nonidentity storage order.
+This includes a single NVFP4 class on RDNA when the expert map changes the order.
 EP1 keeps its original inverse policy. vLLM retains its own map.
 
 Each class projection must hold every padded tile for every expert.

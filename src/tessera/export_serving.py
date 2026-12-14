@@ -1869,9 +1869,11 @@ def routed_stack_resident_bytes(family: str, experts: int, layouts, *,
         units, stack = routed_stack_resident_bytes(
             family, count, cuts, expert_classes=classes, native_library=native_library,
             activation_contract=activation_contract, backend=backend, tp_size=tp_size, tp_rank=tp_rank)
-        # EP1 FP8/BF16 owners always retain the inverse. EP only needs it for reordered or mixed stacks.
-        if stack:
-            stack += 4 * count * (int(inverse is not None) - int(family != NVFP4))
+        # RDNA NVFP4 has no EP1 inverse. Every other owner here prices one.
+        if units and family == NVFP4:
+            stack = 4 * count if inverse is not None else 0
+        elif units and inverse is None:
+            stack -= 4 * count
         return units, stack
     if is_rdna_pricing_backend(backend):
         from tessera.table_plan import rdna_routed_table_plan
