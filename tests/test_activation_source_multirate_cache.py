@@ -1,4 +1,5 @@
-"""Check metric validation and reuse of one verified unit across scale planes."""
+"""Check metric validation and reuse of verified Hessians across scale planes."""
+import hashlib
 import sys
 from pathlib import Path
 
@@ -6,14 +7,14 @@ import pytest
 import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-from tessera import compensate
+from tessera import activation_source, compensate
 from tessera.activation_source import DEFAULT_LDLQ_SIGMA, ActivationSource, column_importance_tensor
 from tessera.errors import GrammarError
 from tessera.export import HESSIAN_IDENTITY
-from tessera.hessian_capture import ReferenceHessians
+from tessera.hessian_capture import COLLECTION_SCHEMA, ReferenceHessians
 from tessera.manifest import RotationState, ScalePlaneKind
 from reuse_authority_fixture import CANONICAL_CAPTURE
-from hessian_reference_support import PROVENANCE, build_reference
+from hessian_reference_support import PROVENANCE, build_reference, write_json
 
 PLANES = (ScalePlaneKind.LUT, ScalePlaneKind.CHANNEL, ScalePlaneKind.S6B)
 
@@ -210,20 +211,102 @@ def test_a_held_unit_hands_out_copies(dense, monkeypatch):
     source.hessians.close()
 
 
-def test_the_slot_holds_one_unit(dense, monkeypatch):
-    handoff, _, _, _ = dense
+@pytest.mark.parametrize("collection", [False, True])
+@pytest.mark.parametrize("between", [(), ("other",)])
+def test_siblings_share_one_verified_factor(tmp_path, monkeypatch, collection, between):
+    from tessera.alphabet import E4M3_GRID
+    from tessera.linear_encoding import encode_linear_planes
+
+    H = {"w1": _spd(1), "other": _spd(2), "w3": _spd(1)}
+    oracle = ActivationSource(H, PROVENANCE, ldlq_block=2)
+    if collection:
+        handoff = tmp_path / "both.collection.references.json"
+        children = [build_reference(tmp_path / name, H={name: H[name]})[0] for name in sorted(H)]
+        write_json(handoff, dict(schema=COLLECTION_SCHEMA, units=sorted(H),
+            references=[dict(path=str(p), sha256=hashlib.sha256(p.read_bytes()).hexdigest())
+                        for p in children], capture_sha256=oracle.capture_sha256()))
+    else:
+        handoff = build_reference(tmp_path, H=H)[0]
+    if between:
+        monkeypatch.setenv("TESSERA_SEAL_PREFETCH", "0")
+    source = _source(handoff)
+    names = ("w1", *between, "w3")
+    weights = torch.randn(len(names), 16, 4, generator=torch.Generator().manual_seed(9))
+    plane = ScalePlaneKind.CHANNEL
+    opts = dict(grid=E4M3_GRID, q256=768, scale_plane=plane, window_bits=6,
+                group=4, half=2, stamp=lambda: None, scale_refit=1)
+    expected = [oracle.for_unit(n, 4, scale_plane=plane) for n in names]
+    reads = _reads(monkeypatch)
+    factors, cholesky = [], []
+    factor, chol = compensate.block_ldl, torch.linalg.cholesky
+    monkeypatch.setattr(compensate, "block_ldl", lambda h, b: factors.append(b) or factor(h, b))
+    monkeypatch.setattr(torch.linalg, "cholesky", lambda h: cholesky.append(h.shape) or chol(h))
+    with source.hessians:
+        for n, w, want in zip(names, weights, expected):
+            got = source.for_unit(n + ".weight", 4, scale_plane=plane)
+            _same(got, want)
+            assert (encode_linear_planes(w, **got, **opts)[0].blob ==
+                    encode_linear_planes(w, **want, **opts)[0].blob)
+            for field in ("ldl", "hessian_diag", "refit_metric"):
+                got[field].zero_()
+        assert reads == ["w1", *between]
+        assert factors == [2] * len(reads) and cholesky == [(4, 4)] * len(reads)
+        assert source.hessians.receipt()["verified_units"] == sorted(reads)
+
+
+def test_concurrent_siblings_share_a_disk_read(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    source = _source(build_reference(tmp_path, H={"w1": _spd(1), "w3": _spd(1)})[0])
+    reads = _reads(monkeypatch)
+    with source.hessians, ThreadPoolExecutor(2) as pool:
+        a, b = pool.map(lambda n: source.for_unit(n, 4, scale_plane=ScalePlaneKind.CHANNEL),
+                        ("w1", "w3"))
+        _same(a, b)
+        assert len(reads) == 1
+
+
+@pytest.mark.parametrize("bound,limit", [("ENTRIES", 2), ("BYTES", 2 * (16 + 16 + 4) * 4)])
+def test_lru_refreshes_hits_and_evicts_by_either_bound(tmp_path, monkeypatch, bound, limit):
+    monkeypatch.setattr(activation_source, "DEFAULT_METRIC_CACHE_" + bound, limit, raising=False)
+    source = _source(build_reference(tmp_path, H={n: _spd(i) for i, n in enumerate("abc")})[0])
+    reads = _reads(monkeypatch)
+    with source.hessians:
+        for name in "abacab":
+            source.for_unit(name, 4, scale_plane=ScalePlaneKind.CHANNEL)
+        assert reads == list("abcb")
+
+
+@pytest.mark.parametrize("bound,limit", [("ENTRIES", 0), ("BYTES", 0), ("BYTES", (16 + 16 + 4) * 4 - 1)])
+def test_no_retention_outside_the_budget(dense, monkeypatch, bound, limit):
+    monkeypatch.setattr(activation_source, "DEFAULT_METRIC_CACHE_" + bound, limit, raising=False)
+    source = _source(dense[0])
+    reads = _reads(monkeypatch)
+    with source.hessians:
+        for plane in PLANES:
+            source.for_unit("a", 4, scale_plane=plane)
+        assert reads == ["a"] * len(PLANES)
+
+
+def test_cache_separates_shapes_devices_and_rotations(dense, monkeypatch):
+    handoff, _, _, inputs = dense
     source = _source(handoff)
     reads = _reads(monkeypatch)
-    for name, device in (("a", "cpu"), ("a", torch.device("cpu")), ("b", "cpu"),
-                         ("b", "cpu"), ("a", "cpu")):
-        source.for_unit(f"{name}.weight", 4, device, scale_plane=ScalePlaneKind.CHANNEL)
-    assert reads == ["a", "b", "a"]
-    source.for_unit("a.weight", 4, "cpu", scale_plane=ScalePlaneKind.CHANNEL,
-                    rotation=RotationState.R_IN_ONLY)
-    assert reads == ["a", "b", "a", "a"]
-    with pytest.raises(GrammarError, match=r"H is \(4, 4\) for 8 input features"):
-        source.for_unit("a.weight", 8, "cpu", scale_plane=ScalePlaneKind.CHANNEL)
-    source.hessians.close()
+    with source.hessians:
+        def get(width=4, device="cpu", rotation=RotationState.NONE):
+            return source.for_unit("a.weight", width, device, scale_plane=ScalePlaneKind.CHANNEL,
+                                   rotation=rotation)
+
+        original = get()
+        get(rotation=RotationState.R_IN_ONLY)
+        _same(get(device=torch.device("cpu:0"), rotation=RotationState.NONE.value), original)
+        assert reads == ["a", "a"]
+        with pytest.raises(GrammarError, match=r"H is \(4, 4\) for 8 input features"):
+            get(width=8)
+        (inputs / "a.pt").write_bytes(b"changed")
+        with pytest.raises(GrammarError, match="checksum"):
+            get(device="meta")
+        _same(get(), original)
 
 
 def test_only_a_private_disk_read_is_held(dense, monkeypatch):
@@ -282,7 +365,7 @@ def test_with_diagonals_is_never_held(dense, monkeypatch):
     for extra in calls:
         _same(source.for_unit("a.weight", 4, "cpu", scale_plane=ScalePlaneKind.CHANNEL, **extra),
               oracle.for_unit("a.weight", 4, "cpu", scale_plane=ScalePlaneKind.CHANNEL, **extra))
-    assert reads == ["a", "a", "a", "a"]
+    assert reads == ["a", "a", "a"]
     source.hessians.close()
 
 
@@ -300,6 +383,7 @@ def test_a_plain_trailing_leg_is_refused_on_a_held_unit(dense, monkeypatch):
 def test_a_held_unit_serves_its_verified_bytes_and_the_next_read_refuses_a_changed_file(
         dense, monkeypatch):
     """The held bytes are the committed ones; the changed file is caught on its read."""
+    monkeypatch.setattr(activation_source, "DEFAULT_METRIC_CACHE_ENTRIES", 2, raising=False)
     handoff, provenance, H, inputs = dense
     source = _source(handoff)
     want = ActivationSource(H, dict(provenance), ldlq_block=2).for_unit(
@@ -312,9 +396,12 @@ def test_a_held_unit_serves_its_verified_bytes_and_the_next_read_refuses_a_chang
     path.write_bytes(raw)
     _same(source.for_unit("a.weight", 4, "cpu", scale_plane=ScalePlaneKind.CHANNEL), want)
     source.for_unit("b.weight", 4, "cpu", scale_plane=ScalePlaneKind.CHANNEL)
+    _same(source.for_unit("a.weight", 4, scale_plane=ScalePlaneKind.CHANNEL), want)
+    source.for_unit("b", 4, scale_plane=ScalePlaneKind.CHANNEL)
+    source.for_unit("b", 4, rotation=RotationState.R_IN_ONLY, scale_plane=ScalePlaneKind.CHANNEL)
     with pytest.raises(GrammarError, match="checksum"):
         source.for_unit("a.weight", 4, "cpu", scale_plane=ScalePlaneKind.CHANNEL)
-    assert reads == ["a", "b", "a"]
+    assert reads == ["a", "b", "b", "a"]
     source.hessians.close()
 
 
