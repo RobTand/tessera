@@ -913,7 +913,7 @@ void run(const Tensors& wire, const Tensors& inputs, const Tensors& routing, at:
     if (table_index) {
         TORCH_CHECK(table_index->scalar_type() == at::kInt && table_index->sizes() == at::IntArrayRef({e}),
                     "table_index must be contiguous int32 [E]");
-        p.table_index = table_index->const_data_ptr<int32_t>();
+        p.table_index = static_cast<const int32_t*>(table_index->const_data_ptr());
     }
     TORCH_CHECK(wire[7].sizes() == at::IntArrayRef({e, proj, 16}) && wire[8].sizes() == at::IntArrayRef({e, proj}),
                 "invalid W4A4 scale shape");
