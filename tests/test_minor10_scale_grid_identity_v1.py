@@ -147,6 +147,8 @@ def test_span_refusal_padding_and_false_claims():
     m = parsed.manifest
     assert m.scale_plane.table == bytes(range(8, 121, 8))
     assert m.max_span == 14 and not m.folded_e4m3
+    with pytest.raises(ManifestError, match="identity-v1"):
+        replace(m, body_recipe="shaped-l14")
     with pytest.raises(ManifestError, match="max_span"):
         replace(m, max_span=15)
     with pytest.raises(ManifestError, match="po2"):
@@ -222,9 +224,10 @@ def test_shaped_initial_span_refusal():
 
 
 def test_raw_mx_and_invalid_grids_fail_closed():
-    with pytest.raises(GrammarError, match=r"ScalePlaneKind.MX.*E2M1"):
-        encode.encode_unit(torch.ones(4, 64), PAIR, (2,) * 64, body=BodyKind.WINDOW,
-                           window_bits=14, scale_plane=ScalePlaneKind.MX)
+    for options in ({}, {"scale_grid": "po2"}):
+        with pytest.raises(GrammarError, match=r"ScalePlaneKind.MX.*E2M1"):
+            encode.encode_unit(torch.ones(4, 64), PAIR, (2,) * 64, body=BodyKind.WINDOW,
+                               window_bits=14, scale_plane=ScalePlaneKind.MX, **options)
     for k, grid in [(48, "po2"), (16, "other")]:
         with pytest.raises(GrammarError):
             export.encode_linear(torch.ones(4, 64), grid=PAIR, q256=256,
