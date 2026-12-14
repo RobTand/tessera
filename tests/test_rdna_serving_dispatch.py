@@ -2256,3 +2256,29 @@ def test_rdna_gather_isa_audit_rejects_all_scalar_8_and_16_bit_store_spellings()
     ):
         fails = gather_failures(_asm([*vec16, f"  {bad_store}"]), "gfx1201", (12,), 16)
         assert any("scalar 8/16-bit global store" in msg for msg in fails), (bad_store, fails)
+
+
+def test_a4_bf16_dispatch_uses_input_weight_once(monkeypatch):
+    from tessera import rdna_quant, rdna_regdirect_a4 as a4
+    from tessera.serving import rdna_a4_dispatch as rd, rdna_target
+
+    monkeypatch.setattr(rdna_target, "require_rdna_device", lambda *_: "gfx1201")
+    monkeypatch.setattr(rdna_quant, "_extension", lambda *_: pytest.fail("quantizer warmup"))
+    monkeypatch.setattr(rdna_quant, "e2m1_group16_ue4m3_static", lambda *_: pytest.fail("quantizer"))
+    monkeypatch.setattr(a4, "_extension", lambda *_: None)
+    unit = _make_lut_unit()
+    dense = rd.prepare_rdna_a4_dense([("q", unit)], device="cpu", w4a16=True)
+    moe = rd.prepare_rdna_a4_moe_from_units([unit], [unit], [unit], device="cpu", w4a16=True)
+    assert dense.symbol == "tessera::rdna_regdirect_dense_e2m1_bf16"
+    assert moe.launch_pair[0] == "tessera::rdna_regdirect_routed_e2m1_bf16"
+    x = torch.arange(128, dtype=torch.bfloat16).reshape(2, 64)
+    ids, weights = torch.zeros(2, 1, dtype=torch.int32), torch.tensor([[0.5], [0.25]])
+    monkeypatch.setattr(a4, "dense_bf16", lambda wire, x, out=None: x.clone())
+    monkeypatch.setattr(a4, "route", lambda ids, weights, experts: weights)
+    monkeypatch.setattr(a4, "routed_gate_up_bf16", lambda wire, x, rt, limit=None: x.square())
+    monkeypatch.setattr(a4, "routed_down_sum_bf16", lambda wire, h, rt, shared=None: h * rt.bfloat16())
+    assert torch.equal(dense.apply(x), x)
+    assert torch.equal(moe(x, ids, weights), x.square() * weights.bfloat16())
+    assert torch.equal(moe(x, ids, weights, apply_router_weight_on_input=True), (x * weights.bfloat16()).square())
+    with pytest.raises(ValueError, match="bfloat16"):
+        moe(x.half(), ids, weights)

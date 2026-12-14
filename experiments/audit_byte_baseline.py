@@ -1050,7 +1050,7 @@ def fragment_hashes() -> dict:
     return result
 
 
-def fragment_a4_hashes() -> dict:
+def fragment_a4_hashes(half=16) -> dict:
     """Compare resident W4A4 row pairs and scales to the serialized unit."""
     from dataclasses import replace
     from tessera.compact_prep import WindowLutUnit
@@ -1073,13 +1073,14 @@ def fragment_a4_hashes() -> dict:
         weight = torch.randn(rows, cols, generator=torch.Generator().manual_seed(seed)) * .02
         unit = encode_unit(weight, grid, rates, completion=0, body=recipe.body, span=recipe.span,
                            scale_plane=recipe.scale_plane, window_bits=recipe.window_bits,
-                           window_seed=recipe.window_seed, window_sigma=recipe.window_sigma, scale_refit=2)
+                           window_seed=recipe.window_seed, window_sigma=recipe.window_sigma, scale_refit=2,
+                           group=max(32, half), half=half)
         _, _, blob = build_unit_artifact(unit, "fragment-a4", grid, q256 * grid.arity)
         parsed = parse_unit_artifact(blob)
         u = parsed.unit
         bodies.append(parse_unit_metadata(blob).chunks[PlaneKind.BODY])
         units.append(WindowLutUnit(repack_window_body(u.body_bits, u.rates), u.window_codes.byte(),
-                                   pack_scale_nibbles(u.scale_refine, rows, cols), lut_scale_bytes(u.scale_lut, "cpu"),
+                                   pack_scale_nibbles(u.scale_refine, rows, cols, u.half), lut_scale_bytes(u.scale_lut, "cpu"),
                                    u.scale_global, u.window_bits, rows, cols, grid.arity, u.half, None, 0))
         nibbles = e2m1_nibbles(decode_codes_mixed(u, parsed.forests, parsed.code), parsed.grid)
         scales = u.scale_lut[u.scale_refine.long()].reshape(rows, -1)
@@ -1092,12 +1093,12 @@ def fragment_a4_hashes() -> dict:
         result[label + "rdna_a4_seed_tiles"] = wire.seeds.size(1)
         result[label + "rdna_a4_resident_bytes"] = prepared_bytes(wire)
         result[label + "rdna_a4_priced_bytes"] = resident_bytes(
-            rows, rates, projection_group=group, window_bits=wire.window_bits, tables_per_expert=1)
+            rows, rates, projection_group=group, window_bits=wire.window_bits, tables_per_expert=1, half=half)
         decoded = decode_a4_fragment(wire)[0]
         packed = wire.scale_plane[0].permute(1, 2, 0, 3).flatten(2)
         indices = torch.stack((packed >> 4, packed & 15), dim=-1).flatten(2)[:, :, :rows]
         scales = wire.scale_lut[0, torch.arange(count)[:, None, None], indices.long()]
-        scales = scales[:, wire.kperm[0].argsort()].transpose(1, 2)
+        scales = scales.transpose(1, 2)
         identity = torch.arange(1 << wire.window_bits).byte().reshape(1, 1, -1)
         digits = decode_a4_fragment(replace(wire, tables=identity))[0]
         body_codes = ((digits[:, 0::2] << 4) | digits[:, 1::2]) & ((1 << torch.tensor(rates)) - 1)
@@ -1185,19 +1186,24 @@ def rdna_routed_table_hashes() -> dict:
             other, other_key = runtime_unit(family, grid, other_blob)
             if other_key != key:
                 break
-        for condition, (down, wires) in (("shared", ((unit, unit), (blob, blob))),
-                                         ("one_bit", ((unit, other), (blob, other_blob)))):
+        cases = [("shared", (unit, unit), (unit, unit)), ("one_bit", (unit, unit), (unit, other))]
+        if family == "e2m1":
+            cases.append(("indexed", (unit, other, unit), (other, unit, other)))
+        for condition, gate, down in cases:
+            wires = [other_blob if d is other else blob for d in down]
             label = f"rdna-routed-{family}-{condition}/"
-            w13, w2 = pack_routed_stacks([unit, unit], [unit, unit], list(down), table=table,
+            w13, w2 = pack_routed_stacks(gate, gate, down, table=table,
                                          repack=getattr(module, repack))
             layouts = [{"expert": e, "group": "w2" if role == "down_proj" else "w13", "projection": role,
                         "rows": rows, "cols": cols, "rates": tuple(int(r) for r in parsed.unit.rates),
                         "window_bits": parsed.unit.window_bits, "table_sha256": other_key if d is other else key}
-                       for role, row in (("gate_proj", (unit, unit)), ("up_proj", (unit, unit)), ("down_proj", down))
+                       for role, row in (("gate_proj", gate), ("up_proj", gate), ("down_proj", down))
                        for e, d in enumerate(row)]
             published = {"value": "TESSERA_BF16", "e4m3": "TESSERA_FP8", "e2m1": "TESSERA_NVFP4"}[family]
-            priced = rdna_routed_stack_resident_bytes(published, 2, layouts, backend="gfx1201",
+            priced = rdna_routed_stack_resident_bytes(published, len(gate), layouts, backend="gfx1201",
                                                       table_plan=rdna_routed_table_plan)[0]
+            if condition == "indexed":
+                result[label + "indices"] = [wire.table_index.tolist() for wire in (w13, w2)]
             actual = module.prepared_bytes(w13, w2)
             if actual != priced:
                 raise AssertionError(f"{label} holds {actual} RDNA bytes, priced {priced}")

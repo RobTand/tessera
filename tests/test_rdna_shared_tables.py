@@ -369,3 +369,22 @@ def test_cpu_staging_ignores_default_device(family):
         actual = list(planes())
     for got, want in zip(actual, expected, strict=True):
         assert got.device.type == "cpu" and torch.equal(got, want)
+
+
+@pytest.mark.parametrize("gate, down, slots", [("aba", "baa", [1, 0, 0]), ("abc", "cba", [2, 1, 0])])
+def test_a4_shared_bank_maps_down_experts(cpu_rdna, gate, down, slots):
+    tables = _tables("e2m1", gate)
+    device = torch.device("cpu")
+    units = [[_unit("e2m1", tables[k], rows=64, cols=64, seed=i, device=device)
+              for i, k in enumerate(keys)] for keys in (gate, gate, down)]
+    owner = _owner("nvfp4_t1", units, device)
+    assert owner.w2.tables is owner.w13.tables
+    assert owner.w2.table_index.tolist() == slots
+    assert dict(owner.named_tensors())["w2.table_index"] is owner.w2.table_index
+    for wire, ref in zip((owner.w13, owner.w2), _per_expert_stacks("e2m1", units, device)):
+        rebuilt = type(wire).from_planes(wire.planes(), wire.rows, wire.window_bits).to(device).tile_rows([0])
+        assert torch.equal(decode_a4_fragment(rebuilt), decode_a4_fragment(ref))
+    export = importlib.import_module("tessera.export_serving")
+    assert export.routed_stack_resident_bytes("TESSERA_NVFP4", EXPERTS, _layouts(units), expert_classes=None,
+                                              native_library=None, activation_contract=BF16_ACTIVATION_CONTRACT,
+                                              backend="gfx1201") == (owner.resident_bytes(), 0)

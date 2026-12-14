@@ -417,3 +417,54 @@ def test_fp8_routed_library_follows_the_operator(library):
         assert declared["native_library"] == (metadata.REGDIRECT_LIBRARY if operator == FP8_T2 else "e4m3mma")
     with pytest.raises(ValueError, match="native_library"):
         validate_tessera_scheme(dict(raw, native_library="value"), TARGET, platform="sm_121")
+
+
+@needs_torch
+def test_nvfp4_closed_map_allows_rdna_bf16_without_static_scales():
+    bindings = {"sm_121": STATIC, "gfx1201": ops.BF16_ACTIVATION_CONTRACT}
+    for platform, expected in bindings.items():
+        declared = validate_tessera_scheme(_scheme(activation_operators=bindings), TARGET, platform=platform)
+        assert declared["activation_contract"] == expected
+    assert static_input_scale_bytes(FAMILY, ops.BF16_ACTIVATION_CONTRACT) == 0
+
+
+@needs_torch
+@pytest.mark.parametrize("portable", (False, True))
+def test_nvfp4_bf16_loads_dense_and_moe(runtime_modules, monkeypatch, portable):
+    from tessera import rdna_quant, rdna_regdirect_a4
+    from tessera.serving import rdna_target
+
+    install_moe_protocol(monkeypatch)
+    monkeypatch.setattr(backend, "probed_platform_token", lambda *a, **kw: "gfx1201")
+    monkeypatch.setattr(rdna_target, "is_rdna_device", lambda *_: True)
+    monkeypatch.setattr(rdna_target, "require_rdna_device", lambda *_: "gfx1201")
+    monkeypatch.setattr(rdna_regdirect_a4, "_extension", lambda *_: None)
+    monkeypatch.setattr(rdna_quant, "_extension", lambda *_: pytest.fail("quantizer warmup"))
+    monkeypatch.setattr(native_ops, "require_native_fp4_quant", lambda *_: pytest.fail("CUDA quantizer"))
+    wires, raw, _ = _stack()
+    fields = dict(activation_contract=ops.BF16_ACTIVATION_CONTRACT, load_input_global_scale=portable)
+    blob = wires[0, "w1"]
+    dense = _layer()
+    dense.tp_size, dense.tp_rank = 1, 0
+    scheme = _scheme(rows=512, columns=512, roles=[["gate_proj", 512]], wire_bytes=len(blob), **fields)
+    method = nvfp4_route.build_tessera_nvfp4_method(scheme, TARGET, "resident")
+    method.create_weights(dense, 512, [512], 512, 512, torch.bfloat16)
+    dense.wire_bytes.data.copy_(torch.frombuffer(bytearray(blob), dtype=torch.uint8))
+    assert hasattr(dense, "trellis_input_global_scale") == portable
+    if portable:
+        dense.trellis_input_global_scale.data.fill_(2.)
+    method.process_weights_after_loading(dense)
+    assert dense.tessera_symbol == "tessera::rdna_regdirect_dense_e2m1_bf16"
+    assert not hasattr(dense, "trellis_input_global_scale")
+
+    layer = _layer()
+    method = nvfp4_moe_route.build_tessera_nvfp4_moe_method(dict(raw, **fields), "model.mlp.experts", "resident", layer)
+    method.create_weights(layer, 2, 512, 512, torch.bfloat16)
+    _load_wires(method, layer, wires)
+    for name in ("w13_input_global_scale", "w2_input_global_scale"):
+        assert hasattr(layer, name) == portable
+        if portable:
+            getattr(layer, name).data.fill_(2.)
+    method.process_weights_after_loading(layer)
+    assert layer.tessera_backend == "tessera::rdna_regdirect_routed_e2m1_bf16"
+    assert not hasattr(layer, "w13_input_global_scale") and not hasattr(layer, "w2_input_global_scale")

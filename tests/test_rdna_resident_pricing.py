@@ -223,3 +223,18 @@ def test_rdna_hip_sources_avoid_templated_const_data_ptr():
         "templated const_data_ptr<T> breaks Clang-vs-GCC PyTorch 2.11 ROCm linking:\n"
         + "\n".join(hits)
     )
+
+
+def test_a4_indexed_bank_and_scale_padding():
+    rates = (4,) * 64
+    a, b = (_lut_unit(66, 64, rates=rates, window_bits=10, seed=i) for i in range(2))
+    for half in (16, 32, 64):
+        from dataclasses import replace
+        stack = [(replace(u, half=half, scale_plane=u.scale_plane[:33 * (64 // half)]),) for u in (a, b, a)]
+        wire = rdna_regdirect_a4.repack_a4_stack(stack, table_index=(0, 1, 0), table_experts=2)
+        opts = dict(projection_group="down", experts=3, window_bits=10, half=half, table_experts=2, table_index=True)
+        actual = rdna_regdirect_a4.prepared_bytes(wire)
+        assert wire.scale_plane.nbytes == 3 * 2 * 32 * (64 // half)
+        assert wire.table_index.nbytes == 12
+        assert actual == rdna_regdirect_a4.resident_bytes(66, rates, **opts)
+        assert actual == rdna_regdirect_stack_bytes("TESSERA_NVFP4", 66, rates, **opts)
