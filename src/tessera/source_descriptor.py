@@ -52,6 +52,14 @@ def _query_rank(name, prefix, config, names):
     return (config or {}).get("text_config", config or {}).get("q_lora_rank", 0) is not None
 
 
+def _gated_compression(name, prefix, config, names):
+    ratios = (config or {}).get("text_config", config or {}).get("compress_ratios", ())
+    layer = BODY_LAYER.match(name)
+    if layer and int(layer[1]) < len(ratios):
+        return ratios[int(layer[1])] > 1
+    return names is None or prefix + "wgate.weight" in names
+
+
 @dataclass(frozen=True)
 class DraftRewrite:
     architecture: str
@@ -116,7 +124,7 @@ class CheckpointLayoutDescriptor:
     draft: DraftRewrite | None = None
     separate_qkv: bool = False
     merged_aliases: tuple = ((re.compile(r"^(.*\.)qkv\.weight$"), "qkv_proj"),)
-    conditions: tuple = ()
+    conditions: tuple = (("fused_wkv_wgate", _gated_compression),)
 
     @classmethod
     def from_config(cls, config, *, architecture=None, stacked_params_mapping=None):
@@ -146,7 +154,8 @@ LAYOUTS = {
     "Glm5NextForConditionalGeneration": replace(
         DEFAULT_LAYOUT, draft=_DRAFTS[0], separate_qkv=True, merged_aliases=(),
         fused_groups=GLM_FUSED + tuple(rule for rule in FUSED if rule[1] != "qkv_proj"),
-        conditions=(("in_proj_qkvbfg_a", _linear_attention), ("fused_qkv_a_proj", _query_rank))),
+        conditions=(*DEFAULT_LAYOUT.conditions, ("in_proj_qkvbfg_a", _linear_attention),
+                    ("fused_qkv_a_proj", _query_rank))),
     "Qwen4MoeForConditionalGeneration": replace(
         DEFAULT_LAYOUT, draft=_DRAFTS[1],
         fused_groups=tuple(_group(rf"model\.language_model\.layers\.\d+\.{block}\.", owner, members)

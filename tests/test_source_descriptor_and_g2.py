@@ -68,6 +68,17 @@ def test_stacked_mapping_and_draft(source):
     assert metadata.fused_module("layers.1.ffn.experts.1.w1.weight") is None
 
 
+def test_compressor_fusion_follows_layer_ratio():
+    config = {"text_config": {"compress_ratios": [2, 1]}}
+    first, second = (f"layers.{i}.attn.compressor." for i in range(2))
+    pair = (first + "wkv.weight", first + "wgate.weight")
+    single = second + "wkv.weight"
+    names = {*pair, single}
+    assert metadata.fused_module(pair[0], config=config, tensor_names=names) == (first + "fused_wkv_wgate", pair)
+    assert metadata.fused_module(single, config=config, tensor_names=names) is None
+    assert export.ignored_modules(single, (512, 5120), config=config) == (second + "wkv",)
+
+
 @pytest.mark.parametrize("dtype", [torch.uint8, torch.int8])
 def test_mxfp4(source, dtype):
     raw = torch.arange(256, dtype=torch.uint8).reshape(16, 16).view(dtype)

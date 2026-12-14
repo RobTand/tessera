@@ -13113,7 +13113,8 @@ package on a box that has none; `tests/test_packaging.py` holds it to that.
 
 **Stock checkpoint inputs.** `source_descriptor.CheckpointLayoutDescriptor`
 owns body and draft prefixes, MoE owners, vocabulary keys, vision weights,
-and ordered fusion rules. The exporter can also read a runtime
+and ordered fusion rules. A compressor with a ratio of one has a standalone
+`wkv`. Higher ratios use the pair `wkv` and `wgate`. The exporter can also read a runtime
 `stacked_params_mapping`. Only the construction census can admit a runtime owner.
 
 `SourceWeightDescriptor` reads the source quantization settings and tensor
