@@ -44,7 +44,7 @@ import torch
 
 from .alphabet import PayloadGrid, grid_digest, grid_for_name
 from . import decode
-from .encode import identity_v1_unit
+from .encode import InitialLutScales, identity_v1_unit, prepare_initial_lut_scales
 from .checkpoint_identity import _file_stamp, output_part_stamp, sha256_file, source_part_identity
 from .container import SCHEMA_MINOR
 from .errors import GrammarError

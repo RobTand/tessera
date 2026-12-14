@@ -10488,6 +10488,21 @@ Each row uses one index nibble per K columns. Column cuts must align to K.
 The compact reader repeats each K32 or K64 index in two or four K16 kernel
 slots. The wire keeps the original index count.
 
+**Reuse of the initial LUT (tessera#3119).** Call
+`export.prepare_initial_lut_scales(weights, grid=..., ...)` once for a batch.
+Pass the tuple as `initial_lut_scales` for each rate. For a single weight,
+prepare a one-element sequence and pass its first entry to the single encoder.
+Preparation and fresh encoding share the rotation, diagonal fit and initial
+scale calculation. Each encode copies the initial planes before refit.
+A CUDA consumer waits for the preparation event and records its stream.
+
+Each entry retains the source storage and binds its view, version, grid,
+peak, half width, headroom, scale grid, rotation, diagonal fit and LUT landing.
+Use unchanged weights with a PyTorch version counter. Inference tensors and
+external diagonal fits cannot use this option. Writes through raw storage,
+`.data` or NumPy can bypass PyTorch version tracking. Do not use those writes
+while a snapshot is live.
+
 `max_span` measures the difference between the largest and smallest exponent
 fields in use. It excludes unused entries and padding. The po2 grid permits
 only the 15 normal E4M3FN powers from 2^-6 through 2^8 in ascending order.

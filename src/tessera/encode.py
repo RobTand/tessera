@@ -84,6 +84,8 @@ from .trellis import SUBSET_COUNT, ConvCode, TCQ
 
 __all__ = [
     "EncodedUnit",
+    "InitialLutScales",
+    "prepare_initial_lut_scales",
     "encode_unit",
     "e2m1_value_table",
     "grid_value_table",
@@ -3064,6 +3066,117 @@ def _refit_scales_lut(
     raise AssertionError("_refit_scales_lut_steps yielded more than once")
 
 
+def _working_weight(weights, rotation, with_diagonals, diagonals):
+    rotated, rotation_block = apply_rotation(weights, rotation)
+    # A caller may supply a fit made on a WIDER matrix than this call sees.
+    # ``sv`` is per output row and a row spans every column, so a fit made on a
+    # column slice is not the fit a whole-matrix encode would make -- which
+    # silently breaks the slice-equals-whole property ``compensate.py`` relies
+    # on to be preprocessing rather than surgery.  Passing the whole matrix's
+    # fit in is how a compensated encode stays reproducible from its target.
+    # A supplied pair is FP16 words, exactly what the wire will carry:
+    # ``apply_diagonals`` below refuses a wider dtype by field name, so the
+    # factors this encode balances with, reports ``sse`` against and returns
+    # on the unit are the bytes the writer packs (tessera#286).
+    if diagonals is not None and with_diagonals:
+        raise GrammarError(
+            "with_diagonals=True fits its own; pass one or the other, not both"
+        )
+    fitted = diagonals if diagonals is not None else (
+        fit_diagonals(rotated) if with_diagonals else None
+    )
+    work = apply_diagonals(rotated, fitted) if fitted else rotated
+    return work, fitted, rotation_block
+
+
+def _initial_lut_steps(work, half, peak, headroom, scale_grid, batched):
+    if scale_grid == "po2":
+        # A zero block has no scale target. Give it the smallest live scale.
+        target = work.float().reshape(-1, half).abs().amax(1) / (peak * headroom)
+        mantissa, exponent = torch.frexp(target)
+        exponent -= (mantissa <= 0.75).int()
+        first = torch.where(target > 0, exponent, 128).amin()
+        exponent = torch.where(target > 0, exponent, torch.where(first == 128, 0, first))
+        words = (exponent + 127).clamp(0, 255).to(torch.uint8)
+        table, refine, global_scale = _po2_lut(words)
+        return table, refine, _mx_po2_field(exponent), global_scale, words
+    if batched and _LUT_LANDING == "table":
+        plane = yield from _pack_scales_lut_steps(work, half, peak=peak, headroom=headroom)
+    else:
+        plane = _pack_scales_lut(work, half, peak=peak, headroom=headroom)
+    return (*plane, None)
+
+
+def _lut_binding(weight, grid, half, headroom, scale_grid, rotation, with_diagonals):
+    if weight.is_inference():
+        raise GrammarError("initial_lut_scales requires a weight with a version counter")
+    # Retain the storage to prevent address reuse. Views of a batched weight
+    # can be new Python objects on each call.
+    return (weight.device, weight.dtype, weight.shape, weight.stride(), weight.storage_offset(),
+            weight.untyped_storage(), weight.data_ptr(), weight.is_neg(), weight._version,
+            grid, _grid_peak(grid), half, headroom, scale_grid, rotation, with_diagonals, _LUT_LANDING)
+
+
+def _copy_lut(plane, stream=None):
+    def copy(value):
+        if not isinstance(value, torch.Tensor):
+            return value
+        if stream is not None:
+            value.record_stream(stream)
+        return value.clone()
+
+    return tuple(map(copy, plane))
+
+
+@dataclass(frozen=True, slots=True, eq=False, repr=False)
+class InitialLutScales:
+    """A private starting plane for one unchanged weight. Use prepare_initial_lut_scales."""
+
+    _binding: tuple
+    __plane: tuple
+    __ready: torch.cuda.Event | None
+
+    def _consume(self, weight):
+        stream = None
+        if self.__ready is not None:
+            stream = torch.cuda.current_stream(weight.device)
+            stream.wait_event(self.__ready)
+            weight.record_stream(stream)
+        return _copy_lut(self.__plane, stream)
+
+
+@torch.no_grad()
+def prepare_initial_lut_scales(
+    weights: Sequence[torch.Tensor], *, grid: PayloadGrid, half: int = 16,
+    scale_group_k: int | None = None, scale_grid: str | None = None,
+    scale_headroom: float = 1.0, rotation: RotationState = RotationState.NONE,
+    with_diagonals: bool = False,
+) -> tuple[InitialLutScales, ...]:
+    """Fit one starting LUT per weight. Keep the weights unchanged until the last encode.
+
+    Pass the tuple to encode_units or encode_linears_planes. Pass one entry to
+    encode_unit or encode_linear_planes. Use only versioned PyTorch storage.
+    """
+    weights = tuple(weights)
+    if (not weights or type(half) is not int or half <= 0 or not math.isfinite(scale_headroom)
+            or scale_headroom <= 0):
+        raise GrammarError("initial_lut_scales requires weights, a positive half and finite positive headroom")
+    _, half, scale_grid = resolve_scale_grid(grid, scale_grid, scale_group_k, max(32, half), half)
+    first = weights[0]
+    if (first.ndim != 2 or not first.numel() or first.shape[0] % grid.arity or first.shape[1] % half
+            or any(w.shape != first.shape or w.device != first.device for w in weights)):
+        raise GrammarError("initial_lut_scales requires same-shape matrices with whole tuples and blocks on one device")
+    keys = [_lut_binding(w, grid, half, scale_headroom, scale_grid, rotation, with_diagonals) for w in weights]
+    work = [_working_weight(w, rotation, with_diagonals, None)[0] for w in weights]
+    _run_finite_checks([_FiniteCheck([(x.isfinite().all(), "initial_lut_scales requires finite weights")])
+                        for x in work])
+    planes = _drive_in_step([_initial_lut_steps(x, half, _grid_peak(grid), scale_headroom,
+                                               scale_grid, len(work) > 1) for x in work], None)
+    copies = [_copy_lut(plane) for plane in planes]
+    ready = torch.cuda.current_stream(first.device).record_event() if first.is_cuda else None
+    return tuple(InitialLutScales(key, plane, ready) for key, plane in zip(keys, copies))
+
+
 def encode_unit(
     weights: torch.Tensor,
     forest: "AnchorForest | dict[int, AnchorForest]",
@@ -3097,6 +3210,7 @@ def encode_unit(
     refit_coupled_landing: bool | str = False,
     row_weight: "torch.Tensor | None" = None,
     scale_grid: str | None = None,
+    initial_lut_scales: InitialLutScales | None = None,
 ) -> EncodedUnit:
     """Encode one Linear.  ``weights`` is ``[rows, cols]`` in the source dtype.
 
@@ -3220,6 +3334,7 @@ def encode_unit(
         rotation=rotation,
         with_diagonals=with_diagonals,
         diagonals=[diagonals],
+        initial_lut_scales=None if initial_lut_scales is None else [initial_lut_scales],
         completion=completion,
         released_positions=released_positions,
         group=group,
@@ -3303,6 +3418,7 @@ def encode_units(
     row_weight: "Sequence[torch.Tensor | None] | None" = None,
     _verification_scales: list | None = None,
     scale_grid: str | None = None,
+    initial_lut_scales: Sequence[InitialLutScales] | None = None,
 ) -> "list[EncodedUnit]":
     """Encode ``len(weights)`` same-shape Linears through ONE trellis schedule.
 
@@ -3380,6 +3496,15 @@ def encode_units(
         shared_rates = tuple(rates)
         rates_ = [shared_rates] * count
     diagonals_ = per_unit("diagonals", diagonals)
+    starts = per_unit("initial_lut_scales", initial_lut_scales)
+    if initial_lut_scales is not None:
+        first = next(iter(forest.values())) if isinstance(forest, dict) else forest
+        grid = first if isinstance(first, PayloadGrid) else first.grid
+        for w, start, diag in zip(weights, starts, diagonals_):
+            if (type(start) is not InitialLutScales or scale_plane != ScalePlaneKind.LUT or diag is not None
+                    or start._binding != _lut_binding(w, grid, half, scale_headroom, scale_grid,
+                                                      rotation, with_diagonals)):
+                raise GrammarError("initial_lut_scales differs from the weight, transform or LUT settings")
     ldl_ = per_unit("ldl", ldl)
     refit_metric_ = per_unit("refit_metric", refit_metric)
     refit_metric_trailing_ = per_unit("refit_metric_trailing", refit_metric_trailing)
@@ -3447,6 +3572,7 @@ def encode_units(
             rotation=rotation,
             with_diagonals=with_diagonals,
             diagonals=diagonals_[i],
+            initial_lut_scales=starts[i],
             completion=completion,
             released_positions=released_positions,
             group=group,
@@ -3535,6 +3661,7 @@ def _encode_unit_steps(
     _verification_scales: list | None = None,
     _batched: bool = False,
     scale_grid: str | None = None,
+    initial_lut_scales: InitialLutScales | None = None,
 ):
     """``encode_unit``'s body as a generator: every trellis pass is yielded.
 
@@ -3602,25 +3729,8 @@ def _encode_unit_steps(
     if released_positions:
         require_release_defined(grid)
 
-    rotated, rotation_block = apply_rotation(weights, rotation)
-    # A caller may supply a fit made on a WIDER matrix than this call sees.
-    # ``sv`` is per output row and a row spans every column, so a fit made on a
-    # column slice is not the fit a whole-matrix encode would make -- which
-    # silently breaks the slice-equals-whole property ``compensate.py`` relies
-    # on to be preprocessing rather than surgery.  Passing the whole matrix's
-    # fit in is how a compensated encode stays reproducible from its target.
-    # A supplied pair is FP16 words, exactly what the wire will carry:
-    # ``apply_diagonals`` below refuses a wider dtype by field name, so the
-    # factors this encode balances with, reports ``sse`` against and returns
-    # on the unit are the bytes the writer packs (tessera#286).
-    if diagonals is not None and with_diagonals:
-        raise GrammarError(
-            "with_diagonals=True fits its own; pass one or the other, not both"
-        )
-    fitted = diagonals if diagonals is not None else (
-        fit_diagonals(rotated) if with_diagonals else None
-    )
-    work = apply_diagonals(rotated, fitted) if fitted else rotated
+    initial = None if initial_lut_scales is None else initial_lut_scales._consume(weights)
+    work, fitted, rotation_block = _working_weight(weights, rotation, with_diagonals, diagonals)
     row_weight32 = None
     if row_weight is not None:
         row_weight32 = shared_row_weight(row_weight, fitted.sv if fitted else None).to(device)
@@ -3752,27 +3862,12 @@ def _encode_unit_steps(
         base_byte = torch.zeros(0, dtype=torch.uint8, device=device)
         refine = torch.zeros(0, dtype=torch.uint8, device=device)
         effective = None
-    elif scale_grid == "po2":
-        # A zero block has no scale target. Give it the smallest live scale.
-        target = work.float().reshape(-1, half).abs().amax(1) / (peak * scale_headroom)
-        mantissa, exponent = torch.frexp(target)
-        exponent -= (mantissa <= 0.75).int()
-        first = torch.where(target > 0, exponent, 128).amin()
-        exponent = torch.where(target > 0, exponent, torch.where(first == 128, 0, first))
-        words = (exponent + 127).clamp(0, 255).to(torch.uint8)
-        table_bytes, refine, global_scale = _po2_lut(words)
-        effective = _mx_po2_field(exponent)
-        base_byte = words.new_empty(0)
     elif scale_plane is ScalePlaneKind.LUT:
-        if _batched and _LUT_LANDING == "table":
-            table_bytes, refine, effective, global_scale = yield from _pack_scales_lut_steps(
-                work, half, peak=peak, headroom=scale_headroom,
-            )
-        else:
-            table_bytes, refine, effective, global_scale = _pack_scales_lut(
-                work, half, peak=peak, headroom=scale_headroom,
-            )
-        base_byte = torch.zeros(0, dtype=torch.uint8, device=device)
+        if initial is None:
+            initial = yield from _initial_lut_steps(work, half, peak, scale_headroom, scale_grid, _batched)
+        table_bytes, refine, effective, global_scale, words = initial
+        del initial
+        base_byte = table_bytes.new_empty(0)
     elif scale_plane is ScalePlaneKind.MX:
         if group != GROUP_WEIGHTS:
             raise GrammarError(
@@ -5087,7 +5182,7 @@ def _run_group(calls: "list[tuple]", schedule: _Schedule, nonfinite) -> list:
     return out
 
 
-def _drive_in_step(steps: list, nonfinite) -> "list[EncodedUnit]":
+def _drive_in_step(steps: list, nonfinite) -> list:
     """Advance every unit's generator together, running each round's passes as one.
 
     Every unit runs the same schedule -- the same passes over the same blocks

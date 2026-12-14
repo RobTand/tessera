@@ -1437,3 +1437,22 @@ def test_window_completion_uses_one_zero_and_preserves_wire_bytes():
     assert build_unit_artifact(unit, *args)[2] == build_unit_artifact(full, *args)[2]
     assert torch.equal(bits, full.completion_bits)
     assert bits.stride() == (0, 0) and bits.untyped_storage().nbytes() == bits.element_size()
+
+
+def test_initial_lut_preserves_price_and_served_values_after_transforms():
+    from tessera.container import parse
+    from tessera.footprint import account_terminal
+    from tessera.unit_artifact import read_unit_artifact
+
+    grid = next(g for g in SERIALISABLE_GRIDS.values() if g.name == "E2M1x2")
+    weight = torch.randn(8, 64, generator=torch.Generator().manual_seed(3119))
+    settings = dict(grid=grid, rotation=tessera.encode.RotationState.R_IN_ONLY, with_diagonals=True)
+    scales, = export_module.prepare_initial_lut_scales([weight], **settings)
+    for q in (384, 512):
+        fresh = encode_linear(weight, q256=q, **settings)
+        cached = encode_linear(weight, q256=q, initial_lut_scales=scales, **settings)
+        assert fresh.blob == cached.blob
+        art = parse(cached.blob)
+        price = account_terminal(art.manifest, art.terminal, art.side_bytes, len(art.plane_region))
+        assert price.wire_bpp == cached.bpp
+        assert torch.equal(read_unit_artifact(cached.blob), read_unit_artifact(fresh.blob))
