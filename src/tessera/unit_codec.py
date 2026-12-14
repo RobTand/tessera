@@ -814,12 +814,11 @@ def read_unit_artifact(blob: bytes, device="cpu", *, shared_tables=None) -> torc
 
 
 def _read_container_artifact(
-    art: ParsedArtifact, device="cpu", memo: "dict | None" = None, *, shared_tables=None
+    art: ParsedArtifact | ParsedMetadata, device="cpu", memo: "dict | None" = None, *, shared_tables=None
 ) -> torch.Tensor:
-    """Private half of ``read_unit_artifact``: decode tensors from a
-    ``ParsedArtifact`` returned directly by ``container.parse`` (which has
-    already verified container, terminal and plane digests)."""
-    metadata = _metadata_from_container(art, device, memo=memo, shared_tables=shared_tables)
+    """Decode a parsed container or the metadata already checked by a framing worker."""
+    metadata = art if isinstance(art, ParsedMetadata) else _metadata_from_container(
+        art, device, memo=memo, shared_tables=shared_tables)
     parsed = _expand_unit(metadata, device, decode_memo=memo)
     reconstruct = reconstruct_unit if memo is None else _reconstruct_framed_unit
     return reconstruct(parsed.unit, parsed.forests, parsed.code)
@@ -1200,7 +1199,7 @@ def parse_unit_metadata(blob: bytes, device="cpu", memo: "dict | None" = None, *
 
 
 def _metadata_from_container(art: ParsedArtifact, device, memo: "dict | None" = None, *,
-                             shared_tables=None) -> ParsedMetadata:
+                             shared_tables=None, window_memo=None) -> ParsedMetadata:
     manifest, terminal = art.manifest, art.terminal
     memo = {} if memo is None else memo
     geometry, rates = manifest.geometry, manifest.rates
@@ -1250,7 +1249,10 @@ def _metadata_from_container(art: ParsedArtifact, device, memo: "dict | None" = 
                 f"terminal declares {elements(PlaneKind.DESCENDANT)}/"
                 f"{elements(PlaneKind.COMPLETION)}"
             )
-        _window_table(chunks, grid, window_bits)
+        if window_memo is None:
+            _window_table(chunks, grid, window_bits)
+        else:
+            _decode_window_table(chunks, grid, window_bits, "cpu", window_memo)
         completion_limit, widths, forests = 0, (0,) * cols, grid
     else:
         if steps % span:
@@ -1349,7 +1351,8 @@ def _unit_fields(metadata, device, *, rows, cols, rates, widths, chunks, element
     geometry, plane = manifest.geometry, manifest.scale_plane
     steps = rows // grid.arity
     window = metadata.body is BodyKind.WINDOW
-    table = _decode_window_table(metadata, device, decode_memo) if window else None
+    table = (_decode_window_table(metadata.chunks, grid, manifest.window_bits, device, decode_memo)
+             if window else None)
     seed, wsigma, csigma = _reach_attrs(manifest)
     scales = _read_scale_planes(plane, chunks, elements, rows,
                                 rows * cols // geometry.half_weights, device)
@@ -1403,16 +1406,16 @@ def _unit_fields(metadata, device, *, rows, cols, rates, widths, chunks, element
     )
 
 
-def _decode_window_table(metadata, device, memo):
-    grid, bits = metadata.grid, metadata.manifest.window_bits
+def _decode_window_table(chunks, grid, bits, device, memo):
+    """Reuse a range check only for the same alphabet bytes, shape and code domain."""
     if memo is None:
-        return _window_table(metadata.chunks, grid, bits).to(device)
+        return _window_table(chunks, grid, bits).to(device)
     target = torch.device(device or "cpu")
     stream = torch.cuda.current_stream(target) if target.type == "cuda" else None
-    key = (metadata.chunks[PlaneKind.ALPHABET], grid.code_bytes, grid.size, bits, target, stream)
+    key = (chunks[PlaneKind.ALPHABET], grid.code_bytes, grid.size, bits, target, stream)
     cached = memo.get("__decode_window_table")
     if cached is None or cached[0] != key:
-        table = _window_table(metadata.chunks, grid, bits).to(device, non_blocking=True)
+        table = _window_table(chunks, grid, bits).to(device, non_blocking=True)
         memo["__decode_window_table"] = key, table
         return table
     return cached[1]
