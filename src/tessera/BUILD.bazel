@@ -129,6 +129,7 @@ ts_py_library(
     ],
     deps = [
         ":__init__",
+        ":e2m1_values",
         ":errors",
         ":grammar",
     ],
@@ -366,6 +367,13 @@ ts_py_library(
 )
 
 ts_py_library(
+    name = "e2m1_values",
+    srcs = [
+        "e2m1_values.py",
+    ],
+)
+
+ts_py_library(
     name = "e4m3_operands",
     srcs = [
         "e4m3_operands.py",
@@ -595,6 +603,7 @@ ts_py_library(
         ":shared_alphabet",
         ":shared_candidate",
         ":slicing",
+        ":source_descriptor",
         ":source_digest_cache",
         ":source_profiles",
         ":stock",
@@ -604,6 +613,7 @@ ts_py_library(
         ":unit_codec",
         ":window_geometry",
         ":window_layout",
+        ":wire_recipes",
     ],
 )
 
@@ -1065,6 +1075,7 @@ ts_py_library(
     deps = [
         ":__init__",
         ":activation_operators",
+        ":source_descriptor",
         ":structure",
     ],
 )
@@ -2081,6 +2092,7 @@ ts_py_library(
         ":serving/activation_attestation",
         ":serving/dispatch_spec",
         ":serving/ext",
+        ":source_descriptor",
         ":structure",
     ],
 )
@@ -2983,6 +2995,10 @@ ts_py_library(
     srcs = [
         "serving/weights_mapper.py",
     ],
+    deps = [
+        ":__init__",
+        ":source_descriptor",
+    ],
 )
 
 ts_py_library(
@@ -3031,6 +3047,7 @@ ts_py_library(
         ":shard_geometry",
         ":shared_alphabet",
         ":shared_candidate",
+        ":source_descriptor",
         ":structure",
         ":unit_codec",
         ":vocab_geometry",
@@ -3131,6 +3148,17 @@ ts_py_library(
 )
 
 ts_py_library(
+    name = "source_descriptor",
+    srcs = [
+        "source_descriptor.py",
+    ],
+    deps = [
+        ":__init__",
+        ":e2m1_values",
+    ],
+)
+
+ts_py_library(
     name = "source_digest_cache",
     srcs = [
         "source_digest_cache.py",
@@ -3170,6 +3198,10 @@ ts_py_library(
     name = "structure",
     srcs = [
         "structure.py",
+    ],
+    deps = [
+        ":__init__",
+        ":source_descriptor",
     ],
 )
 

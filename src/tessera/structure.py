@@ -6,6 +6,8 @@ Historical producer packages keep that import boundary.
 """
 from __future__ import annotations
 
+from .source_descriptor import DEFAULT_LAYOUT
+
 STRUCTURE_DENSE = "dense"
 STRUCTURE_ROUTED_MOE = "routed_moe"
 STRUCTURES = (STRUCTURE_DENSE, STRUCTURE_ROUTED_MOE)
@@ -37,9 +39,9 @@ ROUTED_UNIT_ASSIGNMENT = {
 }
 
 STRUCTURE_TIED_VOCAB = "tied_vocab"
-VOCAB_OWNER = "model.embed_tokens"
-EMBEDDING_OWNERS = (VOCAB_OWNER, "model.language_model.embed_tokens", "language_model.model.embed_tokens")
-EMBEDDING_WEIGHTS = tuple(owner + ".weight" for owner in EMBEDDING_OWNERS)
+EMBEDDING_WEIGHTS = DEFAULT_LAYOUT.embedding_weights
+EMBEDDING_OWNERS = tuple(name.removesuffix(".weight") for name in EMBEDDING_WEIGHTS)
+VOCAB_OWNER = EMBEDDING_OWNERS[0]
 
 
 # Column-parallel layers cut output rows. Row-parallel layers cut input columns.

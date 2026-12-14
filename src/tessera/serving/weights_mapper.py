@@ -2,66 +2,18 @@
 
 from __future__ import annotations
 
-import re
-
-
-_GLM_MTP_DRAFT_ARCHITECTURE = "Glm5NextMTPModel"
-_GLM_LAYER_PREFIX = re.compile(r"^model\.layers\.(\d+)\.(.+)$")
-_QWEN4_MTP_DRAFT_ARCHITECTURE = "Qwen4ExpMTP"
-_QWEN4_MTP_LAYER_PREFIX = re.compile(r"^mtp\.layers\.(\d+)\.(.+)$")
+from ..source_descriptor import rewrite_draft
 
 
 def glm5next_mtp_module_prefix(declared: str, *, architecture: str,
                                first_layer: int, count: int) -> str | None:
-    """The stock GLM MTP class's extra decoder-block segment, in module space.
-
-    ``Glm5NextMTP.hf_to_vllm_mapper`` strips the checkpoint's
-    ``model.language_model.`` prefix to ``model.``. Its separately constructed
-    ``Glm5NextMultiTokenPredictorLayer`` then owns ``mtp_block`` below each
-    speculative layer. The mapper alone does not distinguish that model class
-    from another class with the same prefix rule, so the caller must supply the
-    actual draft architecture and layer range from vLLM's own configuration.
-    This function changes no checkpoint name or cached-unit identity.
-    """
-    if architecture != _GLM_MTP_DRAFT_ARCHITECTURE:
-        return None
-    if (type(first_layer) is not int or type(count) is not int
-            or first_layer < 0 or count <= 0):
-        return None
-    match = _GLM_LAYER_PREFIX.fullmatch(declared)
-    if match is None:
-        return None
-    index = int(match.group(1))
-    if not first_layer <= index < first_layer + count:
-        return None
-    remainder = match.group(2)
-    if remainder.startswith("mtp_block."):
-        return None
-    return f"model.layers.{index}.mtp_block.{remainder}"
+    """Insert the draft block below a mapped decoder layer."""
+    return rewrite_draft(declared, [architecture], first_layer, count, relative=False)
 
 
 def qwen4_mtp_source_prefix(module: str, *, architectures, first_layer, count) -> str | None:
-    """The checkpoint name of a Qwen4ExpMTP draft layer's module, or None.
-
-    vLLM ``dae9b505a`` builds draft layer ``i`` at ``mtp.layers.{num_hidden_layers + i}``
-    (``models/qwen4_exp/nvidia/mtp.py``), while the checkpoint names it
-    ``mtp.layers.{i}``. Its ``_make_draft_vllm_config`` moves the index only for
-    ``ignored_layers``, ``exclude_modules`` and ``quantized_layers``, and through
-    ``apply_vllm_mapper`` only for quark and compressed-tensors, so a Tessera
-    checkpoint's ``ignore`` never sees the shift (tessera#2738). Only the draft
-    architecture and the speculative layer range vLLM itself configured qualify;
-    every other name returns None. This changes no checkpoint name.
-    """
-    if (architectures != [_QWEN4_MTP_DRAFT_ARCHITECTURE] or type(first_layer) is not int
-            or type(count) is not int or first_layer < 0 or count <= 0):
-        return None
-    match = _QWEN4_MTP_LAYER_PREFIX.fullmatch(module)
-    if match is None:
-        return None
-    index = int(match.group(1))
-    if not first_layer <= index < first_layer + count:
-        return None
-    return f"mtp.layers.{index - first_layer}.{match.group(2)}"
+    """Map an absolute runtime layer index to its checkpoint index."""
+    return rewrite_draft(module, architectures, first_layer, count, relative=True)
 
 
 class PrefixRename:
