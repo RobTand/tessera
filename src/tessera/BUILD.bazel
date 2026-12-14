@@ -523,6 +523,8 @@ ts_py_library(
         ":alphabet",
         ":checkpoint_identity",
         ":container",
+        ":decode",
+        ":encode",
         ":encoder_identity",
         ":errors",
         ":hessian_capture",

@@ -28,9 +28,9 @@ from .activation_source import (
     column_importance_tensor,
     validate_column_importance_scores,
 )
-from .wire_recipes import (DEFAULT_CHANNEL_SIGMA, DEFAULT_WINDOW_SIGMA,
+from .wire_recipes import (DEFAULT_CHANNEL_SIGMA, DEFAULT_WINDOW_SIGMA, E2M1X2_SERVED_WINDOW_BITS,
                            _resolve_recipe, rung_ceiling, tcq_cap_q256)
-from .manifest import BodyKind, RotationState, ScalePlaneKind, body_rate_cap
+from .manifest import BodyKind, RotationState, ScalePlaneKind, body_rate_cap, scale_group_weights
 from .trellis import ConvCode
 from .unit_codec import _BatchBodies, _frame_and_parse, _read_container_artifact, prepare_unit
 
@@ -358,6 +358,8 @@ def encode_linears_planes(
     code: ConvCode = DEFAULT_CODE,
     group: int = DEFAULT_GROUP,
     half: int = DEFAULT_HALF,
+    scale_group_k: int | None = None,
+    scale_grid: str | None = None,
     rotation: RotationState = RotationState.NONE,
     with_diagonals: bool = False,
     completion: "int | None" = 0,
@@ -410,6 +412,12 @@ def encode_linears_planes(
     ``names`` labels each artifact (``"unit"`` for all when omitted).  Returns
     ``(exported, unit, forests)`` per weight, in order.
     """
+    if scale_group_k is not None or scale_grid is not None:
+        if scale_group_k is not None:
+            group, half = scale_group_weights(scale_group_k), scale_group_k
+        scale_grid = "ue4m3" if scale_grid is None else scale_grid
+        body = BodyKind.WINDOW if body is None else body
+        window_bits = E2M1X2_SERVED_WINDOW_BITS if window_bits is None else window_bits
     weights = list(weights)
     count = len(weights)
     if count == 0:
@@ -591,7 +599,7 @@ def encode_linears_planes(
         weights, forests, rates_arg, code, _verification_scales=verification_scales,
         rotation=rotation, with_diagonals=with_diagonals,
         completion=0 if body is BodyKind.WINDOW else completion, group=group, half=half,
-        scale_refit=scale_refit, span=span, scale_plane=scale_plane,
+        scale_refit=scale_refit, span=span, scale_plane=scale_plane, scale_grid=scale_grid,
         trellis_weighting=trellis_weighting,
         body=body, window_bits=window_bits, window_seed=window_seed,
         window_sigma=window_sigma, channel_sigma=channel_sigma,
@@ -693,6 +701,8 @@ def encode_linear_planes(
     code: ConvCode = DEFAULT_CODE,
     group: int = DEFAULT_GROUP,
     half: int = DEFAULT_HALF,
+    scale_group_k: int | None = None,
+    scale_grid: str | None = None,
     rotation: RotationState = RotationState.NONE,
     with_diagonals: bool = False,
     completion: "int | None" = 0,
@@ -785,7 +795,8 @@ def encode_linear_planes(
     """
     return encode_linears_planes(
         [weight], stamp=stamp, grid=grid, q256=q256, names=[name], code=code, group=group,
-        half=half, rotation=rotation, with_diagonals=with_diagonals,
+        half=half, scale_group_k=scale_group_k, scale_grid=scale_grid,
+        rotation=rotation, with_diagonals=with_diagonals,
         completion=completion, verify=verify, scale_refit=scale_refit,
         span=span, scale_plane=scale_plane, trellis_weighting=trellis_weighting,
         body=body, window_bits=window_bits, window_seed=window_seed,

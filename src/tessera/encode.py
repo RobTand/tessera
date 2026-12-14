@@ -71,7 +71,8 @@ from .diagonals import (
     require_ldl_diagonal,
     undo_diagonals,
 )
-from .manifest import WINDOW_BITS_MAX, BodyKind, RotationState, ScalePlaneKind
+from .manifest import (E2M1X2_SERVED_WINDOW_BITS, IDENTITY_V1, PO2_LUT, WINDOW_BITS_MAX,
+                       BodyKind, RotationState, ScalePlaneKind, scale_group_weights)
 from .errors import GrammarError, NonFiniteWindowCost
 from .window_cost import WindowCost, require_window_chunk, traceback_dtype, traceback_row_bytes, window_chunk
 from .grammar import require_release_defined, require_scale_groups
@@ -1846,6 +1847,47 @@ def _lut_values(table_bytes: torch.Tensor, global_scale: float) -> torch.Tensor:
     return table_bytes.view(torch.float8_e4m3fn).float() * global_scale
 
 
+def _po2_lut(words: torch.Tensor):
+    """Embed every E8M0 word in the same normal E4M3FN exponent range."""
+    low, high = torch.aminmax(words)
+    lo, hi = int(low) - 127, int(high) - 127
+    if lo == -127 or hi == 128:
+        raise GrammarError("E8M0 0x00 is below the global scale range and 0xFF is NaN")
+    if hi - lo >= len(PO2_LUT):
+        raise GrammarError(f"E8M0 scale span {hi - lo} exceeds 14")
+    g = min(62, lo + 6)
+    if g < max(-63, hi - 8):
+        raise GrammarError(f"E8M0 exponents {lo}..{hi} need an unwritable global scale")
+    table = torch.tensor(list(PO2_LUT), dtype=torch.uint8, device=words.device)
+    return table, (words - (127 + g - 6)).reshape(-1), 2.0 ** g
+
+
+def identity_v1_unit(packed: torch.Tensor, scales: torch.Tensor) -> EncodedUnit:
+    """Transpose horizontal I8 nibble pairs into vertical E2M1 pairs without a float conversion."""
+    if packed.ndim != 2 or packed.dtype not in (torch.int8, torch.uint8) or not packed.numel():
+        raise GrammarError("MXFP4 weights require a nonempty I8 or uint8 [N, K/2] tensor")
+    rows, width = packed.shape
+    if rows % 2 or width % 16 or scales.shape != (rows, width // 16):
+        raise GrammarError("MXFP4 requires even N, K divisible by 32 and [N, K/32] scales")
+    if scales.dtype not in (torch.uint8, getattr(torch, "float8_e8m0fnu", None)):
+        raise GrammarError("MXFP4 scales require F8_E8M0 or raw uint8 bytes")
+    if scales.device != packed.device:
+        raise GrammarError("MXFP4 weights and scales must be on the same device")
+    table, index, global_scale = _po2_lut(scales.view(torch.uint8))
+    raw = packed.view(torch.uint8)
+    even, odd = raw[::2], raw[1::2]
+    body = torch.stack(((even << 4) | (odd & 15), (even & 0xf0) | (odd >> 4)), -1).flatten(1)
+    zeros = torch.zeros((), device=packed.device, dtype=torch.long).expand_as(body)
+    empty = zeros.new_empty(0)
+    return EncodedUnit(
+        rates=(8,) * body.shape[1], anchors=zeros, codes=body, body_bits=body, completion_bits=zeros,
+        release_index=empty, release_code=empty, sse=0.0, completion_limit=0,
+        scale_base=index.new_empty(0), scale_refine=index, group=32, half=32,
+        scale_plane=ScalePlaneKind.LUT, scale_lut=table, scale_global=global_scale,
+        body=BodyKind.WINDOW, window_bits=E2M1X2_SERVED_WINDOW_BITS, body_recipe="identity-v1",
+        window_codes=torch.frombuffer(bytearray(IDENTITY_V1), dtype=torch.uint8), scale_grid="po2")
+
+
 def _mx_po2_field(exponent: torch.Tensor) -> torch.Tensor:
     """``2^E`` exactly, for integer-valued fp32 ``E`` in ``[-127, 127]``.
 
@@ -3053,6 +3095,7 @@ def encode_unit(
     refit_lut_exact: bool = False,
     refit_coupled_landing: bool | str = False,
     row_weight: "torch.Tensor | None" = None,
+    scale_grid: str | None = None,
 ) -> EncodedUnit:
     """Encode one Linear.  ``weights`` is ``[rows, cols]`` in the source dtype.
 
@@ -3184,7 +3227,7 @@ def encode_unit(
         superblock=superblock,
         scale_refit=scale_refit,
         span=span,
-        scale_plane=scale_plane,
+        scale_plane=scale_plane, scale_grid=scale_grid,
         trellis_weighting=trellis_weighting,
         body=body,
         window_bits=window_bits,
@@ -3258,6 +3301,7 @@ def encode_units(
     refit_coupled_landing: bool | str = False,
     row_weight: "Sequence[torch.Tensor | None] | None" = None,
     _verification_scales: list | None = None,
+    scale_grid: str | None = None,
 ) -> "list[EncodedUnit]":
     """Encode ``len(weights)`` same-shape Linears through ONE trellis schedule.
 
@@ -3410,7 +3454,7 @@ def encode_units(
             superblock=superblock,
             scale_refit=scale_refit,
             span=span,
-            scale_plane=scale_plane,
+            scale_plane=scale_plane, scale_grid=scale_grid,
             trellis_weighting=trellis_weighting,
             body=body,
             nonfinite=nonfinite if i == 0 else None,
@@ -3489,6 +3533,7 @@ def _encode_unit_steps(
     _shared_tables: "dict | None" = None,
     _verification_scales: list | None = None,
     _batched: bool = False,
+    scale_grid: str | None = None,
 ):
     """``encode_unit``'s body as a generator: every trellis pass is yielded.
 
@@ -3618,6 +3663,16 @@ def _encode_unit_steps(
 
     peak = _grid_peak(grid)
     scale_plane = ScalePlaneKind(scale_plane)
+    if scale_grid is not None:
+        if scale_grid not in ("po2", "ue4m3"):
+            raise GrammarError(f"unknown scale_grid {scale_grid!r}")
+        if (grid.name != "E2M1x2" or scale_plane is not ScalePlaneKind.LUT or body is not BodyKind.WINDOW
+                or window_bits != E2M1X2_SERVED_WINDOW_BITS):
+            raise GrammarError("scale_grid requires E2M1x2 with a WINDOW L14 body and LUT scales")
+        if group != scale_group_weights(half) or cols % half:
+            raise GrammarError("scale_group_k requires whole K blocks and matching group_weights")
+        if scale_grid == "po2" and (refit_lut_exact or _LUT_LANDING != "table"):
+            raise GrammarError("po2 has a fixed LUT and uses exact power-of-two refits")
     # The reach spellings as told, before the CHANNEL branch resolves
     # ``channel_sigma=None`` to the grid default for its own arithmetic: the
     # unit records the spelling (so the profile id binds what was asked, and
@@ -3695,6 +3750,17 @@ def _encode_unit_steps(
         base_byte = torch.zeros(0, dtype=torch.uint8, device=device)
         refine = torch.zeros(0, dtype=torch.uint8, device=device)
         effective = None
+    elif scale_grid == "po2":
+        # A zero block has no scale target. Give it the smallest live scale.
+        target = work.float().reshape(-1, half).abs().amax(1) / (peak * scale_headroom)
+        mantissa, exponent = torch.frexp(target)
+        exponent -= (mantissa <= 0.75).int()
+        first = torch.where(target > 0, exponent, 128).amin()
+        exponent = torch.where(target > 0, exponent, torch.where(first == 128, 0, first))
+        words = (exponent + 127).clamp(0, 255).to(torch.uint8)
+        table_bytes, refine, global_scale = _po2_lut(words)
+        effective = _mx_po2_field(exponent)
+        base_byte = words.new_empty(0)
     elif scale_plane is ScalePlaneKind.LUT:
         if _batched and _LUT_LANDING == "table":
             table_bytes, refine, effective, global_scale = yield from _pack_scales_lut_steps(
@@ -3837,7 +3903,7 @@ def _encode_unit_steps(
             "the LUT plane's per-half block scale; S6b's grouped (base, refine) "
             "words have no metric-aware refit, so this would be silently ignored"
         )
-    if scale_plane is ScalePlaneKind.MX:
+    if scale_plane is ScalePlaneKind.MX or scale_grid == "po2":
         # The MX refit is the separable po2 search (``_refit_scales_mx``): a
         # 1-D metric weights columns and keeps the blocks independent; a 2-D
         # one couples a row's blocks and has no coupled po2 search here, so
@@ -3846,7 +3912,7 @@ def _encode_unit_steps(
                         ("refit_metric_trailing", refit_metric_trailing)):
             if m is not None and m.ndim != 1:
                 raise GrammarError(
-                    f"{name} of shape {tuple(m.shape)} couples the MX plane's "
+                    f"{name} of shape {tuple(m.shape)} couples the power-of-two plane's "
                     "blocks; only a 1-D per-column metric has a po2 refit here, "
                     "and running the separable step under a coupled metric "
                     "would name an arm that did something else"
@@ -4091,6 +4157,9 @@ def _encode_unit_steps(
             else:
                 channel_rows, effective_rows = refit_channel_scale(
                     work, units, channel_rows, global_scale, floor=floor, final=last)
+        elif scale_grid == "po2":
+            words, effective = _refit_scales_mx(work, units, half, words, effective, metric=metric_now)
+            table_bytes, refine, global_scale = _po2_lut(words)
         elif scale_plane is ScalePlaneKind.LUT:
             refit_kwargs = dict(
                 metric=metric_now, gauss_seidel=refit_gauss_seidel,
@@ -4243,6 +4312,7 @@ def _encode_unit_steps(
         span=span,
         scale_plane=scale_plane,
         scale_lut=table_bytes,
+        scale_grid=scale_grid, body_recipe="shaped-l14" if scale_grid is not None else None,
         scale_global=global_scale,
         body=body,
         window_bits=window_bits,

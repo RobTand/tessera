@@ -46,6 +46,7 @@ from .kernel_roster import require_gemv_window_bits
 from .tensor_storage import require_disjoint, require_physical, views_overlap, word_scratch
 from .manifest import (
     BodyKind, E2M1X2_SERVED_WINDOW_BITS, E2M1X2_SUBCAP_WINDOW_BITS, RotationState, ScalePlaneKind,
+    scale_group_weights,
 )
 from .planes import NORMATIVE_ELEMENT_BITS, PlaneKind
 from .shard_geometry import require_compact_cut
@@ -173,6 +174,12 @@ def _nibble_at(packed: torch.Tensor, index: torch.Tensor) -> torch.Tensor:
     return ((byte >> shift.to(byte.dtype)) & 0x0F).to(torch.int64)
 
 
+def expand_scale_indices(indices: torch.Tensor, scale_group_k: int, *, dim: int = -1) -> torch.Tensor:
+    """Repeat each scale index in the K16 slots of the existing kernel."""
+    scale_group_weights(scale_group_k)
+    return indices if scale_group_k == 16 else indices.repeat_interleave(scale_group_k // 16, dim=dim)
+
+
 def _compact_scale_nibbles(metadata: ParsedMetadata, *, r0: int, r1: int,
                            c0: int, c1: int, device,
                            scratch: "dict | None" = None) -> torch.Tensor:
@@ -196,7 +203,10 @@ def _compact_scale_nibbles(metadata: ParsedMetadata, *, r0: int, r1: int,
     base = (r0 + 2 * t) * groups_parent + (c0 // half + g)
     even = _nibble_at(packed, base)
     odd = _nibble_at(packed, base + groups_parent)
-    return ((even << 4) | odd).to(torch.uint8).t().contiguous().reshape(-1)
+    pairs = ((even << 4) | odd).to(torch.uint8).t().contiguous()
+    if metadata.manifest.scale_grid is not None:
+        pairs = expand_scale_indices(pairs, half, dim=0)
+    return pairs.reshape(-1)
 
 
 def _window_codes(metadata: ParsedMetadata) -> torch.Tensor:
@@ -811,7 +821,8 @@ def prepare_window_lut_compact(wire: CompactWire, *, rows=None, cols=None,
         scale_lut=lp.lut_scale_bytes(metadata.scale_lut, device),
         global_scale=float(metadata.manifest.scale_plane.global_scale),
         window_bits=int(metadata.manifest.window_bits), rows=r1 - r0, cols=c1 - c0,
-        arity=int(grid.arity), half=half, initial_state=state, row_offset=r0)
+        arity=int(grid.arity), half=16 if metadata.manifest.scale_grid else half,
+        initial_state=state, row_offset=r0)
 
 
 
@@ -843,7 +854,7 @@ def prepare_a4_wire_compact(wire: CompactWire, *, device="cuda"):
         diagonals=md.has_diagonals, rotation=md.rotation)
     require_compact_cut(wire)
     rows, cols = md.rows, md.columns
-    if rows % 4 or cols % 16 or md.manifest.geometry.half_weights != 16:
+    if rows % 4 or cols % 16 or (md.manifest.scale_grid is None and md.manifest.geometry.half_weights != 16):
         raise GrammarError("packed A4 geometry requires whole four-row pairs and sixteen-column scale groups")
     rates = tuple(int(r) for r in md.rates)
     device = torch.device(device)

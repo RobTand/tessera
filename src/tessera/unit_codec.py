@@ -51,6 +51,7 @@ from .manifest import (
     ScalePlaneKind,
     TerminalRecord,
     check_scale_plane_shape,
+    lut_span,
     scale_plane_terminal_flags,
 )
 from .planes import NORMATIVE_ELEMENT_BITS, PlaneKind, PlaneLayout
@@ -153,6 +154,7 @@ def encoder_profile_id(
     window_seed: int = 0,
     window_sigma: "float | None" = None,
     channel_sigma: "float | None" = None,
+    *, scale_grid=None, scale_group_k=None, body_recipe=None,
 ) -> bytes:
     """Digest the decisions a reader must reproduce exactly.
 
@@ -257,6 +259,10 @@ def encoder_profile_id(
         parts.append(f"scale:{ScalePlaneKind(scale_plane).name.lower()}")
     if channel_sigma is not None:
         parts.append(f"reach:channel_sigma={float(channel_sigma)!r}")
+    if scale_grid is not None:
+        if grid.name != "E2M1x2":
+            raise GrammarError("scale_grid requires the E2M1 pair grid")
+        parts.append(f"lut:{scale_grid},K={scale_group_k},recipe={body_recipe}")
     payload = "|".join(parts)
     return hashlib.sha256(payload.encode()).digest()
 
@@ -679,6 +685,9 @@ def prepare_unit(
     # ``unit`` or any tensor.  ``stamp`` stays at its original call site inside
     # ``frame`` (after layout and terminal validation) so an invalid unit never
     # consumes a stamp.
+    scale_grid, body_recipe = unit.scale_grid, unit.body_recipe
+    max_span = (lut_span(scale_plane.table, payloads[PlaneKind.SCALE_REFINE])
+                if scale_grid is not None else None)
     released_positions = int(unit.released_positions)
     rotation = unit.rotation
     shard = None
@@ -741,7 +750,8 @@ def prepare_unit(
         manifest = Manifest(
             encoder_profile_id=encoder_profile_id(
                 code, rates, grid, span, plane_kind, body, window_bits,
-                seed, wsigma, csigma,
+                seed, wsigma, csigma, scale_grid=scale_grid,
+                scale_group_k=geometry.half_weights, body_recipe=body_recipe,
             ),
             branch=BranchIdentity(
                 unit_id=unit_id,
@@ -767,6 +777,7 @@ def prepare_unit(
             shard=shard,
             reach=reach,
             encoder_fixture_id=stamp(),
+            scale_grid=scale_grid, max_span=max_span, body_recipe=body_recipe,
             layout=layout,
         )
         return manifest, region, serialize(manifest, region)
@@ -923,7 +934,7 @@ class ParsedMetadata:
 def _plane_chunks(art, shared_tables=None, memo=None) -> "dict[PlaneKind, bytes]":
     """The terminal's plane bytes, in wire order, after the partial-plane
     refusals.  ONE home: ``parse_unit_artifact`` and ``parse_unit_metadata``
-    slice the same region and refuse the same truncations, and take a minor-9
+    slice the same region and refuse the same truncations, and take a shared
     unit's ALPHABET from its verified shared table (``shared_alphabet``)."""
     from .container import plane_ranges
 
@@ -1016,6 +1027,7 @@ def _resolve_window_grid(
     if memo is not None:
         key = (manifest.encoder_profile_id, span, plane.kind.name,
                body.name, window_bits, seed, wsigma, csigma,
+               manifest.scale_grid, manifest.geometry.half_weights, manifest.body_recipe,
                len(rates), hash(rates))
         table = memo.get("__window_grid")
         if table is not None:
@@ -1024,9 +1036,12 @@ def _resolve_window_grid(
                 return stored[0]
     grid = None
     for known in SERIALISABLE_GRIDS.values():
+        if manifest.scale_grid is not None and known.name != "E2M1x2":
+            continue
         if encoder_profile_id(
             None, rates, known, span, plane.kind, body, window_bits,
-            seed, wsigma, csigma,
+            seed, wsigma, csigma, scale_grid=manifest.scale_grid,
+            scale_group_k=manifest.geometry.half_weights, body_recipe=manifest.body_recipe,
         ) == manifest.encoder_profile_id:
             grid = known
             break
@@ -1122,7 +1137,7 @@ def _table_bytes(grid: PayloadGrid, window_bits: int) -> int:
 def window_table_bytes(manifest: Manifest, memo: "dict | None" = None) -> int:
     """The bytes of a WINDOW unit's ``2^L`` table, its grid resolved from the profile id.
 
-    A minor-9 unit holds no table, so its length is this, and
+    A shared unit holds no table, so its length is this, and
     ``shared_alphabet.verify_table`` refuses a table of any other length.
     """
     return _table_bytes(_resolve_window_grid(manifest, memo), manifest.window_bits)
@@ -1177,7 +1192,7 @@ def parse_unit_metadata(blob: bytes, device="cpu", memo: "dict | None" = None, *
     canonical padding, sub-byte slack and terminal truncation all run in
     ``container.parse``, and there is no verify-off switch.
 
-    ``shared_tables`` maps a table's sha256 hex to its bytes.  A minor-9 unit
+    ``shared_tables`` maps a table's sha256 hex to its bytes.  A shared unit
     takes its ALPHABET from it and is refused without it; any other unit
     ignores it.
     """
@@ -1349,6 +1364,7 @@ def _unit_fields(metadata, device, *, rows, cols, rates, widths, chunks, element
         rotation_block=rotation_block_for(manifest.branch.rotation, cols),
         group=geometry.group_weights,
         half=geometry.half_weights,
+        scale_grid=manifest.scale_grid, body_recipe=manifest.body_recipe,
         # The reach spellings the manifest carries, so a shard cut from this
         # parse rebuilds under the parent's profile id (``build_unit_artifact``
         # reads them off the unit).  A manifest with no reach record yields

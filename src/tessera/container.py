@@ -47,8 +47,8 @@ from dataclasses import dataclass
 from .errors import PlaneLayoutError, SchemaError, TruncationError
 from .footprint import account_terminal, plane_region_bytes
 from .exact import bits_to_bytes
-from .manifest import Manifest, TerminalRecord
-from .planes import BitOrder, PlaneDescriptor
+from .manifest import Manifest, SCALE_GRID_SCHEMA_MINOR, TerminalRecord, lut_span
+from .planes import BitOrder, PlaneDescriptor, PlaneKind
 
 __all__ = [
     "MAGIC",
@@ -57,6 +57,7 @@ __all__ = [
     "SCHEMA_MINOR",
     "MX_SCHEMA_MINOR",
     "SHARED_ALPHABET_SCHEMA_MINOR",
+    "SCALE_GRID_SCHEMA_MINOR",
     "SCHEMA_MINORS_READ",
     "serialize",
     "parse",
@@ -130,7 +131,7 @@ SCHEMA_MAJOR = 1
 SCHEMA_MINOR = 7
 MX_SCHEMA_MINOR = 8
 SHARED_ALPHABET_SCHEMA_MINOR = 9
-SCHEMA_MINORS_READ = (0, 1, 2, 3, 4, 5, 6, 7, 8, 9)
+SCHEMA_MINORS_READ = tuple(range(SCALE_GRID_SCHEMA_MINOR + 1))
 
 _HEADER = struct.Struct("<8sHHIII")
 
@@ -286,6 +287,10 @@ def _verify_plane_region(
                             f"{descriptor.kind.name}: non-zero pad bits in the final "
                             "content byte; the encoding must be canonical"
                         )
+                if manifest.scale_grid is not None and descriptor.kind is PlaneKind.SCALE_REFINE:
+                    span = lut_span(manifest.scale_plane.table, chunk[:content])
+                    if span != manifest.max_span:
+                        raise SchemaError(f"max_span {manifest.max_span} disagrees with SCALE_REFINE span {span}")
                 count = terminal.plane_elements[order[descriptor.kind]]
                 if count == descriptor.element_count:
                     if hashlib.sha256(chunk).digest() != descriptor.content_digest:

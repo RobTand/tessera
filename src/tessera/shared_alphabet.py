@@ -2,7 +2,7 @@
 
 Every WINDOW unit carries its ``2^L`` table on the ALPHABET plane, and the
 units of one recipe carry the same table: 31,488 routed experts of one
-checkpoint hold 0.5 to 1.0 GB of identical bytes.  A minor-9 unit holds an
+checkpoint hold 0.5 to 1.0 GB of identical bytes.  A unit with a shared table holds an
 empty ALPHABET plane and names its table by ``Manifest.shared_alphabet_sha256``;
 the checkpoint keeps each distinct table once, in ``SIDECAR_NAME``, keyed by
 the lowercase hex of that digest.  The sidecar is not in
@@ -33,7 +33,7 @@ from types import MappingProxyType
 
 from .container import parse, plane_ranges, serialize
 from .errors import SchemaError
-from .manifest import BodyKind, Manifest
+from .manifest import BodyKind, IDENTITY_V1, Manifest
 from .planes import PlaneKind
 
 __all__ = ["SIDECAR_NAME", "checkpoint_shared_tables", "checkpoint_sidecar", "checkpoint_tables",
@@ -77,13 +77,15 @@ def verify_table(digest: bytes, tables: "Mapping[str, bytes] | None", nbytes: in
 
 
 def shared_chunks(manifest: Manifest, chunks: dict, tables, table_bytes) -> dict:
-    """``chunks`` with a minor-9 unit's ALPHABET bytes taken from its verified table.
+    """``chunks`` with a shared unit's ALPHABET bytes taken from its verified table.
 
     ``table_bytes(manifest)`` is the unit's table length (``unit_codec.window_table_bytes``).
     """
     if manifest.shared_alphabet_sha256 is not None:
         chunks[PlaneKind.ALPHABET] = verify_table(
             manifest.shared_alphabet_sha256, tables, table_bytes(manifest))
+    if manifest.body_recipe == "identity-v1" and chunks[PlaneKind.ALPHABET] != IDENTITY_V1:
+        raise SchemaError("identity-v1 requires table[state] = state & 255")
     return chunks
 
 
@@ -116,7 +118,7 @@ def _complete(blob: bytes):
 
 
 def strip_shared_alphabet(blob: bytes) -> "tuple[bytes, str, bytes]":
-    """``(minor-9 blob, table sha256 hex, table bytes)`` for a complete WINDOW unit."""
+    """``(shared blob, table sha256 hex, table bytes)`` for a complete WINDOW unit."""
     art = _complete(blob)
     manifest = art.manifest
     if manifest.shared_alphabet_sha256 is not None or manifest.body is not BodyKind.WINDOW:
@@ -147,7 +149,7 @@ def stored_unit(blob, body, tables):
 
 
 def hydrate_shared_alphabet(blob: bytes, tables: "Mapping[str, bytes]", table_bytes) -> bytes:
-    """The self-contained artifact a minor-9 ``blob`` was stripped from; any other blob as is.
+    """The self-contained artifact a shared ``blob`` came from. Return an inline blob unchanged.
 
     ``table_bytes(manifest)`` is the unit's table length (``unit_codec.window_table_bytes``):
     a table of another length is refused before a byte is written.
@@ -226,7 +228,7 @@ def checkpoint_tables(folder) -> "Mapping[str, bytes]":
     """The verified tables of the checkpoint in ``folder``, read once per sidecar file.
 
     Empty when the checkpoint keeps none: its units then hold their own tables,
-    and a minor-9 unit among them is refused by ``verify_table``.
+    and a unit that needs a shared table is refused by ``verify_table``.
     """
     handle = _open_sidecar(os.path.join(folder, SIDECAR_NAME))
     if handle is None:

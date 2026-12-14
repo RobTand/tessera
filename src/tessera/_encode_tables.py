@@ -259,6 +259,8 @@ class EncodedUnit:
     window_seed: int = 0
     window_sigma: "float | None" = None
     channel_sigma: "float | None" = None
+    scale_grid: str | None = None
+    body_recipe: str | None = None
 
     @property
     def released_positions(self) -> int:

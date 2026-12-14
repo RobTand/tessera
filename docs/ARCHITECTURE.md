@@ -10259,7 +10259,7 @@ beside a non-empty ALPHABET plane, or at a length other than 32. A header
 below minor 9 cannot carry it, and a minor-9 header cannot omit it.
 `container.SHARED_ALPHABET_SCHEMA_MINOR` names the minor and
 `SCHEMA_MINORS_READ` reaches it. Standalone units keep `SCHEMA_MINOR = 7`.
-Serving checkpoints use Wire v2 (minor 9) for every WINDOW unit.
+The default serving exporter uses Wire v2 (minor 9) for every WINDOW unit.
 
 **One home per rule.** `shared_alphabet.verify_table` is the one check of a
 table, whatever store supplied it. It checks the length first, then the
@@ -10394,6 +10394,43 @@ stripped bytes are `wires x table - manifest growth`. `on_disk_bytes` falls
 by that less the sidecar file, and `checkpoint_bytes` is the sum of the
 `.safetensors` files, the sidecar included. Not measured here: a served
 GPU load of a minor-9 checkpoint, and the download and load time on Qwen4-35B.
+
+### 3.9b Schema minor 10 for E2M1 pairs
+
+The standalone default stays at minor 7. Minor 9 still ends with an unconditional
+32-byte table digest. Minor 10 appends a canonical Boolean after the minor-6
+fixture field. True selects a shared table and its 32-byte SHA-256 digest.
+False selects the inline ALPHABET. Next come the `scale_grid` text, the
+unsigned `max_span` and the `body_recipe` text. The reader rejects trailing
+bytes. A minor-10 part can mix both table locations. Its sidecar must contain
+exactly the shared tables that its units reference.
+
+The `TESSERA_E2M1_K2` family uses WINDOW L14 and LUT16. The encoder profile
+binds the recipe, grid and K. The `shaped-l14` table uses K as its half width.
+Select `scale_grid="ue4m3"` or `"po2"` and `scale_group_k` in `encode_linear`.
+K of 16, 32 or 64 selects geometry (32,16), (32,32) or (64,64).
+Each row uses one index nibble per K columns. Column cuts must align to K.
+The compact reader repeats each K32 or K64 index in two or four K16 kernel
+slots. The wire keeps the original index count.
+
+`max_span` measures the difference between the largest and smallest exponent
+fields in use. It excludes unused entries and padding. The po2 grid permits
+only the 15 normal E4M3FN powers from 2^-6 through 2^8 in ascending order.
+For exponent limits a and b, the global factor is 2^g with
+`max(-63,b-8) <= g <= min(62,a+6)`. The encoder checks this interval at
+initialization and after each power-of-two refit. It refuses spans above 14.
+`Manifest.folded_e4m3` reports whether a po2 span fits the 11-step folded
+range. Raw `ScalePlaneKind.MX` remains exclusive to E4M3.
+
+`export.repack_mxfp4` takes packed I8 or uint8 rows and K32 E8M0 words.
+It refuses 0x00 outside the global range and 0xFF (NaN). The low source
+nibble holds the even column. The high output nibble holds the even row.
+`identity-v1` writes eight bits per pair (q256 = 1024 per weight) and
+`table[s] = s & 255` for all 16,384 states. Its fixture digest covers the
+complete transition table. The integer path preserves both signs of zero
+and skips rotation, fitting and Viterbi. `export.unpack_mxfp4` recovers
+both source byte tensors. `wire_recipes.identity_v1_recipe()` describes
+the wire without changing the runtime contract.
 
 ### 4.1 The allocator proposes; nothing here re-prices quality
 

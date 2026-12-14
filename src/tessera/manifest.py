@@ -20,6 +20,7 @@ Identity discipline (round-7 P1-3, round-8 P1-5):
 
 from __future__ import annotations
 
+import hashlib
 from dataclasses import dataclass
 from enum import IntEnum
 from fractions import Fraction
@@ -339,6 +340,25 @@ WINDOW_BITS_MAX = 20
 #: 14-bit served wire (16,384-byte tuple-code table).
 E2M1X2_SUBCAP_WINDOW_BITS = 12
 E2M1X2_SERVED_WINDOW_BITS = 14
+SCALE_GRID_SCHEMA_MINOR = 10
+IDENTITY_V1 = bytes(range(256)) * (1 << (E2M1X2_SERVED_WINDOW_BITS - 8))
+IDENTITY_V1_SHA256 = hashlib.sha256(IDENTITY_V1).digest()
+PO2_LUT = bytes(range(8, 0x7f, 8))
+
+
+def scale_group_weights(k: int) -> int:
+    if type(k) is not int or k not in (16, 32, 64):
+        raise GrammarError(f"scale_group_k must be 16, 32 or 64, got {k!r}")
+    return max(32, k)
+
+
+def lut_span(table: bytes, packed) -> int:
+    """Exponent span of the indexed scales. Each E2M1 row pair has two whole nibbles per block."""
+    indices = {i for byte in set(packed) for i in (byte >> 4, byte & 15)}
+    if not indices or max(indices) >= len(table):
+        raise ManifestError("SCALE_REFINE must contain valid LUT indices")
+    return (table[max(indices)] >> 3) - (table[min(indices)] >> 3)
+
 
 
 #: Identity of the encoder that wrote units before the fixture field existed (#101).
@@ -801,6 +821,14 @@ class Manifest:
     # holds.  ``None`` is the self-contained unit every writer emits by
     # default, at the minor it always had.
     shared_alphabet_sha256: "bytes | None" = None
+    scale_grid: str | None = None
+    max_span: int | None = None
+    body_recipe: str | None = None
+
+    @property
+    def folded_e4m3(self) -> bool:
+        """The exact E4M3 exponent shifts for E2M1 run from -5 through +6."""
+        return self.scale_grid == "po2" and self.max_span <= 11
 
     @property
     def plane_order(self) -> "tuple[PlaneKind, ...]":
@@ -835,6 +863,8 @@ class Manifest:
         digest, without which a reader would take the empty ALPHABET plane
         for the table, so a manifest carrying one declares the minor that can.
         """
+        if self.scale_grid is not None:
+            return SCALE_GRID_SCHEMA_MINOR
         if self.shared_alphabet_sha256 is not None:
             return 9
         if self.scale_plane.kind is ScalePlaneKind.MX:
@@ -989,6 +1019,41 @@ class Manifest:
                 "must identify exactly one terminal"
             )
         self._validate_terminal_prefixes()
+        if any(v is not None for v in (self.scale_grid, self.max_span, self.body_recipe)):
+            self._validate_scale_grid()
+
+    def _validate_scale_grid(self) -> None:
+        g, plane = self.geometry, self.scale_plane
+        if (self.layout is not PlaneLayout.LADDER or self.body is not BodyKind.WINDOW
+                or self.window_bits != E2M1X2_SERVED_WINDOW_BITS or plane.kind is not ScalePlaneKind.LUT):
+            raise ManifestError("scale_grid requires LADDER, WINDOW L14 and a LUT scale plane")
+        if self.scale_grid not in ("ue4m3", "po2") or self.body_recipe not in ("identity-v1", "shaped-l14"):
+            raise ManifestError(f"invalid scale_grid {self.scale_grid!r} or body_recipe {self.body_recipe!r}")
+        k = g.half_weights
+        if (g.group_weights != scale_group_weights(k) or g.columns % k or g.rows % 2
+                or (self.shard is not None and (self.shard.col_offset % k or self.shard.row_offset % 2))):
+            raise ManifestError("scale_group_k requires whole K blocks and E2M1 row pairs")
+        if type(self.max_span) is not int or not 0 <= self.max_span < len(PO2_LUT):
+            raise ManifestError("max_span must be in 0..14")
+        if self.scale_grid == "po2":
+            ratio = plane.global_scale
+            if (any(b not in PO2_LUT for b in plane.table)
+                    or any(n & (n - 1) for n in (ratio.numerator, ratio.denominator))):
+                raise ManifestError("po2 requires normal E4M3FN powers of two and a power-of-two global scale")
+        alphabet = self.plane(PlaneKind.ALPHABET)
+        shared = self.shared_alphabet_sha256
+        if alphabet is None or alphabet.element_count != (0 if shared else len(IDENTITY_V1)):
+            raise ManifestError("minor 10 requires one inline or shared L14 ALPHABET")
+        if self.body_recipe == "identity-v1":
+            if ((shared or alphabet.content_digest) != IDENTITY_V1_SHA256 or set(self.rates) != {8}
+                    or self.branch.root_q256 != 2048 or self.branch.rotation is not RotationState.NONE
+                    or self.reach or k != 32 or self.scale_grid != "po2"
+                    or any(p.element_count for p in self.planes if p.kind in
+                           (PlaneKind.DIAG_SU, PlaneKind.DIAG_SV, PlaneKind.RELEASE))):
+                raise ManifestError("identity-v1 requires the exact untransformed R1024 K32 po2 table")
+        for terminal in self.terminals:
+            counts = dict(zip(self.plane_order, terminal.plane_elements))
+            check_scale_plane_shape(plane.kind, counts.__getitem__, g)
 
     def _validate_shard(self, wire: "tuple[PlaneKind, ...]") -> None:
         """A shard's geometry, its state plane and its parent must agree.
@@ -1246,13 +1311,22 @@ class Manifest:
             writer.bool(self.encoder_fixture_id is not None)
             if self.encoder_fixture_id is not None:
                 writer.digest32(self.encoder_fixture_id)
-        if minor >= 9:
+        if minor == SCALE_GRID_SCHEMA_MINOR:
+            if self.scale_grid is None:
+                raise ManifestError("schema minor 10 requires scale_grid")
+            writer.bool(self.shared_alphabet_sha256 is not None)
+            if self.shared_alphabet_sha256 is not None:
+                writer.digest32(self.shared_alphabet_sha256)
+            writer.text(self.scale_grid).uint(self.max_span).text(self.body_recipe)
+        elif minor == 9:
             # Unflagged: the digest is minor 9's only reason to exist, so a
             # minor-9 manifest without one cannot be written or read.
             if self.shared_alphabet_sha256 is None:
                 raise ManifestError(
                     f"schema minor {minor} carries a shared_alphabet_sha256; this manifest has none")
             writer.digest32(self.shared_alphabet_sha256)
+        elif minor > SCALE_GRID_SCHEMA_MINOR:
+            raise ManifestError(f"unsupported schema minor {minor}")
         return writer.bytes
 
     @classmethod
@@ -1326,7 +1400,13 @@ class Manifest:
         # descriptor order and COMPLETION granularity are held to it in
         # ``__post_init__``.
         layout = PlaneLayout.LADDER if schema_minor >= 7 else PlaneLayout.LEGACY
-        shared_alphabet_sha256 = reader.digest32() if schema_minor >= 9 else None
+        scale_grid = max_span = body_recipe = None
+        shared_alphabet_sha256 = reader.digest32() if schema_minor == 9 else None
+        if schema_minor == SCALE_GRID_SCHEMA_MINOR:
+            shared_alphabet_sha256 = reader.digest32() if reader.bool() else None
+            scale_grid, max_span, body_recipe = reader.text(), reader.uint(), reader.text()
+        elif schema_minor > SCALE_GRID_SCHEMA_MINOR:
+            raise ManifestError(f"unsupported schema minor {schema_minor}")
         reader.finish()
         return cls(
             encoder_profile_id=profile_id,
@@ -1346,6 +1426,7 @@ class Manifest:
             encoder_fixture_id=encoder_fixture_id,
             layout=layout,
             shared_alphabet_sha256=shared_alphabet_sha256,
+            scale_grid=scale_grid, max_span=max_span, body_recipe=body_recipe,
         )
 
     def manifest_digest(self) -> bytes:

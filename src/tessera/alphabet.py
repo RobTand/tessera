@@ -524,7 +524,7 @@ def require_mx_grid(grid, *, purpose: str, error: "type[Exception]" = GrammarErr
     byte tile at all.  The encoder, the writer, the reader and the
     materialiser all refuse from here, so the four cannot disagree.
     """
-    require_hardware_byte_grid(grid, purpose=purpose, error=error)
+    require_hardware_byte_grid(grid, purpose=f"ScalePlaneKind.MX: {purpose}", error=error)
     if tuple(grid.values) != E4M3_VALUES or tuple(grid.native) != tuple(E4M3_GRID.native):
         raise error(
             f"{purpose} is defined on the E4M3 grid (OCP MXFP8: E4M3 elements "

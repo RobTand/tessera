@@ -1398,16 +1398,16 @@ def _merged_batch_widths(loaded) -> dict | None:
     return dict(sorted(widths.items(), key=lambda item: int(item[0])))
 
 
-def _module_wire_tables(label, path: Path, local_map, modules, referenced=None, *, require_shared=False) -> dict:
+def _module_wire_tables(label, path: Path, local_map, modules, referenced=None, *, part_minor=None) -> dict:
     """``{sha256 hex: bytes}`` of each shared table the part's wires name (tessera#2934).
 
     Every wire is read once, in file order, and must be a 1-D uint8
     fused container of Tessera artifacts.  Only each member's header and
     manifest are parsed (``container.parse_head``), so a part without a
-    minor-9 member resolves no grid.  A minor-9 member's table length is its
+    shared member resolves no grid.  A shared member's table length is its
     own grid's ``2^L`` codes (``unit_codec.window_table_bytes``).
     """
-    from .container import parse_head
+    from .container import parse_head, SCALE_GRID_SCHEMA_MINOR, SHARED_ALPHABET_SCHEMA_MINOR
     from .manifest import BodyKind
     from .errors import TesseraError
     from .fused_frame import parse_fused
@@ -1429,7 +1429,11 @@ def _module_wire_tables(label, path: Path, local_map, modules, referenced=None, 
                 try:
                     heads = [parse_head(member.blob).manifest for member in parse_fused(handle.read(hi - lo))]
                     for head in heads:
-                        if require_shared and head.body is BodyKind.WINDOW and head.shared_alphabet_sha256 is None:
+                        if (head.schema_minor == SCALE_GRID_SCHEMA_MINOR and part_minor is not None
+                                and part_minor != SCALE_GRID_SCHEMA_MINOR):
+                            raise ValueError(f"{label}: {wire}: schema_minor {part_minor} cannot carry a minor-10 unit")
+                        if (part_minor == SHARED_ALPHABET_SCHEMA_MINOR and head.body is BodyKind.WINDOW
+                                and head.shared_alphabet_sha256 is None):
                             raise ValueError(f"{label}: {wire}: a minor-9 part requires WINDOW "
                                              "members to declare shared_alphabet_sha256")
                         if head.shared_alphabet_sha256 is not None:
@@ -1446,13 +1450,12 @@ def _module_wire_tables(label, path: Path, local_map, modules, referenced=None, 
 
 def _part_tables(rank, path: Path, manifest, qconfig, local_map) -> dict:
     """Check each part against its declared wire minor before the merge."""
-    from .container import SHARED_ALPHABET_SCHEMA_MINOR
+    from .container import SCALE_GRID_SCHEMA_MINOR, SHARED_ALPHABET_SCHEMA_MINOR
 
     label = f"partition {rank}"
     minor = qconfig.get("schema_minor")
-    shared = minor == SHARED_ALPHABET_SCHEMA_MINOR
-    referenced = _module_wire_tables(label, path, local_map, manifest["modules"], require_shared=shared)
-    if referenced and not shared:
+    referenced = _module_wire_tables(label, path, local_map, manifest["modules"], part_minor=minor or 0)
+    if referenced and minor not in (SHARED_ALPHABET_SCHEMA_MINOR, SCALE_GRID_SCHEMA_MINOR):
         raise ValueError(f"{label}: schema_minor {minor!r} cannot reference shared tables")
     return checkpoint_shared_tables(label, path, manifest, referenced)[1]
 
@@ -1515,7 +1518,7 @@ def merge_serving_parts(paths, out: Path, source: Path, *, move=False,
     reused. Without it the pass hashes every shard and no ``source_proof`` is
     written. Output shards are always hashed.
     """
-    from .container import SHARED_ALPHABET_SCHEMA_MINOR
+    from .container import SCALE_GRID_SCHEMA_MINOR, SHARED_ALPHABET_SCHEMA_MINOR
     from .shared_alphabet import SIDECAR_NAME, checkpoint_sidecar
 
     out, source = Path(out), Path(source)
@@ -1614,7 +1617,7 @@ def merge_serving_parts(paths, out: Path, source: Path, *, move=False,
             "resident")
     execution_config = ({"research_selected_moe": research_execution.config.as_checkpoint()}
                         if research_execution is not None else {})
-    if groups or base_slicing.get("schema_minor") != SHARED_ALPHABET_SCHEMA_MINOR:
+    if groups or base_slicing.get("schema_minor") not in (SHARED_ALPHABET_SCHEMA_MINOR, SCALE_GRID_SCHEMA_MINOR):
         config["quantization_config"] = {
             "quant_method": checkpoint_quant_method(groups), "format": base_format,
             **base_slicing, **execution_config, "config_groups": groups, "ignore": sorted(ignore)}
