@@ -309,6 +309,51 @@ def test_cache_separates_shapes_devices_and_rotations(dense, monkeypatch):
         _same(get(), original)
 
 
+@pytest.mark.parametrize("k", [16, 32, 64])
+@pytest.mark.parametrize("scale_grid", ["po2", "ue4m3"])
+def test_minor10_sibling_refits_are_identical_to_single_encodes(tmp_path, monkeypatch, k, scale_grid):
+    from tessera import export
+    from tessera.alphabet import E2M1_GRID, tuple_grid
+    from tessera.manifest import scale_group_weights
+
+    g = torch.Generator().manual_seed(3119)
+    weights = torch.randn(2, 4, 64, generator=g)
+    a = torch.randn(64, 64, generator=g)
+    h = a @ a.T + torch.eye(64)
+    capture = {"w1": h, "w3": h.clone()}
+    handoff = build_reference(tmp_path, H=capture)[0]
+    names = ["w1.weight", "w3.weight"]
+    opts = dict(grid=tuple_grid(E2M1_GRID, 2), q256=896, scale_plane=ScalePlaneKind.LUT,
+                scale_group_k=k, scale_grid=scale_grid, verify=True)
+    stamp = export.encoder_fixture_id()
+    reads = _reads(monkeypatch)
+    profiles = set()
+    for refits in range(5):
+        settings = dict(ldlq_block=32, refit_objective="h^1.0" if refits else "plain")
+        source = _source(handoff, **settings)
+        oracle = ActivationSource(capture, PROVENANCE, **settings)
+        with source.hessians:
+            per_unit = [source.for_unit(n, 64, scale_plane=ScalePlaneKind.LUT) for n in names]
+            batch = export.encode_linears_planes(weights, names=names, per_unit=per_unit,
+                                                scale_refit=refits, **opts)
+        for name, w, (out, unit, _) in zip(names, weights, batch):
+            single, alone, _ = export.encode_linear_planes(
+                w, name=name, scale_refit=refits, **oracle.for_unit(name, 64, scale_plane=ScalePlaneKind.LUT),
+                **opts)
+            assert out.blob == single.blob
+            assert unit.scale_refit == alone.scale_refit == refits
+            parsed = export.parse_unit_artifact(out.blob)
+            m = parsed.manifest
+            assert (m.schema_minor, m.scale_grid, m.body_recipe) == (10, scale_grid, "shaped-l14")
+            assert (m.geometry.half_weights, m.geometry.group_weights) == (k, scale_group_weights(k))
+            exponents = parsed.unit.scale_lut[parsed.unit.scale_refine.long()] >> 3
+            assert m.max_span == int(exponents.max() - exponents.min())
+            assert m.encoder_fixture_id == stamp
+            profiles.add(m.encoder_profile_id)
+    assert len(profiles) == 1
+    assert reads == ["w1"] * 5
+
+
 def test_only_a_private_disk_read_is_held(dense, monkeypatch):
     """A caller-owned H is proved again at every call, so an edit is refused."""
     handoff, provenance, H, _ = dense
