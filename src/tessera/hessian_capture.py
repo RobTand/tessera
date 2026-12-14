@@ -21,7 +21,7 @@ import threading
 from types import MappingProxyType
 
 from .grammar import GrammarError
-from .tensor_digest import zero_float32_square_digest
+from .tensor_digest import ALGORITHM, zero_float32_square_digest
 
 #: The three provenance fields that name *which* token prefix a Hessian was
 #: fit on.  ``capture_h_full.py`` writes all three: the sha of the calibration
@@ -407,7 +407,7 @@ class ReferenceHessians(Mapping):
         paths = set()
         for name, item in hessians.items():
             if (not isinstance(item, dict) or set(item) != {'algorithm', 'dtype', 'shape', 'sha256'} or
-                    item['algorithm'] != 'sha256.dtype_shape_contiguous.v1' or
+                    item['algorithm'] != ALGORITHM or
                     item['dtype'] != 'torch.float32' or not _sha(item['sha256'])):
                 raise GrammarError(f'{name}: unsupported Hessian tensor commitment')
             shape = units[name]
@@ -639,10 +639,8 @@ class ReferenceHessians(Mapping):
     def verified_identity(self, name):
         """One unit's tensor identity, established by reading its bytes.
 
-        Off disk, the first call for a unit reads and verifies it through
-        ``__getitem__``, which refuses any payload whose ``tensor_identity`` is
-        not the commitment, so the identity is the commitment and is not
-        digested a second time.  The owner then holds the unit's name, and
+        Each disk read verifies the payload against its commitment, including
+        a read for an activation metric. The owner holds the unit's name, and
         later calls for the same unit run ``require_current`` and serve the
         commitment with no read.  A call for another unit drops the hold before
         it reads, so a refused read leaves nothing held.  A held unit's file is
@@ -656,9 +654,7 @@ class ReferenceHessians(Mapping):
             self.require_current()
             if self._resident is None:
                 if self._identity_unit != name:
-                    self._identity_unit = None
                     self[name]
-                    self._identity_unit = name
                 item = self._document['hessians'][name]
                 return dict(item, shape=list(item['shape']))
             H = self[name]
@@ -706,6 +702,7 @@ class ReferenceHessians(Mapping):
         import torch
         from .tensor_digest import tensor_identity
         with self._gate.lock:
+            self._identity_unit = None
             self.require_current()
             expected = self._document['hessians'][name]
             count = self._document['counts'][name]
@@ -759,12 +756,13 @@ class ReferenceHessians(Mapping):
                 self._peak_h = max(self._peak_h, result.numel()*result.element_size())
                 if resident:
                     return self._resident_unit(name, expected), None
-                return result, expected['sha256']
             finally:
                 payload = H = X = tensor = None
                 self._live_payloads = 0
                 os.posix_fadvise(held.fd, 0, 0, os.POSIX_FADV_DONTNEED)
                 held.close()
+            self._identity_unit = name
+            return result, expected['sha256']
 
     def receipt(self):
         """What this owner actually did, in terms that do not overclaim.
@@ -791,6 +789,7 @@ class ReferenceHessians(Mapping):
     def close(self):
         with self._gate.closing(), ExitStack() as stack:
             self._resident = None
+            self._identity_unit = None
             for held in reversed(self._held):  # every descriptor closes even if one raises
                 stack.callback(held.close)
 

@@ -2499,7 +2499,8 @@ def pack_cached_expert_unit(blob: bytes, record: dict, expected_identity: dict, 
 
 
 def cached_input_identity(producer, weight, unit_name, unit, grid, q256, *,
-                          activation=None, row_slice=None, parent_rows=None, source_plane_sha256=None):
+                          activation=None, row_slice=None, parent_rows=None, source_plane_sha256=None,
+                          source_identity: dict | None = None):
     """Derive original inputs under the exact producer that wrote the receipt.
 
     The structure is the one this exporter serves the unit AS: a projected
@@ -2514,10 +2515,10 @@ def cached_input_identity(producer, weight, unit_name, unit, grid, q256, *,
     against a block it could not have stamped.
     """
     import inspect
+    from tessera import cached_unit
 
     structure = STRUCTURE_DENSE if unit is None else STRUCTURE_ROUTED_MOE
     if producer is None:
-        from tessera import cached_unit
         original_grid = grid
         dense_identity = cached_unit.encoding_input_identity
         projected_identity = cached_unit.unit_input_identity
@@ -2527,7 +2528,14 @@ def cached_input_identity(producer, weight, unit_name, unit, grid, q256, *,
         projected_identity = producer.input_identity
     derive = dense_identity if unit is None else projected_identity
     kwargs = {"activation": activation}
-    if "structure" in inspect.signature(derive).parameters:
+    params = inspect.signature(derive).parameters
+    if producer is None:
+        kwargs["source_identity"] = source_identity
+    elif source_identity is not None:
+        source_identity = cached_unit.checked_source_identity(weight, source_identity)
+        if "source_identity" in params or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()):
+            kwargs["source_identity"] = source_identity
+    if "structure" in params:
         kwargs["structure"] = structure
     elif served_recipe(grid, q256, structure) != served_recipe(grid, q256):
         raise ValueError(
@@ -2535,7 +2543,6 @@ def cached_input_identity(producer, weight, unit_name, unit, grid, q256, *,
             f"structure, and a {structure} unit on {grid.name} at q256={q256} is served "
             "on a wire other than the research one; it cannot have written that wire")
     if unit is None:
-        params = inspect.signature(derive).parameters
         if "row_slice" in params:
             kwargs["row_slice"] = row_slice
             kwargs["parent_rows"] = parent_rows
@@ -2544,6 +2551,8 @@ def cached_input_identity(producer, weight, unit_name, unit, grid, q256, *,
                 f"{unit_name}: the historical producer that wrote this receipt does not support "
                 "weighted dense row slices")
     identity = derive(weight, unit_name if unit is None else unit, original_grid, q256, **kwargs)
+    if producer is not None and source_identity is not None and identity["source"] != source_identity:
+        raise ValueError(f"{unit_name}: source_identity differs from the producer's digest")
     if source_plane_sha256 is not None:
         identity["source"]["plane_sha256"] = source_plane_sha256
     return identity

@@ -11,6 +11,7 @@ readers check capability identity in private state.
 from __future__ import annotations
 
 from collections import Counter
+from collections.abc import Mapping
 from copy import deepcopy
 from dataclasses import dataclass
 from fractions import Fraction
@@ -151,9 +152,28 @@ def encoder_source_profiles() -> dict[str, str]:
     return profiles
 
 
+def checked_source_identity(weight, source_identity) -> dict:
+    """Copy a caller's digest for an unchanged weight without reading its storage."""
+    if not isinstance(source_identity, Mapping):
+        raise ValueError("source_identity must be a mapping")
+    source = dict(source_identity)
+    source.setdefault("algorithm", tensor_digest.ALGORITHM)
+    shape, digest = source.get("shape"), source.get("sha256")
+    if (set(source) != {"algorithm", "dtype", "shape", "sha256"}
+            or type(source["algorithm"]) is not str or source["algorithm"] != tensor_digest.ALGORITHM
+            or type(source["dtype"]) is not str or source["dtype"] != str(weight.dtype)
+            or not isinstance(shape, (tuple, list)) or any(type(n) is not int for n in shape)
+            or list(shape) != list(weight.shape)
+            or type(digest) is not str or len(digest) != 64
+            or any(c not in "0123456789abcdef" for c in digest)):
+        raise ValueError("source_identity requires the weight dtype, shape and lowercase SHA-256")
+    return dict(source, shape=list(shape))
+
+
 def encoding_input_identity(weight, unit_name: str, grid, q256: int, *,
                             activation: ActivationSource | None = None,
                             structure: str = STRUCTURE_DENSE,
+                            source_identity: dict | None = None,
                             row_slice: "tuple[int, int] | None" = None,
                             parent_rows: "int | None" = None) -> dict:
     """Source/H/settings identity shared by dense and projected campaign units.
@@ -183,6 +203,8 @@ def encoding_input_identity(weight, unit_name: str, grid, q256: int, *,
             raise ValueError(f"{name}: invalid row_slice {row_slice!r}")
         if weight.shape[0] != row_slice[1]:
             raise ValueError(f"{name}: weight rows {weight.shape[0]} differ from row_slice {row_slice!r}")
+    source = (tensor_digest.tensor_identity(weight) if source_identity is None
+              else checked_source_identity(weight, source_identity))
     calibration = None
     if activation is not None:
         hessians = activation.hessians
@@ -204,7 +226,7 @@ def encoding_input_identity(weight, unit_name: str, grid, q256: int, *,
         calibration = _calibration(activation, name, settings, hessian,
                                    row_slice=row_slice, parent_rows=parent_rows)
     return _json_copy({"schema": ENCODING_INPUT_SCHEMA, "unit": name,
-                       "source": tensor_digest.tensor_identity(weight), "calibration": calibration,
+                       "source": source, "calibration": calibration,
                        "recipe": {"grid": grid.name, "q256": q256,
                                   **served_recipe(grid, q256, structure).to_config()},
                        "encoder_source_sha256": encoder_source_sha256(),
@@ -266,7 +288,8 @@ def dense_role_input_identity(identity, part, total_rows, *, input_global_scale)
 
 def unit_input_identity(weight, projection: dict, grid, q256: int, *,
                         activation: ActivationSource | None = None,
-                        structure: str = STRUCTURE_DENSE) -> dict:
+                        structure: str = STRUCTURE_DENSE,
+                        source_identity: dict | None = None) -> dict:
     """Add an explicit producer projection to the common encoding inputs.
 
     ``projection.tensor`` is the logical producer tensor name WITH ``.weight``;
@@ -285,7 +308,8 @@ def unit_input_identity(weight, projection: dict, grid, q256: int, *,
     if list(weight.shape) != [projection["rows"], projection["cols"]]:
         raise ValueError("cached unit source shape disagrees with producer projection")
     identity = encoding_input_identity(weight, projection["tensor"], grid, q256,
-                                        activation=activation, structure=structure)
+                                       activation=activation, structure=structure,
+                                       source_identity=source_identity)
     return _json_copy({**identity, "schema": INPUT_SCHEMA,
                        "projection": {key: projection[key] for key in sorted(required)}})
 
@@ -355,44 +379,39 @@ class CachedUnitIdentity:
                         "document_sha256": owner.document_sha256,
                         **{k: v for k, v in owner.binding().items() if k != "schema"}}
 
-    def _call_derive(self, weight, unit_name: str, unit, grid, q256: int, *,
-                     activation, row_slice=None, parent_rows=None) -> dict:
+    def _call_derive(self, weight, unit_name, unit, grid, q256, *,
+                     activation, row_slice=None, parent_rows=None, **options):
+        if row_slice is not None or parent_rows is not None:
+            params = inspect.signature(self._derive).parameters
+            if "row_slice" in params or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()):
+                options.update(row_slice=row_slice, parent_rows=parent_rows)
+            elif row_slice is not None and (activation is None or activation.hout_diags is not None):
+                from .errors import GrammarError
+                raise GrammarError(f"{unit_name}: producer identity factory does not support weighted row slices")
+        return self._derive(weight, unit_name, unit, grid, q256, activation=activation, **options)
+
+    def __call__(self, weight, unit_name: str, unit, grid, q256: int, *,
+                 row_slice=None, parent_rows=None, source_identity: dict | None = None) -> dict:
         if row_slice is not None and weight.shape[0] != row_slice[1]:
             name = ActivationSource.unit_name(unit_name)
             raise ValueError(f"{name}: weight rows {weight.shape[0]} differ from row_slice {row_slice!r}")
-        if row_slice is None and parent_rows is None:
-            return self._derive(weight, unit_name, unit, grid, q256, activation=activation)
-        import inspect
-        params = inspect.signature(self._derive).parameters
-        accepts_slice = "row_slice" in params or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
-        if accepts_slice:
-            return self._derive(weight, unit_name, unit, grid, q256,
-                                activation=activation, row_slice=row_slice, parent_rows=parent_rows)
-        if row_slice is not None and (activation is None or activation.hout_diags is not None):
-            from .errors import GrammarError
-            raise GrammarError(f"{unit_name}: producer identity factory does not support weighted row slices")
-        return self._derive(weight, unit_name, unit, grid, q256, activation=activation)
-
-    def __call__(self, weight, unit_name: str, unit, grid, q256: int, *,
-                 row_slice=None, parent_rows=None) -> dict:
+        args = weight, unit_name, unit, grid, q256
+        options = dict(row_slice=row_slice, parent_rows=parent_rows)
+        if source_identity is not None:
+            options["source_identity"] = source_identity
         if self.established != "committed":
-            return self._call_derive(weight, unit_name, unit, grid, q256,
-                                     activation=self.activation, row_slice=row_slice, parent_rows=parent_rows)
+            return self._call_derive(*args, activation=self.activation, **options)
         with self._lock:
             if self._settings is None:
-                return self._witness_unit(weight, unit_name, unit, grid, q256,
-                                          row_slice=row_slice, parent_rows=parent_rows)
-        return self._committed(weight, unit_name, unit, grid, q256,
-                               row_slice=row_slice, parent_rows=parent_rows)
+                return self._witness_unit(*args, **options)
+        return self._committed(*args, **options)
 
-    def _witness_unit(self, weight, unit_name, unit, grid, q256, *, row_slice=None, parent_rows=None):
+    def _witness_unit(self, *args, **options):
         from .errors import GrammarError
 
-        full = self._call_derive(weight, unit_name, unit, grid, q256,
-                                 activation=self.activation, row_slice=row_slice, parent_rows=parent_rows)
+        full = self._call_derive(*args, activation=self.activation, **options)
         self._settings = _json_copy(full["calibration"]["settings"])
-        spliced = self._committed(weight, unit_name, unit, grid, q256,
-                                  row_slice=row_slice, parent_rows=parent_rows)
+        spliced = self._committed(*args, **options)
         if spliced != full:
             self._settings = None
             raise GrammarError(f"{full['unit']}: committed Hessian identity disagrees with "
@@ -400,15 +419,12 @@ class CachedUnitIdentity:
         self._witness = {"unit": full["unit"], "agreed": True}
         return full
 
-    def _committed(self, weight, unit_name, unit, grid, q256, *, row_slice=None, parent_rows=None):
-        if row_slice is not None and weight.shape[0] != row_slice[1]:
-            name = ActivationSource.unit_name(unit_name)
-            raise ValueError(f"{name}: weight rows {weight.shape[0]} differ from row_slice {row_slice!r}")
+    def _committed(self, weight, unit_name, unit, grid, q256, *, row_slice=None, parent_rows=None, **options):
         weighted = self.activation.hout_diags is not None
         identity = self._call_derive(
             weight, unit_name, unit, grid, q256, activation=None,
             row_slice=row_slice if weighted else None,
-            parent_rows=parent_rows if weighted else None)
+            parent_rows=parent_rows if weighted else None, **options)
         name = identity["unit"]
         hessians = self.activation.hessians
         if name not in hessians:
@@ -1055,9 +1071,9 @@ class ProducerCachedUnitIdentities:
         seal = self.bundle.units[key]["identity"]["encoder_source_sha256"]
         return self.producers[seal]
 
-    def __call__(self, weight, unit_name, unit, grid, q256, *, row_slice=None, parent_rows=None):
+    def __call__(self, weight, unit_name, unit, grid, q256, **options):
         derive = self.for_unit(ActivationSource.unit_name(unit_name))
-        return derive(weight, unit_name, unit, grid, q256, row_slice=row_slice, parent_rows=parent_rows)
+        return derive(weight, unit_name, unit, grid, q256, **options)
 
     def for_unit(self, key):
         seal = self.bundle.units[key]["identity"]["encoder_source_sha256"]

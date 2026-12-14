@@ -5683,28 +5683,25 @@ and then digested the returned H again in `encoding_input_identity`. Now, with
 no historical producer (`producer=None`), `encoding_input_identity` gets a
 reference owner's H identity from `ReferenceHessians.verified_identity(name)`;
 a `ReferenceHessianCollection` sends the call to the child that owns the unit.
-On an unbound owner, the first call for a unit reads and verifies it through
-`__getitem__` and returns the document's commitment, which that read proved
-equal to the `tensor_identity` of the bytes. The owner then holds the unit's
-name, not a tensor (and clears it under lock on `bind_resident()` or any miss). A later call
-for the same unit runs `require_current()`, so a closed owner or a replaced
-metadata file is refused, and returns the commitment with no read and no
-digest. The shape refusal in `encoding_input_identity` runs on every call. A
-call for another unit drops the hold before its read, so a refused read leaves
-nothing held. The check and the read run under the owner lock, so concurrent
-callers of one unit share one read. A resident binding holds nothing and a
-plain mapping has no owner: each call digests the caller's tensor, as before.
-The receipt names the unit under `verified_units`, `committed_units_served`
-does not move, and `loaded_entries` counts physical reads, so N formats of one
-unit add one read, not N. One contract changes, the same one as the `for_unit`
-hold: a held unit's file is not read again, and an edit to it is refused at the
-next real read of that unit. The identity bytes do not change:
-`tests/test_cached_unit_identity_reuse.py` compares each dense and routed
-identity with a plain-mapping oracle by its JSON bytes, and checks the
-refusals on a hit, the collection, the resident and plain cases and concurrent
-callers. The identity hold and the `for_unit` hold are separate, so a unit that
-a campaign both encodes and identifies costs two physical reads, one in each.
-The claim is a count of reads and digests; wall time is not measured.
+On an unbound owner, each successful disk read holds the verified unit name
+(tessera#3119). This includes a read for `ActivationSource.for_unit`.
+A later identity request for that name checks the owner and uses its
+commitment. A sibling can share the factor but must verify its own archive
+before it can hold its name. The owner clears the name before a disk read,
+on resident binding and on close. It detects a file edit at the next disk
+read. Each resident or plain mapping lookup still hashes the supplied tensor.
+
+The capture seal stores the unit names once. Publication checks the current
+reference owner and provenance without scanning its immutable roster.
+For a caller's mutable mapping it compares the live keys with the sealed names.
+
+A caller can pass `source_identity` for an unchanged weight across formats.
+The caller owns the digest. The factory checks the SHA-256 spelling, dtype,
+shape and field set. It accepts the native `tensor_identity` result or the
+same fields without the fixed algorithm tag. Both produce the native receipt.
+An older producer that cannot accept this input hashes the weight itself.
+Its result must agree with the supplied identity.
+
 BuildBuddy receipts (amd64 CPU, `torch 2.11.0+cpu`, no CUDA device,
 `--nocache_test_results --noremote_accept_cached`, `artifact scan: PASS`):
 pre-fix RED `ecb494fa` (outer `cb707844`) on `346b244b7`, which is master

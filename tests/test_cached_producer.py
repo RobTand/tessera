@@ -1606,3 +1606,40 @@ def test_whole_dense_wire_must_match_planned_layer(encoded):
                                   filename="wrong.tessera")
     with pytest.raises(ValueError, match="wire unit_id"):
         api.verify_cached_unit(blob, dict(record, identity=identity), identity)
+
+
+def _legacy_inputs():
+    class Legacy:
+        grid_for_name = staticmethod(_api().grid_for_name)
+
+        @staticmethod
+        def dense_identity(weight, name, grid, q256, *, activation):
+            return _api().encoding_input_identity(weight, name, grid, q256, activation=activation)
+
+        input_identity = staticmethod(_api().unit_input_identity)
+
+    return Legacy()
+
+
+def test_supplied_source_is_validated_and_matches_historical_hash(monkeypatch):
+    api, derive = _api(), _exporter().cached_input_identity
+    w = torch.ones(DIM, DIM)
+    args = w, TENSOR, None, E4M3_GRID, 1024
+    legacy = _legacy_inputs()
+    expected = derive(legacy, *args)
+    source = expected["source"]
+    assert derive(legacy, *args, source_identity=source) == expected
+    with pytest.raises(ValueError, match="source_identity"):
+        derive(legacy, *args, source_identity=dict(source, sha256="0" * 64))
+    short = {key: source[key] for key in ("dtype", "shape", "sha256")}
+    for bad in ([], {}, dict(short, extra=1), dict(source, algorithm="other"),
+                dict(short, shape=None), dict(short, shape=[DIM, 1]), dict(short, shape=[DIM, float(DIM)]),
+                dict(short, dtype="torch.int8"), dict(short, sha256=None), dict(short, sha256="A" * 64),
+                dict(short, sha256="g" * 64), dict(short, sha256="0" * 63)):
+        with pytest.raises(ValueError, match="source_identity"):
+            derive(None, *args, source_identity=bad)
+    projected = derive(None, w, TENSOR, _projection(), E4M3_GRID, 1024)
+    monkeypatch.setattr(api.tensor_digest, "tensor_identity", lambda w: pytest.fail("rehashed weight"))
+    assert derive(None, *args, source_identity=short) == expected
+    for producer in (None, legacy):
+        assert derive(producer, w, TENSOR, _projection(), E4M3_GRID, 1024, source_identity=source) == projected

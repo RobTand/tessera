@@ -168,6 +168,7 @@ class _CaptureSeal(NamedTuple):
     sha256: str
     identity: "Mapping[str, object]"
     units: "Mapping[str, str]"
+    unit_names: frozenset[str]
 
 
 _SEAL_PREFETCH_ENV = "TESSERA_SEAL_PREFETCH"
@@ -1082,7 +1083,7 @@ class ActivationSource:
             digest.update(unit_sha256.encode())
         sealed = _CaptureSeal(digest.hexdigest(),
                               MappingProxyType(copy.deepcopy(identity)),
-                              MappingProxyType(units))
+                              MappingProxyType(units), frozenset(units))
         object.__setattr__(self, "_capture_seal", sealed)
         if prefetch:
             self._start_seal_prefetch(memo, sorted(units))
@@ -1173,13 +1174,9 @@ class ActivationSource:
         return sha256
 
     def _require_sealed_roster(self, seal: _CaptureSeal) -> None:
-        """Refuse to publish a seal whose identity fields or unit roster moved.
-
-        Cheap by construction -- a handful of scalars and a key set -- so the
-        publication path can afford it per unit.  Content is NOT re-digested
-        here: that is paid once per unit, where the unit is consumed.
-        """
-        if isinstance(self.hessians, REFERENCE_OWNER_TYPES):
+        """Check live keys only for mutable mappings. Reference owners fix their roster at load."""
+        reference = isinstance(self.hessians, REFERENCE_OWNER_TYPES)
+        if reference:
             self.hessians.require_provenance(self.provenance)
         identity = self._sealed_identity()
         if identity != dict(seal.identity):
@@ -1190,10 +1187,9 @@ class ActivationSource:
                 f"A config carrying the edited fields beside the old seal would "
                 f"misdescribe the bytes; build a fresh ActivationSource over the "
                 f"capture as it now is")
-        names = set(self.hessians)
-        if names != set(seal.units):
-            gained = sorted(names - set(seal.units))
-            lost = sorted(set(seal.units) - names)
+        if not reference and (names := set(self.hessians)) != seal.unit_names:
+            gained = sorted(names - seal.unit_names)
+            lost = sorted(seal.unit_names - names)
             raise GrammarError(
                 f"the Hessian mapping's roster moved after it was sealed: "
                 f"gained {gained}, lost {lost}. capture_sha256 "
