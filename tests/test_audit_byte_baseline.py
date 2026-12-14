@@ -1454,5 +1454,6 @@ def test_initial_lut_preserves_price_and_served_values_after_transforms():
         assert fresh.blob == cached.blob
         art = parse(cached.blob)
         price = account_terminal(art.manifest, art.terminal, art.side_bytes, len(art.plane_region))
-        assert price.wire_bpp == cached.bpp
+        assert price.payload_bpp == cached.bpp
+        assert price.wire_bpp * cached.params == 8 * len(cached.blob)
         assert torch.equal(read_unit_artifact(cached.blob), read_unit_artifact(fresh.blob))
