@@ -5,6 +5,7 @@ Class profiles follow the schema's w13 (gate, up), w2 (down) projection order.
 """
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping
 
 from .structure import MOE_GROUP_ROLES
@@ -38,33 +39,44 @@ def storage_expert_ids(inverse, expert_ids):
     return inverse.index_select(0, expert_ids.reshape(-1)).reshape_as(expert_ids)
 
 
-def _profile(q256, target):
-    if not isinstance(q256, Mapping) or set(q256) != set(MOE_GROUP_ROLES):
-        raise ValueError(f"{target}: class q256 must declare exactly w13 and w2")
+def _profile(values, field, target):
+    if not isinstance(values, Mapping) or set(values) != set(MOE_GROUP_ROLES):
+        raise ValueError(f"{target}: class {field} must declare exactly w13 and w2")
     result = {}
     for group, arity in MOE_GROUP_ROLES.items():
-        row = q256[group]
+        row = values[group]
         if not isinstance(row, (list, tuple)) or len(row) != arity:
-            raise ValueError(f"{target}: class q256 {group} must have {arity} projection rung(s)")
-        result[group] = [_integer(r, f"q256.{group}[{j}]", target, minimum=1)
-                         for j, r in enumerate(row)]
+            raise ValueError(f"{target}: class {field} {group} must have {arity} projection(s)")
+        if field == "table_keys":
+            if any(type(k) is not str or not re.fullmatch("[0-9a-f]{64}", k) for k in row):
+                raise ValueError(f"{target}: table_keys.{group} requires lowercase SHA-256 hex digests")
+            result[group] = list(row)
+        else:
+            result[group] = [_integer(r, f"q256.{group}[{j}]", target, minimum=1) for j, r in enumerate(row)]
     return result
 
 
 def _profile_key(profile):
-    return tuple(r for group in MOE_GROUP_ROLES for r in profile[group])
+    return tuple(x for field in ("q256", "table_keys") if field in profile
+                 for group in MOE_GROUP_ROLES for x in profile[field][group])
 
 
-def _matrices(group_q256, target):
-    if not isinstance(group_q256, Mapping) or set(group_q256) != set(MOE_GROUP_ROLES):
-        raise ValueError(f"{target}: group rung matrices must declare exactly w13 and w2")
-    if any(not isinstance(group_q256[group], (list, tuple)) for group in MOE_GROUP_ROLES):
-        raise ValueError(f"{target}: group rung matrices must be expert-major lists")
-    experts = len(group_q256[next(iter(MOE_GROUP_ROLES))])
-    if experts < 1 or any(len(group_q256[group]) != experts for group in MOE_GROUP_ROLES):
-        raise ValueError(f"{target}: group rung matrices must cover the same nonempty expert population")
-    return [_profile({group: group_q256[group][e] for group in MOE_GROUP_ROLES}, target)
-            for e in range(experts)]
+def _profiles(group_q256, table_keys, target):
+    matrices = {"q256": group_q256}
+    if table_keys is not None:
+        matrices["table_keys"] = table_keys
+    lengths = set()
+    for field, matrix in matrices.items():
+        if not isinstance(matrix, Mapping) or set(matrix) != set(MOE_GROUP_ROLES):
+            raise ValueError(f"{target}: {field} matrices must declare exactly w13 and w2")
+        for rows in matrix.values():
+            if not isinstance(rows, (list, tuple)) or not rows:
+                raise ValueError(f"{target}: {field} matrices must be nonempty expert-major lists")
+            lengths.add(len(rows))
+        if len(lengths) != 1:
+            raise ValueError(f"{target}: {field} matrices must cover the same expert population")
+    return [{field: _profile({g: rows[e] for g, rows in matrix.items()}, field, target)
+             for field, matrix in matrices.items()} for e in range(lengths.pop())]
 
 
 def normalize_expert_classes(expert_classes, experts: int, *, target="expert classes") -> list[dict]:
@@ -75,26 +87,29 @@ def normalize_expert_classes(expert_classes, experts: int, *, target="expert cla
     result, covered, previous = [], 0, None
     for index, descriptor in enumerate(expert_classes):
         where = f"{target} expert_classes[{index}]"
-        if not isinstance(descriptor, Mapping) or set(descriptor) != {"start", "end", "q256"}:
-            raise ValueError(f"{where}: descriptor requires start, end and q256 only")
+        if not isinstance(descriptor, Mapping) or set(descriptor) - {"table_keys"} != {"start", "end", "q256"}:
+            raise ValueError(f"{where}: descriptor requires start, end, q256 and optional table_keys")
+        if result and ("table_keys" in descriptor) != ("table_keys" in result[0]):
+            raise ValueError(f"{where}: declare table_keys for every class or none")
         start = _integer(descriptor["start"], "start", where)
         end = _integer(descriptor["end"], "end", where)
         if start != covered or not start < end <= experts:
             raise ValueError(f"{where}: classes must be nonempty contiguous partitions without holes or overlaps")
-        profile = _profile(descriptor["q256"], where)
+        profile = {field: _profile(descriptor[field], field, where)
+                   for field in ("q256", "table_keys") if field in descriptor}
         key = _profile_key(profile)
         if previous is not None and key <= previous:
             raise ValueError(f"{where}: class profiles must be strictly ordered; equal profiles form one class")
-        result.append({"start": start, "end": end, "q256": profile})
+        result.append({"start": start, "end": end, **profile})
         covered, previous = end, key
     if covered != experts:
         raise ValueError(f"{target}: expert_classes must cover [0, experts) exactly")
     return result
 
 
-def normalize_expert_metadata(expert_ids, expert_classes, group_q256, *, target="expert metadata") -> dict:
+def normalize_expert_metadata(expert_ids, expert_classes, group_q256, *, table_keys=None, target="expert metadata") -> dict:
     """Validate the map, classes and STORAGE-ordered rung matrices together."""
-    profiles = _matrices(group_q256, target)
+    profiles = _profiles(group_q256, table_keys, target)
     if expert_ids is None:
         raise ValueError(f"{target}: expert_ids is required")
     inverse_expert_ids(expert_ids)
@@ -103,25 +118,27 @@ def normalize_expert_metadata(expert_ids, expert_classes, group_q256, *, target=
     classes = normalize_expert_classes(expert_classes, len(profiles), target=target)
     for descriptor in classes:
         start, end = descriptor["start"], descriptor["end"]
-        if any(profiles[e] != descriptor["q256"] for e in range(start, end)):
-            raise ValueError(f"{target}: class q256 disagrees with storage-ordered group rungs")
+        for field in profiles[0]:
+            if any(profiles[e][field] != descriptor.get(field) for e in range(start, end)):
+                raise ValueError(f"{target}: class {field} disagrees with storage-ordered group rungs or table_keys")
         ids = expert_ids[start:end]
         if list(ids) != sorted(ids):
             raise ValueError(f"{target}: original expert ids must be ordered within each class")
     return {"expert_ids": list(expert_ids), "expert_classes": classes}
 
 
-def build_expert_metadata(group_q256, *, target="expert metadata") -> dict:
+def build_expert_metadata(group_q256, *, table_keys=None, target="expert metadata") -> dict:
     """Sort ORIGINAL-ordered profiles by complete profile then global id."""
-    profiles = _matrices(group_q256, target)
-    ids = sorted(range(len(profiles)), key=lambda e: (_profile_key(profiles[e]), e))
+    profiles = _profiles(group_q256, table_keys, target)
+    keys = list(map(_profile_key, profiles))
+    ids = sorted(range(len(profiles)), key=keys.__getitem__)
     classes = []
     for storage, original in enumerate(ids):
         profile = profiles[original]
-        if classes and classes[-1]["q256"] == profile:
+        if storage and keys[ids[storage - 1]] == keys[original]:
             classes[-1]["end"] = storage + 1
         else:
-            classes.append({"start": storage, "end": storage + 1, "q256": profile})
+            classes.append({"start": storage, "end": storage + 1, **profile})
     return {"expert_ids": ids, "expert_classes": classes}
 
 

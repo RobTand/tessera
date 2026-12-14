@@ -25,6 +25,7 @@ from .grammar import (
     C_FULL_BITS,
     bresenham_rate_schedule,
     forest_plane_bytes,
+    require_column_groups,
     root_from_q256,
 )
 from .layout import TerminalSpec, build_plane_extents, build_terminal_extent
@@ -188,6 +189,8 @@ def terminal_rate(
     with_row_scale: bool = False,
     code_bytes: int = 1,
     with_forest: bool = False,
+    half_weights: int = 16,
+    group_weights: int | None = None,
 ) -> Fraction:
     """Exact payload bpp for a terminal, from integer byte counts only.
 
@@ -242,12 +245,22 @@ def terminal_rate(
     this parameter exists to prevent -- the accountant and the wire must agree
     byte for byte, and ``rows`` here is always weight rows.
     """
+    if group_weights is None:
+        group_weights = 64 if half_weights == 64 else 32
+    if (type(half_weights) is not int or type(group_weights) is not int
+            or (group_weights, half_weights) not in ((32, 16), (32, 32), (64, 64))):
+        raise ValueError(f"unsupported (group_weights, half_weights) = ({group_weights!r}, {half_weights!r})")
+    if with_scale_refine:
+        try:
+            require_column_groups(columns, half_weights)
+        except GrammarError as exc:
+            raise ValueError(str(exc)) from exc
     geometry = Geometry(
         rows=rows,
         columns=columns,
         superblock_columns=superblock_columns,
-        group_weights=32,
-        half_weights=16,
+        group_weights=group_weights,
+        half_weights=half_weights,
         quantizable_params=rows * columns,
     )
     rates = bresenham_rate_schedule(root_from_q256(q256), columns, cap)

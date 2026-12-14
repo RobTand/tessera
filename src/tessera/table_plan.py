@@ -7,22 +7,43 @@ from __future__ import annotations
 from .errors import GrammarError
 
 
-def routed_table_plan(keys) -> "tuple[tuple[int, int], ...]":
+def routed_table_plan(keys, *, expert_classes=None) -> "tuple[tuple[int, int], ...]":
     """The physical tables of one routed stack (tessera#2560).
 
     ``keys[p][e]`` is an equality key of the table that projection ``p`` of
     expert ``e`` reads: equal keys are equal bytes.  A projection whose experts
     all carry one key holds one row; any other holds one row per expert.  A
     projection whose held rows equal an earlier projection's reads that
-    projection's table.  Return ``(rows, owner)`` per projection, ``owner``
-    being the index of the projection whose table it reads.  The runtime holds
+    projection's table. With classes, apply the rule to each storage range
+    and share equal results across ranges. Return ``(rows, owner)`` in class
+    then projection order. The owner is the first equal entry. The runtime holds
     its tables by this plan (``routed_fused.shared_tables``) and the exporter prices
     them by it (``resident_pricing.lut_stack_resident_bytes``).
     """
-    held = [row[:1] if len(set(row)) == 1 else row for row in map(tuple, keys)]
-    if not held or not all(held):
+    keys = tuple(map(tuple, keys))
+    if not keys or not all(keys):
         raise GrammarError("a routed table plan needs one key per expert of every projection")
-    return tuple((len(rows), held.index(rows)) for rows in held)
+    if expert_classes is not None:
+        keys = _class_rows(keys, expert_classes)
+    owners = {}
+    result = []
+    for row in keys:
+        held = row[:1] if len(set(row)) == 1 else row
+        result.append((len(held), owners.setdefault(held, len(result))))
+    return tuple(result)
+
+
+def _class_rows(keys, classes):
+    """Only storage ranges affect placement. Check coverage before slicing the rows."""
+    end = 0
+    for c in classes:
+        start, stop = c["start"], c["end"]
+        if type(start) is not int or type(stop) is not int or start != end or stop <= start:
+            raise ValueError("expert classes must form contiguous nonempty ranges")
+        yield from (row[start:stop] for row in keys)
+        end = stop
+    if any(len(row) != end for row in keys):
+        raise ValueError("expert classes must cover each projection exactly")
 
 
 def rdna_routed_table_plan(keys) -> "tuple[int, int, int, bool]":
