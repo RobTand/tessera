@@ -2858,6 +2858,21 @@ ts_py_library(
 )
 
 ts_py_library(
+    name = "serving/table_tier_offload",
+    srcs = [
+        "serving/table_tier_offload.py",
+    ],
+    deps = [
+        ":__init__",
+        ":serving/__init__",
+        ":serving/host_topology",
+        ":serving/rdma_numa",
+        ":serving/tier_store",
+        ":tensor_storage",
+    ],
+)
+
+ts_py_library(
     name = "serving/telemetry",
     srcs = [
         "serving/telemetry.py",
