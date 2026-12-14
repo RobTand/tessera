@@ -175,7 +175,7 @@ def resident_bytes(rows, rates, *, projection_group, window_bits, experts=None, 
     """Price the packed projection stack, including tables and FP32 row scales.
 
     For E experts, P projections, G groups, and T=ceil(N/64), dwords take
-    128*T*P*sum(R[e,g]) bytes. Seeds take 128*T*P*E*G bytes. Permutations and
+    128*T*P*sum(R[e,g]) bytes. Seeds take 32*P*E*G bytes. Permutations and
     rate prefixes take 4*E*(2*G+1) bytes. Expert offsets take 8*(E+1) bytes.
     Add Et*Pt*2**L table bytes and 4*E*P*N scale bytes. Et=1 or Pt=1 shares
     the corresponding table axis. Et=0 charges a table already counted in another layer.
@@ -192,7 +192,7 @@ def resident_bytes(rows, rates, *, projection_group, window_bits, experts=None, 
         raise GrammarError("invalid RDNA rows, expert schedules or physical table counts")
     g, tiles = groups.shape[1], (rows + 63) // 64
     rate_sum = int(groups.sum()) * (e // len(groups))
-    return (128 * tiles * p * (rate_sum + e * g) + 4 * e * (2 * g + 1) + 8 * (e + 1)
+    return (128 * tiles * p * rate_sum + 32 * p * e * g + 4 * e * (2 * g + 1) + 8 * (e + 1)
             + te * nt * _window(window_bits) + 4 * e * p * rows)
 
 
@@ -219,13 +219,9 @@ def topk_route(router_logits, **options):
 
 
 def _weights(wire, tables):
-    from .rdna_fragment_wire import table_view
+    from .rdna_fragment_wire import table_view, window_shape
 
-    if wire.seeds.ndim != 6:
-        raise GrammarError("RDNA seeds need [experts, tiles, projections, groups, 4, 16]")
-    e, tiles, p, g = wire.seeds.shape[:4]
-    if wire.rows <= 0 or tiles != (wire.rows + 63) // 64:
-        raise GrammarError(f"RDNA seeds hold {tiles} tiles; rows {wire.rows} need a positive row count in that many tiles")
+    e, tiles, p, g = window_shape(wire.seeds, wire.rows)
     check_rdna_indices(wire, experts=e, tiles=tiles, projections=p, groups=g, words_per_slot_rate=32)
     return (*wire.planes(), table_view(tables, e, p, wire.window_bits))
 
@@ -234,10 +230,11 @@ def dump(wire, tables):
     """Decode every expert to E4M3FN bytes in original [E,P,N,K] order."""
     import torch
 
+    weights = _weights(wire, tables)
     ext = _extension(wire.words)
     e, _, p, g = wire.seeds.shape[:4]
     out = torch.empty((e, p, wire.rows, 16 * g), device=wire.words.device, dtype=torch.uint8)
-    ext.run(_weights(wire, tables), (), (), out, wire.rows, wire.window_bits, 1, 0, inf)
+    ext.run(weights, (), (), out, wire.rows, wire.window_bits, 1, 0, inf)
     return out
 
 

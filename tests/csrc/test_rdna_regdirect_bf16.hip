@@ -330,14 +330,14 @@ static void gather_ids_check(Params a, int64_t words_numel, const std::vector<fl
 static void gather_rows_check(const Params& a, int64_t words_numel, const std::vector<float>& scales,
                               const std::vector<uint16_t>& decoded, int N, int K, std::mt19937& gen) {
     std::vector<int64_t> ids{0, N - 1, -1, N, N - 1, 0, (N - 1) / 2, int64_t(1) << 40};
-    // Cover every row % 64 position (all 4 waves and odd/even rows) inside a full tile.
-    for (int r = 0; r < 64 && 64 + r < N; ++r) ids.push_back(64 + r);
+    for (int r = 0; r < 128 && r < N; ++r) ids.push_back(r);
     for (int i = 0; i < 61; ++i) ids.push_back(gen() % N);
     gather_ids_check(a, words_numel, scales, decoded, N, K, ids);
     gather_ids_check(a, words_numel, scales, decoded, N, K, std::vector<int32_t>(ids.begin(), ids.begin() + 7));
     gather_ids_check(a, words_numel, scales, decoded, N, K, std::vector<int32_t>{});
 }
 
+template<bool Full = false>
 static void exercise(int L, int E, int P, int NT, int M, int a_mode, bool dump_only = false, bool global_table = false, float limit = 2.117f, int G = 8, int N = 135, int expected_slices = 0, bool misalign = false, int budget = 0, int expected_planned = 0, int partials_offset = 0) {
     const int T = (N + 63) / 64;
     const int K = 16 * G;
@@ -350,7 +350,8 @@ static void exercise(int L, int E, int P, int NT, int M, int a_mode, bool dump_o
     std::mt19937 gen(1049 + L);
     std::vector<int32_t> words, perm, sums;
     std::vector<int64_t> expert_offsets{0};
-    std::vector<int16_t> seeds(E * T * P * G * 4 * 16);
+    const int S = Full ? T : 1, W = Full ? 4 : 1;
+    std::vector<int16_t> seeds(E * S * P * G * W * 16);
     int table_experts = global_table ? 1 : E;
     std::vector<uint16_t> tables(table_experts * NT * size), decoded(E * P * N * K);
     std::vector<float> scales(E * P * N);
@@ -376,7 +377,9 @@ static void exercise(int L, int E, int P, int NT, int M, int a_mode, bool dump_o
                 unsigned state = 1 + gen() % (size - 1);
                 for (int n = 0; n < T * 64; ++n) {
                     int t = n / 64, b = n % 64 / 16, u = n % 16;
-                    if (!u) seeds[((((e * T + t) * P + p) * G + s) * 4 + b) * 16 + c] = state;
+                    // Give each full wave a distinct start so a compact read cannot pass by accident.
+                    if (Full && n && !u) state ^= size - 1;
+                    if (!n || (Full && !u)) seeds[((((e * S + t) * P + p) * G + s) * W + b) * 16 + c] = state;
                     unsigned code = n < N ? gen() % (1 << r) : 0;
                     // Scatter each scalar bit to its specified dword, independent of the GPU reader.
                     for (int bit = 0; bit < r; ++bit) {
@@ -397,6 +400,7 @@ static void exercise(int L, int E, int P, int NT, int M, int a_mode, bool dump_o
     Buffer<int16_t> sd(seeds);
     Buffer<uint16_t> tab(tables), bytes(std::vector<uint16_t>(decoded.size(), 0xad));
     Params a{};
+    a.seed_tiles = S; a.seed_waves = W;
     a.words = w.ptr; a.expert_offsets = eo.ptr; a.kperm = kp.ptr; a.rate_offsets = rs.ptr;
     a.seeds = sd.ptr; a.tables = tab.ptr; a.dump = bytes.ptr;
     a.experts = E; a.table_experts = table_experts; a.rows = N; a.groups = G; a.window = L;
@@ -560,6 +564,7 @@ static void signed_controls() {
     Buffer<uint16_t> table(std::vector<uint16_t>(1024, bf16(1.f))), acts(x), out(std::vector<uint16_t>(M, 0xdead));
     Buffer<float> scale({1.f}), partials(std::vector<float>(4*M, NAN));
     Params p{};
+    p.seed_tiles = 1; p.seed_waves = 4;
     p.words = words.ptr; p.kperm = order.ptr; p.rate_offsets = rates.ptr; p.expert_offsets = offsets.ptr;
     p.seeds = seeds.ptr; p.tables = table.ptr; p.x = acts.ptr; p.w_scale = scale.ptr;
     p.experts = p.table_experts = p.rows = p.top_k = 1; p.window = 10; p.routes = M; p.groups = G;
@@ -608,6 +613,7 @@ static void refuse_grid_overflow() {
     Buffer<int64_t> pos({0, 32});
     Buffer<uint16_t> tab(std::vector<uint16_t>(1024, 0)), out(std::vector<uint16_t>(64 * 16, 0xdead));
     Params p{};
+    p.seed_tiles = 1; p.seed_waves = 4;
     p.words = w.ptr; p.kperm = perm.ptr; p.rate_offsets = rates.ptr; p.seeds = seed.ptr; p.expert_offsets = pos.ptr;
     p.tables = tab.ptr; p.dump = out.ptr;
     p.experts = p.table_experts = p.top_k = p.groups = 1; p.rows = 64; p.window = 10;
@@ -627,6 +633,11 @@ static void refuse_grid_overflow() {
                    launch_shape(64, 0, int(max_blocks + 1), 1, 1, 0, true, 128, 32, table_bytes(10, 1), gfx1151));
     expect_invalid("bf16_items_gt_blocks", {1, 1, 1, 128, 32, 2, 2, 1});
     expect_invalid("bf16_dump_parts_gt_1", {1, 1, 2, 128, 32, 1, 1, 1});
+    for (int waves : {0, 2, 3, 5}) {
+        Params bad = p;
+        bad.seed_waves = waves;
+        if (launch(bad, 1, 1, true, nullptr, {}) != hipErrorInvalidValue) std::exit(1);
+    }
 
     // Fail-closed canonical parts & carry alignment validation on compute launches.
     Buffer<uint16_t> ax(std::vector<uint16_t>(16 * 32, 0)), cout(std::vector<uint16_t>(64, 0xdead));
@@ -736,6 +747,7 @@ static void exercise_deterministic_split_order() {
             Buffer<float> carry(std::vector<float>(cplanes ? size_t(cplanes) * s.blocks * P * s.mt * 8 * launch_threads : 0, NAN));
             Buffer<uint16_t> out(std::vector<uint16_t>(size_t(M) * N, 0xdead));
             Params a{};
+            a.seed_tiles = T; a.seed_waves = 4;
             a.words = w.ptr; a.expert_offsets = eo.ptr; a.kperm = kp.ptr; a.rate_offsets = rs.ptr;
             a.seeds = sd.ptr; a.tables = tab.ptr; a.w_scale = ws.ptr; a.x = ax.ptr; a.out = out.ptr;
             a.partials = s.splits > 1 ? partials.ptr : nullptr;
@@ -809,6 +821,7 @@ static void exercise_deterministic_split_order() {
             Buffer<float> carry(std::vector<float>(cplanes ? size_t(cplanes) * s.blocks * proj * s.mt * 8 * launch_threads : 0, NAN));
             Buffer<uint16_t> out(std::vector<uint16_t>(N32, 0xdead));
             Params a{};
+            a.seed_tiles = T32; a.seed_waves = 4;
             a.words = w32.ptr; a.expert_offsets = eo32.ptr; a.kperm = kp.ptr; a.rate_offsets = rs.ptr;
             a.seeds = sd32.ptr; a.tables = tab32.ptr; a.w_scale = ws32.ptr; a.x = ax32.ptr; a.out = out.ptr;
             a.limit = INFINITY;
@@ -849,9 +862,14 @@ int main(int argc, char** argv) {
     if ((!gfx1151 && arch != "gfx1201") || prop.warpSize != 32 || argc != 2 || arch != argv[1]) return 1;
     for (int L : {10, 11, 12, 13, 14}) for (int P : {1, 2})
         for (int tables = 1; tables <= P; ++tables) exercise(L, 4, P, tables, 0, 0, true);
-    // Gather every window and rate at a partial last tile and at the LFM2.5 vocabulary.
-    for (int L : {10, 11, 12, 13, 14}) for (int N : {130, 135})
+    for (int L : {10, 11, 12, 13, 14}) for (int N : {64, 130, 135}) {
         exercise(L, 1, 1, 1, 0, 0, true, false, INFINITY, 8, N);
+        exercise<true>(L, 1, 1, 1, 0, 0, true, false, INFINITY, 8, N);
+        for (int E : {1, 4}) {
+            exercise(L, E, 1, 1, 3, 0, false, false, INFINITY, 8, N);
+            exercise<true>(L, E, 1, 1, 3, 0, false, false, INFINITY, 8, N);
+        }
+    }
     exercise(14, 1, 1, 1, 0, 0, true, false, INFINITY, 8, 128000);
     for (int M : {0, 1, 5, 16, 17, 33}) {
         exercise(12, 1, 1, 1, M, 0);

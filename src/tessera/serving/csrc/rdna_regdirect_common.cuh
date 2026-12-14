@@ -459,10 +459,80 @@ __device__ __forceinline__ uint64_t wire_bits(const uint32_t* words, int wave) {
     return bits;
 }
 
+struct WaveHistorySource {
+    const uint32_t* plane;
+    int wave;
+    bool use_seed;
+};
+
+__device__ __forceinline__ WaveHistorySource wave_history_source(
+        const uint32_t* plane, int64_t tile_stride, int tile, int wave, bool compact) {
+    // Only wave zero of a later tile can step back one tile.
+    return {tile && !wave ? plane - tile_stride : plane, wave ? wave - 1 : 3,
+            !compact || (!tile && !wave)};
+}
+
+template<int R>
+__device__ __forceinline__ Vec<uint16_t, 8> load_wave_history(
+        const uint32_t* prev_words, int prev_wave, const int16_t* seed, bool use_seed, int lane, int window,
+        bool check_lane = true) {
+    Vec<uint16_t, 8> history{};
+    if (check_lane && ((lane & 15) + 1) * R >= window) return history;
+    if (use_seed) {
+        __builtin_memcpy(&history, __builtin_assume_aligned(seed, 16), 16);
+        return history;
+    }
+    // Lane zero inserts R new bits. Only the last ceil((L-R)/R) codes can survive.
+    const int taps = (window - 1) / R;
+    const int pwave = __builtin_amdgcn_readfirstlane(prev_wave);
+    auto append = [&](int t) {
+        uint64_t bits = wire_bits<R, false>(prev_words + (lane & 16) + (15 - t), pwave);
+        #pragma unroll
+        for (int j = 0; j < 8; ++j)
+            history[j] |= uint16_t(unsigned((bits >> (j * R)) & ((1u << R) - 1)) << (t * R));
+    };
+    if constexpr (R == 4 || R >= 7) {
+        #pragma unroll
+        for (int t = 0; t < (14 - 1) / R; ++t)
+            if (t < taps) append(t);
+    } else {
+        #pragma clang loop unroll(disable)
+        for (int t = 0; t < taps; ++t) append(t);
+    }
+    return history;
+}
+
 template<int Past>
 __device__ __forceinline__ unsigned previous(unsigned x) {
     // DPP row_shr zeroes the first Past lanes of each 16-lane row.
     return __builtin_amdgcn_mov_dpp(x, 0x110 + Past, 15, 15, true);
+}
+
+template<int Next>
+__device__ __forceinline__ unsigned following(unsigned x) {
+    // DPP row_shl zeroes the last Next lanes of each 16-lane row.
+    return __builtin_amdgcn_mov_dpp(x, 0x100 + Next, 15, 15, true);
+}
+
+// Reconstruct all 16 lanes' R=4 16-bit windows (pairs/older) from this wave's 32-bit code word
+// `cur` and the previous wave's tail word `w` loaded at `(lane & 16) + 12 + (lane & 3)`
+// (u=1: row -3, u=2: row -2, u=3: row -1). Straight-line full-wave DPP + mask (no branch)
+// so lanes 2..3 always populate p0/p1 before following<2> reads them, and load() stays waitcnt-free.
+__device__ __forceinline__ void r4_windows_from_prev(
+        uint32_t cur, uint32_t w, int lane, uint32_t pairs[2], uint32_t older[2]) {
+    constexpr uint32_t nibble_mask = 0x0f0f0f0f;
+    const unsigned u = lane & 15;
+    const uint32_t m0 = -uint32_t(u == 0);
+    const uint32_t m2 = -uint32_t(u < 2);
+    // previous<1>(cur) is zero at u==0 and previous<2>(pairs) is zero at u<2 (bound_ctrl=true).
+    const uint32_t prev = previous<1>(cur) | (following<3>(w) & m0);
+    pairs[0] = (cur & nibble_mask) | ((prev & nibble_mask) << 4);
+    pairs[1] = ((cur >> 4) & nibble_mask) | (prev & ~nibble_mask);
+    const uint32_t w_prev = previous<1>(w);
+    const uint32_t p0 = (w & nibble_mask) | ((w_prev & nibble_mask) << 4);
+    const uint32_t p1 = ((w >> 4) & nibble_mask) | (w_prev & ~nibble_mask);
+    older[0] = previous<2>(pairs[0]) | (following<2>(p0) & m2);
+    older[1] = previous<2>(pairs[1]) | (following<2>(p1) & m2);
 }
 #endif
 
@@ -569,7 +639,12 @@ TESSERA_RDNA_HD constexpr unsigned gather_blocks(int64_t tokens, int slots) {
     return tokens > 0 && slots > 0 && tokens <= INT64_MAX / slots ? clamp_grid_x(tokens * slots, gather_threads) : 0u;
 }
 
-// Wave32 seed rows [tiles, groups, 4 waves, 16 columns] and A4 slots [tiles, groups] of one row.
+constexpr bool valid_window_seeds(int rows, int64_t seed_tiles, int64_t seed_waves) {
+    return rows > 0 && ((seed_tiles == 1 && seed_waves == 1) ||
+                        (seed_tiles == (rows - 1) / 64 + 1 && seed_waves == 4));
+}
+
+// Full Wave32 seed rows [tiles, groups, 4 waves, 16 columns] and A4 slots [tiles, groups] of one row.
 TESSERA_RDNA_HD constexpr int64_t gather_seed(int row, int groups, int slot) {
     return ((int64_t(row >> 6) * groups + slot) * 4 + ((row >> 4) & 3)) * 16;
 }
@@ -1150,10 +1225,21 @@ inline at::Tensor aligned(const at::Tensor& t, uintptr_t bytes) {
 // span is a content rule of check_rdna_indices. wire holds words, seeds, kperm, rate_offsets, expert_offsets
 // and tables first.
 inline void require_fragment_extents(const std::vector<at::Tensor>& wire, size_t planes, at::IntArrayRef seed_tail,
-                                     int rows, int window, int words_per_slot_rate) {
+                                     int rows, int window, int64_t words_per_slot_rate) {
     TORCH_CHECK(wire.size() == planes && wire[1].dim() == int64_t(4 + seed_tail.size()) && wire[5].dim() == 3,
-                "invalid RDNA wire or tables");
+                "invalid RDNA wire, seeds or tables");
     const auto& seeds = wire[1];
+    constexpr int64_t compact_tail[] = {1, 16};
+    if (seed_tail.size() == 2) {
+        TORCH_CHECK(valid_window_seeds(rows, seeds.size(1), seeds.size(4)) && seeds.size(5) == 16,
+                    "invalid RDNA fragment seeds shape ", seeds.sizes(), " for ", rows, " rows");
+        if (seeds.size(4) == 1) {
+            // The single seed tile covers the words of every 64-row tile.
+            words_per_slot_rate *= (rows - 1) / 64 + 1;
+            seed_tail = compact_tail;
+            rows = 1;
+        }
+    }
     const auto& tables = wire[5];
     const int64_t e = seeds.size(0), seed_tiles = seeds.size(1), proj = seeds.size(2), groups = seeds.size(3);
     TORCH_CHECK(rows > 0 && window >= 10 && window <= 14 && groups > 0 && e > 0, "invalid RDNA dimensions");
@@ -1234,13 +1320,14 @@ template<class Params>
 inline void gather_window(Params& p, GatherArgs& g, const std::vector<at::Tensor>& wire,
                           const at::Tensor& scales, const at::Tensor& ids, const at::Tensor& out,
                           int rows, int window, at::ScalarType table) {
-    TORCH_CHECK(wire.size() == 6 && wire[1].dim() == 6, "invalid RDNA wire or tables");
+    TORCH_CHECK(wire.size() == 6 && wire[1].dim() == 6, "invalid RDNA gather wire or seeds");
     const auto& seeds = wire[1];
     const int64_t groups = seeds.size(3);
     const int64_t tiles = rows > 0 ? (int64_t(rows) + 63) / 64 : 0;
     TORCH_CHECK(rows > 0 && groups > 0 && groups <= INT32_MAX / 16 && window >= 10 && window <= 14 &&
                 wire[0].dim() == 1 && wire[0].scalar_type() == at::kInt && wire[0].numel() >= tiles * groups * 32 &&
-                seeds.sizes() == at::IntArrayRef({1, tiles, 1, groups, 4, 16}) &&
+                seeds.size(0) == 1 && seeds.size(2) == 1 && seeds.size(5) == 16 &&
+                valid_window_seeds(rows, seeds.size(1), seeds.size(4)) &&
                 seeds.scalar_type() == at::kShort &&
                 reinterpret_cast<uintptr_t>(seeds.const_data_ptr()) % 16 == 0 &&
                 wire[2].sizes() == at::IntArrayRef({1, groups}) && wire[2].scalar_type() == at::kInt &&
@@ -1252,6 +1339,7 @@ inline void gather_window(Params& p, GatherArgs& g, const std::vector<at::Tensor
                 " table and FP32 [1, 1, rows] scales");
     g = gather_args(ids, out, rows, groups, wire[0].numel(), {wire[0], seeds, wire[2], wire[3], wire[4], wire[5], scales});
     p.words = wire[0].mutable_data_ptr<int32_t>(); p.seeds = seeds.mutable_data_ptr<int16_t>();
+    p.seed_tiles = int(seeds.size(1)); p.seed_waves = int(seeds.size(4));
     p.kperm = wire[2].mutable_data_ptr<int32_t>(); p.rate_offsets = wire[3].mutable_data_ptr<int32_t>();
     p.expert_offsets = wire[4].mutable_data_ptr<int64_t>();
     p.tables = static_cast<decltype(p.tables)>(wire[5].const_data_ptr());

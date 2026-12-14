@@ -34,7 +34,7 @@ assert physical_table_counts([[b"a", b"b"], [b"a", b"b"]]) == (1, 2)
 assert physical_table_counts([[b"a", b"a"], [b"b", b"b"]]) == (2, 1)
 r = [8]*16 + [3]*16
 assert resident_bytes(65, r, experts=2, projection_group='gate_up', window_bits=14,
-                      table_experts=0) == 128*2*2*(22+4) + 4*2*5 + 8*3 + 4*2*2*65
+                      table_experts=0) == 128*2*2*22 + 32*2*2*2 + 4*2*5 + 8*3 + 4*2*2*65
 assert 'torch' not in sys.modules
 """
     subprocess.run([sys.executable, "-c", script], check=True)
@@ -120,6 +120,7 @@ def test_window_stack_roundtrip(rd, window, shared):
         assert len({u.table.data_ptr() for pair in experts for u in pair}) == 4
     axes = dict(table_experts=1, tables_per_expert=1) if shared else {}
     weight = rd.repack_bf16_stack(experts, **axes)
+    assert weight.wire.seeds.shape == (2, 1, 2, len(steps), 1, 16)
     assert torch.equal(rd.dump(weight).view(torch.int16), torch.stack(want).view(torch.int16))
     et = pt = 1 if shared else 2
     assert weight.tables.shape == (et, pt, 1 << window)
@@ -416,7 +417,7 @@ def test_live_dense_and_split_k(rd):
     with pytest.raises(RuntimeError, match="invalid RDNA table projection count"):
         rd._extension(dumped).run((*prepared.wire.planes(), bad_tables), (), (), dumped, source.rows,
                                   source.window_bits, 1, 0, inf)
-    tiles, _, groups = prepared.wire.seeds.shape[1:4]
+    tiles, groups = (source.rows + 63) // 64, prepared.wire.seeds.shape[3]
     short = prepared.wire.words[:32 * tiles * groups - 1]  # one entry below each group at rate 1
     with pytest.raises(RuntimeError, match="words need"):
         rd._extension(dumped).run((short, *prepared.wire.planes()[1:], prepared.tables), (), (), dumped, source.rows,

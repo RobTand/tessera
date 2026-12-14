@@ -1385,6 +1385,13 @@ def test_published_rdna_op_accepts_one_routing_input(family, two_term, fake):
         ids, weights, logits = torch.empty(0, 1, dtype=torch.int32), torch.empty(0, 1), torch.empty(0, 2)
         planes = [torch.empty(2)] * 2
         extra = (1., 1.) if family == "e2m1" else ()
+        if family in ("value", "e4m3"):
+            from tessera.errors import GrammarError
+
+            planes[1] = torch.empty(2, 1, 1, 4, 1, 16, dtype=torch.int16)
+            bad = [planes[0], torch.empty(2, 1, 2, 4, 2, 16, dtype=torch.int16)]
+            with pytest.raises(GrammarError, match="seeds"):
+                op(x, ids, weights, None, bad, planes, 64, 64, 12, 12, False, float("inf"))
         args = (None, planes, planes, 64, 64, 12, 12, *extra, False, float("inf"))
         assert op(x, ids, weights, *args).shape == op(x, None, None, *args, router_logits=logits, top_k=1).shape == x.shape
         for bad_ids, bad_weights, raw in ((ids, weights, logits), (None, None, None), (ids, None, None), (None, weights, None)):
@@ -1784,6 +1791,34 @@ def test_rdna_gather_cpu_matches_full_reference_decode(family):
     # All-invalid IDs zero the entire output without touching any weight tile.
     all_bad = torch.tensor([[-1, want.shape[0]], [1 << 40, -7]], dtype=torch.int64)
     assert _same_bits(op(all_bad), torch.zeros((2, 2, want.shape[1]), dtype=torch.bfloat16))
+
+
+@pytest.mark.parametrize("family", ["value", "e4m3"])
+def test_window_empty_batch_checks_each_role_seed_shape(family):
+    from tessera.errors import GrammarError
+    from tessera.serving import rdna_window_dispatch as rd
+
+    stack, _, _ = _gather_case(family)
+    x = torch.empty(0, 128, dtype=torch.bfloat16)
+    planes = [[t, t] for t in (*stack.wire.planes(), stack.tables, stack.scales)]
+    calls = [(rd._rdna_dense_bf16, (x,))] if family == "value" else [
+        (rd._rdna_dense_e4m3, (x, None)), (rd._rdna_dense_e4m3_t2, (x,))]
+    gather = rd._rdna_gather_bf16 if family == "value" else rd._rdna_gather_e4m3
+    ids = torch.empty(0, dtype=torch.long)
+    for s, w in ((1, 1), (3, 4), (1, 4), (3, 1), (1, 2)):
+        planes[1][1] = torch.zeros(1, s, 1, 8, w, 16, dtype=torch.int16)
+        args = (ids, *(pair[1] for pair in planes), 130, 12)
+        if (s, w) in ((1, 1), (3, 4)):
+            assert gather(*args).shape == (0, 128)
+        else:
+            with pytest.raises(ValueError, match="seeds"):
+                gather(*args)
+    for fn, args in calls:
+        planes[1][1] = stack.wire.seeds
+        assert fn(*args, *planes, [130, 130], [12, 12]).shape == (0, 260)
+        planes[1][1] = torch.zeros(1, 1, 1, 8, 4, 16, dtype=torch.int16)
+        with pytest.raises(GrammarError, match="seeds"):
+            fn(*args, *planes, [130, 130], [12, 12])
 
 
 def _gather_module(family, stacks, rows, *, device="cpu", two_term=False):

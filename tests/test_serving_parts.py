@@ -1458,8 +1458,9 @@ def test_rdna_dense_resident_pricing_per_platform():
 
     # Exact closed-form Wave32 RDNA stack bytes (E=1, P=1, T=1, G=2, rate_sum=8, L=14).
     # BF16 / FP8 dense routes also register a rows*4 FP32 row_scale/scale_b buffer.
-    bf16_role = 128 * 1 * 1 * (8 + 2) + 4 * 1 * 5 + 8 * 2 + 2 * (1 << 14) + 4 * 64
-    fp8_role = 128 * 1 * 1 * (8 + 2) + 4 * 1 * 5 + 8 * 2 + 1 * (1 << 14) + 4 * 64
+    window_role = 128 * 8 + 32 * 2 + 4 * 5 + 8 * 2 + 4 * 64
+    bf16_role = window_role + 2 * (1 << 14)
+    fp8_role = window_role + (1 << 14)
     a4_role = 64 * 1 * 1 * (8 + 2) + 4 * 1 * 5 + 8 * 2 + 1 * (1 << 14) + 20
 
     for platform in sorted(parts.RDNA_PRICING_PLATFORMS):

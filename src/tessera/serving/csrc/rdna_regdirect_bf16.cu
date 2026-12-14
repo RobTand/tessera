@@ -23,6 +23,7 @@ struct Params {
     uint16_t* out;
     int64_t out_stride;  // elements between output rows (0: rows); a role writes its columns of a wider output
     int experts, table_experts, rows, groups, window, routes, top_k, a_row_mode;
+    int seed_tiles, seed_waves;
     float limit;
     int split_capacity, wgps, lds_bytes, parts;
     float* partials;
@@ -83,7 +84,7 @@ template<int R>
 __device__ __forceinline__ Half decode8(uint64_t bits, Half history, const uint16_t* table, int lane, int window) {
     unsigned u = lane & 15;
     Half values;
-    unsigned mask = (1u << window) - 1, shift = ((u + 1) * R) & 31;
+    unsigned mask = (1u << window) - 1, shift = min((u + 1) * unsigned(R), 16u);
     uint32_t pairs[2], older[2];
     if constexpr (R == 4) {
         // Each byte holds two rows of one column. Three DPPs serve all eight columns.
@@ -103,6 +104,20 @@ __device__ __forceinline__ Half decode8(uint64_t bits, Half history, const uint1
             state = with_history<R>((bits >> (j * R)) & ((1u << R) - 1));
         }
         values[j] = table[(state | (unsigned(history[j]) << shift)) & mask];
+    }
+    return values;
+}
+
+__device__ __forceinline__ Half decode8_r4_prev(uint32_t cur, uint32_t prev_word, const uint16_t* table, int lane, int window) {
+    uint32_t pairs[2], older[2];
+    tessera::rdna::r4_windows_from_prev(cur, prev_word, lane, pairs, older);
+    Half values;
+    unsigned mask = (1u << window) - 1;
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        unsigned byte = j / 2;
+        unsigned state = __builtin_amdgcn_perm(older[j % 2], pairs[j % 2], 0x0400 + 0x0101 * byte);
+        values[j] = table[state & mask];
     }
     return values;
 }
@@ -177,7 +192,11 @@ __global__ __launch_bounds__(128) void kernel(Params p, unsigned items) {
         int dump_n = 0;
         if constexpr (Dump) dump_n = tile * 64 + wave * 16 + (lane & 15);
         const auto* plane = reinterpret_cast<const uint32_t*>(p.words) + p.expert_offsets[e] + tile * P * stride;
-        const int16_t* seeds = p.seeds + ((int64_t(e) * tiles + tile) * P * p.groups * 4 + wave) * 16;
+        const bool compact = p.seed_waves == 1;
+        const auto prev = wave_history_source(plane, P * stride, tile, wave, compact);
+        const int64_t seed_tile = int64_t(e) * p.seed_tiles + (compact ? 0 : tile);
+        const int64_t seed_stride = compact ? 16 : 64;
+        const int16_t* seeds = p.seeds + seed_tile * P * p.groups * seed_stride + (compact ? 0 : wave * 16);
         const int part = int(slice) * per_slice + j;
         const int first_group = Dump ? 0 : int((uint64_t(p.groups) * part) >> part_shift);
         const int last_group = Dump ? p.groups : int((uint64_t(p.groups) * (part + 1)) >> part_shift);
@@ -188,6 +207,7 @@ __global__ __launch_bounds__(128) void kernel(Params p, unsigned items) {
             auto run = [&](auto tag) {
                 constexpr int R = decltype(tag)::value;
                 const uint32_t* first = plane + (int64_t(prefix[s]) + wave * (8 * R) / 32) * 32 + lane;
+                const uint32_t* prev_first = prev.plane + (int64_t(prefix[s]) + prev.wave * (8 * R) / 32) * 32;
                 struct Group {
                     uint64_t bits[P];
                     Half a[prefetched];
@@ -201,9 +221,9 @@ __global__ __launch_bounds__(128) void kernel(Params p, unsigned items) {
                     for (int proj = 0; proj < P; ++proj) {
                         g.bits[proj] = wire_bits<R, MT == 1 && !Dump>(
                             first + proj * stride + int64_t(step - s) * (32 * R), wave);
-                        auto seed = seeds + (int64_t(proj) * p.groups + step) * 64 + (lane >> 4) * 8;
-                        if (((lane & 15) + 1) * R < p.window)
-                            __builtin_memcpy(&g.history[proj], __builtin_assume_aligned(seed, 16), 16);
+                        auto seed = seeds + (int64_t(proj) * p.groups + step) * seed_stride + (lane >> 4) * 8;
+                        auto psrc = prev_first + proj * stride + int64_t(step - s) * (32 * R);
+                        g.history[proj] = load_wave_history<R>(psrc, prev.wave, seed, prev.use_seed, lane, p.window);
                     }
                     if constexpr (!Dump) {
                         #pragma unroll
@@ -239,14 +259,77 @@ __global__ __launch_bounds__(128) void kernel(Params p, unsigned items) {
                     }
                 };
                 if constexpr (R == 4 && !Dump) {
-                    auto current = load(s);
-                    for (int step = s + 1; step < stop; ++step) {
-                        auto next = load(step);
-                        __builtin_amdgcn_sched_barrier(0);
-                        consume(current);
-                        current = next;
+                    if (!prev.use_seed) {
+                        const uint32_t* p4 = prev.plane
+                            + (int64_t(prefix[s]) + __builtin_amdgcn_readfirstlane(prev.wave)) * 32
+                            + (lane & 16) + 12 + (lane & 3);
+                        struct FastGroup {
+                            uint32_t bits[P];
+                            uint32_t prev[P];
+                            Half a[prefetched];
+                            int64_t col;
+                        };
+                        auto load_fast = [&](int step) {
+                            FastGroup g{};
+                            g.col = int64_t(p.kperm[int64_t(e) * p.groups + step]) * 16;
+                            #pragma unroll
+                            for (int proj = 0; proj < P; ++proj) {
+                                g.bits[proj] = uint32_t(wire_bits<4, MT == 1>(
+                                    first + proj * stride + int64_t(step - s) * 128, wave));
+                                g.prev[proj] = p4[proj * stride + int64_t(step - s) * 128];
+                            }
+                            #pragma unroll
+                            for (int m = 0; m < prefetched; ++m) {
+                                if (m && 16 * m >= available) continue;
+                                g.a[m] = activation(m, g.col);
+                            }
+                            return g;
+                        };
+                        auto consume_fast = [&](const FastGroup& g) {
+                            Bf16Fragment b[P];
+                            #pragma unroll
+                            for (int proj = 0; proj < P; ++proj) {
+                                auto bytes = decode8_r4_prev(g.bits[proj], g.prev[proj],
+                                                             table + (NT == 1 ? 0 : proj * size), lane, p.window);
+                                b[proj] = operand(bytes, lane);
+                            }
+                            #pragma unroll
+                            for (int m = 0; m < MT; ++m) {
+                                if (m && 16 * m >= available) continue;
+                                auto a = operand(m < prefetched ? g.a[m] : activation(m, g.col), lane);
+                                #pragma unroll
+                                for (int proj = 0; proj < P; ++proj)
+                                    acc[proj][m] = wmma_f32_bf16(a, b[proj], acc[proj][m]);
+                            }
+                        };
+                        auto current = load_fast(s);
+                        for (int step = s + 1; step < stop; ++step) {
+                            auto next = load_fast(step);
+                            __builtin_amdgcn_sched_barrier(0);
+                            consume_fast(current);
+                            current = next;
+                        }
+                        consume_fast(current);
+                    } else {
+                        auto load_seed = [&](int step) {
+                            Group g{};
+                            g.col = int64_t(p.kperm[int64_t(e) * p.groups + step]) * 16;
+                            #pragma unroll
+                            for (int proj = 0; proj < P; ++proj) {
+                                g.bits[proj] = wire_bits<4, MT == 1>(
+                                    first + proj * stride + int64_t(step - s) * 128, wave);
+                                auto seed = seeds + (int64_t(proj) * p.groups + step) * seed_stride + (lane >> 4) * 8;
+                                __builtin_memcpy(&g.history[proj], __builtin_assume_aligned(seed, 16), 16);
+                            }
+                            #pragma unroll
+                            for (int m = 0; m < prefetched; ++m) {
+                                if (m && 16 * m >= available) continue;
+                                g.a[m] = activation(m, g.col);
+                            }
+                            return g;
+                        };
+                        for (int step = s; step < stop; ++step) consume(load_seed(step));
                     }
-                    consume(current);
                 } else {
                     for (int step = s; step < stop; ++step) consume(load(step));
                 }
@@ -348,16 +431,17 @@ __global__ __launch_bounds__(gather_threads) void gather_rows_kernel(Params p, G
         tessera::rdna::GatherSlot s{};
         if (!tessera::rdna::gather_slot(p.kperm, p.rate_offsets, p.expert_offsets, p.words, g.words_numel,
                                         p.rows, p.groups, slot, 32, false, s)) return false;
-        const int wave = (row >> 4) & 3;
+        const int tile = row >> 6, wave = (row >> 4) & 3;
         const auto* plane = reinterpret_cast<const uint32_t*>(p.words) + s.eo0
-                            + int64_t(row >> 6) * s.total_rate * 32;
-        const int16_t* seed = p.seeds + gather_seed(row, p.groups, slot) + 8 * (lane >> 4);
+                            + int64_t(tile) * s.total_rate * 32;
+        const bool compact = p.seed_waves == 1;
+        const auto prev = wave_history_source(plane, s.total_rate * 32, tile, wave, compact);
+        auto seed = p.seeds + (compact ? int64_t(slot) * 16 : gather_seed(row, p.groups, slot)) + 8 * (lane >> 4);
         auto decode = [&](auto tag) {
             constexpr int R = decltype(tag)::value;
             uint64_t bits = wire_bits<R, false>(plane + (s.p0 + wave * (8 * R) / 32) * 32 + lane, wave);
-            Half history{};
-            if (((lane & 15) + 1) * R < p.window)
-                __builtin_memcpy(&history, __builtin_assume_aligned(seed, 16), 16);
+            auto psrc = prev.plane + (s.p0 + prev.wave * (8 * R) / 32) * 32;
+            auto history = load_wave_history<R>(psrc, prev.wave, seed, prev.use_seed, lane, p.window);
             Half values = decode8<R>(bits, history, p.tables, lane, p.window);
             if ((lane & 15) != (row & 15)) return;
             const float scale = p.w_scale[row];
@@ -450,6 +534,7 @@ inline hipError_t launch_reducer(Params p, LaunchShape shape, hipStream_t stream
 
 inline hipError_t launch(Params p, int projections, int tables, bool dump, hipStream_t stream,
                          LaunchShape shape) {
+    if (!valid_window_seeds(p.rows, p.seed_tiles, p.seed_waves)) return hipErrorInvalidValue;
     if (shape.tiles < 0) return hipErrorInvalidConfiguration;
     if (!shape.tiles) return hipSuccess;
     const int expected_parts = dump ? 1 : canonical_parts(p.rows, p.groups);
@@ -537,6 +622,7 @@ void run(const Tensors& wire, const Tensors& inputs, const Tensors& routing, at:
     int e = seeds.size(0), proj = seeds.size(2), groups = seeds.size(3);
     Params p{};
     p.words = wire[0].mutable_data_ptr<int32_t>(); p.seeds = seeds.mutable_data_ptr<int16_t>();
+    p.seed_tiles = int(seeds.size(1)); p.seed_waves = int(seeds.size(4));
     p.kperm = wire[2].mutable_data_ptr<int32_t>(); p.rate_offsets = wire[3].mutable_data_ptr<int32_t>();
     p.expert_offsets = wire[4].mutable_data_ptr<int64_t>(); p.tables = reinterpret_cast<const uint16_t*>(tables.mutable_data_ptr<at::BFloat16>());
     p.experts = e; p.table_experts = tables.size(0); p.groups = groups; p.rows = rows; p.window = window;

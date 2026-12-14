@@ -55,9 +55,7 @@ def test_disk_and_wave32_coordinates(window, group, projections):
             states = replay_window(body[:, columns], window, r, start[p, columns])
             assert torch.equal(decoded[0, p, :, columns], tables[p][states])
             assert torch.equal(shared[0, p, :, columns], tables[0][states])
-            before = torch.cat((start[p, columns][None], states))[:-1:16]
-            seeds = wire.seeds[0, :, p, s].reshape(-1, 16)
-            assert torch.equal(seeds[:len(before)], before)
+            assert torch.equal(wire.seeds[0, 0, p, s, 0], start[p, columns])
             # Read a physical dword without using the CPU decoder or its bit extractor.
             for t, b, u, h, j in [(0, 3, 8, 1, 7), (1, 1, 15, 0, 2), (2, 0, 10, 1, 5)]:
                 base = (t * projections + p) * stride + 32 * sum(steps[i] for i in order[:s])
@@ -65,11 +63,36 @@ def test_disk_and_wave32_coordinates(window, group, projections):
                 stream = sum((int(wire.words[base + q * 32 + lane]) & 0xffffffff) << (32 * q)
                              for q in range(r))
                 assert (stream >> ((8 * b + j) * r)) & ((1 << r) - 1) == body[t * 64 + b * 16 + u, g * 16 + h * 8 + j]
-    assert wire.seeds.nbytes == 128 * 3 * projections * len(steps)
+    assert wire.seeds.nbytes == 32 * projections * len(steps)
     assert wire.residency_bytes() == (4 * 3 * projections * stride + wire.seeds.nbytes
                                       + 4 * (2 * len(steps) + 1) + 16)
     assert wire.residency_bytes() == sum(t.nbytes for f in fields(wire)
                                          if isinstance(t := getattr(wire, f.name), torch.Tensor))
+
+
+@pytest.mark.parametrize("window", range(10, 15))
+def test_tile_rows_preserves_every_window_state(window):
+    from tessera.rdna_fragment_wire import decode_rdna_fragment, repack_codes
+
+    steps = (8, 3, 4, 1, 7, 2, 6, 5)
+    codes, start, _, rates = sample(steps, 2, 192, window)
+    wire = repack_codes(codes, rates, projection_group="gate_up", window_bits=window, initial_state=start)
+    states = torch.stack([torch.cat([replay_window(body, window, r, seed)
+                          for r, body, seed in zip(steps, plane.split(16, -1), initial.split(16))], -1)
+                          for plane, initial in zip(codes, start)])
+    table = torch.arange(1 << window)
+    for tiles, shape in (([0, 1], (1, 1)), ([0], (1, 1)), ([2, 0], (2, 4)), ([1], (1, 4))):
+        sub = wire.tile_rows(tiles)
+        s, waves = shape
+        assert sub.seeds.shape == (1, s, 2, len(steps), waves, 16)
+        want = states.reshape(2, 3, 64, -1)[:, tiles].flatten(1, 2)
+        for shift in (0, 8):
+            assert torch.equal(decode_rdna_fragment(sub, (table >> shift).byte())[0], (want >> shift).byte())
+        if waves == 4:
+            before = torch.cat((start[:, None], states[:, :-1]), 1)[:, ::16]
+            expected = before.reshape(2, 3, 4, len(steps), 16)[:, tiles].permute(1, 0, 3, 2, 4)
+            assert torch.equal(sub.seeds[0], expected[:, :, wire.kperm[0].long()])
+            assert torch.equal(sub.tile_rows([0]).seeds, sub.seeds[:, :1])
 
 
 @pytest.mark.parametrize("rows", [1, 16, 63, 64, 65])
@@ -81,6 +104,7 @@ def test_experts_with_different_strides_and_initial_states(rows):
     codes, starts, tables, rates = zip(*cases)
     wire = repack_codes(torch.stack(codes), rates, projection_group="down", window_bits=12,
                         initial_state=torch.stack(starts))
+    assert wire.seeds.shape == (2, 1, 1, 2, 1, 16)
     decoded = decode_rdna_fragment(wire, torch.stack(tables))
     shared_table = tables[0][0]
     shared = decode_rdna_fragment(wire, shared_table.expand(2, 1, -1))
