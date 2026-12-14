@@ -477,3 +477,39 @@ def test_nvfp4_bf16_loads_dense_and_moe(runtime_modules, monkeypatch, portable):
     method.process_weights_after_loading(layer)
     assert layer.tessera_backend == "tessera::rdna_regdirect_routed_e2m1_bf16"
     assert not hasattr(layer, "w13_input_global_scale") and not hasattr(layer, "w2_input_global_scale")
+
+
+@needs_torch
+def test_nvfp4_bf16_dense_promotes_cpu_wire_when_cuda_available(runtime_modules, monkeypatch):
+    from tessera.serving import rdna_target
+
+    class _Promoted(RuntimeError):
+        pass
+
+    monkeypatch.setattr(backend, "probed_platform_token", lambda *a, **kw: "gfx1201")
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(rdna_target, "is_rdna_device", lambda dev: dev.type == "cuda")
+    seen = {}
+
+    def record_parse(blob, scheme, prefix, *, device="cuda", shared_tables=None, rdna=False):
+        seen["device"] = device
+        seen["rdna"] = rdna
+        raise _Promoted("reached parse on promoted CUDA device")
+
+    monkeypatch.setattr(nvfp4_route, "parse_compact_blob_for_scheme", record_parse)
+    monkeypatch.setattr(native_ops, "require_native_fp4_quant", lambda *_: pytest.fail("CUDA quantizer"))
+    wires, _, _ = _stack()
+    blob = wires[0, "w1"]
+    dense = _layer()
+    dense.tp_size, dense.tp_rank = 1, 0
+    scheme = runtime_modules.from_config(_config(dict(
+        _scheme(rows=512, columns=512, roles=[["gate_proj", 512]], wire_bytes=len(blob)),
+        activation_operators={"gfx1201": ops.BF16_ACTIVATION_CONTRACT},
+    ))).target_scheme[TARGET]
+    method = nvfp4_route.build_tessera_nvfp4_method(scheme, TARGET, "resident")
+    method.create_weights(dense, 512, [512], 512, 512, torch.bfloat16)
+    dense.wire_bytes.data.copy_(torch.frombuffer(bytearray(blob), dtype=torch.uint8))
+    assert dense.wire_bytes.device.type == "cpu"
+    with pytest.raises(_Promoted):
+        method.process_weights_after_loading(dense)
+    assert seen == {"device": torch.device("cuda"), "rdna": True}

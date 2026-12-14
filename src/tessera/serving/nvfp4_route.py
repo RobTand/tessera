@@ -225,7 +225,7 @@ def build_tessera_nvfp4_method(scheme, prefix: str, mode: str):
                 scale = None
                 native_ops.require_window_nvfp4_t2_device(device, prefix)
                 extension(device)
-            elif not w4a16 and device.type != "cuda":
+            elif device.type != "cuda" and (not w4a16 or torch.cuda.is_available()):
                 device = torch.device("cuda")
             blob = layer.wire_bytes.detach().cpu()
             from ..compact_prep import prepare_window_lut_compact
