@@ -65,6 +65,28 @@ def rdna_routed_table_plan(keys) -> "tuple[int, int, int, bool]":
     return max(gate, up), 1 if up_owner == 0 else 2, down, up_owner == down_owner == 0
 
 
+def rdna_table_bank_plan(keys):
+    """Return (U13, Pt13, U2, shared, index13, index2) for paired E2M1 tables."""
+    keys = tuple(map(tuple, keys))
+    if len(keys) != 3 or not keys[0] or len({len(row) for row in keys}) != 1:
+        raise GrammarError("an RDNA table bank needs gate, up and down keys for one positive count of experts")
+    gate, up, down = keys
+    pairs = tuple(zip(gate, up))
+    slots = {key: i for i, key in enumerate(dict.fromkeys(pairs))}
+    pt = 1 if all(g == u for g, u in slots) else 2
+    single = {g: i for (g, _), i in slots.items()} if pt == 1 else {}
+    shared = all(key in single for key in down)
+    down_slots = single if shared else {key: i for i, key in enumerate(dict.fromkeys(down))}
+
+    def index(bank, row):
+        if len(bank) == 1:
+            return None
+        mapping = tuple(map(bank.__getitem__, row))
+        return None if mapping == tuple(range(len(row))) else mapping
+
+    return len(slots), pt, len(down_slots), shared, index(slots, pairs), index(down_slots, down)
+
+
 def physical_table_counts(tables, *, equal) -> "tuple[int, int]":
     """Smallest ``(Et, Pt)`` for a rectangular ``[expert][projection]`` table matrix.
 

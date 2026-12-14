@@ -6,6 +6,7 @@ from typing import Any
 
 from ..e4m3_operands import DENSE_F16_DECODER, decoder_matches_platform
 from ..rdna_regdirect_launch import (
+    RDNA_DENSE_A4_BF16_PAIR, RDNA_ROUTED_A4_BF16_PAIR,
     is_rdna_regdirect_decoder, RDNA_DENSE_A4_PAIR, RDNA_DENSE_BF16_PAIR, RDNA_DENSE_FP8_PAIR, RDNA_DENSE_FP8_T2_PAIR,
     RDNA_REGDIRECT_A4_MODULE_PREFIX, RDNA_REGDIRECT_BF16_MODULE_PREFIX,
     RDNA_REGDIRECT_E4M3_MODULE_PREFIX, RDNA_ROUTED_A4_PAIR,
@@ -404,9 +405,10 @@ def dense_lane_shape_reason(symbol: str, rows: int, columns: int) -> str | None:
         return fused_dense_shape_reason(rows, columns)
     if symbol in (FUSED_WINDOW_DENSE_E2M1_SYMBOL, DENSE_WINDOW_NVFP4_T2[0]):
         return e2m1_shape_reason(rows, columns)
-    if symbol in (RDNA_DENSE_BF16_PAIR[0], RDNA_DENSE_FP8_PAIR[0],
-                  RDNA_DENSE_FP8_T2_PAIR[0], RDNA_DENSE_A4_PAIR[0]):
-        return rdna_shape_reason(rows, columns, paired=symbol == RDNA_DENSE_A4_PAIR[0])
+    if symbol in (RDNA_DENSE_A4_PAIR[0], RDNA_DENSE_A4_BF16_PAIR[0]):
+        return rdna_shape_reason(rows, columns, paired=True)
+    if symbol in (RDNA_DENSE_BF16_PAIR[0], RDNA_DENSE_FP8_PAIR[0], RDNA_DENSE_FP8_T2_PAIR[0]):
+        return rdna_shape_reason(rows, columns)
     return f"no dense geometry rule for {symbol!r}"
 
 
@@ -523,6 +525,10 @@ ROUTE_LAUNCHES: dict[str, tuple[dict, ...]] = {
         _rdna_launch(RDNA_DENSE_A4_PAIR, NVFP4_ACTIVATION_CONTRACT, STRUCTURE_DENSE, _ALL_MODES,
                      RDNA_REGDIRECT_A4_MODULE_PREFIX),
         _rdna_launch(RDNA_ROUTED_A4_PAIR, NVFP4_ACTIVATION_CONTRACT, STRUCTURE_ROUTED_MOE, ("resident",),
+                     RDNA_REGDIRECT_A4_MODULE_PREFIX),
+        _rdna_launch(RDNA_DENSE_A4_BF16_PAIR, BF16_ACTIVATION_CONTRACT, STRUCTURE_DENSE, _ALL_MODES,
+                     RDNA_REGDIRECT_A4_MODULE_PREFIX),
+        _rdna_launch(RDNA_ROUTED_A4_BF16_PAIR, BF16_ACTIVATION_CONTRACT, STRUCTURE_ROUTED_MOE, ("resident",),
                      RDNA_REGDIRECT_A4_MODULE_PREFIX),
     ),
     # The dense half is TWO launches since contract v43: ``fp8_route.apply``

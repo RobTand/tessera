@@ -1353,7 +1353,7 @@ The one-subtile R4 kernel uses streaming wire loads on `gfx1201` and cached wire
 The kernels compile in WGP mode (no `-mcumode`) and use zero static LDS.
 All three standalone RDNA register-direct kernels (W4A8, W4A16 and W4A4) use `rdna_regdirect_common.cuh` for Split-K planning and dispatch.
 The header owns WGP occupancy (`blocks_per_wgp`), tile geometry (`tile_range`, `slice_block`, `work_range`, `m_tiles`), canonical per-layer Split-K partition sizing (`canonical_parts`, `valid_canonical_parts`, `carry_planes_for`, `carry_planes_folded`), and the shared balanced binary FP32 slice reducer (`tree_reduce_slices`).
-It is also the one home of the code that the three lane sources share ([issue 3021](https://github.com/RobTand/tessera/issues/3021)): the device helpers `arow`, `expert_for`, `run_end`, `wire_bits` and `previous`, and the native entry checks `require_planes`, `aligned`, `require_fragment_extents` and the `reduce` binding. `require_fragment_extents` refuses, before a launch, seeds that do not hold the tiles of `rows` or the tail of the lane, index planes that do not hold `E * groups`, `E * (groups + 1)` and `E + 1` entries, a table bank that is not `[1 or E, 1 or P, 2**window_bits]`, and a `words` plane that is not 1-D or holds fewer than `E * tiles * P * groups * words_per_slot_rate` entries. That count is the plane at rate 1 in each group; the exact word span is a content rule of `check_rdna_indices`, and the native entry does not read the index planes on the host. The W4A4 entry calls it too and refuses a `scale_plane`, `scale_lut` or `weight_global` of a different shape; before, only its Python wrapper checked these extents.
+It is also the one home of the code that the three lane sources share ([issue 3021](https://github.com/RobTand/tessera/issues/3021)): the device helpers `arow`, `expert_for`, `run_end`, `wire_bits` and `previous`, and the native entry checks `require_planes`, `aligned`, `require_fragment_extents` and the `reduce` binding. `require_fragment_extents` refuses, before a launch, seeds that do not hold the tiles of `rows` or the tail of the lane, index planes that do not hold `E * groups`, `E * (groups + 1)` and `E + 1` entries, a table bank outside `[U, 1 or P, 2**window_bits]` (`U = 1` or `E`, or any integer from 1 through E for indexed A4), and a `words` plane that is not 1-D or holds fewer than `E * tiles * P * groups * words_per_slot_rate` entries. That count is the plane at rate 1 in each group; the exact word span is a content rule of `check_rdna_indices`, and the native entry does not read the index planes on the host. The W4A4 entry calls it too and refuses a `scale_plane`, `scale_lut` or `weight_global` of a different shape; before, only its Python wrapper checked these extents.
 It builds Split-K cost specs and selects a slice count with `make_split_cost_spec` and `choose_splits`.
 The three kernels share `plan_splits` and `routed_live_splits`.
 Their launchers share `reducer_vec_width` and `is_gfx1151`.
@@ -1410,13 +1410,21 @@ For paired Split-K, each slice stores a `float2` per projection, route, and outp
 The reducer sums each term in the same balanced binary FP32 pairwise tree (`#1864`). The epilogue rounds the low-term product and the sum separately.
 It skips the low-term addition if both operands are finite and either operand is zero.
 
-`tessera.serving.rdna_target`, `tessera.serving.rdna_window_dispatch`, and `tessera.serving.rdna_a4_dispatch` (with `tessera.serving.rdna_dispatch` as a convenience facade for direct callers) wire the RDNA register-direct kernels (`rdna_regdirect_bf16`, `rdna_regdirect`, `rdna_regdirect_a4`) and `rdna_quant` activation paths into the dense and routed serving routes (`native_window`, `bf16_route`, `fp8_route`, `moe_route`, `nvfp4_route`, `nvfp4_moe_route`) for probed `gfx1151` and `gfx1201` devices (ignoring `TESSERA_PLATFORM_TOKEN`) via eight functional custom ops with fake implementations (`tessera.rdna_regdirect_launch`) and three vocabulary gather ops. Contract `v79` publishes the four disjoint RDNA HIP libraries (`tessera_rdna_quant_`, `tessera_rdna_regdirect_e4m3_`, `tessera_rdna_regdirect_bf16_`, `tessera_rdna_regdirect_a4_`) in `ext.NATIVE_EXTENSIONS` and `runtime_contract.json["native_extensions"]`. Contract `v82` (#2422) attests all eight launch pairs on `gfx1201`: they leave `dispatch_spec.EXPERIMENTAL_LAUNCHES`, `platforms.gfx1201` backs `TESSERA_E4M3_K1` (T1 and T2) and `TESSERA_E2M1_K2` and names its serve image, and sixteen eager TP1 resident cells name the pairs (see "Contract v82" below). Leaving the set has no platform axis, so the default launch query lists the pairs on `gfx1151` too; `gfx1151` stays unbacked for the quantized families, has no cells, and a cell there naming a pair is refused because the scoped receipts match on platform; `e4m3_operands.decoder_matches_platform` restricts RDNA decoders to `RDNA_REGDIRECT_PLATFORMS`. Dense one-term RDNA modules whose wire fails `rdna_unit_refusal` fall back to `LANE_TRITON` with `lane_reason`; dense two-term, routed stacks, unsupported targets, two-term W4A4, and `TESSERA_E4M3_DECODE_ONCE=1` / `TESSERA_ROUTED_PIECE_MAJOR=1` fail closed. Checkpoint wires remain architecture-portable across CUDA and RDNA: `metadata.routed_native_library` is not vendor-locked to RDNA tokens, RDNA intake (`moe_route._RankLocalPackedIntake`) re-packs cleanly from portable wires without rejecting NVIDIA `native_library` values, and per-platform RDNA resident pricing lives in pure-stdlib `tessera.resident_pricing` (`rdna_regdirect_stack_bytes`, `rdna_dense_resident_bytes`, `rdna_routed_stack_resident_bytes`), wired through `serving_parts.dense_resident_bytes_resident_mode`, `export_serving.routed_stack_resident_bytes`, `export_serving --target-platform gfx1151|gfx1201`, and `residency_plan` so `priced(platform) == served(platform)` holds for both CUDA and RDNA. An export reads activation operators and lane cells only on the platforms it is priced for (`export_serving.priced_platforms`: the RDNA target itself, or the CUDA platforms; `scheme.attested_cells` defaults to the CUDA platforms), so another platform's cells never admit its rungs or appear in its `attested_by`; an RDNA target with no routed cells (`gfx1151`) therefore refuses a routed export at write. Flux submits the CPU tests to BuildBuddy.
+`tessera.serving.rdna_target`, `tessera.serving.rdna_window_dispatch`, and `tessera.serving.rdna_a4_dispatch` (with `tessera.serving.rdna_dispatch` as a convenience facade for direct callers) wire the RDNA register-direct kernels (`rdna_regdirect_bf16`, `rdna_regdirect`, `rdna_regdirect_a4`) and `rdna_quant` activation paths into the dense and routed serving routes (`native_window`, `bf16_route`, `fp8_route`, `moe_route`, `nvfp4_route`, `nvfp4_moe_route`) for probed `gfx1151` and `gfx1201` devices (ignoring `TESSERA_PLATFORM_TOKEN`) via ten functional custom ops with fake implementations (`tessera.rdna_regdirect_launch`) and three vocabulary gather ops. Contract `v79` publishes the four disjoint RDNA HIP libraries (`tessera_rdna_quant_`, `tessera_rdna_regdirect_e4m3_`, `tessera_rdna_regdirect_bf16_`, `tessera_rdna_regdirect_a4_`) in `ext.NATIVE_EXTENSIONS` and `runtime_contract.json["native_extensions"]`. Contract `v82` (#2422) attests the original eight launch pairs on `gfx1201`: they leave `dispatch_spec.EXPERIMENTAL_LAUNCHES`, `platforms.gfx1201` backs `TESSERA_E4M3_K1` (T1 and T2) and `TESSERA_E2M1_K2` and names its serve image, and sixteen eager TP1 resident cells name the pairs (see "Contract v82" below). Leaving the set has no platform axis, so the default launch query lists the pairs on `gfx1151` too; `gfx1151` stays unbacked for the quantized families, has no cells, and a cell there naming a pair is refused because the scoped receipts match on platform; `e4m3_operands.decoder_matches_platform` restricts RDNA decoders to `RDNA_REGDIRECT_PLATFORMS`. Dense one-term RDNA modules whose wire fails `rdna_unit_refusal` fall back to `LANE_TRITON` with `lane_reason`; dense two-term, routed stacks, unsupported targets, two-term W4A4, and `TESSERA_E4M3_DECODE_ONCE=1` / `TESSERA_ROUTED_PIECE_MAJOR=1` fail closed. Checkpoint wires remain architecture-portable across CUDA and RDNA: `metadata.routed_native_library` is not vendor-locked to RDNA tokens, RDNA intake (`moe_route._RankLocalPackedIntake`) re-packs cleanly from portable wires without rejecting NVIDIA `native_library` values, and per-platform RDNA resident pricing lives in pure-stdlib `tessera.resident_pricing` (`rdna_regdirect_stack_bytes`, `rdna_dense_resident_bytes`, `rdna_routed_stack_resident_bytes`), wired through `serving_parts.dense_resident_bytes_resident_mode`, `export_serving.routed_stack_resident_bytes`, `export_serving --target-platform gfx1151|gfx1201`, and `residency_plan` so `priced(platform) == served(platform)` holds for both CUDA and RDNA. An export reads activation operators and lane cells only on the platforms it is priced for (`export_serving.priced_platforms`: the RDNA target itself, or the CUDA platforms; `scheme.attested_cells` defaults to the CUDA platforms), so another platform's cells never admit its rungs or appear in its `attested_by`; an RDNA target with no routed cells (`gfx1151`) therefore refuses a routed export at write. Flux submits the CPU tests to BuildBuddy.
 **Shared routed tables on RDNA (tessera#2560).** `rdna_target.pack_routed_stacks` packs the `w13` and `w2` stacks of both RDNA routed owners.
 It keys each unit by the SHA-256 of the bytes its launch reads: BF16 values, the E4M3 bytes `native[codes_of_state]` (`rdna_regdirect.served_table`), or the E2M1 codes. This is the `unit_codec.served_table_sha256` key.
-It applies `table_plan.rdna_routed_table_plan` to the keys. The `w13` bank is `[1 or E, 1 or 2, 2^L]`, the smallest rectangle of (gate, up) pairs. The `w2` bank is `[1 or E, 1, 2^L]`.
+BF16 and E4M3 use `table_plan.rdna_routed_table_plan`. The `w13` bank is `[1 or E, 1 or 2, 2^L]`, the smallest rectangle of (gate, up) pairs. The `w2` bank is `[1 or E, 1, 2^L]`.
 `w2` reads the `w13` tensor itself only when that tensor is exactly the down rows: one table per row and the same held rows. A gate/up pair bank is never sliced, because the packers refuse a view into a larger allocation.
-The kernels read `table_experts == 1` as row 0 for every expert, and one table per expert as `NT = 1`.
-A shared gate/up bank halves the table LDS of the gate/up launch at `L = 14`: BF16 64 KiB to 32 KiB, E4M3 32 KiB to 16 KiB on `gfx1201` and 64 KiB to 32 KiB on `gfx1151`, E2M1 32 KiB to 16 KiB (16.5 KiB at four M tiles).
+E2M1 uses `rdna_table_bank_plan` for both activation modes. The bank has shape `[U, Pt, 2^L]`.
+Each distinct gate/up pair gets one row in order of first use. If every pair has equal tables, `Pt = 1`. Otherwise `Pt = 2`.
+Down can reuse the entire single-table bank if it contains every down key, even in a different order.
+In all other cases, down has its own bank of distinct keys.
+A single row serves every expert. An identity mapping uses the expert number directly.
+Every other mapping requires a contiguous `int32 [E]` plane named `table_index` on the weight device.
+The packer checks each row against the source bytes. Before launch, `check_rdna_indices` checks the row range against U.
+The cache tracks the index tensor, its version and U. A graph capture can reuse the check without a host read.
+Persistent blocks reload LDS only when the physical row changes.
+A shared gate/up bank halves the table LDS of the gate/up launch at `L = 14`: BF16 64 KiB to 32 KiB, E4M3 32 KiB to 16 KiB on `gfx1201` and 64 KiB to 32 KiB on `gfx1151`, E2M1 32 KiB to 16 KiB (16.5 KiB for W4A4 at four M tiles).
 `resident_pricing.rdna_routed_stack_resident_bytes` takes the rule as its `table_plan` argument and reads the `table_sha256` of each layout. It refuses a stack that does not key every gate, up and down projection of every expert.
 `export_serving.reprice_routed_tables` reprices an RDNA manifest by its declared platform, as it does a CUDA one.
 When all tables of a layer are equal, a 256-expert layer holds one table instead of 768: 958.75 MiB (BF16) or 479.375 MiB (E4M3, E2M1) over 40 layers.
@@ -1428,16 +1436,29 @@ Its device mode checks the output on the selected GPU.
 The checker requires bit parity on `gfx1201` and uses the WMMA probe bound for signed cancellation on `gfx1151`.
 It reports exact and bounded comparisons separately and uses the native two-term quantizer for the routed benchmark.
 
-## Standalone RDNA register-direct W4A4
+## RDNA register-direct E2M1 weights with W4A4 and W4A16 inputs
 
 The entry points in `tessera.rdna_regdirect_a4` run standalone and through
 `tessera.serving.rdna_a4_dispatch` on probed `gfx1151` and `gfx1201` devices.
-They support dense and routed T1 W4A4. RDNA refuses two-term W4A4.
+The closed operator map can select T1 W4A4 or `bf16_unquantized` (W4A16) per target.
+The latter uses `tessera::rdna_regdirect_dense_e2m1_bf16` or `tessera::rdna_regdirect_routed_e2m1_bf16`.
+These two launches have no new qualification cells in the published runtime contract.
+Only RDNA accepts this BF16 operator with E2M1 weights. RDNA refuses two-term W4A4.
+A portable checkpoint can include static T1 input scales for another platform.
+The BF16 loader reads and releases those parameters. It needs no input scale and does not warm the activation quantizer.
 The module prepares `TESSERA_E2M1_K2` from one
 `WindowLutUnit` or an expert-by-projection stack. Each original K=16 group
 has one rate in 1..8. Both projections of a gate/up expert use the same
 schedule. A stable sort moves complete groups. All 16 columns retain their
 original positions within the group.
+
+H6 stores the weight scale indices in original column order. Each stack has one
+`half` of 16, 32 or 64 columns. Rank cuts must preserve whole scale groups.
+For `G = cols / 16` and `SG = cols / half`, the byte plane is `[E,T,P,SG,32]`.
+The high nibble selects the even row. The low nibble selects the odd row.
+Preparation keeps the compact groups and pads the last row tile.
+The ratio `G / SG` must be exactly 1, 2 or 4. Its base-two logarithm is `scale_shift`.
+Projection and gather read `kperm[slot] >> scale_shift`, even when the rate sort separates adjacent groups.
 
 A 64-row tile holds 32 pairs. At rate R, each column has exactly R dwords
 of MSB-first pair codes. Each `A4Fragment` group uses
@@ -1456,14 +1477,20 @@ uses the full history path without a host read.
 Each wave owns 16 rows.
 Adjacent lanes look up complementary K quartets for the same row pair and
 exchange the results in registers. The even weight row uses the high nibble.
-On the activation side the even K column uses the low nibble.
+For W4A4 activations the even K column uses the low nibble.
 `gfx1201` uses the resulting eight FP16 values directly. `gfx1151`
 exchanges the two K halves for its duplicated operand.
 
-Both operands fold E2M1 values and their group-16 UE4M3 scales in FP16.
+W4A4 multiplies E2M1 operands by their UE4M3 scales in FP16. Activation groups always have 16 columns.
+W4A16 reads a contiguous, 16-byte aligned BF16 matrix directly. Each lane loads eight elements.
+Two word exchanges on `gfx1201` or four on `gfx1151` put the elements in WMMA K order.
+Each scaled E2M1 weight fits exactly in BF16. The kernel packs pairs from the high halves of their FP32 values.
+BF16 WMMA accumulates in FP32. The epilogue uses `input_global = 1`.
+This mode supports down, gate/up and routed down partials. It has no quantized gate/up or dump variant.
 Each projection applies its FP32 `weight_global / input_global` ratio after
 K accumulation. Gate/up rounds both projections to BF16 before SwiGLU.
-Down applies the route weight before BF16 rounding. `token_sum_shared`
+Down applies the route weight before BF16 rounding. If the caller applies the weight to the input,
+both A4 modes set the down weights to one. `token_sum_shared`
 rounds the ordered route sum to BF16 before the shared add.
 
 `dense_gate_up_quant` and `routed_gate_up_quant` round SwiGLU to BF16 in registers.
@@ -1489,7 +1516,7 @@ activation once and updates each projection's own FP32 accumulator. Gate/up
 reuses the last live input row for padding and writes only live rows. Down
 skips a whole 16-row tile when it contains no live rows.
 Only the current word load in single-M-tile compute kernels on `gfx1201` uses
-the non-temporal hint. Both devices cache history loads. Each lane unpacks eight
+the non-temporal hint. Both devices cache history loads. In W4A4 each lane unpacks eight
 activation nibbles. On `gfx1151`, the two half-waves exchange their FP16 quarters to
 assemble all 16 values in K order.
 The ISA audit checks Wave32, zero static LDS, zero private bytes and zero
@@ -1514,11 +1541,11 @@ replay it trips a device assertion. The error can surface at the next stream
 synchronization, and the process may need to restart before further GPU work.
 
 The resident block capacity (`split_capacity`) uses `blocks_per_wgp` from `src/tessera/serving/csrc/rdna_regdirect_common.cuh`: `wgps * min(alu_blocks, 2 * floor(cu_lds / dynamic_lds_bytes))`, reading `multiProcessorCount`, `sharedMemPerBlock`, and `gcnArchName` per device from HIP and querying zero-LDS occupancy per kernel.
-Compute kernels stage 512 bytes of FP16 activation scales when the code tables
+W4A4 compute kernels stage 512 bytes of FP16 activation scales when the code tables
 total at most 8 KiB or when MT=4 uses one table. At L=14 with one table and
 64 KiB per CU, MT=1 and MT=2 use 16,384 bytes (eight blocks per WGP).
 MT=4 uses 16,896 bytes (six blocks). Two tables use 32,768 bytes (four blocks).
-Dump kernels allocate only their code tables.
+Dump and W4A16 kernels allocate only their code tables, `NT * 2**L` bytes.
 
 Dense down halves a 64-row tile (`mt = 4 -> 2`) when its unsplit grid falls below
 four blocks per WGP. Split-K slice selection uses the shared calibrated cost model
@@ -1555,7 +1582,7 @@ the post-rebase receipts (`7d06acb60` base, `gfx1201` live and `gfx1151` compile
 Persistent blocks use `work_range` to stride over activation and output tiles.
 Each persistent block loads a new code table when its physical expert changes.
 Each block stages the activation-scale table once when its kernel uses the table.
-When a kernel has no scale table (`has_scale_table` is false), `gfx1201` decodes each activation scale with one hardware
+When a W4A4 compute kernel has no scale table (`has_scale_table` is false), `gfx1201` decodes each activation scale with one hardware
 `v_cvt_f32_fp8` and an exact FP32-to-FP16 narrow, not the integer decode. Every finite E4M3FN byte gives the same
 FP16 bits; both NaN bytes give an FP16 NaN. `gfx1151` keeps the integer decode.
 The device reads the live prefix before any shared-memory barrier. Surplus Y
@@ -1573,28 +1600,25 @@ and partials pointer (16 B) permit aligned vector access. It uses one column oth
 All three W4A4 Split-K reducers (`reduce_splits`, `reduce_splits_quant`, and `reduce_splits_token_sum`) combine the live slice partials with the shared `tree_reduce_slices` balanced binary FP32 pairwise tree (`AllowSingle = true` on `reduce_splits_token_sum` so collapsed single-slice routes pass through with zero `+0.0f` bias) before scaling, SwiGLU, quantization, or token summation.
 Because the canonical K-partition boundaries and balanced binary FP32 reduction tree depend only on `(rows, groups)`, W4A4 produces bitwise-identical BF16 and E2M1/UE4M3 outputs across all dense batch sizes, routed expert distributions, eager vs graph-captured tile widths, live split collapses, and device capacities on a given target architecture (baseline drift reproduction, ISA/VGPR/spill tables, and `gfx1201` ABBA latency/power receipts in [RDNA W4A16 & W4A4 Deterministic Split-K Measurements](measurements/2026-12-03-rdna-bf16-a4-deterministic-splitk.md)).
 
-For E experts, P projections, G groups, T = ceil(rows/64), and physical table
-axes Et and Pt, `resident_bytes` charges
-`64*T*P*sum(R[e,g]) + 32*(T+1)*P*E*G + 4*E*(2*G+1) + 8*(E+1) + Et*Pt*2**L + 20*E*P`.
-The first term covers words. The second covers one seed plane and T packed
-scale planes. Compact seeds save `32*(T-1)*P*E*G` bytes per stack.
-The saving approaches 0.25 bits per weight as T increases. The last term
-covers each projection's 16 scale bytes and FP32 global. Pricing and packing
-default to one table per expert and projection. To share identical tables, pass
-the Et and Pt from `physical_table_counts(source_tables)` as `table_experts`
-and `tables_per_expert` to both calls. The packer checks each shared axis.
-A supplied table bank sets the physical axes at pack time. Use its axes for
-pricing and Et=0 for subsequent stacks that reuse it. `A4Fragment.to()` moves
+For E experts, P projections and `T = ceil(rows/64)`, `resident_bytes` charges
+`64*T*P*sum(R[e,g]) + 32*P*E*(G+T*SG) + 4*E*(2*G+1+I) + 8*(E+1) + U*Pt*2**L + 20*E*P`.
+Words use the first term. The second covers seeds and `32*T*P*E*SG` scale bytes.
+Set `I = 1` for a table index and zero otherwise. It adds four bytes per expert.
+Count the physical bank once. Use `U = 0` to price a second stack that reads the first bank.
+Each projection also holds its 16 scale bytes and FP32 weight global.
+`A4Fragment.to()` moves
 each plane independently. To share a bank across stacks on another device,
 pass `device=` and `tables=` to the packer with the bank already on that device.
 `prepared_bytes(*stacks)` counts physical backing allocations across stacks.
 `dump` returns E2M1 nibbles in original column order. The coordinator schedules
 live runs on both devices with `tests/csrc/check_rdna_regdirect_a4.py`. It audits
 the ISA and runs `tests/csrc/test_rdna_regdirect_a4.hip`. That test decodes all 256 scale bytes on the device and compares them with the host table. In every two-projection
-non-dump K-loop the audit divides the WMMA count by `P*MT` to get the K steps. It requires
+non-dump K-loop the audit divides the WMMA count by `P*MT` to get the K steps. W4A4 requires
 at least `8*(P+MT)` `v_perm_b32` (two per FP16 pair word) and at most `P` scale
 `ds_bpermute`s per step; `gfx1151` allows `4*(P+MT)` more for half-wave copies.
-On `gfx1201`, when `has_scale_table` is false, it also requires at least `MT` `v_cvt_f32_fp8` per step.
+On `gfx1201`, W4A4 without a scale table also requires at least `MT` `v_cvt_f32_fp8` per step.
+W4A16 requires BF16 WMMA, at least `12*P` permutations and no activation scale conversions.
+Its shuffle limit is `P + 2*MT` on `gfx1201` and `P + 4*(P+MT)` on `gfx1151`.
 One-projection loops are not audited: with several M tiles their shortest WMMA loop is
 the one-WMMA M loop. DPP moves exchange the code bytes of a row pair. RDNA3.5 WMMA can leave a signed
 residual when products cancel. Its standalone test checks signed dots against

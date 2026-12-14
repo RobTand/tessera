@@ -498,7 +498,8 @@ def _validate_platform_entries(block: Mapping[str, Any],
             supported = entry["activation_contracts"]
             _require_keys(supported, where + ".activation_contracts", required=set(contracts_by_family))
             for family, ids in supported.items():
-                compatible = ROUTES[_FAMILY_TO_ROUTE[family]]["activation_contracts"]
+                route = ROUTES[_FAMILY_TO_ROUTE[family]]
+                compatible = route.get("published_activation_contracts", route["activation_contracts"])
                 if (not isinstance(ids, list) or any(i not in compatible for i in ids)
                         or len(set(ids)) != len(ids)):
                     raise ValueError(f"{where}.activation_contracts[{family!r}] must list distinct operators from {compatible!r}, got {ids!r}")
@@ -1841,7 +1842,7 @@ def validate_serving_contract(contract: Mapping[str, Any], *,
                 "(tessera.serving.scheme.ROUTES). The route is the authority; a document that "
                 "disagreed with it would price an A side the runtime does not execute.")
         if v72 or "activation_contracts" in entry:
-            compatible = list(ROUTES[route]["activation_contracts"])
+            compatible = list(ROUTES[route].get("published_activation_contracts", ROUTES[route]["activation_contracts"]))
             if entry.get("activation_contracts") != compatible:
                 raise ValueError(f"{where}.activation_contracts must list {compatible!r}, got {entry.get('activation_contracts')!r}")
         if entry["kind"] != FORMAT_KIND:

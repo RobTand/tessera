@@ -5,7 +5,7 @@ import pytest
 
 from tessera import expert_classes as ec, resident_pricing as price
 from tessera.calculator import terminal_rate
-from tessera.table_plan import rdna_routed_table_plan, routed_table_plan
+from tessera.table_plan import rdna_table_bank_plan, routed_table_plan
 
 A, B = "a" * 64, "b" * 64
 NV = "TESSERA_NVFP4"
@@ -219,7 +219,7 @@ def test_stack_prices_use_each_projection_width_and_rdna_tile_padding():
                                                table_plan=routed_table_plan)
     def rdna(parts):
         return price.rdna_routed_stack_resident_bytes(NV, 2, parts, backend="gfx1201",
-                                                       table_plan=rdna_routed_table_plan)
+                                                       table_plan=rdna_table_bank_plan)
     mixed = [dict(p, half=32 if p["group"] == "w13" else 64) for p in layouts]
     for price_stack, rows in ((cuda, 96), (rdna, 128)):
         before, extra = price_stack(layouts)

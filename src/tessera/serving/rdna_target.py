@@ -9,18 +9,18 @@ import torch
 from ..errors import GrammarError
 from ..rdna_regdirect_launch import (
     LANE_RDNA_REGDIRECT,
-    RDNA_DENSE_A4_PAIR,
+    RDNA_DENSE_A4_PAIR, RDNA_DENSE_A4_BF16_PAIR,
     RDNA_DENSE_BF16_PAIR,
     RDNA_DENSE_FP8_PAIR,
     RDNA_DENSE_FP8_T2_PAIR,
     RDNA_REGDIRECT_PLATFORMS,
-    RDNA_ROUTED_A4_PAIR,
+    RDNA_ROUTED_A4_PAIR, RDNA_ROUTED_A4_BF16_PAIR,
     RDNA_ROUTED_BF16_PAIR,
     RDNA_ROUTED_FP8_PAIR,
     RDNA_ROUTED_FP8_T2_PAIR,
     rdna_window_layout_reason,
 )
-from ..table_plan import rdna_routed_table_plan
+from ..table_plan import rdna_routed_table_plan, rdna_table_bank_plan
 from . import backend as _backend
 
 __all__ = [
@@ -80,8 +80,10 @@ def require_rdna_device(device, context: str = "RDNA dispatch") -> str:
     return arch
 
 
-def rdna_launch_pair(family: str, *, structure: str, two_term: bool = False) -> tuple[str, str]:
+def rdna_launch_pair(family: str, *, structure: str, two_term: bool = False, w4a16: bool = False) -> tuple[str, str]:
     """Return the canonical ``(symbol, decoder)`` pair for an RDNA serving launch."""
+    if w4a16 and (family != "e2m1" or two_term):
+        raise ValueError("W4A16 requires e2m1 weights and unquantized BF16 inputs")
     if two_term:
         if family != "e4m3":
             raise ValueError(f"RDNA two-term activations support e4m3 only, got {family!r}")
@@ -93,10 +95,10 @@ def rdna_launch_pair(family: str, *, structure: str, two_term: bool = False) -> 
     table = {
         ("value", "dense"): RDNA_DENSE_BF16_PAIR,
         ("e4m3", "dense"): RDNA_DENSE_FP8_PAIR,
-        ("e2m1", "dense"): RDNA_DENSE_A4_PAIR,
+        ("e2m1", "dense"): RDNA_DENSE_A4_BF16_PAIR if w4a16 else RDNA_DENSE_A4_PAIR,
         ("value", "routed_moe"): RDNA_ROUTED_BF16_PAIR,
         ("e4m3", "routed_moe"): RDNA_ROUTED_FP8_PAIR,
-        ("e2m1", "routed_moe"): RDNA_ROUTED_A4_PAIR,
+        ("e2m1", "routed_moe"): RDNA_ROUTED_A4_BF16_PAIR if w4a16 else RDNA_ROUTED_A4_PAIR,
     }
     pair = table.get((family, structure))
     if pair is None:
@@ -127,9 +129,11 @@ def rdna_unit_refusal(unit, *, family: str) -> str | None:
                     f"{rep.rows_p - (rep.n_tiles - 1) * TILE_ROWS} (a CUDA E2M1 unit, ``routed_fused_e2m1.e2m1_tail``)")
         if not hasattr(unit, "scale_plane"):
             return "e2m1 requires a WindowLutUnit with scale_plane"
-        if getattr(unit, "arity", None) != 2 or getattr(unit, "half", None) != 16:
+        half = getattr(unit, "half", None)
+        if (getattr(unit, "arity", None) != 2 or type(half) is not int
+                or half not in (16, 32, 64) or unit.cols % half):
             return (
-                f"e2m1 requires arity=2 and half=16, got arity={getattr(unit, 'arity', None)!r} "
+                f"e2m1 requires arity=2 and whole groups of half=16, 32 or 64, got arity={getattr(unit, 'arity', None)!r} "
                 f"half={getattr(unit, 'half', None)!r}"
             )
         gs = float(getattr(unit, "global_scale", 0.0))
@@ -154,12 +158,19 @@ def pack_routed_stacks(gate_units, up_units, down_units, *, repack, table):
     """Pack the ``w13`` and ``w2`` stacks of a routed RDNA MoE, holding each decode table once.
 
     ``table(unit)`` is the tensor whose bytes the unit's launch reads.  The banks are
-    ``table_plan.rdna_routed_table_plan`` over the SHA-256 of those bytes (the
+    planned over the SHA-256 of those bytes (the
     ``unit_codec.served_table_sha256`` key), the rule the exporter prices by.  ``repack``
     packs one stack; when the plan shares, ``w2`` takes the ``w13`` tensor itself.
     """
     keys = [[hashlib.sha256(table(unit).resolve_neg().contiguous().view(torch.uint8).cpu().numpy()).hexdigest()
              for unit in units] for units in (gate_units, up_units, down_units)]
+    if hasattr(gate_units[0], "scale_plane"):
+        experts13, tables13, experts2, shared, idx13, idx2 = rdna_table_bank_plan(keys)
+        w13 = repack(list(zip(gate_units, up_units)), table_experts=experts13,
+                     tables_per_expert=tables13, table_index=idx13)
+        w2 = repack([(unit,) for unit in down_units], table_experts=experts2,
+                    tables=w13.tables if shared else None, table_index=idx2)
+        return w13, w2
     experts13, tables13, experts2, shared = rdna_routed_table_plan(keys)
     w13 = repack(list(zip(gate_units, up_units)), table_experts=experts13, tables_per_expert=tables13)
     w2 = repack([(unit,) for unit in down_units], **({"tables": w13.tables} if shared else {"table_experts": experts2}))
@@ -242,7 +253,7 @@ def units_from_grouped_bundle(bundle, context: str) -> list:
                 scale_plane=bundle.scale_plane_all[e].contiguous(),
                 scale_lut=bundle.scale_lut_all[e].contiguous(),
                 global_scale=float(bundle.global_all[e].item()),
-                window_bits=wb, rows=rows, cols=cols, arity=2, half=16,
+                window_bits=wb, rows=rows, cols=cols, arity=2, half=int(getattr(bundle, "half", 16)),
                 initial_state=init_orig, row_offset=row_offset,
             ))
         else:

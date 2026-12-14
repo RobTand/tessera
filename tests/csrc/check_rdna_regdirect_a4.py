@@ -63,8 +63,10 @@ def main():
                             "--offload-device-only", "-S", "-o", asm], check=True)
             before = asm.read_text()
             for m in re.finditer(r"\.amdhsa_kernel (\w*2a46kernelILi\d+ELi[12]E\w+)\n(.*?)\.end_amdhsa_kernel", before, re.S):
+                if re.search(r"Lb[01]ELb1EE", m[1]):
+                    continue  # W4A16 has no W4A4 baseline.
                 baseline[m[1]] = (isa(before, m[1], m.start()), int(re.search(r"\.amdhsa_next_free_vgpr (\d+)", m[2])[1]))
-        opcode = "v_wmma_f32_16x16x16_f16"
+        fp16, bf16 = ("v_wmma_f32_16x16x16_" + t for t in ("f16", "bf16"))
         registers = {}
         for record in re.split(r"(?m)^  - ", text.split(".amdgpu_metadata", 1)[1]):
             name = re.search(r"(?m)^    \.name:\s+(\S+)", record)
@@ -106,18 +108,22 @@ def main():
                 body = text[text.rindex(name + ":", 0, match.start()):match.start()]
                 if INT_DIV.findall(body) or not re.search(r"\bds_bpermute_b32\b", body):
                     failures.append(f"{name}: integer division or no cross-lane scan")
-            producer = re.search(r"2a4(6kernel|12dense_kernel)ILi(\d+)ELi(\d+)ELi(\d+)ELi(\d+)E(?:Lb([01])E)?E", name)
+            producer = re.search(r"2a4(6kernel|12dense_kernel)ILi(\d+)ELi(\d+)ELi(\d+)ELi(\d+)E(?:Lb([01])E)?Lb([01])EE", name)
             if not producer:
                 continue
-            kind, window, op, tables, mt, dump = producer.groups()
+            kind, window, op, tables, mt, dump, act = producer.groups()
+            w4a16 = act == "1"
             dense = kind == "12dense_kernel"
             dump = int(dump or 0)
             projections, output = {"1": (1, "bf16"), "2": (2, "bf16"),
                                    "3": (2, "quant"), "4": (1, "partials")}[op]
+            if w4a16:
+                output = "w4a16" if output == "bf16" else "w4a16_" + output
+            opcode, wrong = (bf16, fp16) if w4a16 else (fp16, bf16)
             next_free = int(re.search(r"\.amdhsa_next_free_vgpr (\d+)", metadata)[1])
             body = text[text.rindex(name + ":", 0, match.start()):match.start()]
             reads_lds = re.search(r"\bds_(?:read|load)\w*\b", body)
-            if lds or not reads_lds or (not dump and opcode not in body):
+            if lds or not reads_lds or wrong in body or (not dump and opcode not in body):
                 raise ValueError(f"{name} has incorrect LDS or WMMA instructions")
             variant = tuple(map(int, (window, projections, tables, mt, dump)))
             nt = re.findall(r"^\s*(?:global|flat)_load_(\w+)\b[^\n]*\b(?:TH_LOAD_NT\w*|nt|slc)\b", body, re.M)
@@ -144,7 +150,10 @@ def main():
                 perms = sum(op.startswith("v_perm_b32") for op in loop)
                 shuffles = sum(op.startswith("ds_bpermute") for op in loop)
                 operands = projections + int(mt)
-                want = projections + (4 * operands if args.target == "gfx1151" else 0)
+                # W4A16 packs each scaled weight pair with one more V_PERM.
+                # BF16 inputs cross half-waves directly from the vector load.
+                min_perms = 12 * projections if w4a16 else 8 * operands
+                want = projections + (4 * operands if args.target == "gfx1151" else 2 * int(mt) * w4a16)
                 if not wmmas or wmmas % unit:
                     failures.append(f"{output} {variant}: K-loop holds {wmmas} WMMA, expected a positive multiple of {unit}")
                 else:
@@ -152,17 +161,21 @@ def main():
                     # Without the LDS scale table (has_scale_table), gfx1201 decodes each activation scale with one hardware convert.
                     table = int(tables) << int(window) <= 8192 or (tables == "1" and mt == "4")
                     cvts = sum(op.startswith("v_cvt_f32_fp8") for op in loop)
-                    if args.target == "gfx1201" and not table and cvts < int(mt) * steps:
+                    if w4a16 and cvts:
+                        failures.append(f"{output} {variant}: unexpected activation scale conversion")
+                    if not w4a16 and args.target == "gfx1201" and not table and cvts < int(mt) * steps:
                         failures.append(f"{output} {variant}: K-loop of {steps} steps has {cvts} v_cvt_f32_fp8 (expected at least {int(mt) * steps})")
-                    if perms < 8 * operands * steps or shuffles > want * steps:
+                    if perms < min_perms * steps or shuffles > want * steps:
                         failures.append(f"{output} {variant}: K-loop of {wmmas} WMMA ({steps} steps) has {perms} v_perm_b32 "
-                                        f"(expected at least {8 * operands * steps}) and {shuffles} ds_bpermute (expected at most {want * steps})")
+                                        f"(expected at least {min_perms * steps}) and {shuffles} ds_bpermute (expected at most {want * steps})")
             key = (dense, output, variant)
             if key in producers:
                 failures.append(f"duplicate producer {name}")
             producers[key] = occupancy[name], regs
             if args.baseline and not dense and output == "bf16":
-                before = baseline.pop(name, None)
+                # Older W4A4 symbols have no Bf16Act template argument.
+                old = name[:producer.end()-5] + name[producer.end()-1:]
+                before = baseline.pop(name if name in baseline else old, None)
                 after = isa(text, name, match.start()), next_free
                 if before is None:
                     failures.append(f"{variant}: missing BF16/dump producer in baseline")
@@ -174,10 +187,11 @@ def main():
         if reducers != {(mode, p, v) for mode, p in (("bf16", 1), ("bf16", 2), ("quant", 2), ("token_sum", 1))
                         for v in (1, 4)}:
             failures.append(f"unexpected reducers {reducers}")
-        ops = ((1, "bf16"), (2, "bf16"), (2, "quant"), (1, "partials"))
+        ops = ((1, "bf16"), (2, "bf16"), (2, "quant"), (1, "partials"),
+               (1, "w4a16"), (2, "w4a16"), (1, "w4a16_partials"))
         expected = {(dense, output, (l, p, nt, mt, dump))
                     for p, output in ops for dense in (False, True) for dump in (0, 1)
-                    if (not dump or (not dense and output == "bf16")) and (not dense or output != "partials")
+                    if (not dump or (not dense and output == "bf16")) and (not dense or not output.endswith("partials"))
                     for l in range(10, 15) for nt in range(1, p + 1) for mt in ((1,) if dump else (1, 2, 4))}
         if producers.keys() != expected:
             failures.append(f"missing or unexpected producers: {sorted(producers.keys() ^ expected)}")
@@ -196,8 +210,8 @@ def main():
         if failures:
             raise ValueError("\n".join(failures))
         if args.baseline:
-            bf16 = sum(not dense and output == "bf16" for dense, output, _ in producers)
-            print(f"PASS {args.target}: {bf16} identical BF16/dump producer instruction streams and VGPR allocations")
+            same = sum(not dense and output == "bf16" for dense, output, _ in producers)
+            print(f"PASS {args.target}: {same} identical BF16/dump producer instruction streams and VGPR allocations")
         print(f"PASS {args.target}: {len(producers)} producer variants passed the ISA and resource checks", flush=True)
         if not args.compile_only:
             binary = Path(tmp) / "test_rdna_regdirect_a4"

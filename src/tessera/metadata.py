@@ -581,6 +581,8 @@ TESSERA_BF16 = "TESSERA_BF16"
 #: See docs/measurements/2026-10-04-e4m3-decode-once-prefill.md (PB 58e2764f9fd7).
 DECODE_ONCE_MIN_M = 256
 
+_PUBLISHED_NVFP4 = (NVFP4_ACTIVATION_CONTRACT, NVFP4_T2)
+
 ROUTES: dict[str, dict] = {
     TESSERA_NVFP4: {
         "grids": ("E2M1x2",), "plane": "LUT",
@@ -590,7 +592,8 @@ ROUTES: dict[str, dict] = {
         "tile": "native E2M1x2 window words, LUT16 group-16 scales and per-role global",
         "columns_multiple": 64,
         "activation_contract": NVFP4_ACTIVATION_CONTRACT,
-        "activation_contracts": (NVFP4_ACTIVATION_CONTRACT, NVFP4_T2),
+        "published_activation_contracts": _PUBLISHED_NVFP4,
+        "activation_contracts": (*_PUBLISHED_NVFP4, BF16_ACTIVATION_CONTRACT),
     },
     TESSERA_FP8: {
         "grids": ("E4M3",), "plane": "CHANNEL",

@@ -251,12 +251,13 @@ class PreparedGroupedWindowGemm:
     #: at ``__call__`` rather than mis-read.
     word_layout: str = "legacy"
     #: The ``e2m1`` family's scale (E2M1x2 window body over LUT16): per expert,
-    #: the group-16 nibble plane (uint8 ``[E, rows * cols / 32]``), the
+    #: the nibble plane (uint8 ``[E, rows * cols / (2 * half)]``), the
     #: 16-entry UE4M3 table (uint8 ``[E, 16]``) and the fp32 global.  ``None``
     #: on the other two families, whose scale is ``scale_all``.
     scale_plane_all: "torch.Tensor | None" = None
     scale_lut_all: "torch.Tensor | None" = None
     global_all: "torch.Tensor | None" = None
+    half: int = 16
 
     def __post_init__(self):
         require_block_sizes(self.block_m, self.block_n, self.block_k)
@@ -431,6 +432,7 @@ def prepare_grouped_window_gemm_from_soa(
     scale_plane_all: "torch.Tensor | None" = None,
     scale_lut_all: "torch.Tensor | None" = None,
     global_all: "torch.Tensor | None" = None,
+    half: int = 16,
     word_layout: str = "legacy",
 ) -> PreparedGroupedWindowGemm:
     """A prebuilt SoA stack -- what a loader fills incrementally -- validated
@@ -487,7 +489,9 @@ def prepare_grouped_window_gemm_from_soa(
     plane("native_all", native_all, u8, (experts, 256) if family == "e4m3" else None)
     plane("scale_all", scale_all, (torch.float32,), None if e2m1 else (experts, rows))
     if e2m1:
-        plane("scale_plane_all", scale_plane_all, u8, (experts, rows * (cols // 16) // 2))
+        if type(half) is not int or half not in (16, 32, 64) or cols % half:
+            raise GrammarError("half must be 16, 32 or 64 and divide cols")
+        plane("scale_plane_all", scale_plane_all, u8, (experts, rows * (cols // half) // 2))
         plane("scale_lut_all", scale_lut_all, u8, (experts, 16))
         plane("global_all", global_all, (torch.float32,), (experts,))
 
@@ -539,7 +543,7 @@ def prepare_grouped_window_gemm_from_soa(
         perm_all=perm_all, rows=rows, cols=cols, experts=experts, window_bits=window_bits,
         family=family, block_m=block_m, block_n=block_n, block_k=block_k,
         quantizer=quantizer if family == "e4m3" else "native",
-        scale_plane_all=scale_plane_all, scale_lut_all=scale_lut_all, global_all=global_all,
+        scale_plane_all=scale_plane_all, scale_lut_all=scale_lut_all, global_all=global_all, half=half,
         word_layout=str(word_layout),
     )
 

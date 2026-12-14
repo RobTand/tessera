@@ -1051,9 +1051,9 @@ def fragment_hashes() -> dict:
 
 
 def fragment_a4_hashes(half=16) -> dict:
-    """Compare resident W4A4 row pairs and scales to the serialized unit."""
+    """Compare RDNA E2M1 row pairs and scales to the serialized unit."""
     from dataclasses import replace
-    from tessera.compact_prep import WindowLutUnit
+    from tessera.compact_prep import WindowLutUnit, parse_compact_wire, prepare_window_lut_compact
     from tessera.decode import decode_codes_mixed
     from tessera.encode import encode_unit
     from tessera.export import _plan_for
@@ -1082,6 +1082,11 @@ def fragment_a4_hashes(half=16) -> dict:
         units.append(WindowLutUnit(repack_window_body(u.body_bits, u.rates), u.window_codes.byte(),
                                    pack_scale_nibbles(u.scale_refine, rows, cols, u.half), lut_scale_bytes(u.scale_lut, "cpu"),
                                    u.scale_global, u.window_bits, rows, cols, grid.arity, u.half, None, 0))
+        if half != 16:
+            compact = prepare_window_lut_compact(parse_compact_wire(blob, "cpu"), device="cpu", preserve_groups=True)
+            if compact.half != half or not torch.equal(compact.scale_plane, units[-1].scale_plane):
+                raise AssertionError("RDNA compact intake changed the scale groups")
+            units[-1] = compact
         nibbles = e2m1_nibbles(decode_codes_mixed(u, parsed.forests, parsed.code), parsed.grid)
         scales = u.scale_lut[u.scale_refine.long()].reshape(rows, -1)
         references.append(torch.cat((nibbles, scales), dim=1).numpy().tobytes())
@@ -1130,7 +1135,7 @@ def rdna_routed_table_hashes() -> dict:
     from tessera.lane_planes import lut_scale_bytes, pack_scale_nibbles
     from tessera.resident_pricing import rdna_routed_stack_resident_bytes
     from tessera.serving.rdna_target import pack_routed_stacks
-    from tessera.table_plan import rdna_routed_table_plan
+    from tessera.table_plan import rdna_routed_table_plan, rdna_table_bank_plan
     from tessera.unit_artifact import build_unit_artifact, parse_unit_artifact, parse_unit_metadata
     from tessera.unit_codec import served_table_sha256
 
@@ -1201,7 +1206,7 @@ def rdna_routed_table_hashes() -> dict:
                        for e, d in enumerate(row)]
             published = {"value": "TESSERA_BF16", "e4m3": "TESSERA_FP8", "e2m1": "TESSERA_NVFP4"}[family]
             priced = rdna_routed_stack_resident_bytes(published, len(gate), layouts, backend="gfx1201",
-                                                      table_plan=rdna_routed_table_plan)[0]
+                                                      table_plan=rdna_table_bank_plan if family == "e2m1" else rdna_routed_table_plan)[0]
             if condition == "indexed":
                 result[label + "indices"] = [wire.table_index.tolist() for wire in (w13, w2)]
             actual = module.prepared_bytes(w13, w2)

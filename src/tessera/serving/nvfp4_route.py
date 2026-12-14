@@ -1,7 +1,7 @@
-"""The native fused Tessera NVFP4 W4A4 dense route.
+"""Dense NVFP4 weights with W4A4 or RDNA BF16 inputs.
 
 E2M1x2 WINDOW L14 wires over LUT16 are prepared into rank-local packed
-inputs and served by the block-scaled FP4 tensor-core library. Each fused
+inputs. RDNA can read BF16 activations directly. Each fused
 role retains its LUT. T1 uses the ratio of the weight and activation globals.
 T2 uses the weight global and two dynamic activation multipliers per row.
 
@@ -18,7 +18,7 @@ from typing import Optional
 import torch
 
 from .short_conv_profile import install_short_conv_profile_output
-from .scheme import MODES, checkpoint_shared_tables
+from .scheme import BF16_ACTIVATION_CONTRACT, MODES, checkpoint_shared_tables
 from .residency import layer_resident_tensors
 from ..kernel_a4 import a4_quantize_activation
 from ..kernel_buffers import require_resolved
@@ -160,7 +160,8 @@ def build_tessera_nvfp4_method(scheme, prefix: str, mode: str):
         raise ValueError(f"{prefix}: the NVFP4 route serves {TESSERA_NVFP4}, not {declared['family']}")
     operator = declared["activation_contract"]
     two_term = window_nvfp4_two_term(declared, prefix, mode)
-    has_scale = not two_term or scheme.get("load_input_global_scale", False)
+    w4a16 = operator == BF16_ACTIVATION_CONTRACT
+    has_scale = operator == ACTIVATION_CONTRACT or scheme.get("load_input_global_scale", False)
     columns, wire_bytes = declared["columns"], declared["wire_bytes"]
     assert columns % GROUP_SIZE == 0
 
@@ -170,7 +171,7 @@ def build_tessera_nvfp4_method(scheme, prefix: str, mode: str):
     from . import native_ops
 
     class TesseraNvfp4LinearMethod(LinearMethodBase):
-        """W4A4 Tessera linear."""
+        """Tessera linear with E2M1 weights."""
 
         note_dispatch = None
 
@@ -212,6 +213,7 @@ def build_tessera_nvfp4_method(scheme, prefix: str, mode: str):
         def process_weights_after_loading(self, layer) -> None:
             """Prepare the rank-local WINDOW roles for the checkpoint operator."""
             device = layer.wire_bytes.device
+            gs = None
             scale = layer.trellis_input_global_scale if has_scale else None
             if has_scale:
                 gs = float(scale.data.reshape(-1)[0])
@@ -223,19 +225,21 @@ def build_tessera_nvfp4_method(scheme, prefix: str, mode: str):
                 scale = None
                 native_ops.require_window_nvfp4_t2_device(device, prefix)
                 extension(device)
-            elif device.type != "cuda":
+            elif not w4a16 and device.type != "cuda":
                 device = torch.device("cuda")
             blob = layer.wire_bytes.detach().cpu()
             from ..compact_prep import prepare_window_lut_compact
 
-            members = parse_compact_blob_for_scheme(
-                blob.contiguous().numpy().tobytes(), scheme, prefix, device=device,
-                shared_tables=checkpoint_shared_tables())
-            plan = layer.tessera_shard_plan
             from . import rdna_a4_dispatch as rd_a4
             from . import rdna_target as rd_target
 
             on_rdna = rd_target.is_rdna_device(device)
+            if w4a16 and not on_rdna:
+                raise ValueError(f"{prefix}: {operator} with NVFP4 weights requires an RDNA device")
+            members = parse_compact_blob_for_scheme(
+                blob.contiguous().numpy().tobytes(), scheme, prefix, device=device,
+                shared_tables=checkpoint_shared_tables(), rdna=on_rdna)
+            plan = layer.tessera_shard_plan
             if not two_term:
                 if on_rdna:
                     native_ops._require_platform_backs(
@@ -243,24 +247,19 @@ def build_tessera_nvfp4_method(scheme, prefix: str, mode: str):
                 else:
                     native_ops.require_native_fp4_quant(f"{prefix}: the Tessera NVFP4 route's A side")
 
+            options = {"preserve_groups": True} if on_rdna else {}
+
             def local_units():
                 for name, member in members:
                     shard = plan.role(name)
                     cut = (shard.lo, shard.hi)
                     yield (name, prepare_window_lut_compact(member, rows=cut if plan.axis == "row" else None,
                                                             cols=cut if plan.axis == "column" else None, device=device,
-                                                            tail=e2m1_tail(on_rdna)))
+                                                            tail=e2m1_tail(on_rdna), **options))
 
             if on_rdna:
-                def _warm_rdna_a4(dev):
-                    from .. import rdna_quant, rdna_regdirect_a4
-
-                    probe = torch.empty(1, device=dev, dtype=torch.bfloat16)
-                    rdna_quant._extension(probe)
-                    rdna_regdirect_a4._extension(probe)
-
                 prepared = rd_a4.prepare_rdna_a4_dense(
-                    list(local_units()), device=device, input_global=gs, context=prefix, warm=_warm_rdna_a4,
+                    list(local_units()), device=device, input_global=None if w4a16 else gs, context=prefix, w4a16=w4a16,
                 )
                 layer.tessera_a4_roles = prepared
                 layer.tessera_symbol, layer.tessera_decoder = prepared.launch_pair

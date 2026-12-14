@@ -1221,11 +1221,11 @@ inline at::Tensor aligned(const at::Tensor& t, uintptr_t bytes) {
 
 // Refuse fragment planes whose extents differ from the seed geometry [E, seed_tiles, P, groups, tail...] before a
 // kernel reads them by raw pointer: the tiles of `rows`, the index planes of each expert, the table bank
-// [1 or E, 1 or P, 2**window] and a 1-D words plane that holds each group at rate 1 or more. The exact word
+// [U, 1 or P, 2**window] and a 1-D words plane that holds each group at rate 1 or more. The exact word
 // span is a content rule of check_rdna_indices. wire holds words, seeds, kperm, rate_offsets, expert_offsets
 // and tables first.
 inline void require_fragment_extents(const std::vector<at::Tensor>& wire, size_t planes, at::IntArrayRef seed_tail,
-                                     int rows, int window, int64_t words_per_slot_rate) {
+                                     int rows, int window, int64_t words_per_slot_rate, bool has_table_index = false) {
     TORCH_CHECK(wire.size() == planes && wire[1].dim() == int64_t(4 + seed_tail.size()) && wire[5].dim() == 3,
                 "invalid RDNA wire, seeds or tables");
     const auto& seeds = wire[1];
@@ -1250,7 +1250,8 @@ inline void require_fragment_extents(const std::vector<at::Tensor>& wire, size_t
     const int64_t min_words = e * tiles * proj * groups * words_per_slot_rate;
     TORCH_CHECK(wire[0].dim() == 1 && wire[0].numel() >= min_words, "RDNA words need a 1-D plane of at least ",
                 min_words, " entries, got ", wire[0].sizes());
-    TORCH_CHECK((tables.size(0) == 1 || tables.size(0) == e) && tables.size(2) == (1 << window),
+    const auto u = tables.size(0);
+    TORCH_CHECK((has_table_index ? 1 <= u && u <= e : u == 1 || u == e) && tables.size(2) == (1 << window),
                 "invalid RDNA table shape");
     TORCH_CHECK(tables.size(1) == 1 || tables.size(1) == proj, "invalid RDNA table projection count");
 }

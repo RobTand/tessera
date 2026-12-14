@@ -147,6 +147,7 @@ def rdna_regdirect_stack_bytes(
     tables_per_expert: int | None = None,
     backend: str = "gfx1201",
     half: int = 16,
+    table_index: bool = False,
 ) -> int:
     """Exact resident GPU bytes of one RDNA Wave32 register-direct stack.
 
@@ -172,7 +173,11 @@ def rdna_regdirect_stack_bytes(
         raise ValueError("RDNA rates need one schedule or one per expert")
     te = e if table_experts is None else _exact_int(table_experts, "table_experts")
     pt = p if tables_per_expert is None else _exact_int(tables_per_expert, "tables_per_expert")
-    if te not in (0, 1, e):
+    if type(table_index) is not bool:
+        raise ValueError("RDNA table_index must be a bool for pricing")
+    if table_index and family != "TESSERA_NVFP4":
+        raise ValueError("RDNA table_index requires paired E2M1 weights")
+    if te not in (0, 1, e) and not (table_index and 0 < te < e):
         raise ValueError("RDNA table_experts must be 0, 1 or the expert count")
     if pt not in (1, p):
         raise ValueError("RDNA tables_per_expert must be 1 or the projection count")
@@ -183,7 +188,7 @@ def rdna_regdirect_stack_bytes(
         # Only tile zero stores seeds. All tiles store packed scale indices.
         scales = _lut_scale_bytes(tiles * RDNA_TILE_ROWS, g * RDNA_GROUP_COLS, half)
         return (64 * tiles * p * rate_sum + e * p * (32 * g + scales)
-                + 4 * e * (2 * g + 1) + 8 * (e + 1)
+                + 4 * e * (2 * g + 1 + table_index) + 8 * (e + 1)
                 + te * pt * (1 << wb) + 20 * e * p)
     table_elem = 2 if family == "TESSERA_BF16" else 1
     return (128 * tiles * p * rate_sum + 32 * p * e * g + 4 * e * (2 * g + 1) + 8 * (e + 1)
@@ -278,8 +283,8 @@ def rdna_routed_stack_resident_bytes(
     ``ResidentRdnaA4MoE.resident_bytes()``) across the packed ``w13`` and ``w2``
     stacks. ``stack_bytes`` counts ``moe_route._expert_inverse`` (``4 * experts``)
     for ``TESSERA_BF16``/``TESSERA_FP8`` and ``0`` for ``TESSERA_NVFP4``.
-    ``table_plan`` is the runtime's rule (``table_plan.rdna_routed_table_plan``,
-    passed down so this module stays a leaf) over each layout's ``table_sha256``:
+    Pass ``rdna_table_bank_plan`` for NVFP4 and ``rdna_routed_table_plan`` otherwise.
+    The plan uses each layout's ``table_sha256`` to price
     the banks ``rdna_target.pack_routed_stacks`` holds (tessera#2560).  A stack
     prices every gate, up and down projection of every expert, or nothing.
     Each group is priced at its own window width, as the owner packs it.
@@ -295,7 +300,12 @@ def rdna_routed_stack_resident_bytes(
     layouts = list(layouts)
     if not layouts:
         return 0, 0
-    experts13, tables13, experts2, shared = table_plan(routed_table_keys(layouts, experts))
+    plan = table_plan(routed_table_keys(layouts, experts))
+    if family == "TESSERA_NVFP4":
+        experts13, tables13, experts2, shared, idx13, idx2 = plan
+    else:
+        experts13, tables13, experts2, shared = plan
+        idx13 = idx2 = None
     parts = {}
     for part in layouts:
         projection, group = part["projection"], "w2" if part["projection"] == "down_proj" else "w13"
@@ -325,9 +335,11 @@ def rdna_routed_stack_resident_bytes(
         raise ValueError(f"RDNA routed w2 cannot read the w13 tables: their windows are {bits13} and {bits2} bits")
     units_bytes = (
         rdna_regdirect_stack_bytes(family, inter, gate, projection_group="gate_up", window_bits=bits13, half=half13,
-                                   experts=experts, table_experts=experts13, tables_per_expert=tables13, backend=backend)
+                                   experts=experts, table_index=idx13 is not None,
+                                   table_experts=experts13, tables_per_expert=tables13, backend=backend)
         + rdna_regdirect_stack_bytes(family, hidden, down, projection_group="down", window_bits=bits2, half=half2,
-                                     experts=experts, table_experts=0 if shared else experts2, backend=backend))
+                                     experts=experts, table_index=idx2 is not None,
+                                     table_experts=0 if shared else experts2, backend=backend))
     return units_bytes, 0 if family == "TESSERA_NVFP4" else 4 * experts
 
 

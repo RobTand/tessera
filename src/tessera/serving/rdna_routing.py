@@ -173,7 +173,7 @@ def _check_routing_inputs(x, expert_ids, routing_weights, router_logits, w13_pla
 def run_routed(backend, project, x, expert_ids, routing_weights, shared, w13_planes, w2_planes,
                inter, hidden, w13_window_bits, w2_window_bits, input_globals, input_weight, swiglu_limit,
                router_logits, top_k, scoring_func, renormalize, routed_scaling_factor, bias, expert_inverse,
-               dtypes=(torch.bfloat16,)):
+               dtypes=(torch.bfloat16,), *, weighted_down=False):
     _check_routing_inputs(x, expert_ids, routing_weights, router_logits, w13_planes, hidden, input_weight,
                           top_k, scoring_func, renormalize, routed_scaling_factor, bias, expert_inverse, dtypes)
     if x.shape[0] == 0:
@@ -181,7 +181,7 @@ def run_routed(backend, project, x, expert_ids, routing_weights, shared, w13_pla
     if router_logits is None:
         if input_weight:
             x = x * routing_weights.float().reshape(-1, 1).to(x.dtype)
-            if input_globals:  # The A4 down projection always applies the route weights.
+            if weighted_down:
                 routing_weights = torch.ones_like(routing_weights)
         rt = backend.route(expert_ids, routing_weights, w13_planes[1].shape[0])
     else:
@@ -212,6 +212,7 @@ def _check_inputs(x, logits, experts, hidden, device):
 class ResidentRdnaMoE:
     supports_shared_fold = False
     _input_globals = ()
+    w4a16 = False
 
     @property
     def _op(self):
@@ -236,7 +237,7 @@ class ResidentRdnaMoE:
     def __call__(self, x, expert_ids, routing_weights, *, shared=None, apply_router_weight_on_input=False,
                  swiglu_limit=None):
         _check_modular_inputs(x, expert_ids, routing_weights, self.hidden, self.device,
-                              bool(apply_router_weight_on_input), modular_dtypes(self.family, self.two_term),
+                              bool(apply_router_weight_on_input), modular_dtypes("value" if self.w4a16 else self.family, self.two_term),
                               input_weight_error=ValueError)
         limit = checked_swiglu_limit(None if swiglu_limit == inf else swiglu_limit)
         if x.shape[0] == 0:

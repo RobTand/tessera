@@ -1860,7 +1860,7 @@ def routed_stack_resident_bytes(family: str, experts: int, layouts, *,
     composed tables. Raw compact planes and run offsets have no retained
     owner after cutover. The one inverse is the only stack-wide tensor. CUDA E2M1 is priced by :func:`_e2m1_stack_resident_bytes`.
     RDNA (``gfx1151``/``gfx1201``): priced directly from ``rdna_routed_stack_resident_bytes``
-    over rank-local cuts, holding the tables ``table_plan.rdna_routed_table_plan`` keeps,
+    over rank-local cuts, with the same table plan as the resident owner,
     without vendor-locking portable ``native_library`` metadata.  On every backend the
     library and the activation contract are the planner's (``metadata.routed_native_library``,
     ``metadata.module_activation_contract``); ``None`` is the legacy omission.
@@ -1890,12 +1890,12 @@ def routed_stack_resident_bytes(family: str, experts: int, layouts, *,
             stack -= 4 * count
         return units, stack
     if is_rdna_pricing_backend(backend):
-        from tessera.table_plan import rdna_routed_table_plan
+        from tessera.table_plan import rdna_routed_table_plan, rdna_table_bank_plan
 
         cuts = [routed_unit_rank_cut(layout, tp_size, tp_rank) for layout in layouts]
         return rdna_routed_stack_resident_bytes(
             family, experts, cuts, backend=backend, activation_contract=activation_contract,
-            table_plan=rdna_routed_table_plan,
+            table_plan=rdna_table_bank_plan if family == NVFP4 else rdna_routed_table_plan,
         )
     if activation_contract == FP8_T2:
         from tessera.fragment_geometry import regdirect_stack_resident_bytes

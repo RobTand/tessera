@@ -168,11 +168,11 @@ def _assert_served_equals_priced(device: torch.device, platform: str, *, warm=No
              "rates": rates_dn[e], "window_bits": 14, "table_sha256": table_sha256(d[e])}
             for e in range(experts)
         ]
-        from tessera.table_plan import rdna_routed_table_plan
+        from tessera.table_plan import rdna_routed_table_plan, rdna_table_bank_plan
 
         priced_units, priced_stack = rdna_routed_stack_resident_bytes(
             pub_family, experts, layouts, backend=platform, activation_contract=contract,
-            table_plan=rdna_routed_table_plan,
+            table_plan=rdna_table_bank_plan if family == "e2m1" else rdna_routed_table_plan,
         )
         assert priced_units == owner.resident_bytes()
         assert priced_stack == expected_stack

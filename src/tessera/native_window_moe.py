@@ -369,6 +369,7 @@ class WindowUnitAxis:
             slot["table"] = torch.zeros(0, dtype=torch.bfloat16, device=device)
             slot["codes"] = torch.empty((e, unit.codes.numel()), dtype=torch.uint8, device=device)
             slot["native"] = empty_u8
+            slot["half"] = int(unit.half)
             slot["scale_plane"] = torch.empty((e, unit.scale_plane.numel()), dtype=torch.uint8,
                                               device=device)
             slot["scale_lut"] = torch.empty((e, 16), dtype=torch.uint8, device=device)
