@@ -3268,6 +3268,7 @@ ts_py_library(
         "test_expert_cache.py",
         "test_expert_classes.py",
         "test_expert_identity_binding.py",
+        "test_expert_parallel_moe.py",
         "test_export.py",
         "test_export_attention_owners.py",
         "test_export_construction_gate.py",
@@ -7313,6 +7314,63 @@ ts_py_library(
         "//src/tessera:serving_plan",
         "//src/tessera:unit_artifact",
         "//src/tessera:wire_recipes",
+    ],
+)
+
+ts_py_test(
+    name = "test_expert_parallel_moe",
+    path = "tests/test_expert_parallel_moe.py",
+    library = ":test_expert_parallel_moe_lib",
+    deps = [
+        "//src/tessera:identity",
+        "//src/tessera:serving/tied_vocab",
+    ],
+    lane = "torch",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_test(
+    name = "test_expert_parallel_moe.bytes",
+    path = "tests/test_expert_parallel_moe.py",
+    library = ":test_expert_parallel_moe_lib",
+    deps = [
+        "//src/tessera:identity",
+        "//src/tessera:serving/tied_vocab",
+    ],
+    lane = "bytes",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_library(
+    name = "test_expert_parallel_moe_lib",
+    srcs = [
+        "test_expert_parallel_moe.py",
+    ],
+    deps = [
+        "//src/tessera:__init__",
+        "//src/tessera:errors",
+        "//src/tessera:export_serving",
+        "//src/tessera:fused_frame",
+        "//src/tessera:metadata",
+        "//src/tessera:routed_fused",
+        "//src/tessera:routed_fused_e2m1",
+        "//src/tessera:serving/__init__",
+        "//src/tessera:serving/backend",
+        "//src/tessera:serving/dispatch_spec",
+        "//src/tessera:serving/moe_route",
+        "//src/tessera:serving/native_ops",
+        "//src/tessera:serving/nvfp4_moe_route",
+        "//src/tessera:serving/residency",
+        ":_routed_classes_plugin_fixture",
+        ":serving_nvfp4_moe_route_support",
+        ":window_lut_reference",
+        ":window_nvfp4_serving_support",
     ],
 )
 
@@ -11581,6 +11639,7 @@ ts_py_library(
         "test_expert_cache.py",
         "test_expert_classes.py",
         "test_expert_identity_binding.py",
+        "test_expert_parallel_moe.py",
         "test_export.py",
         "test_export_attention_owners.py",
         "test_export_construction_gate.py",

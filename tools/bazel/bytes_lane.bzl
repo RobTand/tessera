@@ -49,6 +49,7 @@ BYTES_UNCOLLECTABLE = {
     "tests/test_expert_axis.py": "skips without torch",
     "tests/test_expert_cache.py": "skips without torch",
     "tests/test_expert_identity_binding.py": "skips without torch",
+    "tests/test_expert_parallel_moe.py": "skips without torch",
     "tests/test_export.py": "imports torch",
     "tests/test_export_attention_owners.py": "skips without torch",
     "tests/test_export_construction_gate.py": "skips without torch",
