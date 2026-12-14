@@ -794,7 +794,7 @@ def prepare_window_lut_compact(wire: CompactWire, *, rows=None, cols=None,
     if plane_kind is not ScalePlaneKind.LUT:
         raise GrammarError(
             "prepare_window_lut_compact reads the LUT scale plane (a UE4M3 "
-            f"table per unit and a nibble per 16 weights); this unit carries an "
+            f"table per unit and a nibble per scale group); this unit carries an "
             f"{plane_kind.name} plane")
     grid = metadata.grid
     if not (grid.name.startswith("E2M1") and int(grid.arity) == 2):

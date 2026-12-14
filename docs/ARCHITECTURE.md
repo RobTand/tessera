@@ -10427,7 +10427,8 @@ It refuses 0x00 outside the global range and 0xFF (NaN). The low source
 nibble holds the even column. The high output nibble holds the even row.
 `identity-v1` writes eight bits per pair (q256 = 1024 per weight) and
 `table[s] = s & 255` for all 16,384 states. Its fixture digest covers the
-complete transition table. The integer path preserves both signs of zero
+complete transition table. Only `identity-v1` can use that table at minor 10.
+The integer path preserves both signs of zero
 and skips rotation, fitting and Viterbi. `export.unpack_mxfp4` recovers
 both source byte tensors. `wire_recipes.identity_v1_recipe()` describes
 the wire without changing the runtime contract.

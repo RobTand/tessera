@@ -61,6 +61,7 @@ from .alphabet import (
     PayloadGrid,
     build_forest,
     grid_cache_key,
+    require_mx_grid,
 )
 from .diagonals import (
     Diagonals,
@@ -3663,6 +3664,8 @@ def _encode_unit_steps(
 
     peak = _grid_peak(grid)
     scale_plane = ScalePlaneKind(scale_plane)
+    if scale_plane is ScalePlaneKind.MX:
+        require_mx_grid(grid, purpose="the MX scale plane")
     if scale_grid is not None:
         if scale_grid not in ("po2", "ue4m3"):
             raise GrammarError(f"unknown scale_grid {scale_grid!r}")
@@ -3772,11 +3775,6 @@ def _encode_unit_steps(
             )
         base_byte = torch.zeros(0, dtype=torch.uint8, device=device)
     elif scale_plane is ScalePlaneKind.MX:
-        from .alphabet import require_mx_grid
-
-        # The OCP MXFP8 plane (tessera#443): E4M3 elements under one E8M0
-        # per 32.  Each refusal is where the bytes are decided, by name.
-        require_mx_grid(grid, purpose="the MX scale plane")
         if group != GROUP_WEIGHTS:
             raise GrammarError(
                 f"the MX scale plane is one E8M0 word per {GROUP_WEIGHTS} weights "

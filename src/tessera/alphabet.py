@@ -518,10 +518,8 @@ def require_mx_grid(grid, *, purpose: str, error: "type[Exception]" = GrammarErr
     scales, and the plane's whole reason to exist is the tile a block-scaled
     tensor core consumes, so it is defined on the hardware byte grid whose
     values are E4M3's -- ``E4M3_GRID`` or a grid carrying its values and its
-    native map.  An E2M1 unit under it would be MXFP4 with the wrong K (OCP
-    MXFP4 is K32 too, but that is a different tile, a different kernel and a
-    different measurement, none of which this tree has); a BF16 unit has no
-    byte tile at all.  The encoder, the writer, the reader and the
+    native map. E2M1 pairs use a K32 LUT for MXFP4 input. A BF16 unit has no
+    byte tile. The encoder, the writer, the reader and the
     materialiser all refuse from here, so the four cannot disagree.
     """
     require_hardware_byte_grid(grid, purpose=f"ScalePlaneKind.MX: {purpose}", error=error)

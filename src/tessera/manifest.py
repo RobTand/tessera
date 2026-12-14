@@ -360,7 +360,6 @@ def lut_span(table: bytes, packed) -> int:
     return (table[max(indices)] >> 3) - (table[min(indices)] >> 3)
 
 
-
 #: Identity of the encoder that wrote units before the fixture field existed (#101).
 UNTAGGED_ENCODER_ID = bytes.fromhex(
     "b2cee3a2f5998f03747449ba1206c0cd7ad20cc6665e953c71042b5d81816177"
@@ -862,6 +861,7 @@ class Manifest:
         Minor 9 (2026-12-13, tessera#2934) appends the shared-alphabet
         digest, without which a reader would take the empty ALPHABET plane
         for the table, so a manifest carrying one declares the minor that can.
+        Minor 10 declares the table location, scale grid, exponent span and body recipe.
         """
         if self.scale_grid is not None:
             return SCALE_GRID_SCHEMA_MINOR
@@ -1044,9 +1044,11 @@ class Manifest:
         shared = self.shared_alphabet_sha256
         if alphabet is None or alphabet.element_count != (0 if shared else len(IDENTITY_V1)):
             raise ManifestError("minor 10 requires one inline or shared L14 ALPHABET")
+        identity_table = (shared or alphabet.content_digest) == IDENTITY_V1_SHA256
+        if identity_table != (self.body_recipe == "identity-v1"):
+            raise ManifestError("the identity-v1 table and body_recipe disagree")
         if self.body_recipe == "identity-v1":
-            if ((shared or alphabet.content_digest) != IDENTITY_V1_SHA256 or set(self.rates) != {8}
-                    or self.branch.root_q256 != 2048 or self.branch.rotation is not RotationState.NONE
+            if (set(self.rates) != {8} or self.branch.root_q256 != 2048 or self.branch.rotation is not RotationState.NONE
                     or self.reach or k != 32 or self.scale_grid != "po2"
                     or any(p.element_count for p in self.planes if p.kind in
                            (PlaneKind.DIAG_SU, PlaneKind.DIAG_SV, PlaneKind.RELEASE))):
