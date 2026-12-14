@@ -474,22 +474,24 @@ __device__ __forceinline__ WaveHistorySource wave_history_source(
 
 template<int R>
 __device__ __forceinline__ Vec<uint16_t, 8> load_wave_history(
-        const uint32_t* prev_words, int prev_wave, const int16_t* seed, bool use_seed, int lane, int window) {
+        const uint32_t* prev_words, int prev_wave, const int16_t* seed, bool use_seed, int lane, int window,
+        bool check_lane = true) {
     Vec<uint16_t, 8> history{};
-    if (((lane & 15) + 1) * R >= window) return history;
+    if (check_lane && ((lane & 15) + 1) * R >= window) return history;
     if (use_seed) {
         __builtin_memcpy(&history, __builtin_assume_aligned(seed, 16), 16);
         return history;
     }
     // Lane zero inserts R new bits. Only the last ceil((L-R)/R) codes can survive.
     const int taps = (window - 1) / R;
+    const int pwave = __builtin_amdgcn_readfirstlane(prev_wave);
     auto append = [&](int t) {
-        uint64_t bits = wire_bits<R, false>(prev_words + (lane & 16) + (15 - t), prev_wave);
+        uint64_t bits = wire_bits<R, false>(prev_words + (lane & 16) + (15 - t), pwave);
         #pragma unroll
         for (int j = 0; j < 8; ++j)
             history[j] |= uint16_t(unsigned((bits >> (j * R)) & ((1u << R) - 1)) << (t * R));
     };
-    if constexpr (R >= 4) {
+    if constexpr (R == 4 || R >= 7) {
         #pragma unroll
         for (int t = 0; t < (14 - 1) / R; ++t)
             if (t < taps) append(t);

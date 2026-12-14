@@ -329,11 +329,15 @@ __device__ __forceinline__ void kernel_impl(Params p, unsigned items) {
         int dump_n = 0;
         if constexpr (Dump) dump_n = tile * 64 + wave * 16 + (lane & 15);
         const auto* plane = reinterpret_cast<const uint32_t*>(p.words) + p.expert_offsets[e] + tile * P * stride;
+        // Pack history mode and seed stride into one SGPR (0: previous wave words, 16: compact seed, 64: full seed)
+        // and share one 64-bit base pointer across both modes so kernel_paired keeps zero SGPR spills.
         const bool compact = p.seed_waves == 1;
-        const auto prev = wave_history_source(plane, P * stride, tile, wave, compact);
-        const int64_t seed_tile = int64_t(e) * p.seed_tiles + (compact ? 0 : tile);
-        const int64_t seed_stride = compact ? 16 : 64;
-        const int16_t* seeds = p.seeds + seed_tile * P * p.groups * seed_stride + (compact ? 0 : wave * 16);
+        const int seed_step = !compact ? 64 : ((!tile && !wave) ? 16 : 0);
+        const void* hist_base = seed_step
+            ? static_cast<const void*>(
+                  p.seeds + (int64_t(e) * p.seed_tiles + (compact ? 0 : int64_t(tile))) * P * p.groups * seed_step
+                          + (compact ? 0 : wave * 16))
+            : static_cast<const void*>(wave ? plane : (plane - P * stride));
         const int part = int(slice) * per_slice + j;
         const int first_group = Dump ? 0 : int((uint64_t(p.groups) * part) >> part_shift);
         const int last_group = Dump ? p.groups : int((uint64_t(p.groups) * (part + 1)) >> part_shift);
@@ -341,10 +345,13 @@ __device__ __forceinline__ void kernel_impl(Params p, unsigned items) {
         int s = first_group, last = last_group;
         while (s < last) {
             int r = prefix[s + 1] - prefix[s], stop = run_end(prefix, s, last, r);
+            // Compute one lane-active mask per rate run instead of letting LICM hoist eight
+            // per-rate masks and vector prev_wave offsets into prologue SGPRs/VGPRs.
+            const bool need_hist = ((lane & 15) + 1) * r < L;
+            const int prev_wave = __builtin_amdgcn_readfirstlane((wave - 1) & 3);
             auto run = [&](auto tag) {
                 constexpr int R = decltype(tag)::value;
                 const uint32_t* first = plane + (int64_t(prefix[s]) + wave * (8 * R) / 32) * 32 + lane;
-                const uint32_t* prev_first = prev.plane + (int64_t(prefix[s]) + prev.wave * (8 * R) / 32) * 32;
                 struct Group {
                     uint64_t bits[P];
                     Activation a[prefetched];
@@ -358,9 +365,16 @@ __device__ __forceinline__ void kernel_impl(Params p, unsigned items) {
                     for (int proj = 0; proj < P; ++proj) {
                         g.bits[proj] = wire_bits<R, MT == 1 && !Dump>(
                             first + proj * stride + int64_t(step - s) * (32 * R), wave);
-                        auto seed = seeds + (int64_t(proj) * p.groups + step) * seed_stride + (lane >> 4) * 8;
-                        auto psrc = prev_first + proj * stride + int64_t(step - s) * (32 * R);
-                        g.history[proj] = load_wave_history<R>(psrc, prev.wave, seed, prev.use_seed, lane, L);
+                        if (seed_step) {
+                            const int16_t* seed = static_cast<const int16_t*>(hist_base)
+                                + (int64_t(proj) * p.groups + step) * seed_step + (lane >> 4) * 8;
+                            __builtin_memcpy(&g.history[proj], __builtin_assume_aligned(seed, 16), 16);
+                        } else if (need_hist) {
+                            const uint32_t* psrc = static_cast<const uint32_t*>(hist_base)
+                                + (int64_t(prefix[s]) + prev_wave * (8 * R) / 32) * 32
+                                + proj * stride + int64_t(step - s) * (32 * R);
+                            g.history[proj] = load_wave_history<R>(psrc, prev_wave, nullptr, false, lane, L, false);
+                        }
                     }
                     if constexpr (!Dump) {
                         #pragma unroll
