@@ -105,13 +105,7 @@ def test_class_launch_broadcasts_only_its_own_table(monkeypatch, family):
         owner = rf.FusedRoutedWindowMoE.from_bundles(b, b, b, expert_classes=classes)
         operands = [(c.table_gate, c.table_up, c.table_down) for c in owner.classes]
     else:
-        monkeypatch.setattr(fe, "fused_routed_e2m1_supported", lambda *_: None)
-        monkeypatch.setattr(fe, "_ext", lambda: None)
-        b = replace(projection((6, 6, 8, 8), family=family, cols=256, rows=256),
-                    scale_plane_all=torch.zeros(4, 2048, dtype=torch.uint8),
-                    scale_lut_all=torch.zeros(4, 16, dtype=torch.uint8), global_all=torch.ones(4))
-        b.codes_all[:2] = 0
-        b.codes_all[2:] = 1
+        b = _paired_projection(monkeypatch)
         owner = fe.FusedRoutedE2M1MoE.from_bundles(b, b, b, expert_classes=classes, two_term_act=True)
         operands = [(c.gate.codes, c.up.codes, c.down.codes) for c in owner.classes]
     for i, (gate, up, down) in enumerate(operands):
@@ -120,6 +114,42 @@ def test_class_launch_broadcasts_only_its_own_table(monkeypatch, family):
         assert torch.all((gate.view(torch.bfloat16) if family == "value" else gate) == i)
     storages = {t.untyped_storage().data_ptr(): t.untyped_storage().nbytes() for row in operands for t in row}
     assert sum(storages.values()) == 2 * gate.nbytes
+
+
+def _paired_projection(monkeypatch):
+    import torch
+    from routed_window_classes_support import projection
+    from tessera import routed_fused_e2m1 as fe
+
+    monkeypatch.setattr(fe, "fused_routed_e2m1_supported", lambda *_: None)
+    monkeypatch.setattr(fe, "_ext", lambda: None)
+    b = replace(projection((6, 6, 8, 8), family="e2m1", cols=256, rows=256),
+                scale_plane_all=torch.zeros(4, 2048, dtype=torch.uint8),
+                scale_lut_all=torch.zeros(4, 16, dtype=torch.uint8), global_all=torch.ones(4))
+    b.codes_all[:2] = 0
+    b.codes_all[2:] = 1
+    return b
+
+
+def test_crossed_tables_cannot_rebuild_as_a_single_broadcast(monkeypatch):
+    pytest.importorskip("torch")
+    from tessera import routed_fused_e2m1 as fe
+    from routed_window_classes_support import descriptors
+
+    gate = _paired_projection(monkeypatch)
+    up = replace(gate, codes_all=gate.codes_all.flip(0))
+    build = fe.FusedRoutedE2M1MoE.from_bundles
+    owner = build(gate, up, gate, expert_classes=descriptors(), two_term_act=True)
+    first, second = owner.classes
+    assert first.gate.codes is second.up.codes
+    assert first.up.codes is second.gate.codes
+    # One physical row in each bank is not a stack-wide broadcast.
+    for part in (owner.gate, owner.up, owner.down):
+        assert part.codes_all is None
+    held = {t.untyped_storage().data_ptr() for _, t in owner.named_tensors()}
+    assert {first.gate.codes.data_ptr(), first.up.codes.data_ptr()} <= held
+    with pytest.raises(fe.GrammarError, match="codes_all"):
+        build(owner.gate, owner.up, owner.down, expert_classes=descriptors(), two_term_act=True)
 
 
 def test_three_class_banks_match_the_384_expert_price():
