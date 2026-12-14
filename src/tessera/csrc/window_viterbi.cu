@@ -1527,6 +1527,13 @@ void dispatch_a1_weighted(
     const int blocks = (width + S::BC - 1) / S::BC;
     constexpr int dyn_bytes = S::USE_BF16_SMEM ? kBf16SmemBytes : 0;
     auto fn = smem_kernel<dyn_bytes, viterbi_a1_kernel<S, true>, viterbi_a1_kernel<S, false>>(dev_idx, has_w);
+    if constexpr (S::USE_BF16_SMEM && S::BC > 1) {
+        if (!fn) {
+            using Narrow = A1Spec<S::RATE, 1, S::THREADS, true, false, false, 1>;
+            return dispatch_a1_weighted<Narrow>(xptr, wptr, tbl, ctl, back, out, fcost,
+                                                cols, steps, nmax, width, has_w, dev_idx, stream);
+        }
+    }
     TORCH_CHECK(fn, "viterbi_a1_kernel exceeds shared memory");
     fn<<<blocks, S::THREADS, dyn_bytes, stream>>>(
         xptr, wptr, tbl, ctl, back, out, fcost, cols, steps, nmax, width);

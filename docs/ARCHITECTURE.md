@@ -8208,7 +8208,9 @@ A barrier completes all reads before the threads overwrite that buffer.
 A second barrier publishes the new minima. At R = 2 with `BC = 1`,
 both buffers and the indexed table fit in 50 KiB. If even one buffer and
 the table exceed the limit, the kernel reads the table from global memory.
-The traceback layout and column count stay the same.
+The traceback layout and batch width stay the same. At scalar rates 3 and 5,
+if the BF16 table and minima exceed the limit, the launcher uses the existing
+one-column kernel and increases the block count.
 
 Automatic dispatch routes non-FP32 default dtypes
 (`torch.get_default_dtype() != torch.float32`) to the reference path, and
