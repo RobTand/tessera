@@ -61,6 +61,7 @@ from .routed_fused import (
     SLOT_WORDS_MAX,
     TABLE_ENTRIES,
     require_shared_table_layout,
+    class_table_banks,
     shared_tables,
     WINDOW_BITS,
     BM,
@@ -470,10 +471,9 @@ class _E2M1Class:
                 yield f"{part}.{field}", getattr(getattr(self, part), field)
 
 
-def _class_operands(full, view, start, end, scale) -> "tuple[_E2M1Operands, int, int]":
+def _class_operands(full, view, start, end, scale, codes) -> "tuple[_E2M1Operands, int, int]":
     """Views of the full stack's planes over one class, the class's own run and chunk tables,
     and its tile and slot words."""
-    codes = full.codes_all if full.codes_all.shape[0] == 1 else full.codes_all[start:end]
     runs, desc, tile_words, slot_words = projection_tables(view)
     return (_E2M1Operands(words_by_expert(view), codes, full.init_all[start:end], full.has_init[start:end],
                           full.scale_plane_all[start:end], full.scale_lut_all[start:end], scale[start:end],
@@ -605,7 +605,8 @@ class FusedRoutedE2M1MoE:
             if any(int(b.experts) != e for b in (gate, up)):
                 raise GrammarError("gate/up/down expert counts disagree")
             views = []
-            for desc in normalize_expert_classes(expert_classes, e):
+            descriptors = normalize_expert_classes(expert_classes, e)
+            for desc in descriptors:
                 start, end = desc["start"], desc["end"]
                 g, u, d = (grouped_class_view(b, start, end) for b in (gate, up, down))
                 validate_gate_up_schedule(*desc["q256"]["w13"], int(g.cols), arity=2,
@@ -624,8 +625,14 @@ class FusedRoutedE2M1MoE:
         # [1, 16384] table once per CTA and one table for gate and up. Resolve
         # a lazily negated weight global here, once: a launch inside the class
         # chain must find no resolve kernel before it (tessera#2734).
-        gate, up, down = (dataclasses.replace(b, codes_all=c, global_all=b.global_all.resolve_neg()) for b, c in zip(
-            (gate, up, down), shared_tables([b.codes_all for b in (gate, up, down)], e)))
+        raw = [b.codes_all for b in (gate, up, down)]
+        if len(views) == 1:
+            tables = shared_tables(raw, e)
+            by_class = [tables]
+        else:
+            tables, by_class = class_table_banks(raw, e, descriptors)
+        gate, up, down = (dataclasses.replace(b, codes_all=c, global_all=b.global_all.resolve_neg())
+                          for b, c in zip((gate, up, down), tables))
         device = down.device
         if two_term_act:
             for field, value in (("gs13", gs13), ("gs2", gs2)):
@@ -641,10 +648,10 @@ class FusedRoutedE2M1MoE:
                                static_global_ratio(up.global_all, g13, "up"),
                                static_global_ratio(down.global_all, g2, "down"))
         classes = []
-        for start, end, g, u, d in views:
+        for (start, end, g, u, d), codes in zip(views, by_class):
             (og, tw_gate, sw_gate), (ou, _tw_up, sw_up), (od, tw_down, sw_down) = (
-                _class_operands(full, view, start, end, scale)
-                for full, view, scale in zip((gate, up, down), (g, u, d), scales))
+                _class_operands(full, view, start, end, scale, table)
+                for full, view, scale, table in zip((gate, up, down), (g, u, d), scales, codes))
             classes.append(_E2M1Class(start, end, og, ou, od, tw_gate, tw_down, max(sw_gate, sw_up), sw_down,
                                       resident_rows(g)[0], resident_rows(d)[0]))
         dispatch = None

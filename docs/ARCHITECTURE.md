@@ -2126,6 +2126,12 @@ Uniform layers write the identity map and one class. There is no old-artifact
 reader, implicit map, version shim or default-off WINDOW serving path.
 
 `expert_classes.py` owns map/profile normalization and class construction.
+`build_expert_metadata` can also take `table_keys` in the same expert order as
+the rung matrices. Each expert supplies two lowercase SHA-256 digests for
+`w13` and one for `w2`. The sort compares the three rungs, then the three
+digests, then the original ID. Every class in a stack declares the digests
+or every class omits them. Omission preserves the original rung-only grouping.
+
 The producer accepts stack plans with `unit_q256` keyed by canonical original
 projection name without `.weight`. It writes class-ordered checkpoint wires
 and storage-indexed group rung matrices. Export-record `tensor`, `source_tensor`,
@@ -7071,17 +7077,30 @@ capture re-derived over those figures closes; per-module pricing of the
 shared tables is exact for one NVFP4 unit per trellis). A routed FP8/BF16
 stack uses the required native class route. The exporter prices each unit from its verified manifest geometry and rates.
 Retained storage consists of words, weight scales, init, selected composed tables, run pairs and block descriptors.
-The stack holds each composed table once (tessera#2560). `table_plan.routed_table_plan` is the rule:
-a projection whose experts serve one table holds a `[1, 16384]` row, any other holds `[E, 16384]`,
-and a projection whose held table equals an earlier one's reads that tensor.
-`routed_fused.shared_tables` applies it at load to the bitwise integer views of the composed tables.
-The exporter applies it to each unit's `table_sha256`, the digest of the bytes that unit serves
-(`unit_codec.served_table_row`: bf16 values, or the E4M3 bytes `native[codes]`).
-`resident_pricing.lut_stack_resident_bytes` takes the rule as its `table_plan` argument, so the pricing module stays a leaf.
-The kernel loads a `[1, 16384]` table once per CTA, and gate and up that read one tensor hold one shared-memory table.
-The E2M1 stack holds its code tables by the same rule: `FusedRoutedE2M1MoE.from_bundles` passes the bundles' `codes_all` through `shared_tables`.
-Its unit price (`routed_window_unit_resident_bytes`) no longer includes the 16 KiB code table;
-`resident_pricing.held_table_bytes` charges the held code tables once per stack, as it does the LUT tables.
+The CUDA WINDOW and E2M1 loaders use `table_plan.routed_table_plan` (tessera#2560).
+It compares the ordered rows of each projection in each storage class.
+Equal rows within a class need one row. Otherwise that projection needs one row per class member.
+Across classes and projections, equal sequences share their first allocation.
+Without class ranges the plan treats the stack as one class.
+
+`routed_fused.shared_tables` handles a single class. For several classes,
+`class_table_banks` compares the actual integer rows and packs only the rows each projection owns.
+The launch reads its class views. A single row sets the expert stride to zero.
+The CTA loads that row once. Gate and up share one table when their views match.
+`resident_pricing.held_table_bytes` and `lut_stack_resident_bytes` take the same plan
+and optional `expert_classes`. Supply the same storage ranges and the
+`table_sha256` of each served row in storage order to price the class views.
+RDNA keeps its rectangular table layout.
+
+**LUT scale bytes (H10).** The calculator accepts `(group_weights, half_weights)`
+of `(32, 16)`, `(32, 32)` or `(64, 64)`. The default is `(32, 16)`.
+Each LUT index covers `half` columns. A paired projection holds
+`rows * (cols // half) // 2` scale bytes. Columns must divide into complete groups.
+Even rows pair the nibbles without padding, including an odd number of groups per row.
+RDNA rounds rows up to full 64-row tiles and keeps seeds per 16 columns.
+The tied vocabulary passes the manifest width to the price of each rank.
+Wider scale prices model storage only. The current native kernels still require K=16.
+
 The inverse map costs 4 bytes per expert. A stack retains no class counters (tessera#2587).
 Raw runs, permutations, offsets and grid planes belong to preparation and have no retained native owner.
 The TP1 total and `totals.per_rank` use the same accountant on each actual rank cut.

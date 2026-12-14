@@ -173,7 +173,8 @@ def pack_embedding(exported, plan, *, fit_tp, stock_twin, verify_decode=False, i
         def price(start, stop):
             count = stop - start
             role = dict(rows=count, cols=columns, rates=meta.rates, window_bits=meta.manifest.window_bits,
-                        tile_rows=None if is_rdna_pricing_backend(plan.backend) else 512, arity=grid.arity, half=16)
+                        tile_rows=None if is_rdna_pricing_backend(plan.backend) else 512, arity=grid.arity,
+                        half=meta.manifest.geometry.half_weights)
             return dense_resident_bytes_resident_mode(
                 scheme["family"], count, columns, native_roles=[role], backend=plan.backend,
                 activation_contract=plan.operator, tied_vocab=True, native_library=plan.native_library)

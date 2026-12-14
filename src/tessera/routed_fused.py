@@ -726,6 +726,16 @@ def compose_table(bundle, library: str) -> torch.Tensor:
     return compose_table8(bundle) if library_mma8(library) else compose_table16(bundle)
 
 
+def _table_keys(tables, experts):
+    """Compare integer rows once on device, including the sign bit of zero."""
+    for index, table in enumerate(tables):
+        if table.dim() != 2 or int(table.shape[0]) not in (1, experts) or int(table.shape[1]) != TABLE_ENTRIES:
+            raise GrammarError(f"routed table {index} is {list(table.shape)}; the stack of {experts} "
+                               f"experts takes [1 or {experts}, {TABLE_ENTRIES}]")
+    _, inverse = torch.unique(torch.cat([t.expand(experts, -1) for t in tables]), dim=0, return_inverse=True)
+    return inverse.view(len(tables), experts).tolist()
+
+
 def shared_tables(tables, experts: int) -> "tuple[torch.Tensor, ...]":
     """Hold each ``[1 or E, 2^L]`` table of an ``experts``-deep stack once (tessera#2560).
 
@@ -736,13 +746,9 @@ def shared_tables(tables, experts: int) -> "tuple[torch.Tensor, ...]":
     whose table equals an earlier one's returns that same tensor, which the
     kernel reads as one shared-memory table.  Any other row count is refused.
     """
-    for index, table in enumerate(tables):
-        if table.dim() != 2 or int(table.shape[0]) not in (1, experts) or int(table.shape[1]) != TABLE_ENTRIES:
-            raise GrammarError(f"routed table {index} is {list(table.shape)}; the stack of {experts} "
-                               f"experts takes [1 or {experts}, {TABLE_ENTRIES}]")
-    _, inverse = torch.unique(torch.cat([t.expand(experts, -1) for t in tables]), dim=0, return_inverse=True)
+    plan = routed_table_plan(_table_keys(tables, experts))
     held, owned_storages = [], set()
-    for table, (rows, owner) in zip(tables, routed_table_plan(inverse.view(len(tables), experts).tolist())):
+    for table, (rows, owner) in zip(tables, plan):
         if owner < len(held):
             held.append(held[owner])
             continue
@@ -756,6 +762,28 @@ def shared_tables(tables, experts: int) -> "tuple[torch.Tensor, ...]":
         owned_storages.add(key)
         held.append(keep)
     return tuple(held)
+
+
+def class_table_banks(tables, experts, classes):
+    """Pack the rows each projection owns. Class launches read their exact views.
+
+    A class can alias any earlier table, including one in a different bank.
+    Never keep a slice that pins the full loader allocation.
+    """
+    plan = routed_table_plan(_table_keys(tables, experts), expert_classes=classes)
+    banks, held = [], {}
+    for p, table in enumerate(tables):
+        slots = [i for i in range(p, len(plan), len(tables)) if plan[i][1] == i]
+        if not slots:
+            banks.append(banks[plan[p][1]])
+            continue
+        parts = [table.expand(experts, -1).narrow(0, classes[i // len(tables)]["start"], plan[i][0])
+                 for i in slots]
+        bank = torch.cat(parts)
+        banks.append(bank)
+        held.update(zip(slots, bank.split([plan[i][0] for i in slots])))
+    operands = [held[owner] for _, owner in plan]
+    return tuple(banks), [operands[i:i + len(tables)] for i in range(0, len(plan), len(tables))]
 
 
 def words_by_expert(bundle) -> torch.Tensor:
@@ -1298,16 +1326,20 @@ class FusedRoutedWindowMoE:
             views.append((desc, g, u, d))
         # Build at load. There is no compact substitute or late-forward build.
         module = load_for_device(down.device, _ext, library)
-        tables = shared_tables([compose_table(b, library) for b in (gate, up, down)], int(down.experts))
+        raw = [compose_table(b, library) for b in (gate, up, down)]
+        if len(views) == 1:
+            tables = shared_tables(raw, int(down.experts))
+            by_class = [tables]
+        else:
+            tables, by_class = class_table_banks(raw, int(down.experts), descriptors)
         classes = []
-        for desc, g, u, d in views:
+        for (desc, g, u, d), (tg, tu, td) in zip(views, by_class):
             start, end = desc["start"], desc["end"]
             rg, bg, twg, swg = projection_tables(g)
             ru, bu, twu, swu = projection_tables(u)
             rd, bd, twd, swd = projection_tables(d)
             if twg != twu or not torch.equal(rg, ru):
                 raise GrammarError(f"class [{start}, {end}) gate/up schedules or tile strides disagree")
-            tg, tu, td = (table if table.shape[0] == 1 else table[start:end] for table in tables)
             classes.append(_WindowClass(start, end, _native_view(g, tg), _native_view(u, tu),
                 _native_view(d, td), tg, tu, td, words_by_expert(g), words_by_expert(u),
                 words_by_expert(d), rg, ru, rd, bg, bu, bd, twg, twd, max(swg, swu), swd))
