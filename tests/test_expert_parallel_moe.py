@@ -1,0 +1,335 @@
+"""Exercise rank-local WINDOW loads and routing on CPU with real checkpoint wires."""
+from functools import cache
+from types import SimpleNamespace
+
+import pytest
+
+torch = pytest.importorskip("torch")
+
+from _routed_classes_plugin_fixture import EXPERTS, HIDDEN, INTERMEDIATE, ROLES, wire_fixture
+from serving_nvfp4_moe_route_support import _layer, unit_id
+from window_lut_reference import window_blob
+from window_nvfp4_serving_support import install_moe_protocol
+
+from tessera import regdirect_op, routed_class_dispatch, routed_fused, routed_fused_e2m1
+from tessera.compact_prep import parse_compact_expert
+from tessera.errors import GrammarError
+from tessera.export_serving import routed_stack_resident_bytes
+from tessera.fused_frame import pack_fused
+from tessera.metadata import FP8_T2, NVFP4_T2, REGDIRECT_LIBRARY, routed_native_library
+from tessera.serving import backend, moe_route, native_ops, nvfp4_moe_route
+from tessera.serving.dispatch_spec import e2m1_rank_shape_reason
+from tessera.serving.residency import resident_storage_bytes
+from tessera.unit_codec import served_table_sha256
+
+FAMILIES = ("nvfp4", NVFP4_T2, "e4m3", "value", FP8_T2)
+
+
+@cache
+def checkpoint(kind):
+    if kind == FP8_T2:
+        scheme, wires = wire_fixture("e4m3", "fragment")
+        return dict(scheme, activation_contract=FP8_T2, native_library=REGDIRECT_LIBRARY), wires
+    if kind in ("value", "e4m3"):
+        return wire_fixture(kind)
+    source, _ = wire_fixture("e4m3")
+    scheme = dict(source, family="TESSERA_NVFP4", grid="E2M1x2", plane="LUT", groups={})
+    if kind == NVFP4_T2:
+        scheme.update(activation_contract=kind)
+    wires = {}
+    for slot, logical in enumerate(scheme["expert_ids"]):
+        for group, index, shard, name, rows, cols in ROLES:
+            rung = source["groups"][group]["q256"][slot][index]
+            blob = window_blob(rung, rows=rows, cols=cols, name=unit_id(logical, shard),
+                               seed=slot, global_scale=logical + 1.)
+            wires[slot, shard] = pack_fused([(name, rows, blob)])
+    for group, desc in source["groups"].items():
+        stride = max(len(w) for (_, s), w in wires.items() if (s == "w2") == (group == "w2"))
+        scheme["groups"][group] = dict(desc, wire_stride=stride)
+    return scheme, wires
+
+
+@pytest.fixture(autouse=True)
+def cpu(monkeypatch):
+    install_moe_protocol(monkeypatch)
+    monkeypatch.setattr(moe_route, "_require_cuda_load", lambda *_: None)
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda *_: SimpleNamespace(multi_processor_count=1))
+    monkeypatch.setattr(regdirect_op.ResidentRegDirect, "_warm", lambda *_: None)
+    monkeypatch.setattr(backend, "require_platform_backs", lambda *_: None)
+    monkeypatch.setattr(backend, "probed_platform_token", lambda *_: "sm_121")
+    monkeypatch.setattr(native_ops, "require_window_nvfp4_t2_device", lambda *_: None)
+    monkeypatch.setattr(routed_fused, "fused_routed_window_supported", lambda *_: None)
+    monkeypatch.setattr(routed_fused, "_ext", lambda *_: None)
+    monkeypatch.setattr(routed_fused_e2m1, "fused_routed_e2m1_supported", lambda *_: None)
+    monkeypatch.setattr(routed_fused_e2m1, "_ext", lambda: None)
+
+
+def make_method(kind, size=2, rank=0, tp=1, *, placement=None, **parallel):
+    scheme, _ = checkpoint(kind)
+    layer = _layer(tp)
+    layer.global_num_experts = EXPERTS
+    layer.expert_map = placement
+    config = layer.moe_config.moe_parallel_config
+    config.ep_size, config.ep_rank, config.use_ep = size, rank, size > 1
+    vars(config).update(parallel)
+    builder = (nvfp4_moe_route.build_tessera_nvfp4_moe_method if scheme["grid"] == "E2M1x2"
+               else moe_route.build_tessera_moe_method)
+    return builder(scheme, "model.mlp.experts", "resident", layer), layer
+
+
+def build(kind, size=2, rank=0, tp=1, *, count=None, **parallel):
+    method, layer = make_method(kind, size, rank, tp, **parallel)
+    local_experts = EXPERTS // size if count is None else count
+    method.create_weights(layer, local_experts, HIDDEN, INTERMEDIATE // tp, torch.bfloat16)
+    return method, layer
+
+
+@pytest.mark.parametrize("size", [2, 4, 8])
+def test_create_weights_reads_layer_global_count(size):
+    _, layer = build("nvfp4", size)
+    assert layer.tessera_w2_wire_len.shape == (EXPERTS // size,)
+
+
+def test_create_weights_reads_moe_global_count():
+    method, layer = make_method("nvfp4")
+    del layer.global_num_experts
+    layer.moe_config.num_experts = EXPERTS
+    method.create_weights(layer, EXPERTS // 2, HIDDEN, INTERMEDIATE, torch.bfloat16)
+    assert layer.tessera_w2_wire_len.shape == (EXPERTS // 2,)
+
+
+@pytest.mark.parametrize("source", ["extra", "layer", "moe"])
+@pytest.mark.parametrize("bad,reason", [(EXPERTS + 1, "disagree"), (float(EXPERTS), "integer"),
+                                        (str(EXPERTS), "integer"), (True, "integer")])
+def test_create_weights_checks_each_global_count(source, bad, reason):
+    method, layer = make_method("nvfp4")
+    layer.global_num_experts = bad if source == "layer" else EXPERTS
+    layer.moe_config.num_experts = bad if source == "moe" else EXPERTS
+    with pytest.raises(ValueError, match=f"global_num_experts.*{reason}"):
+        method.create_weights(layer, EXPERTS // 2, HIDDEN, INTERMEDIATE, torch.bfloat16,
+                              global_num_experts=bad if source == "extra" else EXPERTS)
+
+
+@pytest.mark.parametrize("kind", FAMILIES)
+def test_create_weights_checks_layer_count_against_sidecar(kind):
+    method, layer = make_method(kind)
+    layer.global_num_experts = EXPERTS + 1
+    with pytest.raises(ValueError, match=f"global_num_experts={EXPERTS + 1}, sidecar declares {EXPERTS}"):
+        method.create_weights(layer, EXPERTS // 2, HIDDEN, INTERMEDIATE, torch.bfloat16)
+
+
+@pytest.mark.parametrize("rank", [None, False, "0", 0.0])
+def test_ep_requires_an_integer_rank(rank):
+    method, layer = make_method("nvfp4", size=1, rank=None)
+    del layer.global_num_experts
+    method.create_weights(layer, EXPERTS, HIDDEN, INTERMEDIATE, torch.bfloat16)
+    assert layer.tessera_w2_wire_len.shape == (EXPERTS,)
+    with pytest.raises(ValueError, match="ep_rank"):
+        make_method("nvfp4", rank=rank)
+
+
+def load(kind, method, layer, owned, omit=None):
+    scheme, wires = checkpoint(kind)
+    assert layer.tessera_w13_wire_len.shape == (len(owned), 2)
+    assert layer.tessera_w2_wire_len.shape == (len(owned),)
+    for (slot, shard), blob in reversed(list(wires.items())):
+        logical = scheme["expert_ids"][slot]
+        group = "w2" if shard == "w2" else "w13"
+        for suffix in (("wire", "input_global_scale") if kind == "nvfp4" else ("wire",)):
+            if omit == (logical, shard, suffix):
+                continue
+            param = getattr(layer, f"{group}_{suffix}")
+            value = (torch.frombuffer(bytearray(blob), dtype=torch.uint8) if suffix == "wire"
+                     else torch.tensor([logical + 1.]))
+            args = (param, value, suffix, shard, slot)
+            if logical not in owned:
+                assert param.weight_loader(*args) is None
+            assert param.weight_loader(*args, return_success=True) is (logical in owned)
+    method.process_weights_after_loading(layer)
+
+
+@pytest.mark.parametrize("kind", FAMILIES)
+@pytest.mark.parametrize("size", [2, 4, 8])
+def test_rank_load_and_dispatch(kind, size):
+    scheme, _ = checkpoint(kind)
+    ids = torch.tensor([[0, 1], [3, 0], [-1, 5], [7, 7], [-1, -1]])
+    weights = torch.tensor([[.25, .75], [.5, .25], [1., .5], [.5, .5], [1., 1.]])
+    x = torch.arange(1, 6).bfloat16()[:, None].expand(-1, HIDDEN).contiguous()
+    result = torch.zeros_like(x)
+    ranks = [(size, r) for r in range(size)]
+    for degree, rank in [*ranks, (1, 0)]:
+        n = EXPERTS // degree
+        owned = list(range(rank * n, (rank + 1) * n))
+        placement = None
+        if degree in (2, 8):
+            if degree == 2:
+                owned = ([7, 0, 2, 5], [6, 1, 4, 3])[rank]
+            placement = torch.full((EXPERTS,), -1, dtype=torch.int32)
+            placement[owned] = torch.arange(n, dtype=torch.int32)
+        method, layer = build(kind, degree, rank, placement=placement)
+        load(kind, method, layer, owned)
+        assert not method.is_monolithic and not method.supports_eplb
+        with pytest.raises(ValueError, match="external top-k"):
+            method.apply_monolithic(layer, x, None)
+        storage = [e for e in scheme["expert_ids"] if e in owned]
+        inverse = dict(method.resident_tensors(layer)).get("tessera_expert_inverse")
+        if n > 1:
+            assert inverse.dtype == torch.int32
+            assert inverse.tolist() == [storage.index(e) for e in owned]
+        else:
+            assert inverse is None
+        calls = []
+
+        def kernel(self, rows, experts, scores, **options):
+            assert ((experts >= 0) & (experts < n)).all()
+            assert options == dict(apply_router_weight_on_input=False, swiglu_limit=10.)
+            calls.append((rows.data_ptr(), experts.shape))
+            gain = (torch.tensor(storage)[experts] + 1) * scores
+            return (rows * gain.sum(1, keepdim=True)).to(rows.dtype)
+
+        owner = layer.tessera_routed_fused if hasattr(layer, "tessera_routed_fused") else method._native
+        if kind == "nvfp4":
+            assert owner.gate.global_all.tolist() == [e + 1 for e in storage]
+            assert float(owner.gs13) == pytest.approx(min(owned) + 1.)
+        with pytest.MonkeyPatch.context() as patch:
+            if kind == FP8_T2:
+                def dispatch(rows, experts, scores, *args):
+                    resources = routed_class_dispatch.resolve_dispatch_resources(args[-3])
+                    assert resources.kernel.top_k == experts.shape[1]
+                    return kernel(owner, rows, experts, scores, apply_router_weight_on_input=args[-2],
+                                  swiglu_limit=args[-1])
+                patch.setattr(regdirect_op, "routed_regdirect_classes", dispatch)
+            else:
+                patch.setattr(type(owner), "__call__", kernel)
+            if degree == 1:
+                unpadded = weights.masked_fill(ids == -1, 0)
+                expected = method.apply(layer, x, unpadded, ids.clamp_min(0), None, None)
+                assert torch.equal(result, expected)
+                continue
+
+            def apply(routes):
+                return method.apply(layer, x, weights, routes, None, None)
+
+            for bad in (-2, EXPERTS):
+                with pytest.raises(ValueError, match="expert"):
+                    apply(torch.full_like(ids, bad))
+            remote = torch.full_like(ids, next(e for e in range(EXPERTS) if e not in owned))
+            assert torch.equal(apply(remote), torch.zeros_like(x)) and not calls
+            assert torch.equal(apply(torch.full_like(ids, -1)), torch.zeros_like(x)) and not calls
+            apply(torch.full_like(ids, owned[0], dtype=torch.int32))
+            assert calls == [(x.data_ptr(), ids.shape)]
+            result += apply(ids)
+            routes = sum(e in owned for e in ids.flatten().tolist())
+            assert len(calls) == 1 + bool(routes)
+            if routes:
+                assert calls[-1][1] == (routes, 1)
+    expected = x * ((ids + 1) * weights).sum(1, keepdim=True)
+    assert torch.equal(result, expected)
+
+
+@pytest.mark.parametrize("kind", FAMILIES)
+def test_missing_wire_and_parallel_contract(kind):
+    method, layer = build(kind)
+    with pytest.raises(ValueError, match="expert"):
+        param = layer.w2_wire
+        param.weight_loader(param, torch.empty(0), "wire", "w2", EXPERTS, True)
+    with pytest.raises((GrammarError, ValueError), match="wire length"):
+        load(kind, method, layer, range(4), omit=(2, "w1", "wire"))
+    if kind == "nvfp4":
+        with pytest.raises(ValueError, match="input_global_scale"):
+            load(kind, *build(kind), range(4), omit=(3, "w2", "input_global_scale"))
+    for kwargs, reason in ((dict(enable_eplb=True), "enable_eplb"), (dict(use_ep=False), "use_ep"),
+                           (dict(count=5), "local_experts"), (dict(rank=2), "ep_rank")):
+        with pytest.raises(ValueError, match=reason):
+            build(kind, **kwargs)
+    if kind in (NVFP4_T2, FP8_T2):
+        with pytest.raises(ValueError, match="full-logical-K"):
+            build(kind, tp=2)
+    else:
+        load(kind, *build(kind, tp=2), range(4))
+
+
+@pytest.mark.parametrize("size", [2, 4, 8])
+def test_full_k_geometry(size):
+    from tessera.expert_parallel import validate_ep_topology
+
+    assert validate_ep_topology(384, size, size - 1) == (384 - 384 // size, 384)
+    assert e2m1_rank_shape_reason(5120, 2304, tp_size=1) is None
+    for tp in (4, 8):
+        assert e2m1_rank_shape_reason(5120, 2304, tp_size=tp) is not None
+
+
+def test_map_and_class_projection():
+    from tessera.expert_parallel import ep_map_from_layer, ep_slice_expert_classes
+
+    scheme, _ = checkpoint("nvfp4")
+    mapping = torch.tensor([2, 0, -1, -1, 3, -1, -1, 1])
+    owned, ids = ep_map_from_layer(mapping, 8, 4, 1, 2)
+    assert ids == (1, 7, 0, 4) and owned == {1: 0, 7: 1, 0: 2, 4: 3}
+    classes, storage, inverse = ep_slice_expert_classes(scheme["expert_classes"], scheme["expert_ids"], owned)
+    assert [(c["start"], c["end"]) for c in classes] == [(0, 2), (2, 4)]
+    assert storage == inverse == [0, 1, 2, 3]
+    single, order, inverse = ep_slice_expert_classes(
+        scheme["expert_classes"], scheme["expert_ids"], {7: 0, 5: 1, 3: 2, 1: 3})
+    assert len(single) == 1 and order == inverse == [3, 2, 1, 0]
+    for bad in (mapping[None], mapping.float(), mapping[:-1], mapping.clamp_max(2),
+                mapping.clamp_min(0), mapping + 1, mapping - 1, mapping.masked_fill(mapping == 3, -1)):
+        with pytest.raises(ValueError, match="expert_map"):
+            ep_map_from_layer(bad, 8, 4, 1, 2)
+    with pytest.raises(ValueError, match="ep_size"):
+        ep_map_from_layer(None, 7, 4, 0, 2)
+
+
+def test_reordered_single_class_prices_the_rdna_inverse():
+    scheme, _ = checkpoint("nvfp4")
+    layouts = [dict(expert=e, group=group, projection=name, rows=rows, cols=cols, rates=(8,) * cols,
+                    window_bits=14, table_sha256="0" * 64)
+               for e in range(EXPERTS) for group, _, _, name, rows, cols in ROLES]
+    fields = dict(backend="gfx1201", ep_size=2, expert_classes=[dict(scheme["expert_classes"][-1], start=0)],
+                  native_library=routed_native_library(scheme["family"], scheme, "experts"))
+    units, stack = routed_stack_resident_bytes(scheme["family"], EXPERTS, layouts, **fields)
+    assert units > 0 and stack == 0
+    mapping = torch.tensor([3, 2, 1, 0, -1, -1, -1, -1], dtype=torch.int32)
+    assert routed_stack_resident_bytes(scheme["family"], EXPERTS, layouts, expert_map=mapping, **fields) == (
+        units, mapping[:4].nbytes)
+
+
+@pytest.mark.parametrize("kind", FAMILIES)
+def test_rank_price_matches_held_storage(kind):
+    scheme, wires = checkpoint(kind)
+    family = scheme["family"]
+    fields = dict(native_library=routed_native_library(family, scheme, "experts"),
+                  expert_classes=scheme["expert_classes"], activation_contract=scheme.get("activation_contract"))
+    layouts = []
+    for slot in range(EXPERTS):
+        for group, _, shard, name, rows, cols in ROLES:
+            wire, = parse_compact_expert(wires[slot, shard], device="cpu")
+            meta = wire.metadata
+            layouts.append(dict(expert=slot, group=group, projection=name, rows=rows, cols=cols,
+                                rates=tuple(meta.rates), window_bits=meta.manifest.window_bits,
+                                table_sha256=served_table_sha256(meta)))
+
+    def price(**kwargs):
+        return routed_stack_resident_bytes(family, EXPERTS, layouts, **fields, **kwargs)
+
+    assert price(ep_size=1) == price()
+    with pytest.raises(ValueError, match="ep_rank"):
+        price(ep_size=2, ep_rank=2)
+    n = EXPERTS // 2
+    for rank in (0, 1):
+        # The default price splits storage in half. An explicit map selects those same experts by global ID.
+        owned = scheme["expert_ids"][n * rank:n * (rank + 1)]
+        mapping = torch.full((EXPERTS,), -1, dtype=torch.int32)
+        mapping[owned] = torch.arange(n, dtype=torch.int32)
+        method, layer = build(kind, rank=rank, placement=mapping)
+        load(kind, method, layer, owned)
+        by_map = price(ep_size=2, ep_rank=rank, expert_ids=scheme["expert_ids"], expert_map=mapping)
+        assert price(ep_size=2, ep_rank=rank) == by_map
+        assert sum(by_map) == resident_storage_bytes(method.resident_tensors(layer))
+    for size in (2, 4, 8):
+        for rank in range(size):
+            n = EXPERTS // size
+            method, layer = build(kind, size, rank)
+            load(kind, method, layer, range(rank * n, (rank + 1) * n))
+            assert sum(price(ep_size=size, ep_rank=rank, expert_ids=scheme["expert_ids"])) == (
+                resident_storage_bytes(method.resident_tensors(layer)))
