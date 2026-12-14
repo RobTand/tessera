@@ -1709,3 +1709,63 @@ def test_verify_cached_minor10_rechecks_wire_even_if_record_matches(k, spelling)
         wrong = api.encoding_input_identity(weight, TENSOR, **{**opts, **change})
         with pytest.raises(ValueError, match="scale_"):
             api.verify_cached_unit(blob, dict(record, identity=wrong), wrong)
+
+
+def test_verified_framing_hands_off_one_parse_and_digest(tmp_path, monkeypatch):
+    from dataclasses import fields
+
+    api, exporter = _api(), _exporter()
+    w = torch.randn(16, 32, generator=torch.Generator().manual_seed(3119))
+    opts = dict(grid=E4M3_GRID, q256=1024, scale_refit=0)
+    identity = api.encoding_input_identity(w, "dense", **opts)
+    plain = encode_linear(w, name="dense.weight", verify=False, **opts)
+    assert plain.observed_wire is None
+    assert api.ObservedWire is container.ObservedWire
+    assert [f.name for f in fields(plain)] == ["name", "blob", "rows", "columns", "q256", "exact_bytes"]
+    filename = "dense.tessera"
+    record = api.make_unit_record(plain.blob, identity, filename=filename)
+    accepted = api.verify_cached_unit(plain.blob, record, identity)
+    tables = {}
+    body = accepted.manifest.body
+    stripped = exporter.stored_unit(plain.blob, body, tables)
+    parsed, hashed = [], []
+    parse, sha = container.parse, hashlib.sha256
+
+    def read(blob):
+        parsed.append(id(blob))
+        return parse(blob)
+
+    def digest(data=b""):
+        if len(data) == len(plain.blob):
+            hashed.append(id(data))
+        return sha(data)
+
+    for module in (api, container, unit_codec):
+        monkeypatch.setattr(module, "parse", read)
+    monkeypatch.setattr(hashlib, "sha256", digest)
+    verified = encode_linear(w, name="dense.weight", **opts)
+    assert verified == plain and plain.observed_wire is None
+    blob, obs = verified.blob, verified.observed_wire
+    assert obs.sha256 == record["blob_sha256"]
+    assert api.make_unit_record(blob, identity, filename=filename, observed_wire=obs) == record
+    actual = {}
+    assert exporter.stored_unit(blob, body, actual, observed_wire=obs) == stripped
+    assert actual == tables
+    checked = api.verify_cached_unit(blob, record, identity, observed_wire=obs)
+    assert checked == accepted
+    object.__setattr__(checked.manifest.branch, "unit_id", "wrong")
+    object.__setattr__(checked.manifest.terminals[0].exact_bpp, "_numerator", -1)
+    assert api.verify_cached_unit(blob, record, identity, observed_wire=obs) == accepted
+    with pytest.raises(ValueError, match="unit_id"):
+        api.make_unit_record(blob, dict(identity, unit="wrong"), filename=filename, observed_wire=obs)
+    assert parsed == hashed == [id(blob)]
+    path = tmp_path / filename
+    path.write_bytes(blob)
+    disk = path.read_bytes()
+    for other in (disk, bytearray(blob), blob[:-1]):
+        with pytest.raises(ValueError, match="observed wire does not bind this bytes object"):
+            api.make_unit_record(other, identity, filename=filename, observed_wire=obs)
+        with pytest.raises(ValueError, match="observed wire does not bind this bytes object"):
+            exporter.stored_unit(other, body, {}, observed_wire=obs)
+    assert api.verify_cached_unit(disk, record, identity) == accepted
+    assert parsed == hashed == [id(blob), id(disk)]

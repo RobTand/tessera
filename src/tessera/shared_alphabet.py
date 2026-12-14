@@ -31,7 +31,7 @@ from dataclasses import replace
 from fractions import Fraction
 from types import MappingProxyType
 
-from .container import parse, plane_ranges, serialize
+from .container import ObservedWire, _observed_artifact, _observed_digest, parse, plane_ranges, serialize
 from .errors import SchemaError
 from .manifest import BodyKind, IDENTITY_V1, Manifest
 from .planes import PlaneKind
@@ -110,16 +110,16 @@ def _respell(manifest: Manifest, region: bytes, count: int, content_digest: byte
                              shared_alphabet_sha256=shared), region)
 
 
-def _complete(blob: bytes):
-    art = parse(blob)
+def _complete(blob: bytes, observed_wire=None):
+    art = parse(blob) if observed_wire is None else _observed_artifact(blob, observed_wire)
     if art.terminal.exact_bytes != max(t.exact_bytes for t in art.manifest.terminals):
         raise SchemaError("a shared ALPHABET is moved on a complete artifact, not on a truncation")
     return art
 
 
-def strip_shared_alphabet(blob: bytes) -> "tuple[bytes, str, bytes]":
+def strip_shared_alphabet(blob: bytes, *, observed_wire: ObservedWire | None = None) -> "tuple[bytes, str, bytes]":
     """``(shared blob, table sha256 hex, table bytes)`` for a complete WINDOW unit."""
-    art = _complete(blob)
+    art = _complete(blob, observed_wire)
     manifest = art.manifest
     if manifest.shared_alphabet_sha256 is not None or manifest.body is not BodyKind.WINDOW:
         raise SchemaError(
@@ -139,11 +139,13 @@ def strip_shared_alphabet(blob: bytes) -> "tuple[bytes, str, bytes]":
     return stripped, alphabet.content_digest.hex(), table
 
 
-def stored_unit(blob, body, tables):
+def stored_unit(blob, body, tables, *, observed_wire: ObservedWire | None = None):
     """Move a WINDOW table into the checkpoint before framing the member."""
     if tables is None or body is not BodyKind.WINDOW:
+        if observed_wire is not None:
+            _observed_digest(blob, observed_wire)
         return blob
-    stripped, key, table = strip_shared_alphabet(blob)
+    stripped, key, table = strip_shared_alphabet(blob, observed_wire=observed_wire)
     tables[key] = table
     return stripped
 
