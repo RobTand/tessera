@@ -3646,6 +3646,7 @@ ts_py_library(
         "test_sm86_regdirect_cpu.py",
         "test_sm86_regdirect_cuda.py",
         "test_source_dependencies.py",
+        "test_source_descriptor_and_g2.py",
         "test_source_digest_cache.py",
         "test_span2_start_state.py",
         "test_span_and_lut.py",
@@ -11266,6 +11267,7 @@ ts_py_library(
         "//src/tessera:dev_mode.py",
         "//src/tessera:diagonals.py",
         "//src/tessera:e2m1_scales.py",
+        "//src/tessera:e2m1_values.py",
         "//src/tessera:e4m3_operands.py",
         "//src/tessera:embedding_export.py",
         "//src/tessera:embedding_layout.py",
@@ -11367,6 +11369,7 @@ ts_py_library(
         "//src/tessera:shared_candidate.py",
         "//src/tessera:slicing.py",
         "//src/tessera:sm86_regdirect.py",
+        "//src/tessera:source_descriptor.py",
         "//src/tessera:source_digest_cache.py",
         "//src/tessera:source_profiles.py",
         "//src/tessera:stock.py",
@@ -12025,6 +12028,7 @@ ts_py_library(
         "test_sm86_regdirect_cpu.py",
         "test_sm86_regdirect_cuda.py",
         "test_source_dependencies.py",
+        "test_source_descriptor_and_g2.py",
         "test_source_digest_cache.py",
         "test_span2_start_state.py",
         "test_span_and_lut.py",
@@ -27038,6 +27042,66 @@ ts_py_library(
         "//src/tessera:__init__",
         "//src/tessera:_dev/__init__",
         "//src/tessera:_dev/source_dependencies",
+    ],
+)
+
+ts_py_test(
+    name = "test_source_descriptor_and_g2",
+    path = "tests/test_source_descriptor_and_g2.py",
+    library = ":test_source_descriptor_and_g2_lib",
+    data = [
+        "//src/tessera:identity.py",
+        "//src/tessera:projection.py",
+    ],
+    deps = [
+        "//src/tessera:identity",
+        "//src/tessera:serving/tied_vocab",
+    ],
+    lane = "torch",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_test(
+    name = "test_source_descriptor_and_g2.bytes",
+    path = "tests/test_source_descriptor_and_g2.py",
+    library = ":test_source_descriptor_and_g2_lib",
+    data = [
+        "//src/tessera:identity.py",
+        "//src/tessera:projection.py",
+    ],
+    deps = [
+        "//src/tessera:identity",
+        "//src/tessera:serving/tied_vocab",
+    ],
+    lane = "bytes",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_library(
+    name = "test_source_descriptor_and_g2_lib",
+    srcs = [
+        "test_source_descriptor_and_g2.py",
+    ],
+    deps = [
+        "//src/tessera:__init__",
+        "//src/tessera:cached_unit",
+        "//src/tessera:checkpoint_files",
+        "//src/tessera:export_serving",
+        "//src/tessera:metadata",
+        "//src/tessera:serving/__init__",
+        "//src/tessera:serving/moe_route",
+        "//src/tessera:serving/scheme",
+        "//src/tessera:serving_parts",
+        "//src/tessera:source_descriptor",
+        "//src/tessera:wire_recipes",
+        ":export_serving_support",
+        ":serving_parts_support",
     ],
 )
 

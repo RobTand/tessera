@@ -10477,7 +10477,11 @@ complete transition table. Only `identity-v1` can use that table at minor 10.
 The integer path preserves both signs of zero
 and skips rotation, fitting and Viterbi. `export.unpack_mxfp4` recovers
 both source byte tensors. `wire_recipes.identity_v1_recipe()` describes
-the wire without changing the runtime contract.
+the wire without changing the runtime contract. The exporter passes that
+recipe to `metadata.attested_wire` for the routed role. Its rate must match.
+Pricing reads the scale group width from each wire and keeps it across TP cuts.
+The CUDA table plan counts distinct tables within the declared expert classes.
+Dispatch reads the first class table dtype when the stack has no common table.
 
 ### 4.1 The allocator proposes; nothing here re-prices quality
 
@@ -13106,6 +13110,24 @@ names the method, and the residency knob is `TESSERA_SERVE_MODE`
 (`resident` or `streamed`, `src/tessera/serving/lane.py`). The entry point
 has to resolve without vLLM present, because the producer imports the same
 package on a box that has none; `tests/test_packaging.py` holds it to that.
+
+**Stock checkpoint inputs.** `source_descriptor.CheckpointLayoutDescriptor`
+owns body and draft prefixes, MoE owners, vocabulary keys, vision weights,
+and ordered fusion rules. The exporter can also read a runtime
+`stacked_params_mapping`. Only the construction census can admit a runtime owner.
+
+`SourceWeightDescriptor` reads the source quantization settings and tensor
+headers. Packed MXFP4 has two E2M1 codes per byte, low nibble first, and
+one E8M0 scale per 32 columns. The logical width is twice the stored width.
+Block FP8 uses the declared block size or a row of 32 values per MXFP8 scale.
+Edge blocks stop at the matrix boundary. The reader multiplies both operands
+in FP32. It rejects E8M0 byte 255. Plain floating point tensors keep their dtype.
+
+A selected weight consumes its companion scale, even across source shards.
+A copy keeps both original tensors. Cached units also bind the two raw planes
+and their interpretation by SHA-256. Plain weights keep their existing identity.
+Every part carries the same source settings, including parts with no wires.
+The merge refuses any difference and checks the expected output keys.
 
 **Source quantization for ignored layers.** When an export writes Tessera groups,
 it copies the source quantization settings into
