@@ -332,7 +332,7 @@ class ReferenceHessians(Mapping):
         self._held = []
         self._canonical_capture = normalize_canonical_capture(canonical_capture)
         self._verified = set()
-        self._identity_unit = None
+        self._identity_unit = self._identity_file = None
         self._resident = None
         self._resident_was_bound = False
         self._resident_observed = set()
@@ -545,7 +545,7 @@ class ReferenceHessians(Mapping):
                                              'offered for binding')
             self._resident = resident
             self._resident_was_bound = True
-            self._identity_unit = None
+            self._identity_unit = self._identity_file = None
 
     def _require_resident_shape(self, name, H, expected, when):
         """Everything about a resident H that costs no element read.
@@ -640,8 +640,9 @@ class ReferenceHessians(Mapping):
         """One unit's tensor identity, established by reading its bytes.
 
         Each disk read verifies the payload against its commitment, including
-        a read for an activation metric. The owner holds the unit's name, and
-        later calls for the same unit run ``require_current`` and serve the
+        a read for an activation metric. The first identity request after
+        a metric read checks the archive stamp and repeats verification if
+        the archive changed. Later requests run ``require_current`` and serve the
         commitment with no read.  A call for another unit drops the hold before
         it reads, so a refused read leaves nothing held.  A held unit's file is
         not read again: an edit to it is refused at the next real read.  The
@@ -653,8 +654,14 @@ class ReferenceHessians(Mapping):
         with self._gate.lock:
             self.require_current()
             if self._resident is None:
+                if self._identity_unit == name and self._identity_file is not None:
+                    path, stamp = self._identity_file
+                    self._identity_unit = None
+                    if _signature(path.lstat()) == stamp:
+                        self._identity_unit = name
                 if self._identity_unit != name:
                     self[name]
+                self._identity_file = None
                 item = self._document['hessians'][name]
                 return dict(item, shape=list(item['shape']))
             H = self[name]
@@ -702,7 +709,7 @@ class ReferenceHessians(Mapping):
         import torch
         from .tensor_digest import tensor_identity
         with self._gate.lock:
-            self._identity_unit = None
+            self._identity_unit = self._identity_file = None
             self.require_current()
             expected = self._document['hessians'][name]
             count = self._document['counts'][name]
@@ -761,6 +768,7 @@ class ReferenceHessians(Mapping):
                 self._live_payloads = 0
                 os.posix_fadvise(held.fd, 0, 0, os.POSIX_FADV_DONTNEED)
                 held.close()
+            self._identity_file = path, _signature(held.stat)
             self._identity_unit = name
             return result, expected['sha256']
 
@@ -789,7 +797,7 @@ class ReferenceHessians(Mapping):
     def close(self):
         with self._gate.closing(), ExitStack() as stack:
             self._resident = None
-            self._identity_unit = None
+            self._identity_unit = self._identity_file = None
             for held in reversed(self._held):  # every descriptor closes even if one raises
                 stack.callback(held.close)
 

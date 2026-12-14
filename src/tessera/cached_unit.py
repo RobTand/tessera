@@ -233,9 +233,6 @@ def encoding_input_identity(weight, unit_name: str, grid, q256: int, *,
         if weight.shape[0] != row_slice[1]:
             raise ValueError(f"{name}: weight rows {weight.shape[0]} differ from row_slice {row_slice!r}")
     scales = scale_identity(grid, weight.shape, scale_refit, scale_grid, scale_group_k)
-    recipe = _recipe(grid, q256, structure, scales)
-    source = (tensor_digest.tensor_identity(weight) if source_identity is None
-              else checked_source_identity(weight, source_identity))
     calibration = None
     if activation is not None:
         hessians = activation.hessians
@@ -256,6 +253,9 @@ def encoding_input_identity(weight, unit_name: str, grid, q256: int, *,
         settings["hessian"] = {key: activation.provenance[key] for key in HESSIAN_IDENTITY}
         calibration = _calibration(activation, name, settings, hessian,
                                    row_slice=row_slice, parent_rows=parent_rows)
+    recipe = _recipe(grid, q256, structure, scales)
+    source = (tensor_digest.tensor_identity(weight) if source_identity is None
+              else checked_source_identity(weight, source_identity))
     return _json_copy({"schema": ENCODING_INPUT_SCHEMA, "unit": name,
                        "source": source, "calibration": calibration,
                        "recipe": recipe,

@@ -5685,11 +5685,12 @@ reference owner's H identity from `ReferenceHessians.verified_identity(name)`;
 a `ReferenceHessianCollection` sends the call to the child that owns the unit.
 On an unbound owner, each successful disk read holds the verified unit name
 (tessera#3119). This includes a read for `ActivationSource.for_unit`.
-A later identity request for that name checks the owner and uses its
-commitment. A sibling can share the factor but must verify its own archive
-before it can hold its name. The owner clears the name before a disk read,
-on resident binding and on close. It detects a file edit at the next disk
-read. Each resident or plain mapping lookup still hashes the supplied tensor.
+The first identity request after a metric read checks the archive file
+stamp. A changed stamp requires a new verified read. Later requests for
+that name check the owner and use the commitment until the next disk read.
+A sibling can share the factor but must verify its own archive before it
+can hold its name. The owner clears the name before a disk read, on resident
+binding and on close. Each resident or plain mapping lookup still hashes the supplied tensor.
 
 The capture seal stores the unit names once. Publication checks the current
 reference owner and provenance without scanning its immutable roster.
