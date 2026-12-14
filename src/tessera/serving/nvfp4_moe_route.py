@@ -113,11 +113,12 @@ class _ExpertIntake:
         from .scheme import parse_compact_tessera_expert_blob
 
         on_rdna = is_rdna_device(device)
-        if self.declared["activation_contract"] == BF16_ACTIVATION_CONTRACT and not on_rdna:
+        w4a16 = self.declared["activation_contract"] == BF16_ACTIVATION_CONTRACT
+        if w4a16 and not on_rdna:
             raise ValueError(f"{self.target}: {BF16_ACTIVATION_CONTRACT} with NVFP4 weights requires an RDNA device")
         if on_rdna and len(self.declared["expert_classes"]) > 1:
             raise GrammarError(
-                f"{self.target}: RDNA E2M1 serves one expert class per stack; this one declares "
+                f"{self.target}: RDNA {'W4A16' if w4a16 else 'W4A4'} serves one expert class per stack; this one declares "
                 f"{len(self.declared['expert_classes'])} (tessera#2726 adds them on CUDA only)")
         declared_role = expert_role_declarations(self.declared["groups"][group], expert=expert,
                                                  logical=self.declared["expert_ids"][expert],
