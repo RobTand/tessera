@@ -84,6 +84,7 @@ from .sharding import require_a_cutter, require_a_cuttable_artifact
 __all__ = ["TesseraConfig", "QUANT_METHOD"]
 
 QUANT_METHOD = SUPPORTED_QUANT_METHODS[0]
+_UNSET = object()
 
 
 #: Names vLLM has used for its routed-experts layer.  A SEED, not the gate:
@@ -268,7 +269,7 @@ class TesseraConfig(QuantizationConfig):
         # Keep an immutable checkpoint snapshot across model and mapper changes.
         self._source_passthrough_config = json.dumps(source) if source is not None else None
         self._passthrough_config = None
-        self._passthrough_hf_config_id = None
+        self._passthrough_hf_config = _UNSET
         self._passthrough_mappers: list = []
         self.ignore = tuple(str(i) for i in ignore)
         self.target_scheme: dict[str, dict] = {}
@@ -332,12 +333,17 @@ class TesseraConfig(QuantizationConfig):
 
         current = get_current_vllm_config_or_none()
         hf_config = getattr(getattr(current, "model_config", None), "hf_config", None)
-        if self._passthrough_hf_config_id != id(hf_config):
+        if hf_config is None and self._passthrough_config is not None:
+            hf_config = self._passthrough_hf_config
+        if hf_config is not self._passthrough_hf_config:
             inner = _resolve_passthrough_quant_config(json.loads(self._source_passthrough_config), hf_config)
             for mapper in self._passthrough_mappers:
                 _apply_passthrough_mapper(inner, mapper)
             self._passthrough_config = inner
-            self._passthrough_hf_config_id = id(hf_config)
+            self._passthrough_hf_config = hf_config
+        packed = self.__dict__.get("packed_modules_mapping")
+        if packed is not None:
+            self._passthrough_config.packed_modules_mapping = packed
         return self._passthrough_config
 
     def __getattr__(self, name: str):

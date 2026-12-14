@@ -688,7 +688,7 @@ def passthrough_quant_method(config: object) -> str:
     method = config.get("quant_method")
     if not isinstance(method, str) or not method.strip():
         raise ValueError(f"passthrough_quantization_config.quant_method must be a nonempty string, got {method!r}")
-    if method in SUPPORTED_QUANT_METHODS:
+    if method.strip() in SUPPORTED_QUANT_METHODS:
         raise ValueError(f"passthrough_quantization_config cannot delegate to Tessera method {method!r}")
     return method
 

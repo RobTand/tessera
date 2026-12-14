@@ -13043,9 +13043,12 @@ Declared layers keep their Tessera routes. The plugin rejects Linear and MoE
 layers with neither declaration nor ignore entry.
 
 The plugin resolves the source method on first use, including public attribute
-reads such as `weight_block_size`. When the active Hugging Face config changes,
-it resolves again from the original settings and reapplies the body mapper.
-A draft mapper leaves the body settings intact.
+reads such as `weight_block_size`. A new Hugging Face config makes the plugin
+resolve the method again from the original settings and reapply the body mapper.
+Outside the vLLM context, the plugin keeps the last resolved method.
+A draft mapper leaves the body settings intact. On each lookup, the source
+quantizer gets vLLM's current `packed_modules_mapping` so it can check the
+ignore list for the individual shards of a fused layer.
 
 ### 5.1.1 Stock GLM-5.3 attention
 

@@ -77,6 +77,11 @@ def test_invalid_source_fails_at_parse(source, side):
             _plugin(source)
 
 
+def test_padded_tessera_method_is_recursive():
+    with pytest.raises(ValueError, match="cannot delegate to Tessera"):
+        _plugin({"quant_method": " tessera "})
+
+
 def test_export_writes_source_only_inside_a_tessera_checkpoint(tmp_path, monkeypatch):
     out, _, _ = mixed_dense_checkpoint(tmp_path, monkeypatch)
     src = tmp_path / "src"
@@ -98,6 +103,7 @@ def test_export_writes_source_only_inside_a_tessera_checkpoint(tmp_path, monkeyp
 def registry(monkeypatch):
     from vllm.model_executor.layers import quantization
     from vllm.model_executor.layers.fused_moe import RoutedExperts
+    from vllm.model_executor.layers.linear import UnquantizedLinearMethod
     from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
 
     class Source(QuantizationConfig):
@@ -107,6 +113,8 @@ def registry(monkeypatch):
         def from_config(cls, cfg):
             obj = cls()
             obj.weight_block_size = cfg.pop("weight_block_size", None)
+            obj.ignored_layers = cfg.get("ignored_layers", [])
+            obj.packed_modules_mapping = {}
             obj.mappers = []
             return obj
 
@@ -122,6 +130,14 @@ def registry(monkeypatch):
 
     class Plain(Source):
         method = "fp8"
+
+        def get_quant_method(self, layer, prefix):
+            self.seen_mapping = self.packed_modules_mapping
+            parent, _, name = prefix.rpartition(".")
+            shards = self.seen_mapping.get(name)
+            if shards and all(f"{parent}.{shard}" in self.ignored_layers for shard in shards):
+                return UnquantizedLinearMethod()
+            return super().get_quant_method(layer, prefix)
 
     class Legacy(Source):
         method = "mxfp4"
@@ -144,6 +160,32 @@ def registry(monkeypatch):
     monkeypatch.setattr(quantization, "QUANTIZATION_METHODS", [*SUPPORTED_QUANT_METHODS, *classes], raising=False)
     monkeypatch.setattr(quantization, "get_quantization_config", classes.__getitem__, raising=False)
     return classes
+
+
+@pytest.mark.parametrize("early", [True, False])
+def test_packed_modules_mapping_controls_fused_skip(registry, monkeypatch, early):
+    from vllm import config
+    from vllm.model_executor.layers.linear import UnquantizedLinearMethod
+
+    cfg = _plugin({**FP8, "ignored_layers": ["model.left", "model.right"]})
+    layer = _layer()
+    if not early:
+        assert cfg.get_quant_method(layer, LINEAR) == ("fp8", layer, LINEAR)
+    cfg.packed_modules_mapping = {"proj": ["left", "right"]}
+    assert isinstance(cfg.get_quant_method(layer, LINEAR), UnquantizedLinearMethod)
+    assert cfg.seen_mapping is cfg.packed_modules_mapping
+    previous = cfg.mappers
+    cfg.packed_modules_mapping = {}
+    assert cfg.get_quant_method(layer, LINEAR) == ("fp8", layer, LINEAR)
+    assert cfg.seen_mapping is cfg.packed_modules_mapping
+    cfg.packed_modules_mapping.update(proj=["left", "right"])
+    assert isinstance(cfg.get_quant_method(layer, LINEAR), UnquantizedLinearMethod)
+    assert cfg.mappers is previous
+    current = SimpleNamespace(model_config=SimpleNamespace(hf_config=object()))
+    monkeypatch.setattr(config, "get_current_vllm_config_or_none", lambda: current)
+    assert isinstance(cfg.get_quant_method(layer, LINEAR), UnquantizedLinearMethod)
+    assert cfg.mappers is not previous
+    assert cfg.seen_mapping is cfg.packed_modules_mapping
 
 
 @pytest.mark.parametrize("source", [FP8, MXFP4])
@@ -187,6 +229,10 @@ def test_model_override_and_body_mapper_survive_draft(registry, monkeypatch, ear
     assert cfg.weight_block_size == [32, 32]
     assert cfg.mappers == [body]
     assert cfg.mappers is not previous_mappers
+    resolved = cfg.mappers
+    monkeypatch.setattr(config, "get_current_vllm_config_or_none", lambda: None)
+    assert cfg.get_quant_method(moe, "body.experts") == ("mxfp4", moe, "body.experts")
+    assert cfg.mappers is resolved
     for name in ("unknown", "_private", "__missing__"):
         with pytest.raises(AttributeError):
             getattr(cfg, name)
@@ -201,6 +247,23 @@ def test_custom_override_precedes_builtin(registry, monkeypatch):
     monkeypatch.setattr(registry["fp8"], "override_quantization_method", lambda *a, **kw: "fp8")
     moe = RoutedExperts()
     assert _plugin(MIXED).get_quant_method(moe, MOE) == ("mxfp4", moe, MOE)
+
+
+def test_missing_method_and_empty_override_do_not_stop_probing(registry, monkeypatch):
+    from vllm.model_executor.layers import quantization
+
+    def lookup(name):
+        if name == "mixed":
+            raise ImportError(name)
+        return registry[name]
+
+    monkeypatch.setattr(quantization, "get_quantization_config", lookup)
+    monkeypatch.setattr(registry["fp8"], "override_quantization_method", lambda *a, **kw: "")
+    layer = _layer()
+    assert _plugin(MXFP4).get_quant_method(layer, LINEAR) == ("mxfp4", layer, LINEAR)
+    monkeypatch.setattr(registry["mxfp4"], "override_quantization_method", lambda *a: " tessera ")
+    with pytest.raises(ValueError, match="cannot delegate to Tessera"):
+        _plugin(MXFP4).get_quant_method(layer, LINEAR)
 
 
 @pytest.mark.parametrize("method", [*SUPPORTED_QUANT_METHODS, "alias", "instance"])
