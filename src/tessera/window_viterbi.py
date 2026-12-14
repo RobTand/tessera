@@ -315,72 +315,18 @@ def _cuda_ext(device):
 _A1_R4_BC4_MIN_CTAS_PER_SM = 2
 
 
-def _cuda_smem_bytes(cuda_kind: str, rate: int, bc: int) -> int:
-    """Per-block shared memory bytes required by ``window_viterbi.cu`` for ``(cuda_kind, rate, bc)``.
-
-    Mirrors ``FanSpec::SMEM_BYTES`` for the dynamic-smem low-rate kernels (> 48 KiB);
-    every other compiled arm fits inside the universal 48 KiB static per-block limit.
-    """
-    if cuda_kind == "a1" and rate == 1:
-        return 2 * bc * (1 << (14 - 1)) * 4                   # 65,536 B at BC=1
-    if cuda_kind == "a2_u8" and rate <= 2:
-        table_bytes = (1 << 14) + 256 * 8                     # 18,432 B code table + float2[256]
-        return table_bytes + 2 * bc * (1 << (14 - rate)) * 4  # 83,968 B (R=1 or R=2 BC=2), 51,200 B (R=2 BC=1)
-    return 48 << 10
-
-
-def _device_max_smem_optin(device) -> "int | None":
-    """Maximum per-block opt-in shared memory on CUDA ``device``, or ``None`` off CUDA."""
-    if torch.device(device).type != "cuda":
-        return None
-    props = torch.cuda.get_device_properties(device)
-    optin = getattr(props, "shared_memory_per_block_optin", None)
-    if isinstance(optin, int) and optin > 0:
-        return optin
-    per_block = getattr(props, "shared_memory_per_block", None)
-    if isinstance(per_block, int) and per_block > 0:
-        return per_block
-    return 48 << 10
-
-
-def _cuda_bc(cuda_kind: str, rate: int, width: int, sm_count: int,
-             *, max_smem: "int | None" = None) -> int:
-    """Columns per CTA for the CUDA C++ kernel, derived from ``sm_count`` and ``max_smem``.
-
-    Keeps at least one CTA per SM on narrow widths and scales up to four
-    columns per CTA on wide batches (two columns at ``R <= 3``, whose
-    per-column class buffer is at least 2048 floats; one at ``R = 1``, whose
-    two 8192-float buffers already take 64 KiB of the 99 KiB a CTA can hold;
-    at arity-1 ``R=4``, ``BC=4`` begins at
-    ``4 * _A1_R4_BC4_MIN_CTAS_PER_SM * sm_count`` columns, i.e. at least
-    ``_A1_R4_BC4_MIN_CTAS_PER_SM * sm_count`` full four-column groups).
-    When ``max_smem`` is given, narrows ``bc`` by powers of two until the CTA's
-    shared-memory footprint fits the device's opt-in per-block limit.
-    """
+def _cuda_bc(cuda_kind: str, rate: int, width: int, sm_count: int) -> int:
+    """Select columns per CTA. The native launcher fits shared memory at that width."""
     sm = max(1, int(sm_count))
     if rate == 1:
-        bc = 1
-    elif rate <= 3:
-        bc = 2 if width >= 2 * sm else 1
-    elif cuda_kind == "a1" and rate == 4:
-        # BC=4 uses 256-thread double-buffered CTAs (32 KiB static SMEM,
-        # MIN_BLOCKS=3).  Below 2 * sm full four-column groups, BC=2 (16 KiB,
-        # MIN_BLOCKS=4) doubles CTA count and co-resides better alongside R=3;
-        # at width >= 4 * _A1_R4_BC4_MIN_CTAS_PER_SM * sm (at least 2 * sm full
-        # four-column groups), BC=4 halves FP32 table loads per column.
-        if width >= 4 * _A1_R4_BC4_MIN_CTAS_PER_SM * sm:
-            bc = 4
-        else:
-            bc = 2 if width >= sm else 1
-    elif width >= 4 * sm:
-        bc = 4
-    elif width >= sm:
-        bc = 2
-    else:
-        bc = 1
-    while bc > 1 and max_smem is not None and _cuda_smem_bytes(cuda_kind, rate, bc) > max_smem:
-        bc //= 2
-    return bc
+        return 1
+    if rate <= 3:
+        return 2 if width >= 2 * sm else 1
+    groups = _A1_R4_BC4_MIN_CTAS_PER_SM if (cuda_kind, rate) == ("a1", 4) else 1
+    if width >= 4 * groups * sm:
+        return 4
+    return 2 if width >= sm else 1
+
 
 #: The step kernel's working set is two class-minimum buffers of ``width`` columns; this is the
 #: byte budget that sets ``width``.  GB10's L2 is 24 MB and a sixth of it is
@@ -1018,12 +964,7 @@ def _select_cuda_kind(device, window_bits: int, rate: int, arity: int,
     if (kind is None or window_bits != 14 or rate not in _CUDA_RATES[kind]
             or _front_refusal() or _triton_override_active()):
         return None
-    if _cuda_ext(device) is None:
-        return None
-    max_smem = _device_max_smem_optin(device)
-    if max_smem is not None and _cuda_smem_bytes(kind, rate, 1) > max_smem:
-        return None
-    return kind
+    return kind if _cuda_ext(device) is not None else None
 
 
 def has_native_cuda_kernel(device, window_bits: int, rate: int,
@@ -1320,8 +1261,7 @@ class _WindowPlan:
             props = torch.cuda.get_device_properties(device)
             self.front_all = self.cur = self.nxt = None
             self.bl = self.bc = self.warps = self.scan_unroll = 0
-            self.bbc = _cuda_bc(cuda_kind, rate, width, props.multi_processor_count,
-                                max_smem=_device_max_smem_optin(device))
+            self.bbc = _cuda_bc(cuda_kind, rate, width, props.multi_processor_count)
             self.bbl = low
             self.bbf = self.bwarps = 0
             self.grid = ()

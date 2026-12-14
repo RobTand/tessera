@@ -13,7 +13,7 @@
  *     threads split each column's classes and fan (FanSpec); arity 2 stages the
  *     16 KiB uint8 code table + 2 KiB float2 256-entry grid vectors in shared
  *     memory, arity 1 reads the FP32 table via __ldg.  At R <= 2 a 1024-thread
- *     CTA double-buffers its class minima in dynamic shared memory.
+ *     CTA uses two buffers if they fit, else one with a barrier before each write.
  *
  *   - Arity 1, R in 9..14 (viterbi_wide_kernel): lanes reduce one class
  *     across the fan and store its predecessor in a 16-bit word.
@@ -32,7 +32,7 @@
  * emitted. The CUDA tests compare states and winning costs with the torch reference.
  */
 
-#include <atomic>
+#include <algorithm>
 #include <cstring>
 #include <cuda_runtime.h>
 #include <limits>
@@ -120,36 +120,38 @@ bool ranges_overlap(const torch::Tensor& a, const torch::Tensor& b) {
     return (pa < pb + nb) && (pb < pa + na);
 }
 
-template <typename KernelFn>
-void ensure_dyn_smem(std::atomic<uint64_t>& configured, KernelFn kernel, int dev_idx, int dyn_bytes) {
-    if (dyn_bytes <= 0) {
-        return;
-    }
-    if (dev_idx >= 0 && dev_idx < 64) {
-        const uint64_t bit = uint64_t{1} << dev_idx;
-        if (configured.load(std::memory_order_acquire) & bit) {
-            return;
+// The compiler can reserve shared memory even for an all-dynamic layout.
+// Cache both outcomes per specialization and thread on its current device.
+template <int Bytes, auto Weighted, auto Plain>
+auto smem_kernel(int device, bool weighted) {
+    auto kernel = weighted ? Weighted : Plain;
+    struct Choice { int device = -1; bool fits = false; };
+    static thread_local Choice choices[2];
+    auto& cached = choices[weighted];
+    if (cached.device != device) {
+        const auto* props = at::cuda::getDeviceProperties(device);
+        const auto limit = std::max(props->sharedMemPerBlock, props->sharedMemPerBlockOptin);
+        const auto fn = reinterpret_cast<const void*>(kernel);
+        cudaFuncAttributes attr;
+        C10_CUDA_CHECK(cudaFuncGetAttributes(&attr, fn));
+        const bool within = attr.sharedSizeBytes + Bytes <= limit;
+#ifndef __HIP_PLATFORM_AMD__
+        // CUDA exposes the default ceiling until the function opts in.
+        if (within && Bytes > attr.maxDynamicSharedSizeBytes) {
+            C10_CUDA_CHECK(cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, Bytes));
+            C10_CUDA_CHECK(cudaFuncGetAttributes(&attr, fn));
         }
-        const cudaError_t err = cudaFuncSetAttribute(
-            kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, dyn_bytes);
-        TORCH_CHECK(err == cudaSuccess,
-                    "cudaFuncSetAttribute(MaxDynamicSharedMemorySize=", dyn_bytes,
-                    ") failed: ", cudaGetErrorString(err));
-        configured.fetch_or(bit, std::memory_order_release);
-    } else {
-        const cudaError_t err = cudaFuncSetAttribute(
-            kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, dyn_bytes);
-        TORCH_CHECK(err == cudaSuccess,
-                    "cudaFuncSetAttribute(MaxDynamicSharedMemorySize=", dyn_bytes,
-                    ") failed: ", cudaGetErrorString(err));
+#endif
+        cached = {device, within && Bytes <= attr.maxDynamicSharedSizeBytes};
     }
+    return cached.fits ? kernel : nullptr;
 }
 
 // ============================================================================
 // Arity 1, L=14: R=2 (LOW=4096, FAN=4) .. R=5 (LOW=512, FAN=32)
 // ============================================================================
 // One launch shape per (RATE, BC). The final-step reduction scratch overlays the
-// class minima, so static shared memory is exactly BUFS * BC * LOW * 4 bytes.
+// class minima, so the arrays need only BUFS * BC * LOW * 4 bytes.
 template <int RATE_, int BC_, int THREADS_, bool BF16_, bool DBL_BUF_, bool FULL_UNROLL_, int MIN_BLOCKS_>
 struct A1Spec {
     static constexpr int RATE = RATE_;
@@ -831,8 +833,8 @@ __global__ void __launch_bounds__(BF * 128) viterbi_r7_a2_u8_kernel(
 
 // ============================================================================
 // Fan-parallel kernel: arity 2 over 16 KiB uint8 codes + 256 float2 grid vectors
-// (R in {3, 4, 5, 6, 8}; R = 7 keeps viterbi_r7_a2_u8_kernel above), and arity 1
-// over the FP32 table read through __ldg (R in 6..8)
+// (R in 1..8 except R = 7, which keeps viterbi_r7_a2_u8_kernel above), and arity 1
+// over the FP32 table read through __ldg (R = 1 or R in 6..8)
 // ============================================================================
 // Thread (bf, lt) owns classes li0 = lt * K .. li0 + K - 1 of each of BC columns and scans
 // predecessors f in [bf * F_PER, (bf + 1) * F_PER).  THREADS sets the split: a class
@@ -872,6 +874,18 @@ struct FanSpec {
 template <int ARITY, int RATE, int BC>
 using FanOf = FanSpec<ARITY, RATE, BC,
                       RATE <= 2 ? (kStates >> RATE) * pred_bits(RATE) / 8 : BC == 4 ? 256 : 512>;
+
+// Keep the same threads, column count and traceback. On smaller devices
+// the indexed table can stay in global memory even with one minima buffer.
+template <typename S, bool STAGE = true>
+struct SingleFan : S {
+    static_assert(S::DBL_BUF && S::BF == 1);
+    static constexpr bool DBL_BUF = false;
+    static constexpr int BUFS = 1;
+    static constexpr int TABLE_BYTES = STAGE ? S::TABLE_BYTES : 0;
+    static constexpr int SMEM_BYTES = TABLE_BYTES + S::BC * S::LOW * 4;
+    static constexpr bool DYN = SMEM_BYTES > 48 * 1024;
+};
 
 // A fan spec's class minima: a static array, or the start of dynamic shared memory.
 template <typename S>
@@ -1064,6 +1078,11 @@ __global__ void __launch_bounds__(S::THREADS, S::MIN_BLOCKS) viterbi_fan_kernel(
             }
         }
         table = DenseTable{tbl_f32};
+    } else if constexpr (!S::TABLE_BYTES) {
+        table = CodeTable{codes_in, vec2_in};
+        for (int idx = tid; idx < 256; idx += THREADS) {
+            local_ok_fin &= fast_range<false>(vec2_in[idx], float2{});
+        }
     } else {
         uint8_t* codes_s;
         float2* vec_s;
@@ -1504,20 +1523,11 @@ void dispatch_a1_weighted(
     int cols, int steps, int nmax, int width, bool has_w, int dev_idx, cudaStream_t stream
 ) {
     const int blocks = (width + S::BC - 1) / S::BC;
-    const int dyn_bytes = S::USE_BF16_SMEM ? kBf16SmemBytes : 0;
-    if (has_w) {
-        static std::atomic<uint64_t> configured_w{0};
-        auto fn = viterbi_a1_kernel<S, true>;
-        ensure_dyn_smem(configured_w, fn, dev_idx, dyn_bytes);
-        fn<<<blocks, S::THREADS, dyn_bytes, stream>>>(
-            xptr, wptr, tbl, ctl, back, out, fcost, cols, steps, nmax, width);
-    } else {
-        static std::atomic<uint64_t> configured_nw{0};
-        auto fn = viterbi_a1_kernel<S, false>;
-        ensure_dyn_smem(configured_nw, fn, dev_idx, dyn_bytes);
-        fn<<<blocks, S::THREADS, dyn_bytes, stream>>>(
-            xptr, nullptr, tbl, ctl, back, out, fcost, cols, steps, nmax, width);
-    }
+    constexpr int dyn_bytes = S::USE_BF16_SMEM ? kBf16SmemBytes : 0;
+    auto fn = smem_kernel<dyn_bytes, viterbi_a1_kernel<S, true>, viterbi_a1_kernel<S, false>>(dev_idx, has_w);
+    TORCH_CHECK(fn, "viterbi_a1_kernel exceeds shared memory");
+    fn<<<blocks, S::THREADS, dyn_bytes, stream>>>(
+        xptr, wptr, tbl, ctl, back, out, fcost, cols, steps, nmax, width);
 }
 
 template <typename S>
@@ -1527,20 +1537,23 @@ void dispatch_fan(
     int cols, int steps, int nmax, int width, bool has_w, int dev_idx, cudaStream_t stream
 ) {
     const int blocks = (width + S::BC - 1) / S::BC;
-    constexpr int dyn_bytes = S::DYN ? S::SMEM_BYTES : 0;
-    if (has_w) {
-        static std::atomic<uint64_t> configured_w{0};
-        auto fn = viterbi_fan_kernel<S, true>;
-        ensure_dyn_smem(configured_w, fn, dev_idx, dyn_bytes);
-        fn<<<blocks, S::THREADS, dyn_bytes, stream>>>(
+    auto launch = [&](auto spec) {
+        using T = decltype(spec);
+        constexpr int dyn_bytes = T::DYN ? T::SMEM_BYTES : 0;
+        auto fn = smem_kernel<dyn_bytes, viterbi_fan_kernel<T, true>, viterbi_fan_kernel<T, false>>(dev_idx, has_w);
+        if (!fn) return false;
+        fn<<<blocks, T::THREADS, dyn_bytes, stream>>>(
             xptr, wptr, tbl, codes, vec2, ctl, back, out, fcost, cols, steps, nmax, width);
-    } else {
-        static std::atomic<uint64_t> configured_nw{0};
-        auto fn = viterbi_fan_kernel<S, false>;
-        ensure_dyn_smem(configured_nw, fn, dev_idx, dyn_bytes);
-        fn<<<blocks, S::THREADS, dyn_bytes, stream>>>(
-            xptr, nullptr, tbl, codes, vec2, ctl, back, out, fcost, cols, steps, nmax, width);
+        return true;
+    };
+    if (launch(S{})) return;
+    if constexpr (S::DYN) {
+        if (launch(SingleFan<S>{})) return;
+        if constexpr (SingleFan<S>::DYN) {
+            if (launch(SingleFan<S, false>{})) return;
+        }
     }
+    TORCH_CHECK(false, "viterbi_fan_kernel exceeds shared memory");
 }
 
 template <int BC, int BF>
@@ -1700,7 +1713,9 @@ void viterbi_a1_fused(
     };
     auto wide = [&]<int R, int B>() {
         const int blocks = (l.width + B - 1) / B;
-        auto kernel = wrows.has_value() ? viterbi_wide_kernel<R, B, true> : viterbi_wide_kernel<R, B, false>;
+        auto kernel = smem_kernel<kBf16SmemBytes, viterbi_wide_kernel<R, B, true>,
+                                  viterbi_wide_kernel<R, B, false>>(dev_idx, wrows.has_value());
+        TORCH_CHECK(kernel, "viterbi_wide_kernel exceeds shared memory");
         kernel<<<blocks, kWideThreads, kBf16SmemBytes, stream>>>(
             tuples.data_ptr<float>(), l.wptr, table.data_ptr<float>(), ctl.data_ptr<int32_t>(),
             reinterpret_cast<uint16_t*>(back.data_ptr<int16_t>()), states_out.data_ptr<int64_t>(),
@@ -1709,7 +1724,6 @@ void viterbi_a1_fused(
     // A1Spec<RATE, BC, THREADS, BF16 smem, double buffer, full fan unroll, min CTAs/SM>.
     // Shared memory per CTA = class minima (BUFS * BC * LOW * 4) + 32 KiB when BF16.
     // Rates 6..8 (LOW <= 256) split the fan across threads instead: FanOf<1, RATE, BC>.
-    // Rate 1 takes FanOf<1, 1, 1>: 1024 threads, eight classes each, 64 KiB of dynamic minima.
     if (rate == 1 && bc == 1) {
         fan(FanOf<1, 1, 1>{});
     } else if (rate == 2 && bc == 2) {
@@ -1832,7 +1846,6 @@ void viterbi_a2_u8_fused(
             back.data_ptr<uint8_t>(), states_out.data_ptr<int64_t>(), final_cost.data_ptr<float>(),
             l.cols, l.steps, l.nmax, l.width, wrows.has_value(), dev_idx, stream);
     };
-    // Rates 1 and 2 run 1024-thread CTAs, one traceback byte a thread, on dynamic shared memory.
     if (rate == 1 && bc == 1) {
         run(FanOf<2, 1, 1>{});
     } else if (rate == 2 && bc == 2) {

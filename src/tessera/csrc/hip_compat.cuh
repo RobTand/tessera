@@ -47,9 +47,3 @@ __device__ __forceinline__ T __shfl_down_sync(unsigned mask, T var, unsigned del
 __device__ __forceinline__ unsigned __ballot_sync(unsigned mask, int predicate) {
     return static_cast<unsigned>(__ballot(predicate));
 }
-
-// CUDA's runtime takes a typed kernel pointer; HIP's takes ``const void*``.
-template <typename... Args>
-inline hipError_t hipFuncSetAttribute(void (*kernel)(Args...), hipFuncAttribute attr, int value) {
-    return hipFuncSetAttribute(reinterpret_cast<const void*>(kernel), attr, value);
-}

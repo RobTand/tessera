@@ -53,19 +53,24 @@ def _require_cuda_ext():
     return payload
 
 
+def _scalar_table(grid):
+    # Use the shipping Gaussian channel for BF16. Without it the grid reaches 3.39e38.
+    codes = window_table(grid, 14, sigma=1.0 if grid is BF16_GRID else None, seed=0, half=16, device="cuda")
+    return grid_vector_table(grid, "cuda")[codes.long()].contiguous()
+
+
+def _scalar_grids(rate):
+    if rate > E4M3_GRID.payload_bits:
+        return (BF16_GRID,)
+    return (BF16_GRID, E4M3_GRID) if rate == 4 else (E4M3_GRID, BF16_GRID)
+
+
 def _a1_inputs(rate: int, rows: int, cols: int, seed: int, *, exact_bf16: bool):
     g = torch.Generator().manual_seed(seed)
     targets = torch.randn(rows, cols, generator=g).cuda()
     weights = (torch.rand(rows, cols, generator=g) + 0.5).cuda()
     if exact_bf16:
-        if rate == 4 or rate > E4M3_GRID.payload_bits:
-            # BF16 shipping recipe uses a Gaussian channel sigma (default_channel_sigma ~ 1.0);
-            # sigma=None on BF16_GRID stretches to the ~3.39e38 grid ceiling.
-            wcodes = window_table(BF16_GRID, 14, sigma=1.0, seed=0, half=16, device="cuda")
-            vectors = grid_vector_table(BF16_GRID, "cuda")[wcodes.long()].contiguous()
-        else:
-            wcodes = window_table(E4M3_GRID, 14, sigma=None, seed=0, half=16, device="cuda")
-            vectors = grid_vector_table(E4M3_GRID, "cuda")[wcodes.long()].contiguous()
+        vectors = _scalar_table(_scalar_grids(rate)[0])
     else:
         vectors = torch.randn(1 << 14, 1, generator=g).cuda()
     return targets, vectors, weights
@@ -231,31 +236,32 @@ def test_cuda_bc_r4_moves_to_bc4_only_when_each_sm_gets_two_ctas():
         assert wv._cuda_bc("a1", 4, sm - 1, sm) == narrow
 
 
-def test_cuda_smem_optin_gates_low_rate_routing_and_bc(monkeypatch):
-    """Per-block opt-in shared memory gates native routing and caps BC (e.g. Turing 64 KiB)."""
-    monkeypatch.setattr(wv, "_cuda_ext", lambda device: object())
-    monkeypatch.delenv(wv._BEST_TILE_ENV, raising=False)
-    monkeypatch.delenv(wv._SCAN_UNROLL_ENV, raising=False)
-    cuda0 = torch.device("cuda", 0)
-    # Turing (sm_75): 65,536 B opt-in fits a1 R=1 (64 KiB) and a2_u8 R=2 BC=1 (50 KiB),
-    # but refuses a2_u8 R=1 (82 KiB -> Triton fallback) and caps a2_u8 R=2 to BC=1.
-    turing = SimpleNamespace(multi_processor_count=40, shared_memory_per_block=49152,
-                             shared_memory_per_block_optin=65536)
-    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda device: turing)
-    assert wv._select_cuda_kind(cuda0, 14, 1, 1, False) == "a1"
-    assert wv._select_cuda_kind(cuda0, 14, 1, 2, True) is None
-    assert wv._select_cuda_kind(cuda0, 14, 2, 2, True) == "a2_u8"
-    assert wv._cuda_bc("a2_u8", 2, 512, turing.multi_processor_count,
-                       max_smem=wv._device_max_smem_optin(cuda0)) == 1
-    # Ampere / Blackwell: 101,376 B opt-in admits every low-rate arm including BC=2.
-    ampere = SimpleNamespace(multi_processor_count=48, shared_memory_per_block=49152,
-                             shared_memory_per_block_optin=101376)
-    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda device: ampere)
-    assert wv._select_cuda_kind(cuda0, 14, 1, 1, False) == "a1"
-    assert wv._select_cuda_kind(cuda0, 14, 1, 2, True) == "a2_u8"
-    assert wv._select_cuda_kind(cuda0, 14, 2, 2, True) == "a2_u8"
-    assert wv._cuda_bc("a2_u8", 2, 512, ampere.multi_processor_count,
-                       max_smem=wv._device_max_smem_optin(cuda0)) == 2
+@pytest.mark.parametrize("grid,rate,bc", [
+    (BF16_GRID, 1, 1), (E4M3_GRID, 1, 1), (E2M1_GRID, 1, 1), (E2M1_GRID, 2, 2),
+], ids=["bf16-r1", "e4m3-r1", "e2m1-r1", "e2m1-r2"])
+def test_native_low_rate_shared_memory(grid, rate, bc):
+    """Call the binding directly so a change in routing cannot hide an oversized launch."""
+    ext = _require_cuda_ext()
+    steps, cols = 17, 2 * bc + 1
+    arity = 2 if grid is E2M1_GRID else 1
+    x = torch.randn(steps, arity, cols, generator=torch.Generator().manual_seed(3114)).cuda()
+    if arity == 2:
+        args = _a2_codes()
+        table = wv.IndexedWindowTable.from_codes(*args)
+        launch = ext.viterbi_a2_u8_fused
+    else:
+        table = _scalar_table(grid)
+        args = (table,)
+        launch = ext.viterbi_a1_fused
+    ctl = torch.tensor([0, 0, cols], device="cuda", dtype=torch.int32)
+    back = torch.empty(cols, steps, (1 << (14 - rate)) * rate // 8, device="cuda", dtype=torch.uint8)
+    states = torch.empty(steps, cols, device="cuda", dtype=torch.long)
+    costs = torch.empty(cols, device="cuda")
+    launch(x, None, *args, ctl, back, states, costs, rate, cols, bc)
+    assert wv.has_native_cuda_kernel(x.device, 14, rate, table)
+    for c in range(cols):
+        ref, cost = viterbi_window(x[:, :, c].reshape(-1, 1), table, 14, rate, impl="reference")
+        assert torch.equal(states[:, c], ref[:, 0]) and costs[c].item().hex() == cost.hex()
 
 
 def _cols_for(kind: str, rate: int, bc: int, sm: int) -> int:
@@ -275,7 +281,6 @@ def _shape(monkeypatch, kind: str, rate: int, bc: int, tail: bool) -> tuple[int,
     dev = torch.device("cuda")
     props = torch.cuda.get_device_properties(dev)
     sm = props.multi_processor_count
-    max_smem = wv._device_max_smem_optin(dev)
     base = _cols_for(kind, rate, bc, sm)
     low = (1 << 14) >> rate
     # High-SM GPUs with small L2 (e.g. 108 SMs / 40 MiB L2) cap R=4 width below
@@ -286,7 +291,7 @@ def _shape(monkeypatch, kind: str, rate: int, bc: int, tail: bool) -> tuple[int,
     monkeypatch.setattr(wv, "_L2_BUDGET", max(wv._l2_budget(dev), max(base, plan_cols) * 2 * low * 4))
     for w_cols in (cols, plan_cols):
         width = wv._layout(dev, low, w_cols, chunk)[1]
-        assert wv._cuda_bc(kind, rate, width, sm, max_smem=max_smem) == bc, (
+        assert wv._cuda_bc(kind, rate, width, sm) == bc, (
             kind, rate, bc, cols, plan_cols, chunk, width
         )
     return cols, chunk
@@ -294,7 +299,7 @@ def _shape(monkeypatch, kind: str, rate: int, bc: int, tail: bool) -> tuple[int,
 
 @pytest.mark.parametrize("rate,bc,rows,exact_bf16,tail", [
     (1, 1, 1, True, False),     # 1-bit traceback, steps == 1
-    (1, 1, 32, True, False),    # dynamic double buffer, odd transition count
+    (1, 1, 32, True, False),    # odd transition count
     (1, 1, 33, False, True),    # even transition count + partial chunk tail
     (2, 1, 33, True, False),    # 2-bit traceback, double buffer
     (2, 2, 32, False, True),    # 2-bit traceback, single buffer + partial chunk tail
@@ -367,10 +372,14 @@ def test_cuda_launch_shape_matches_reference_bit_for_bit(
     w = weights if weighted else None
     assert wv._select_cuda_kind(targets.device, 14, rate, _ARITY[kind], kind == "a2_u8") == kind
 
-    ref_st, ref_sse = viterbi_window(targets, table, 14, rate, weights=w, chunk=chunk, impl="reference")
-    got_st, got_sse = viterbi_window(targets, table, 14, rate, weights=w, chunk=chunk, impl="fused")
-    assert torch.equal(got_st, ref_st)
-    assert got_sse.hex() == ref_sse.hex()
+    tables = [table]
+    if kind == "a1":
+        tables.extend(_scalar_table(grid) for grid in _scalar_grids(rate)[1:])
+    for vectors in tables:
+        ref_st, ref_sse = viterbi_window(targets, vectors, 14, rate, weights=w, chunk=chunk, impl="reference")
+        got_st, got_sse = viterbi_window(targets, vectors, 14, rate, weights=w, chunk=chunk, impl="fused")
+        assert torch.equal(got_st, ref_st)
+        assert got_sse.hex() == ref_sse.hex()
 
 
 @pytest.mark.parametrize("kind,rate,bc", _LAUNCHES)

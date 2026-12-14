@@ -8194,24 +8194,30 @@ packs their R-bit predecessors least significant first into the one byte it
 alone writes (`store_preds`, `load_pred`). A row is 1024 bytes at both rates;
 `a1` R = 2 (`viterbi_a1_kernel`) moves from nibbles to the same 2-bit rows. At
 R = 1 a thread's eight classes fall in four predecessor classes, `pidx + k / 2`.
-A 1024-thread CTA double-buffers its class minima in dynamic shared memory
-(`FanSpec::DYN`, set past the 48 KiB static limit): 64 KiB at `a1` R = 1,
-82 KiB with the 18 KiB code table at `a2_u8` R = 1 and at R = 2 `BC = 2`, and
-50 KiB at `a2_u8` R = 2 `BC = 1`. A `static_assert` holds each spec under the
-99 KiB per-block opt-in of sm_86, sm_89, sm_120 and sm_121, and
-`__launch_bounds__(1024, 1)` leaves 64 registers a thread. Before selecting a
-native kernel or `BC`, Python checks the device's `shared_memory_per_block_optin`
-(`_cuda_smem_bytes`), narrowing `a2_u8` R = 2 to `BC = 1` (50 KiB) or falling
-back to Triton when even `BC = 1` exceeds the limit (e.g. Turing's 64 KiB for
-`a2_u8` R = 1). Automatic dispatch routes non-FP32 default dtypes
+
+[Issue 3114](https://github.com/RobTand/tessera/issues/3114) covers the shared
+memory limit. Python selects the column count. The native launcher checks the
+device limit and the compiled kernel's static and dynamic limits for each
+weight mode. CUDA can raise the dynamic limit within the device's opt-in
+budget. On gfx1201 HIP reserves 256 static bytes even for dynamic fan kernels.
+
+The launcher first tries the original two buffers. They need 64 KiB at
+`a1` R = 1 and 82 KiB at `a2_u8` R = 1 or R = 2 with `BC = 2`.
+With one buffer the arrays need 32 and 50 KiB, respectively.
+A barrier completes all reads before the threads overwrite that buffer.
+A second barrier publishes the new minima. At R = 2 with `BC = 1`,
+both buffers and the indexed table fit in 50 KiB. If even one buffer and
+the table exceed the limit, the kernel reads the table from global memory.
+The traceback layout and column count stay the same.
+
+Automatic dispatch routes non-FP32 default dtypes
 (`torch.get_default_dtype() != torch.float32`) to the reference path, and
 explicit fused calls fail closed by name. R = 1 runs one
 column per CTA. At `lm_head` the default chunk under the 4 GiB budget rises
 from 2 columns (Triton) to 16 at `a1` R = 1, from 8 (nibble rows) to 16 at
-`a1` R = 2, and from 4 and 8 (Triton) to 33 at `a2_u8` R = 1 and 2. Not measured: the speedup, and execution on any GPU;
-`tests/test_window_viterbi_cuda.py` holds the bit-exact launch-shape, slow-path
-and non-finite tests for every new `(kind, rate, bc)` arm, which a GPU run
-must execute.
+`a1` R = 2, and from 4 and 8 (Triton) to 33 at `a2_u8` R = 1 and 2. The tests in
+`tests/test_window_viterbi_cuda.py` compare each launch shape with the reference.
+They also call the low-rate bindings directly to detect a launch failure even if routing changes.
 
 **A CUDA device budgets its own window scratch (2026-12-11, tessera#2957).**
 The fixed 4 GiB budget held `lm_head` at R = 1 to two columns a chunk on
