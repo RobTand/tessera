@@ -186,7 +186,7 @@ def rdna_regdirect_stack_bytes(
                 + 4 * e * (2 * g + 1) + 8 * (e + 1)
                 + te * pt * (1 << wb) + 20 * e * p)
     table_elem = 2 if family == "TESSERA_BF16" else 1
-    return (128 * tiles * p * (rate_sum + e * g) + 4 * e * (2 * g + 1) + 8 * (e + 1)
+    return (128 * tiles * p * rate_sum + 32 * p * e * g + 4 * e * (2 * g + 1) + 8 * (e + 1)
             + table_elem * te * pt * (1 << wb) + 4 * e * p * n)
 
 

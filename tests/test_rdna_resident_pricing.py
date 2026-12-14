@@ -38,6 +38,22 @@ def test_rdna_pricing_leaf_constants_match_owners():
     assert _NVFP4_T2 == NVFP4_T2
 
 
+@pytest.mark.parametrize("family,unit,rd,repack", [
+    ("TESSERA_FP8", "e4m3", rdna_regdirect, rdna_regdirect.repack_e4m3_stack),
+    ("TESSERA_BF16", "value", rdna_regdirect_bf16, rdna_regdirect_bf16.repack_bf16_stack),
+])
+def test_window_stack_charges_one_seed_per_column(family, unit, rd, repack):
+    rates = (4,) * 16 + (2,) * 16
+    rows, e, p, g = 130, 2, 2, 2
+    pair = [_channel_unit(rows, len(rates), family=unit, rates=rates, seed=i) for i in range(p)]
+    stack = repack([pair] * e)
+    args = dict(projection_group="gate_up", experts=e, window_bits=14)
+    priced = rdna_regdirect_stack_bytes(family, rows, rates, **args)
+    assert priced == rd.resident_bytes(rows, rates, **args) == rd.prepared_bytes(stack)
+    old = sum(t.nbytes for name, t in stack.named_tensors() if name != "seeds") + 128 * 3 * p * e * g
+    assert old - priced == (128 * 3 - 32) * p * e * g
+
+
 def test_rdna_stack_pricing_matches_all_three_kernel_formulas():
     schedules = [
         (3,) * 16 + (5,) * 16 + (4,) * 16 + (2,) * 16,

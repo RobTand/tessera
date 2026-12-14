@@ -30,14 +30,15 @@ def validate_window_gather_metadata(
     """Validate BF16 or E4M3 gather metadata identically across eager, empty, and FakeTensor paths."""
     tiles, table_size = _check_ids_and_geometry(ids, rows, window_bits)
     if not isinstance(seeds, torch.Tensor) or seeds.ndim != 6:
-        raise ValueError("RDNA gather seeds must be a 6-D [1, tiles, 1, groups, 4, 16] tensor")
+        raise ValueError("RDNA gather seeds must be a 6-D tensor")
     groups = seeds.shape[3]
+    seed_tiles, waves = (1, 1) if seeds.shape[4] == 1 else (tiles, 4)
     if not 0 < groups <= _INT32_MAX // 16:
         raise ValueError(f"RDNA gather groups must lie in 1..{_INT32_MAX // 16}, got {groups}")
     device = ids.device
     for name, tensor, shape, dtype, allow_neg in (
         ("words", words, (words.numel(),) if isinstance(words, torch.Tensor) else (), torch.int32, False),
-        ("seeds", seeds, (1, tiles, 1, groups, 4, 16), torch.int16, False),
+        ("seeds", seeds, (1, seed_tiles, 1, groups, waves, 16), torch.int16, False),
         ("kperm", kperm, (1, groups), torch.int32, False),
         ("rate_offsets", rate_offsets, (1, groups + 1), torch.int32, False),
         ("expert_offsets", expert_offsets, (2,), torch.int64, False),

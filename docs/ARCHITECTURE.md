@@ -1307,17 +1307,23 @@ The module runs as a standalone kernel. [RTX 3080 timing and occupancy](measurem
 It sorts original 16-column groups by rate within each expert. Rates range from 1 to 8 and window widths from 10 to 14.
 Each projection stores 32R dwords per 64×16 tile. Lane `u + 16h` stores row `16b + u` and column `8h + j` in field `8b + j`.
 Fields start at the low bit. Word q is at `32q + lane`.
-Each wave starts from 16 `int16` column states. Four waves use 128 seed bytes per tile, group and projection, including tails.
+`RDNAFragmentWire` stores the 16 incoming `int16` states of tile 0, wave 0 in `[E, 1, P, G, 1, 16]`.
+Each later wave reads the last `floor((L-1)/R)` rows of the previous wave from the packed words.
+Wave 0 of a later tile reads wave 3 of the previous tile. A prefix of tiles keeps the compact seeds.
+Other slices store all incoming states in `[E, T, P, G, 4, 16]` so each selected tile can stand alone.
+Only these two shapes are valid. For one tile, the wave count still distinguishes them.
 
 `tessera.rdna_regdirect.resident_bytes` prices words, seeds, permutations, rate prefixes, expert offsets, physical tables and FP32 row scales.
 For E experts, P projections, G groups, N rows and T = ceil(N/64), it charges
-`128*T*P*(sum(R[e,g]) + E*G) + 4*E*(2*G+1) + 8*(E+1) + Et*Pt*2**L + 4*E*P*N` bytes.
+`128*T*P*sum(R[e,g]) + 32*E*P*G + 4*E*(2*G+1) + 8*(E+1) + Et*Pt*2**L + 4*E*P*N` bytes.
+Compact W4A8 and W4A16 stacks use `32*E*P*G` seed bytes. Full slices use `128*T*E*P*G`.
+The saving approaches one bit per weight as the row count increases.
 Sum rates across experts and groups. Et and Pt count physical tables along each axis.
 A layer can pass Et=0 when an earlier layer already counted its checkpoint-wide table.
 
 The dense and routed kernels use `kperm`, `rate_offsets` and `expert_offsets` as raw offsets. Before a forward or DUMP of W4A16, W4A8 or W4A4,
 `tessera.rdna_index_check.check_rdna_indices` refuses values that point outside the planes, by plane name ([issue 2517](https://github.com/RobTand/tessera/issues/2517)).
-The planes must have the expert and group counts of the seeds, and W4A8 seeds must hold ceil(rows/64) tiles for a positive row count.
+The planes must have the expert and group counts of the seeds. W4A8 and W4A16 derive the tile count from the positive row count.
 `kperm` must hold each original group once. `rate_offsets` must start at zero and hold sorted rates in 1..8.
 `expert_offsets` must start at zero, end at the length of `words`, and give each expert `words_per_slot_rate * tiles * projections * total_rate` words (32 for W4A16 and W4A8, 16 for W4A4).
 The host reads the planes once for each tensor identity and version. A later call on the same tensors reads nothing, including a wire that a custom op rebuilds and a HIP graph capture.
@@ -1593,7 +1599,7 @@ against `reference_dots` in canonical binary-tree order.
 It uses the W4A8 fragment wire described above, including the incoming state of a row cut.
 The table holds BF16 words and each output row has a separate FP32 scale.
 With the same symbols, `resident_bytes` charges
-`128*T*P*(sum(R[e,g]) + E*G) + 4*E*(2*G+1) + 8*(E+1) + 2*Et*Pt*2**L + 4*E*P*N` bytes.
+`128*T*P*sum(R[e,g]) + 32*E*P*G + 4*E*(2*G+1) + 8*(E+1) + 2*Et*Pt*2**L + 4*E*P*N` bytes.
 Packing and pricing default to E × P physical tables. `physical_table_counts` finds the
 smallest shareable axes from BF16 words. Pass those counts as `table_experts` and
 `tables_per_expert` to both calls. Packing checks that every word on a shared axis matches.
