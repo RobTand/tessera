@@ -29,7 +29,7 @@ from .grammar import (
     completion_widths as completion_widths_for,
     validate_rate_schedule,
 )
-from .container import ParsedArtifact, parse, serialize
+from .container import ObservedWire, ParsedArtifact, _observed_artifact, parse, serialize
 from .decode import _reconstruct_framed_unit, reconstruct_unit
 from .diagonals import Diagonals, require_invertible_diagonals, rotation_block_for
 from ._encode_tables import EncodedUnit, grid_vector_table
@@ -788,7 +788,8 @@ def prepare_unit(
 def _frame_and_parse(frame, verify: bool):
     """Run a prepared framing closure and, when verifying, container-parse its blob."""
     _, region, blob = frame()
-    return region, blob, parse(blob) if verify else None
+    observation = ObservedWire(blob) if verify else None
+    return region, blob, _observed_artifact(blob, observation) if verify else None, observation
 
 
 def _reach_attrs(manifest: Manifest) -> "tuple[int, float | None, float | None]":

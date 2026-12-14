@@ -12,7 +12,6 @@ from __future__ import annotations
 
 from collections import Counter
 from collections.abc import Mapping
-from copy import deepcopy
 from dataclasses import dataclass
 from fractions import Fraction
 from functools import lru_cache
@@ -26,10 +25,11 @@ import stat
 import struct
 from pathlib import Path
 from typing import Protocol, runtime_checkable
-from weakref import ReferenceType, WeakKeyDictionary, ref
+from weakref import ReferenceType, ref
 
 from .alphabet import grid_for_name
-from .container import ParsedArtifact, parse
+from .container import (ObservedWire, ParsedArtifact, _copy_checked_artifact, _observed_artifact,
+                        _observed_digest, parse)
 from .encoder_identity import encoder_fixture_id, resumable
 from .activation_source import ActivationSource
 from .hessian_capture import (
@@ -530,7 +530,7 @@ class AcceptedUnit:
     wire_bytes: int
 
 
-def _check_wire(blob: bytes, identity: dict) -> ParsedArtifact:
+def _check_wire(blob: bytes, identity: dict, observed_wire: ObservedWire | None) -> ParsedArtifact:
     from .planes import PlaneKind
 
     schema = identity.get("schema")
@@ -545,7 +545,7 @@ def _check_wire(blob: bytes, identity: dict) -> ParsedArtifact:
     rows, columns = shape
     if projected and [identity["projection"]["rows"], identity["projection"]["cols"]] != shape:
         raise ValueError("cached unit projection geometry disagrees with source identity")
-    artifact = parse(blob)
+    artifact = parse(blob) if observed_wire is None else _observed_artifact(blob, observed_wire)
     manifest = artifact.manifest
     if projected:
         unit_id = identity["projection"]["tensor"]
@@ -636,53 +636,21 @@ def _check_wire(blob: bytes, identity: dict) -> ParsedArtifact:
     return artifact
 
 
-def make_unit_record(blob: bytes, identity: dict, *, filename: str) -> dict:
-    """Record a just-produced unit using the same validator as export intake."""
-    _check_wire(blob, identity)
-    return {"file": _unit_file(filename, absolute=True), "blob_sha256": hashlib.sha256(blob).hexdigest(),
+def _blob_digest(blob, observed_wire):
+    return hashlib.sha256(blob).hexdigest() if observed_wire is None else _observed_digest(blob, observed_wire)
+
+
+def make_unit_record(blob: bytes, identity: dict, *, filename: str,
+                     observed_wire: ObservedWire | None = None) -> dict:
+    """Check the producer identity even when framing already verified these exact bytes."""
+    digest = _blob_digest(blob, observed_wire)
+    _check_wire(blob, identity, observed_wire)
+    return {"file": _unit_file(filename, absolute=True), "blob_sha256": digest,
             "blob_bytes": len(blob), "identity": _json_copy(identity)}
 
 
-def _observed_wire_reader():
-    bindings: WeakKeyDictionary[ObservedWire, tuple[bytes, str]] = WeakKeyDictionary()
-
-
-    class ObservedWire:
-        """Compute SHA-256 once for this exact immutable bytes object.
-
-        The binding lasts while the caller holds the observation.
-        """
-
-        __slots__ = ("__weakref__",)
-
-        def __init_subclass__(cls):
-            raise TypeError("observed wire does not support subclasses")
-
-        def __new__(cls, blob: bytes) -> ObservedWire:
-            if type(blob) is not bytes:
-                raise TypeError("observed wire requires an immutable bytes object")
-            observation = super().__new__(cls)
-            bindings[observation] = (blob, hashlib.sha256(blob).hexdigest())
-            return observation
-
-        @property
-        def sha256(self) -> str:
-            return bindings[self][1]
-
-    def observed_digest(blob: bytes, observation: ObservedWire) -> str:
-        binding = bindings.get(observation) if type(observation) is ObservedWire else None
-        if binding is None or binding[0] is not blob:
-            raise ValueError("observed wire does not bind this bytes object")
-        return binding[1]
-
-    return ObservedWire, observed_digest
-
-
-ObservedWire, _observed_digest = _observed_wire_reader()
-
-
 def _check_blob(blob, record, observed_wire):
-    digest = hashlib.sha256(blob).hexdigest() if observed_wire is None else _observed_digest(blob, observed_wire)
+    digest = _blob_digest(blob, observed_wire)
     if record["blob_bytes"] != len(blob) or record["blob_sha256"] != digest:
         raise ValueError(f"{record['file']}: cached unit blob size/sha256 mismatch")
 
@@ -700,16 +668,7 @@ def _verify_cached_wire(blob: bytes, record: dict, expected_identity: dict,
         if observed[key] != value or (key == "recipe" and
                                       json.dumps(observed[key], sort_keys=True) != json.dumps(value, sort_keys=True)):
             raise ValueError(f"{expected_identity['unit']}: cached unit {key} identity mismatch")
-    return _check_wire(blob, expected_identity)
-
-
-def _copy_checked_artifact(artifact: ParsedArtifact) -> ParsedArtifact:
-    # Fraction reuses its instance in deepcopy. Copy its two wire fields so
-    # public metadata cannot expose the ratios kept by the verifier.
-    ratios = (artifact.manifest.scale_plane.global_scale, artifact.terminal.exact_bpp)
-    memo = {id(value): Fraction(value.numerator, value.denominator) for value in ratios}
-    memo[id(artifact.plane_region)] = artifact.plane_region
-    return deepcopy(artifact, memo)
+    return _check_wire(blob, expected_identity, observed_wire)
 
 
 def _accepted_wire_readers():
@@ -737,7 +696,8 @@ def _accepted_wire_readers():
             if (binding is None or binding[0]() is not accepted
                     or binding[1] is not getattr(accepted, "blob", None)):
                 raise TypeError("expected an accepted wire from verify_cached_unit")
-            return _parse_container_artifact(_copy_checked_artifact(binding[2]), device)
+            artifact = binding[2]
+            return _parse_container_artifact(_copy_checked_artifact(artifact, region=bytes(artifact.plane_region)), device)
         except BaseException:
             if binding is not None:
                 bindings.pop(key, None)

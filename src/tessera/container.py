@@ -42,7 +42,10 @@ from __future__ import annotations
 import hashlib
 import struct
 import threading
+from copy import deepcopy
 from dataclasses import dataclass
+from fractions import Fraction
+from weakref import WeakKeyDictionary
 
 from .errors import PlaneLayoutError, SchemaError, TruncationError
 from .footprint import account_terminal, plane_region_bytes
@@ -63,6 +66,7 @@ __all__ = [
     "parse",
     "parse_head",
     "ParsedArtifact",
+    "ObservedWire",
     "ParsedHead",
     "plane_ranges",
     "verify_plane_region",
@@ -442,3 +446,70 @@ def parse(data: bytes) -> ParsedArtifact:
         plane_region=plane_region,
         side_bytes=side_bytes,
     )
+
+
+def _copy_checked_artifact(artifact: ParsedArtifact, *, region=None) -> ParsedArtifact:
+    # Fraction reuses its instance in deepcopy. Copy its two wire fields so
+    # public metadata cannot expose the ratios kept by the verifier.
+    ratios = (artifact.manifest.scale_plane.global_scale, *(t.exact_bpp for t in artifact.manifest.terminals))
+    memo = {id(value): Fraction(value.numerator, value.denominator) for value in ratios}
+    memo[id(artifact.plane_region)] = artifact.plane_region[:] if region is None else region
+    return deepcopy(artifact, memo)
+
+
+def _observed_wire_reader():
+    bindings = WeakKeyDictionary()
+
+    class ObservedWire:
+        """Compute SHA-256 once for this exact immutable bytes object.
+
+        The first artifact read verifies the container. Only the parser can
+        supply its private metadata. The digest alone proves no decode result.
+        """
+
+        __slots__ = ("__weakref__",)
+
+        def __init_subclass__(cls):
+            raise TypeError("observed wire does not support subclasses")
+
+        def __new__(cls, blob: bytes) -> ObservedWire:
+            if type(blob) is not bytes:
+                raise TypeError("observed wire requires an immutable bytes object")
+            observation = super().__new__(cls)
+            lock = threading.Lock()
+            checked = None
+
+            def artifact():
+                nonlocal checked
+                with lock:
+                    if checked is None:
+                        parsed = parse(blob)
+                        # Keep a read-only view to avoid retaining a second payload.
+                        region = memoryview(blob)[parsed.side_bytes:]
+                        checked = _copy_checked_artifact(parsed, region=region)
+                        return parsed
+                return _copy_checked_artifact(checked)
+
+            bindings[observation] = (blob, hashlib.sha256(blob).hexdigest(), artifact)
+            return observation
+
+        @property
+        def sha256(self) -> str:
+            return bindings[self][1]
+
+    def bound(blob, observation):
+        binding = bindings.get(observation) if type(observation) is ObservedWire else None
+        if binding is None or binding[0] is not blob:
+            raise ValueError("observed wire does not bind this bytes object")
+        return binding
+
+    def observed_digest(blob: bytes, observation: ObservedWire) -> str:
+        return bound(blob, observation)[1]
+
+    def observed_artifact(blob: bytes, observation: ObservedWire) -> ParsedArtifact:
+        return bound(blob, observation)[2]()
+
+    return ObservedWire, observed_digest, observed_artifact
+
+
+ObservedWire, _observed_digest, _observed_artifact = _observed_wire_reader()

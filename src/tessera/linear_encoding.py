@@ -11,7 +11,7 @@ import os
 from concurrent.futures import ThreadPoolExecutor
 import threading
 from typing import Mapping, NamedTuple, Sequence
-from weakref import WeakKeyDictionary
+from weakref import WeakKeyDictionary, ref
 
 import torch
 
@@ -35,7 +35,7 @@ from .wire_recipes import (DEFAULT_CHANNEL_SIGMA, DEFAULT_WINDOW_SIGMA, E2M1X2_S
 from .manifest import BodyKind, RotationState, ScalePlaneKind, body_rate_cap, resolve_scale_grid
 from .trellis import ConvCode
 from .unit_codec import (
-    _BatchBodies, _frame_and_parse, _metadata_from_container, _read_container_artifact, prepare_unit,
+    ObservedWire, _BatchBodies, _frame_and_parse, _metadata_from_container, _read_container_artifact, prepare_unit,
 )
 
 
@@ -58,6 +58,10 @@ DEFAULT_SCALE_REFIT = 4
 DEFAULT_TRELLIS_WEIGHTING = "scale"
 
 
+# Equal exports can come from different verification modes. Key by identity.
+_verified_exports = {}
+
+
 @dataclass(frozen=True)
 class ExportedUnit:
     """One serialised Linear, with the bytes it actually cost."""
@@ -68,6 +72,12 @@ class ExportedUnit:
     columns: int
     q256: int
     exact_bytes: int
+
+    @property
+    def observed_wire(self) -> ObservedWire | None:
+        """Return this export's observation only after the entire batch passes decode verification."""
+        entry = _verified_exports.get(id(self))
+        return entry[1] if entry is not None and entry[0]() is self else None
 
     @property
     def params(self) -> int:
@@ -697,7 +707,7 @@ def encode_linears_planes(
 
     def finish_one(prepared):
         i, frame = prepared
-        region, blob, parsed = _frame_and_parse(frame, verify)
+        region, blob, parsed, observation = _frame_and_parse(frame, verify)
         if verify:
             # Publish the checked CPU table once. CPU workers share it.
             # Only the caller expands CUDA planes and owns the device memo.
@@ -707,7 +717,7 @@ def encode_linears_planes(
             if cpu:
                 check(i, parsed)
                 parsed = None
-        return len(region), blob, parsed
+        return len(region), blob, parsed, observation
 
     def flush_checks():
         if pending_checks:
@@ -717,16 +727,23 @@ def encode_linears_planes(
                     raise mismatch(name) from None
 
     out = []
+    observations = []
     try:
-        for i, (size, blob, parsed) in _pipeline(prepare_one, finish_one, range(count)):
+        for i, (size, blob, parsed, observation) in _pipeline(prepare_one, finish_one, range(count)):
             if parsed is not None:
                 check(i, parsed)
-            out.append((ExportedUnit(names[i], blob, rows, columns, q256, size), units[i], forests))
+            exported = ExportedUnit(names[i], blob, rows, columns, q256, size)
+            out.append((exported, units[i], forests))
+            if verify:
+                observations.append((exported, observation))
     except BaseException:
         # An earlier device mismatch takes precedence over a later pipeline error.
         flush_checks()
         raise
     flush_checks()
+    for exported, observation in observations:
+        key = id(exported)
+        _verified_exports[key] = ref(exported, lambda _, k=key: _verified_exports.pop(k, None)), observation
     return out
 
 
