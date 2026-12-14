@@ -74,8 +74,9 @@ def _macho(data):
 
 def host_platform():
     if sys.platform == "darwin":
-        major, minor = platform.mac_ver()[0].split(".")[:2]
-        return f"macosx_{major}_{minor}_{platform.machine()}"
+        from packaging.tags import mac_platforms
+
+        return next(mac_platforms())
     major, minor = os.confstr("CS_GNU_LIBC_VERSION").split()[1].split(".")[:2]
     return f"manylinux_{major}_{minor}_{platform.machine()}"
 

@@ -40,6 +40,15 @@ def _macho(needed):
             + struct.pack("<6I", 12, size, 24, 0, 0, 0) + path)
 
 
+def test_macos_point_release_uses_the_installable_major_version_tag(monkeypatch):
+    from tools import build_platform_wheel as wheel
+
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr(wheel.platform, "machine", lambda: "arm64")
+    monkeypatch.setattr(wheel.platform, "mac_ver", lambda: ("14.6.1", ("", "", ""), "arm64"))
+    assert wheel.host_platform() == "macosx_14_0_arm64"
+
+
 @pytest.fixture(scope="module")
 def release(tmp_path_factory):
     root = tmp_path_factory.mktemp("release")
