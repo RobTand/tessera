@@ -28,6 +28,8 @@ DENSE_NATIVE_LANES: tuple[str, ...] = ("fused", "triton")
 #: so this module stays a zero-dependency pure-stdlib leaf (pinned equal by
 #: ``tests/test_rdna_resident_pricing.py``).
 RDNA_PRICING_PLATFORMS: frozenset[str] = frozenset({"gfx1151", "gfx1201"})
+#: Keep this leaf independent. Tests pin the widths to manifest.SCALE_GROUP_KS.
+SCALE_GROUP_KS: tuple[int, ...] = (16, 32, 64, 128, 256)
 #: Restated from ``metadata.NVFP4_T2`` for the same zero-dependency leaf boundary.
 _NVFP4_T2 = "e2m1_group16_ue4m3_dynamic_t2"
 
@@ -94,8 +96,8 @@ def _exact_int(value, name: str) -> int:
 def _lut_scale_bytes(rows, cols, half):
     """The wire packs two row indices per byte. Paired projections have even rows."""
     half = _exact_int(half, "half")
-    if half not in (16, 32, 64):
-        raise ValueError(f"half must be 16, 32 or 64, got {half}")
+    if half not in SCALE_GROUP_KS:
+        raise ValueError(f"half must be in {SCALE_GROUP_KS}, got {half}")
     if cols % half:
         raise ValueError(f"{cols} columns must be divisible by half={half}")
     return rows * (cols // half) // 2
@@ -612,11 +614,20 @@ def lut_stack_resident_bytes(family, experts, layouts, *, tile_rows, table_eleme
     layouts = list(layouts)
     experts = _exact_int(experts, "experts")
     units = launch = 0
+    previous = None
     for part in layouts:
-        units += routed_window_unit_resident_bytes(family, part["rows"], part["cols"], part["rates"],
-                                                   window_bits=part["window_bits"], tile_rows=tile_rows,
-                                                   backend=backend, half=part.get("half", half))
-        launch += _lut_descriptor_bytes(part["cols"])
+        rows, cols, rates = part["rows"], part["cols"], part["rates"]
+        bits, k = part["window_bits"], part.get("half", half)
+        # A projection can share one immutable schedule across all experts.
+        inputs = rows, cols, bits, k, rates
+        if previous is None or any(a is not b for a, b in zip(previous, inputs)):
+            size = routed_window_unit_resident_bytes(family, rows, cols, rates, window_bits=bits,
+                                                      tile_rows=tile_rows, backend=backend, half=k)
+            immutable = (type(rates) is tuple and all(type(v) is int for v in (rows, cols, bits, k, tile_rows))
+                         and all(type(r) is int for r in rates))
+            previous = inputs if immutable else None
+        units += size
+        launch += _lut_descriptor_bytes(cols)
     if not units:
         return 0, 0
     tables = held_table_bytes(layouts, experts, element_bytes=table_element_bytes, table_plan=table_plan,

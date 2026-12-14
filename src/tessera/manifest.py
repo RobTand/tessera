@@ -57,6 +57,8 @@ __all__ = [
     "BranchIdentity",
     "Geometry",
     "ScalePlaneKind",
+    "SCALE_GROUP_KS",
+    "scale_group_weights",
     "scale_plane_terminal_flags",
     "scale_block_columns",
     "ScalePlane",
@@ -341,14 +343,15 @@ WINDOW_BITS_MAX = 20
 E2M1X2_SUBCAP_WINDOW_BITS = 12
 E2M1X2_SERVED_WINDOW_BITS = 14
 SCALE_GRID_SCHEMA_MINOR = 10
+SCALE_GROUP_KS: tuple[int, ...] = (16, 32, 64, 128, 256)
 IDENTITY_V1 = bytes(range(256)) * (1 << (E2M1X2_SERVED_WINDOW_BITS - 8))
 IDENTITY_V1_SHA256 = hashlib.sha256(IDENTITY_V1).digest()
 PO2_LUT = bytes(range(8, 0x7f, 8))
 
 
 def scale_group_weights(k: int) -> int:
-    if type(k) is not int or k not in (16, 32, 64):
-        raise GrammarError(f"scale_group_k must be 16, 32 or 64, got {k!r}")
+    if type(k) is not int or k not in SCALE_GROUP_KS:
+        raise GrammarError(f"scale_group_k must be in {SCALE_GROUP_KS}, got {k!r}")
     return max(32, k)
 
 

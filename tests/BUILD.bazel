@@ -3907,6 +3907,7 @@ ts_py_library(
         "//src/tessera:alphabet",
         "//src/tessera:cached_unit",
         "//src/tessera:container",
+        "//src/tessera:embedding_export",
         "//src/tessera:errors",
         "//src/tessera:export",
         "//src/tessera:footprint",
@@ -9411,10 +9412,6 @@ ts_py_test(
     name = "test_gate_c_pilot",
     path = "tests/test_gate_c_pilot.py",
     library = ":test_gate_c_pilot_lib",
-    data = [
-        "//src/tessera:identity.py",
-        "//src/tessera:projection.py",
-    ],
     lane = "torch",
     args = [
         "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
@@ -9426,10 +9423,6 @@ ts_py_test(
     name = "test_gate_c_pilot.bytes",
     path = "tests/test_gate_c_pilot.py",
     library = ":test_gate_c_pilot_lib",
-    data = [
-        "//src/tessera:identity.py",
-        "//src/tessera:projection.py",
-    ],
     lane = "bytes",
     args = [
         "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
@@ -9444,11 +9437,11 @@ ts_py_library(
     ],
     deps = [
         "//src/tessera:__init__",
-        "//src/tessera:cached_unit",
         "//src/tessera:errors",
         "//src/tessera:export",
         "//src/tessera:hessian_capture",
         "//src/tessera:tensor_digest",
+        "//src/tessera:unit_codec",
         "//tools:__init__",
         "//tools:gate_c_pilot",
         ":hessian_reference_support",
@@ -17289,6 +17282,7 @@ ts_py_library(
         "//src/tessera:calculator",
         "//src/tessera:embedding_export",
         "//src/tessera:expert_classes",
+        "//src/tessera:manifest",
         "//src/tessera:resident_pricing",
         "//src/tessera:routed_fused",
         "//src/tessera:routed_fused_e2m1",
@@ -19706,6 +19700,7 @@ ts_py_library(
     ],
     deps = [
         "//src/tessera:__init__",
+        "//src/tessera:manifest",
         "//src/tessera:metadata",
         "//src/tessera:rdna_quant",
         "//src/tessera:rdna_regdirect",

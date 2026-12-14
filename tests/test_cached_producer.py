@@ -1689,10 +1689,33 @@ def test_scale_identity_preserves_defaults_and_binds_gate_c(tmp_path):
                 weight, name, grid, 896, activation=source, **options)
 
 
-@pytest.mark.parametrize("k, spelling", [(16, "ue4m3"), (32, "po2"), (64, "ue4m3")])
+@pytest.mark.parametrize("k", [16, 32, 64, 128, 256])
+@pytest.mark.parametrize("spelling", ["po2", "ue4m3"])
+@pytest.mark.parametrize("refits", [0, 2, 4])
+def test_cached_scale_grid_embedding(k, spelling, refits):
+    from tessera import embedding_export as ee
+
+    api = _api()
+    weight = torch.randn(4, 256, generator=torch.Generator().manual_seed(3119))
+    grid = api.grid_for_name("E2M1x2")
+    opts = dict(grid=grid, q256=256, scale_refit=refits, scale_grid=spelling, scale_group_k=k)
+    identity = api.encoding_input_identity(weight, ee.EMBEDDING_WEIGHT, **opts)
+    wire = encode_linear(weight, name=ee.EMBEDDING_WEIGHT, **opts)
+    observed = wire.observed_wire
+    assert isinstance(observed, api.ObservedWire)
+    record = api.make_unit_record(wire.blob, identity, filename="unit.wire", observed_wire=observed)
+    accepted = api.verify_cached_unit(wire.blob, record, identity, observed_wire=observed)
+    assert (accepted.manifest.geometry.half_weights, accepted.manifest.scale_grid) == (k, spelling)
+    plan = ee.EmbeddingPlan(grid, 256, api.served_recipe(grid, 256), ee.STRUCTURE_EMBEDDING, None, "cuda")
+    _, _, packed, twin = ee.pack_embedding(wire, plan, fit_tp=1, stock_twin=True)
+    assert packed["resident_bytes_by_rank"] == [packed["resident_bytes_resident_mode"]]
+    assert torch.equal(twin, ee.read_unit_artifact(accepted.blob).bfloat16())
+
+
+@pytest.mark.parametrize("k, spelling", [(16, "ue4m3"), (32, "po2"), (64, "ue4m3"), (128, "po2"), (256, "ue4m3")])
 def test_verify_cached_minor10_rechecks_wire_even_if_record_matches(k, spelling):
     api = _api()
-    weight = torch.randn(4, 64, generator=torch.Generator().manual_seed(3119))
+    weight = torch.randn(4, max(k, 64), generator=torch.Generator().manual_seed(3119))
     opts = dict(grid=api.grid_for_name("E2M1x2"), q256=896, scale_refit=3,
                 scale_grid=spelling, scale_group_k=k)
     identity = api.encoding_input_identity(weight, TENSOR, **opts)

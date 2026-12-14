@@ -17,7 +17,7 @@ import pytest
 import torch
 
 from _rdna_units import channel_unit as _channel_unit, live_rdna as _live_rdna, lut_unit as _lut_unit, table_sha256
-from tessera import rdna_regdirect, rdna_regdirect_a4, rdna_regdirect_bf16
+from tessera import manifest, rdna_regdirect, rdna_regdirect_a4, rdna_regdirect_bf16
 from tessera.metadata import BF16_ACTIVATION_CONTRACT, FP8_T2, NVFP4_T2
 from tessera.rdna_regdirect_launch import RDNA_REGDIRECT_PLATFORMS
 from tessera.resident_pricing import (
@@ -34,6 +34,8 @@ from tessera.serving import rdna_window_dispatch as rd_win
 
 
 def test_rdna_pricing_leaf_constants_match_owners():
+    from tessera import resident_pricing
+    assert resident_pricing.SCALE_GROUP_KS == manifest.SCALE_GROUP_KS
     assert RDNA_PRICING_PLATFORMS == RDNA_REGDIRECT_PLATFORMS
     assert _NVFP4_T2 == NVFP4_T2
 
