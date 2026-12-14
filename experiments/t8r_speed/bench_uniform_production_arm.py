@@ -93,7 +93,6 @@ def run(args):
     import torch
     from bench_t8r import summarize, time_events
     from tessera import routed_fused as rf
-    from tessera.serving.glm53_shared_fold import native_call
 
     device = torch.device("cpu" if args.cpu_preflight else "cuda")
     experts, hidden, inter = (24, 256, 128) if args.cpu_preflight else (288, 4096, 1024)
@@ -110,10 +109,10 @@ def run(args):
               "timer": args.timer, "order": args.order, "admission": args.admission_label,
               "source_files": {str(source.parent / relative): hashlib.sha256((source.parent / relative).read_bytes()).hexdigest()
                                for relative in ("routed_fused.py", "native_window_moe.py", "window_gemm_grouped.py",
-                                                "serving/native_window.py", "serving/glm53_shared_fold.py",
+                                                "serving/native_window.py",
                                                 "serving/csrc/routed_fused_window.cu")},
               "plane_hashes": planes, "input_hashes": input_hashes,
-              "entry": "PackedWindowMoeBundles.adapter -> glm53_shared_fold.native_call -> FusedRoutedWindowMoE.__call__",
+              "entry": "PackedWindowMoeBundles.adapter -> FusedRoutedWindowMoE.__call__",
               "scope": "production adapter after the router and TP cut; external collective excluded",
               "input_copy_scope": "outside timed CUDA events", "rows": [], "start_unix": time.time()}
     if args.cpu_preflight:
@@ -135,8 +134,7 @@ def run(args):
     def call():
         # The PR serving boundary maps global IDs once. Master already serves identity IDs.
         stored = ids if inverse is None else inverse.index_select(0, ids.reshape(-1)).reshape_as(ids)
-        return native_call(adapter, x, stored, weights, swiglu_limit=10.0,
-                           apply_router_weight_on_input=False)
+        return adapter(x, stored, weights, swiglu_limit=10.0, apply_router_weight_on_input=False)
 
     expected = []
     for route in routes:

@@ -21,3 +21,23 @@ Uniform routing: every score and byte count of arm A equals arm B's exactly on a
 Streaming (specialized layer 0, arm B): one pass, 8 experts, 6,029,312 accounted accumulator bytes; with `--budget-bytes 2883584` it ran 4 passes of 2 experts at exactly 2,883,584 bytes and every score was identical to the unchunked run. Per-batch float64 copies peaked at 3.3 MB (set by the batch size). In-process write-mode `open` / `os.open` / `torch.save` attempts: 0 in all 14 arm runs; each guard window covers the stream and the per-expert encode. `getrusage` `ru_oublock` delta: 0 in all 7 layer runs (macOS; indicative only). `ru_maxrss` is the process high-water mark in bytes (it includes the encoder and the scoring), read after each layer: specialized 510,771,200 and 510,771,200; uniform 503,054,336 and 503,054,336; isotropic 404,373,504 and 404,373,504; budget 505,528,320.
 
 Limits. The specialized layer gives each expert a rank-24 subspace of width 256, near-disjoint from the others, so its 0.36 - 0.42 is a best case, not an estimate for a real model. No real MoE was run: `~/tessera-mac/models` holds Qwen3-0.6B (dense), and `~/tessera-mac/checkpoints/lfm25` holds exported Tessera directories and a `teacher_bf16_gfx1201` directory; this tree has no loader that captures a real model's routing. Qwen4 needs that loader and a device argument for the encoder (the harness encodes on the CPU). The byte figures are a ledger of this module's own tensors, not an allocator reading.
+
+## 2026-12-13 correction and receipt changes (tessera#2917)
+
+The code at `5f25ce83d` sampled `ru_maxrss` after encoding and **before** scoring either arm.
+The earlier description of that sample was incorrect. The values above remain the original measurements.
+New reports call that sample `ru_maxrss_after_encode` and sample `ru_maxrss` after the last held-out score.
+Both values are process high-water marks in platform units (bytes on macOS, KiB on Linux).
+The `ru_oublock_delta` interval still covers encoding.
+
+The KL proxy multiplies the reference and arm logits by the same `temperature = target_std / ref_logit_std` before softmax.
+`kl_scale` records all three values for each layer. The target standard deviation is 2.0.
+The reference uses every held-out logit across tokens and vocabulary entries.
+The new code combines float64 batch means and sums of squared deviations with Chan's formula.
+It divides by the total element count minus one before taking the square root.
+This gives the sample standard deviation without storing logits from all batches.
+
+Each arm records `calibration_sha256`. The scale pass and every score share one `heldout_sha256`.
+The hashes cover each ordered batch's input and routing tensor types, shapes and logical values.
+The screen scores decoded payloads and compares `unit_bytes` by expert index and projection at each rung.
+An arm A error of zero gives a null B/A ratio. The verdict compares the finite errors directly.

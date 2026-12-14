@@ -24,16 +24,14 @@ from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
 @pytest.fixture
 def registration_flags(monkeypatch):
-    """Isolate both flags read by register(), including its default-off arm."""
-    names = ('TESSERA_RESEARCH_GLM53_NOPE', 'TESSERA_RESEARCH_MLA_MASK_SKIP')
-    for name in names:
-        flags.reset_for_tests(name)
-        monkeypatch.delenv(name, raising=False)
+    """Isolate the mask-skip flag read by register()."""
+    name = 'TESSERA_RESEARCH_MLA_MASK_SKIP'
+    flags.reset_for_tests(name)
+    monkeypatch.delenv(name, raising=False)
     try:
         yield
     finally:
-        for name in names:
-            flags.reset_for_tests(name)
+        flags.reset_for_tests(name)
 
 
 def test_explicit_mask_skip_flag_registers_stock_enum(monkeypatch, registration_flags):
@@ -41,7 +39,6 @@ def test_explicit_mask_skip_flag_registers_stock_enum(monkeypatch, registration_
     previous=backend.get_path() if backend.is_overridden() else None
     try:
         backend.clear_override();flags.reset_for_tests('TESSERA_RESEARCH_MLA_MASK_SKIP')
-        monkeypatch.delenv('TESSERA_RESEARCH_GLM53_NOPE',raising=False)
         monkeypatch.setenv('TESSERA_RESEARCH_MLA_MASK_SKIP','1')
         register()
         assert backend.is_overridden(), 'explicit mask-skip flag did not register stock enum'

@@ -24,13 +24,12 @@ from ..errors import GrammarError
 from ..expert_classes import storage_expert_ids
 from ..moe_execution import ResearchSelectedMoeConfig
 from ..moe_layout import W13_PROJECTIONS, validate_moe_wire_lengths
-from .glm53_shared_fold import native_call
 from .padding_mask import local_routed_inputs, require_routing_shape
 from .rdna_routing import RdnaRoutingMethod, ResidentRdnaMoE, routing_model_config
 from .residency import named_resident_tensors
 from .scheme import (MODE_RESIDENT, MODES, MOE_GROUP_SHARDS, MOE_GROUPS, ROUTES, TESSERA_BF16, TESSERA_FP8,
                      moe_census_symbol_base as census_symbol_base,
-                     expert_rungs_mixed, expert_role_declarations,
+                     checkpoint_shared_tables, expert_rungs_mixed, expert_role_declarations,
                      stack_effective_rungs,
                      parse_tessera_expert_blob,
                      require_activation_execution, validate_tessera_moe_scheme)
@@ -203,6 +202,7 @@ class PreparedTesseraPackedBf16MoeExperts:
 
 def _parsed_experts(blobs, declared, group, target, device):
     """One parsing/role-validation seam for resident and research owners."""
+    tables = checkpoint_shared_tables()
     for expert, expert_blobs in enumerate(blobs):
         role_declarations = expert_role_declarations(
             declared["groups"][group], expert=expert, logical=declared["expert_ids"][expert],
@@ -214,7 +214,8 @@ def _parsed_experts(blobs, declared, group, target, device):
                 f"{[r['roles'][0][0] for r in role_declarations]}")
         roles = []
         for blob, role in zip(expert_blobs, role_declarations):
-            roles.extend(parse_tessera_expert_blob(blob, role, f"{target} expert {expert}", device=device))
+            roles.extend(parse_tessera_expert_blob(blob, role, f"{target} expert {expert}",
+                                                   device=device, shared_tables=tables))
         yield roles
 
 
@@ -357,15 +358,16 @@ def prepare_tessera_packed_bf16_moe_experts(blobs, declared, target, device=None
     return PreparedTesseraPackedBf16MoeExperts(prepared['w13'], prepared['w2'])
 
 
-def _compact_role_units(blob, declared_role, target, device):
+def _compact_role_units(blob, declared_role, target, device, shared_tables=None):
     """Read one projection through the grammar-owned compressed reader."""
     from .scheme import parse_compact_tessera_expert_blob
 
-    return parse_compact_tessera_expert_blob(blob, declared_role, target, device=device)
+    return parse_compact_tessera_expert_blob(blob, declared_role, target, device=device,
+                                             shared_tables=shared_tables)
 
 
 def _compact_expert_units(blob, declared_role, plan, target, *, device, family,
-                          scratch=None):
+                          scratch=None, shared_tables=None):
     """ONE projection container -> this rank's ``(role, WindowGemvUnit)``.
 
     Each load callback carries one projection, so the boundary must return
@@ -377,7 +379,7 @@ def _compact_expert_units(blob, declared_role, plan, target, *, device, family,
     from ..compact_prep import prepare_window_compact
     from .native_window import _role_cut
 
-    roles = _compact_role_units(blob, declared_role, target, device)
+    roles = _compact_role_units(blob, declared_role, target, device, shared_tables)
     declared = declared_role["roles"][0][0]
     if len(roles) != 1 or roles[0][0] != declared:
         raise ValueError(
@@ -544,7 +546,8 @@ class _RankLocalPackedIntake:
                                            logical=self.declared['expert_ids'][expert],
                                            stack=self.declared['source_target'])[index],
             self.plans[group], target, device=device,
-            family=self.routed_family, scratch=self._scratch)
+            family=self.routed_family, scratch=self._scratch,
+            shared_tables=checkpoint_shared_tables())
         from ..kernel_window_gemv import WORD_LAYOUT_PIECE_MAJOR, piece_major_eligible
         if self._piece_major and piece_major_eligible(unit.rep):
             unit = replace(unit, rep=unit.rep.with_word_layout(WORD_LAYOUT_PIECE_MAJOR))
@@ -769,14 +772,10 @@ def _require_rdna_routed_t2_stack(hidden, intermediate, classes):
 def _require_regdirect_stack(declared, prefix, mode, moe, research_selected):
     from ..fragment_geometry import require_routed_stack
     from .backend import backend
-    from .flags import latched_bool
-    from .glm53_shared_fold import FLAG
 
     if mode != MODE_RESIDENT or research_selected is not None:
         raise ValueError(f"{prefix}: {FP8_T2} requires resident routed weights")
     _require_regdirect_device(getattr(moe, "device", None), prefix)
-    if latched_bool(FLAG, meaning="folding the shared-expert add"):
-        raise ValueError(f"{prefix}: {FP8_T2} does not support {FLAG}")
     if _piece_major_requested():
         raise ValueError(f"{prefix}: {FP8_T2} cannot retain {ENV_PIECE_MAJOR} weights")
     parallel = moe.moe_parallel_config
@@ -1030,9 +1029,8 @@ def build_tessera_moe_method(scheme: Mapping, prefix: str, mode: str, layer, *,
             stored_ids = (topk_ids if isinstance(self._native, ResidentRdnaMoE) and self._identity_inverse
                           else storage_expert_ids(self._expert_inverse, topk_ids))
             with torch.profiler.record_function(_profiler_label(self._native)):
-                out = native_call(
-                    self._native, x.contiguous(), stored_ids, topk_weights,
-                    shared_experts=shared_experts, shared_experts_input=shared_experts_input,
+                out = self._native(
+                    x.contiguous(), stored_ids, topk_weights,
                     swiglu_limit=limit,
                     apply_router_weight_on_input=bool(getattr(layer, 'apply_router_weight_on_input', False)))
             self._record(layer, x)

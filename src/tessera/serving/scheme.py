@@ -70,9 +70,11 @@ from ..grammar import require_column_groups, vocab_parallel_rows
 
 from ..metadata import (
     BF16_ACTIVATION_CONTRACT, FP8_ACTIVATION_CONTRACT, FP8_T2, NVFP4_ACTIVATION_CONTRACT, NVFP4_T2,
-    DECODE_ONCE_MIN_M, FUSED, GLM_FUSED, QWEN4_FUSED, TESSERA_FAMILIES, decide_lane_requirements, module_activation_contract, routed_native_library,
+    DECODE_ONCE_MIN_M, FUSED, GLM_FUSED, QWEN4_FUSED, TESSERA_FAMILIES, decide_lane_requirements,
+    dense_native_library, module_activation_contract, routed_native_library,
 )
 from ..rdna_regdirect_launch import RDNA_REGDIRECT_PLATFORMS
+from ..shared_alphabet import checkpoint_shared_tables
 from .dispatch_spec import (
     A4_DENSE_GEMM_SYMBOL, A4_GROUPED_GEMM_SYMBOL,
     DENSE_WINDOW_FP8_F16, DENSE_WINDOW_FP8_T2, DENSE_WINDOW_FP8_E4M3MMA_T2, FUSED_WINDOW_DENSE_T2_SYMBOL,
@@ -87,11 +89,11 @@ from .dispatch_spec import (
     ROUTES, ROUTE_LAUNCHES, STRUCTURES, STRUCTURE_DENSE, STRUCTURE_ROUTED_MOE, TESSERA_BF16,
     TESSERA_FP8, TESSERA_MODE_ENV, TESSERA_NVFP4, TESSERA_SCHEME_KEY,
     WINDOW_GEMM_SYMBOL, WINDOW_GEMV_SYMBOL, WINDOW_MOE_COMPACT_SYMBOL, _BODIES, _REQUIRED,
-    e2m1_expert_rate_reason, e2m1_shape_reason, eager_regime_problem, experimental_launch_pairs,
-    launch_pairs, mainloop_column_reason, moe_census_symbol_base, parse_eager_shape, qualification_launch_pairs,
+    dense_rank_shape_reason, e2m1_expert_rate_reason, e2m1_shape_reason, eager_regime_problem,
+    experimental_launch_pairs, launch_pairs, mainloop_column_reason, moe_census_symbol_base, parse_eager_shape, qualification_launch_pairs,
     regime_of_m, route_launches, routed_class_launch_pair,
 )
-from ..structure import STRUCTURE_EMBEDDING, STRUCTURE_TIED_VOCAB, VOCAB_OWNER
+from ..structure import STRUCTURE_EMBEDDING, STRUCTURE_TIED_VOCAB, VOCAB_OWNER, declared_tp_axis
 
 __all__ = [
     "STRUCTURE_EMBEDDING",
@@ -139,6 +141,7 @@ __all__ = [
     "DECODE_ONCE_DENSE_SYMBOL",
     "EAGER_ONLY_LAUNCHES",
     "experimental_launch_pairs",
+    "checkpoint_shared_tables",
     "parse_compact_blob_for_scheme",
     "parse_compact_tessera_expert_blob",
     "MOE_GEMM_SYMBOL",
@@ -960,11 +963,12 @@ def require_head_admission(scheme, prefix, grid, source_shape, *, body, plane, s
         raise ValueError(f"{prefix}: wire source_rows and columns must match the source shape {source_shape}, "
                          f"got {(scheme['source_rows'], scheme['columns'])}")
     family = scheme["family"]
-    reason = (e2m1_shape_reason(local_rows, columns) if family == TESSERA_NVFP4
-              else mainloop_column_reason(family, columns))
+    q256, operator = scheme["q256"], scheme["activation_contract"]
+    # A head is never K-sharded, so its K is the scheme's and the mainloop asks it as at load.
+    reason = (dense_rank_shape_reason(family, local_rows, columns, activation_contract=operator,
+                                      platform=target_platform) or mainloop_column_reason(family, columns))
     if reason is not None:
         raise ValueError(f"{prefix}: {reason}")
-    q256, operator = scheme["q256"], scheme["activation_contract"]
     contract = cached_serving_contract()
     refuse_unserveable_wire(grid.name, q256, body.name, plane.name,
                             family=family, span=span, target=prefix, contract=contract)
@@ -1029,7 +1033,11 @@ def validate_tessera_scheme(scheme: Mapping, target: str, *, lm_head: bool = Fal
             f"tessera target {target!r}: scheme is missing {missing}; a Tessera scheme "
             "declares its route, grid, body, plane, rate, geometry, byte count and roles")
     declared = _validate_group(scheme, family, target, byte_field="wire_bytes")
+    if "tp_axis" in scheme:
+        declared["tp_axis"] = declared_tp_axis(scheme, target, vocab=lm_head)
     declared["activation_contract"] = module_activation_contract(family, scheme, target)
+    if structure == STRUCTURE_DENSE and "native_library" in scheme:
+        declared["native_library"] = dense_native_library(family, scheme, target)
     if structure == STRUCTURE_TIED_VOCAB:
         if target != VOCAB_OWNER or declared["roles"] != [("embed_tokens", declared["rows"])]:
             raise ValueError(f"{target}: tied_vocab requires {VOCAB_OWNER} with one embed_tokens role")
@@ -1126,6 +1134,8 @@ def validate_tessera_moe_scheme(scheme: Mapping, target: str) -> dict:
                 f"tessera target {target!r} group 'w13': role rows "
                 f"{[rows for _, rows in declared['roles']]} must be equal halves; "
                 "the runtime splits gate and up at N in its [2N, K] tile")
+        if "tp_axis" in group:
+            declared["tp_axis"] = declared_tp_axis(group, target, group=name)
         declared_groups[name] = declared
     if declared_groups["w13"]["rows"] != 2 * declared_groups["w2"]["columns"]:
         raise ValueError(
@@ -1265,8 +1275,10 @@ def _dense_unit_ids(source, roles):
 
 
 def _parse_container(blob: bytes, declared: Mapping, target: str, device="cpu",
-                     expect_bytes=None, *, compact=False, memo=None) -> list:
-    """Check the same role facts and source identities for both readers."""
+                     expect_bytes=None, *, compact=False, memo=None, shared_tables=None) -> list:
+    """Check the same role facts and source identities for both readers.
+
+    ``shared_tables`` (sha256 hex -> bytes) supplies a minor-9 member's ALPHABET."""
     from ..unit_codec import parse_compact_wire, parse_unit_artifact
 
     members = _declared_members(blob, declared, target, expect_bytes)
@@ -1275,10 +1287,12 @@ def _parse_container(blob: bytes, declared: Mapping, target: str, device="cpu",
     parsed = []
     for member, member_q256 in zip(members, declared["role_q256"]):
         if compact:
-            unit = parse_compact_wire(member.blob, device=device, name=member.name, memo=memo)
+            unit = parse_compact_wire(member.blob, device=device, name=member.name, memo=memo,
+                                      shared_tables=shared_tables)
             meta = unit.metadata
         else:
-            meta = unit = parse_unit_artifact(member.blob, device=device)
+            meta = unit = parse_unit_artifact(member.blob, device=device,
+                                              shared_tables=shared_tables)
         manifest = meta.manifest
         geometry = manifest.geometry
         actual = {
@@ -1304,11 +1318,12 @@ def _parse_container(blob: bytes, declared: Mapping, target: str, device="cpu",
     return parsed
 
 
-def parse_tessera_blob_for_scheme(blob: bytes, scheme: Mapping, target: str, device="cpu") -> list:
+def parse_tessera_blob_for_scheme(blob: bytes, scheme: Mapping, target: str, device="cpu", *, shared_tables=None) -> list:
     """Parse a module's fused container and refuse it unless it IS what the
     scheme declared.  Returns ``[(role, ParsedUnit)]`` in stacking order."""
     declared = validate_tessera_scheme(scheme, target)
-    return _parse_container(blob, declared, target, device, expect_bytes=declared["wire_bytes"])
+    return _parse_container(blob, declared, target, device, expect_bytes=declared["wire_bytes"],
+                            shared_tables=shared_tables)
 
 
 def _require_expert_identity(unit_id: str, logical: int, role: str, target: str,
@@ -1337,7 +1352,7 @@ def _require_expert_identity(unit_id: str, logical: int, role: str, target: str,
 
 
 def parse_compact_blob_for_scheme(blob: bytes, scheme: Mapping, target: str,
-                                  device="cuda", *, lm_head: bool = False) -> list:
+                                  device="cuda", *, lm_head: bool = False, shared_tables=None) -> list:
     """The compact twin of ``parse_tessera_blob_for_scheme``: a module's fused
     container, validated against the scheme it declares, with no weight plane
     expanded and no reference decode.  ``[(role, CompactWire)]``.
@@ -1346,11 +1361,13 @@ def parse_compact_blob_for_scheme(blob: bytes, scheme: Mapping, target: str,
     function and the module stays torch-free at import.)
     """
     declared = validate_tessera_scheme(scheme, target, lm_head=lm_head)
-    return _parse_container(blob, declared, target, device, declared["wire_bytes"], compact=True)
+    return _parse_container(blob, declared, target, device, declared["wire_bytes"], compact=True,
+                            shared_tables=shared_tables)
 
 
 def parse_compact_tessera_expert_blob(blob: bytes, declared_role: Mapping, target: str,
-                                      device="cpu", memo: "dict | None" = None) -> list:
+                                      device="cpu", memo: "dict | None" = None,
+                                      shared_tables=None) -> list:
     """The compact twin of ``parse_tessera_expert_blob``, signature for signature.
 
     ``declared_role`` is one entry of :func:`expert_role_declarations`.  The
@@ -1366,7 +1383,8 @@ def parse_compact_tessera_expert_blob(blob: bytes, declared_role: Mapping, targe
             f"tessera target {target!r}: the expert blob is {len(blob)} bytes, longer than the "
             f"group's declared wire_stride={stride} -- the parameter row it was copied into "
             "ends before the blob does, so this is truncated data rather than a shorter read")
-    return _parse_container(blob, declared_role, target, device, compact=True, memo=memo)
+    return _parse_container(blob, declared_role, target, device, compact=True, memo=memo,
+                            shared_tables=shared_tables)
 
 
 def expert_role_declarations(declared_group: Mapping, *,
@@ -1473,7 +1491,7 @@ def stack_effective_rungs(declared: Mapping) -> "list[int]":
 
 
 def parse_tessera_expert_blob(blob: bytes, declared_role: Mapping, target: str,
-                              device="cpu") -> list:
+                              device="cpu", shared_tables=None) -> list:
     """One expert projection's container against the role the sidecar declared.
 
     ``declared_role`` is one entry of :func:`expert_role_declarations`.  The
@@ -1488,4 +1506,5 @@ def parse_tessera_expert_blob(blob: bytes, declared_role: Mapping, target: str,
             f"tessera target {target!r}: the expert blob is {len(blob)} bytes, longer than the "
             f"group's declared wire_stride={stride} -- the parameter row it was copied into "
             "ends before the blob does, so this is truncated data rather than a shorter read")
-    return _parse_container(blob, declared_role, target, device, expect_bytes=None)
+    return _parse_container(blob, declared_role, target, device, expect_bytes=None,
+                            shared_tables=shared_tables)

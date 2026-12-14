@@ -5,7 +5,7 @@ candidate bracket, a greedy elimination, then swap passes that try every table
 entry against every unused grid value at full cost and take a trial when it
 lowers the running cost by more than one float32 ulp.
 ``encode._lut_swap_passes_reference`` is those passes, and it is the
-definition.  Written as torch ops it is a clone, an entry write, six kernels
+definition.  Written as torch ops it is a clone, an entry write, several kernels
 and a host sync per trial, so one fit is thousands of launches and hundreds of
 syncs (tessera#486: once the trellis was fused, 47 % of an E2M1_K2 encode's
 host samples waited on that sync).  The greedy elimination before the passes
@@ -19,8 +19,8 @@ This module runs the same passes with one host sync a pass:
   * ``_prefix`` -- once a position, the nearest entry before it (the entries
     this pass has settled) and the distance with entry ``i`` taken out,
     ``m = min(min_{j < i} |s - t_j|, S[i])``.
-  * ``_blocks``, and ``_stage`` when torch splits the sum across blocks --
-    every trial's cost at the position, in torch's own summation order.
+  * ``_blocks``, and ``_stage`` when the plan splits the sum across blocks --
+    every trial's cost at the position, in the order of ``_lut_cost``.
   * ``_accept`` -- the reference's accept scan over those costs in trial
     order, the table and byte update, and the next position's unused list.
 
@@ -36,20 +36,11 @@ because every decision is:
     two correctly rounded multiplies, each the inline-asm ``mul.f32``
     (``_mul``) under ``enable_fp_fusion=False``, because on Blackwell a packed
     multiply-add pair is contracted even with fusion off.
-  * The sum is torch's CUDA float32 ``sum`` of a contiguous ``[n]``, in torch's
-    order.  ``sum_plan`` is ``setReduceConfig`` from
-    ``ATen/native/cuda/Reduce.cuh`` for that reduction on a non-ROCm build,
-    fed the device properties it reads.  Every thread keeps four accumulators,
-    one per element of a four-element load, fed its loads in order; the
-    ``n % 4`` tail goes to accumulator 0 of the first lanes of block 0; the
-    accumulators combine left to right; a block's lanes reduce as a halving
-    tree; and when the input is split across blocks, each lane sums its staged
-    block values from zero before the same tree reduces the lanes.  Torch sums
-    fewer than 128 elements without vectorising, in another order, so those
-    fits keep the reference.  Torch also reduces the elements ahead of the
-    input's first 16-byte boundary apart; ``_lut_cost`` sums a product fresh
-    from the native caching allocator, whose blocks start on 512-byte
-    boundaries, so there are none, and another allocator keeps the reference.
+  * The reference, Triton and native paths all use ``sum_plan(n)``.
+    Each thread accumulates four columns in load order. The first lanes
+    of block zero add the tail to column zero. Threads add the columns
+    from left to right, then halve the lane tree at each step. A second
+    tree combines the block sums when the plan uses multiple blocks.
   * The accept test ``cost < base * (1 - eps)`` runs in float64 on the device.
     ``base`` is a float32 value and ``1 - 2^-23`` has 23 significant bits, so
     the product is exact and the comparison is the host's.
@@ -57,9 +48,8 @@ because every decision is:
     table, ascending, as they stand when the position starts: the list
     ``all_bytes[~isin(all_bytes, candidate_bytes)].tolist()`` yields there.
 
-A tripwire holds the replica to torch on every fit: the first trial's cost,
-and each improving pass's final running cost against torch's ``_lut_cost`` of
-the same table (the next pass's base).  Any difference, or a non-finite target
+Each fit checks the first trial cost and the final cost of each improving
+pass against ``_lut_cost`` for the same table.  Any difference, or a non-finite target
 or weight, which the strict comparisons would not propagate the way ``amin``
 does, discards the fused passes, and the caller runs the reference from the
 arguments, which this does not modify.  Every launch masks its own axes, so
@@ -77,7 +67,7 @@ from pathlib import Path
 
 import torch
 
-from ._encode_tables import E4M3_NORMAL_BYTES, _lut_cost
+from ._encode_tables import E4M3_NORMAL_BYTES, SumPlan, _lut_cost, _MIN_VECTORISED, sum_plan
 from .window_viterbi import (_FUSED_UNAVAILABLE_REASON, _NO_TARGET_REASON, _build_mul,
                              _load_cuda_extension, _native_target, fused_available)
 
@@ -86,34 +76,7 @@ __all__ = ["STATS", "SumPlan", "eliminate_fused", "eliminate_fused_batched",
            "position_costs", "sum_plan", "swap_passes_fused",
            "swap_passes_fused_batched"]
 
-#: The torch releases whose CUDA float32 ``sum`` order this module reproduces,
-#: each held to ``torch.sum`` bitwise by
-#: ``experiments/tessera486_sum_order_probe.py`` (906 of 906 cases over 151
-#: sizes from 128 to 33,333,331 elements):
-#:
-#:   * 2.11.0, read from its shipped ``Reduce.cuh``: PB ``197cbc785234``, 593
-#:     cases order-sensitive.
-#:   * 2.13.0, in the GLM census image: PB ``080e269adbcb``, 596
-#:     order-sensitive.  On this path its ``Reduce.cuh`` differs from 2.11's
-#:     only in ``block_x_reduce`` spelling ``warpSize`` as ``C10_WARP_SIZE``
-#:     (32 on CUDA) and in branches a CUDA wheel does not compile
-#:     (``USE_ROCM``, ``FBCODE_CAFFE2``).
-#:   * 2.14.0+cu130, in the Qwen4 serving/encode image
-#:     ``spark-vllm-nccl230@sha256:f98fc1787...`` on GB10: Flux ``ƒ6QU4DemjrF``,
-#:     906 of 906 cases bitwise exact (611 order-sensitive across 151 sizes),
-#:     and ``tests/test_lut_fused.py`` 94/94 passed under ``--strict-cuda``
-#:     (Flux ``ƒ6QUYifUy3u``, ``cuda_surface.executed=82``).
-#:
-#: Another release may reorder the reduction, so it keeps the reference until
-#: it is checked.
-_VERIFIED_TORCH = ("2.11.", "2.13.", "2.14.")
-#: ``setReduceConfig`` vectorises a reduction of at least this many elements.
-_MIN_VECTORISED = 128
-#: The largest fit admitted: the longest sum the replica is held to torch on
-#: (PB ``197cbc785234`` on 2.11, ``080e269adbcb`` on 2.13, Flux
-#: ``ƒ6QU4DemjrF`` on 2.14).  Longer sums reach layouts it is not checked on --
-#: a lane summing more than one staged row, and past 2^31 index bits torch's
-#: split into sub-reductions -- and LUT fits are far shorter.
+#: Upper bound of the fused kernel checks on GB10 (Flux ƒ6QU4DemjrF).
 _MAX_TARGETS = 33_333_331
 #: ``T`` or ``T,W``: trials per ``_blocks`` program and its warps, both powers
 #: of two.  Unset takes ``_TILE_DEFAULT`` on Triton and enables the CUDA C++
@@ -131,92 +94,13 @@ _TILE_DEFAULT = (8, 16)
 _ELEMENTS = 4096
 
 #: Per-process counters: fits the fused passes answered, fits sent back to the
-#: reference because the replica disagreed with torch, and fits sent back for a
+#: reference because the fused cost differed from _lut_cost, and fits sent back for a
 #: non-finite target or weight.
 STATS = {"fused": 0, "tripped": 0, "nonfinite": 0}
 
 
-def _last_pow2(v: int) -> int:
-    return 1 << (v.bit_length() - 1)
-
-
-def _div_up(a: int, b: int) -> int:
-    return -(-a // b)
-
-
-@dataclass(frozen=True)
-class SumPlan:
-    """Where torch's CUDA reduction puts each element of a full float32 ``sum``."""
-
-    n: int
-    lanes: int      # block width: the threads of one block, a power of two
-    blocks: int     # ctas_per_output: the blocks the input is split across (1: none)
-    step: int       # the vectors between one thread's successive loads
-    vectors: int    # the most loads any thread makes
-
-    @property
-    def tail(self) -> int:
-        """Elements past the last whole four-element load."""
-        return self.n % 4
-
-    @property
-    def rows(self) -> int:
-        """The most staged block values one lane sums when ``blocks > 1``."""
-        return _div_up(self.blocks, self.lanes)
-
-
-@functools.lru_cache(maxsize=512)
-def sum_plan(n: int, multi_processor_count: int, max_threads_per_multi_processor: int,
-             warp_size: int = 32) -> SumPlan:
-    """``setReduceConfig`` for a contiguous 1-D float32 full reduction of ``n`` elements.
-
-    This is the reduction ``_lut_cost``'s ``sum`` launches: one output, the
-    reduced dimension the only one, a one-element stride, so ``dim0 = n``,
-    ``dim1 = 1`` and the input is vectorised four elements a load.  It follows
-    torch 2.11's ``Reduce.cuh`` line for line where ``USE_ROCM`` is not defined
-    (``min_values_per_thread`` 16, no 64-block floor).  The device properties
-    are the ones the reduction reads.
-    """
-    if n < _MIN_VECTORISED:
-        raise ValueError(f"torch does not vectorise a reduction of {n} elements")
-    max_num_threads = 512                        # mnt_wrapper<float>::MAX_NUM_THREADS
-    dim0, dim1 = n // 4, 1                       # vectorize_input: dim0 /= input_vec_size
-    # set_block_dimension
-    dim0_pow2 = _last_pow2(dim0) if dim0 < max_num_threads else max_num_threads
-    dim1_pow2 = _last_pow2(dim1) if dim1 < max_num_threads else max_num_threads
-    block_width = min(dim0_pow2, warp_size)
-    block_height = min(dim1_pow2, max_num_threads // block_width)
-    block_width = min(dim0_pow2, max_num_threads // block_height)
-    num_threads = block_width * block_height
-    if block_height != 1:                        # one output: one warp per block
-        raise AssertionError(f"block_height {block_height} for a single-output reduction")
-    step_input = block_width                     # input_mult[0] = split_input(block_width)
-    step_output = 1
-    split_across_warps = _div_up(n, step_input) >= min(block_height * 16, 256)
-    if split_across_warps:                       # input_mult[1] = split_input(block_height)
-        step_input *= block_height
-    else:                                        # output_mult[1] = split_output(block_height)
-        step_output *= block_height
-    blocks_per_sm = max_threads_per_multi_processor // num_threads
-    target_grid_size = multi_processor_count * blocks_per_sm
-    grid = _div_up(1, step_output)               # grid().x for one output
-    values_per_thread = _div_up(n, step_input)
-    blocks = 1
-    if split_across_warps and values_per_thread >= 256 and grid <= target_grid_size:
-        blocks = max(min(_div_up(target_grid_size, grid), _div_up(values_per_thread, 16)),
-                     _div_up(values_per_thread, 256))
-        if blocks > 1:                           # input_mult[2] = split_input(ctas)
-            step_input *= blocks
-        else:
-            blocks = 1
-    return SumPlan(n=n, lanes=block_width, blocks=blocks, step=step_input,
-                   vectors=_div_up(dim0, step_input))
-
-
 def _plan(targets: torch.Tensor) -> SumPlan:
-    props = torch.cuda.get_device_properties(targets.device)
-    return sum_plan(targets.numel(), int(props.multi_processor_count),
-                    int(props.max_threads_per_multi_processor), int(props.warp_size))
+    return sum_plan(targets.numel())
 
 
 def lut_swap_refusal(targets: torch.Tensor, weights: torch.Tensor, table: torch.Tensor,
@@ -231,17 +115,6 @@ def lut_swap_refusal(targets: torch.Tensor, weights: torch.Tensor, table: torch.
         return f"targets are on {targets.device}"
     if not fused_available(targets.device):
         return _FUSED_UNAVAILABLE_REASON
-    if getattr(torch.version, "hip", None):
-        return ("a ROCm torch: the replicated sum order is Reduce.cuh without USE_ROCM, "
-                "and a ROCm torch.sum reduces in another order")
-    if not torch.__version__.startswith(_VERIFIED_TORCH):
-        return (f"torch {torch.__version__}: the replicated sum order is checked on "
-                f"{', '.join(v + 'x' for v in _VERIFIED_TORCH)} only")
-    backend = torch.cuda.get_allocator_backend()
-    if backend != "native":
-        return (f"the {backend} CUDA allocator: torch reduces the elements ahead of a "
-                "product's first 16-byte boundary apart, and only the native caching "
-                "allocator is known to leave none")
     for name, tensor in (("weights", weights), ("table", table), ("grid", grid_values)):
         if tensor.device != targets.device:
             return f"{name} are on {tensor.device}, targets on {targets.device}"
@@ -253,16 +126,8 @@ def lut_swap_refusal(targets: torch.Tensor, weights: torch.Tensor, table: torch.
         return (f"targets {tuple(targets.shape)} and weights {tuple(weights.shape)} "
                 "are not one [n]")
     n = targets.numel()
-    if n < _MIN_VECTORISED:
-        return (f"{n} targets: torch sums fewer than {_MIN_VECTORISED} elements "
-                "without vectorising, in an order this path does not replicate")
-    if n > _MAX_TARGETS:
-        return (f"{n} targets: longer than any sum the replica is checked on "
-                f"({_MAX_TARGETS} elements)")
-    plan = _plan(targets)
-    if plan.rows > 1:
-        return (f"{n} targets: on this device a lane sums {plan.rows} staged rows "
-                "of blocks, a layout the replica is not checked on")
+    if not _MIN_VECTORISED <= n <= _MAX_TARGETS:
+        return f"{n} targets: fused swaps support {_MIN_VECTORISED} to {_MAX_TARGETS}"
     return None
 
 
@@ -856,10 +721,8 @@ def _fall_back(nonfinite: bool, plan: SumPlan) -> None:
     STATS["tripped"] += 1
     if STATS["tripped"] == 1:
         warnings.warn(
-            f"tessera.lut_fused: a fused LUT cost differed from torch's own sum ({plan}); "
-            "the fit ran the reference swap passes instead.  The replicated reduction "
-            "order does not hold on this torch or device, so every such fit pays the "
-            "fused passes and then the reference.", RuntimeWarning, stacklevel=3)
+            f"tessera.lut_fused: a fused LUT cost differed from _lut_cost ({plan}). "
+            "The fit ran the reference swap passes.", RuntimeWarning, stacklevel=3)
     return None
 
 
@@ -902,8 +765,7 @@ def _swap_passes_cuda_group(ext, states: "list[_SwapState]", lanes: int,
     for p in range(max_swaps):
         if not active:
             break
-        # Torch's own cost of each table starts the pass; after an improving pass the
-        # kernel also holds it to the replica's last running cost (the tripwire).
+        # The kernel checks the previous pass against this table's reference cost.
         running = [_lut_cost(st.s, st.w, st.tab) for st in active]
         first_refs: list[torch.Tensor] = []
         for st in active:
@@ -1091,7 +953,7 @@ def _swap_passes_triton(targets: torch.Tensor, weights: torch.Tensor, table: tor
         blk = (torch.empty(trials * plan.blocks, dtype=torch.float32, device=device)
                if plan.blocks > 1 else cost)
         base = torch.empty((), dtype=torch.float64, device=device)
-        # [a trial was taken this pass, the replica differed from torch, non-finite input]
+        # [a trial was taken this pass, cost mismatch, non-finite input]
         flags = torch.zeros(3, dtype=torch.int32, device=device)
         flags[2] = ~(torch.isfinite(s).all() & torch.isfinite(w).all())
 
@@ -1102,8 +964,7 @@ def _swap_passes_triton(targets: torch.Tensor, weights: torch.Tensor, table: tor
         for p in range(swaps):
             running = _lut_cost(s, w, tab).to(torch.float64)
             if p:
-                # The pass before improved, so its last running cost is a replica
-                # sum of exactly this table, which torch has just summed.
+                # Check the last accepted cost against the same table.
                 flags[1:2].add_((base != running).to(torch.int32))
             base.copy_(running)
             flags[0].zero_()
@@ -1126,7 +987,7 @@ def _swap_passes_triton(targets: torch.Tensor, weights: torch.Tensor, table: tor
             if not improved:
                 break
         if improved:
-            # ``swaps`` ran out on an improving pass: hold its running cost to torch too.
+            # Check the last improving pass when the swap limit stops the fit.
             if bool(_lut_cost(s, w, tab).to(torch.float64) != base):
                 return _fall_back(False, plan)
         STATS["fused"] += 1

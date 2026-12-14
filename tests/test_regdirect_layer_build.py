@@ -559,3 +559,81 @@ def test_geometry_refuses_invalid_blocks_per_sm(bad_blocks, two_term_act, m):
     with pytest.raises(GrammarError, match="^blocks_per_sm must"):
         rr.geometry(0, m, 1, 128, 1, 4, 48, two_term_act=two_term_act,
                     blocks_per_sm=lambda _rt: bad_blocks)
+
+
+# #3088 OPT-4: register-direct serves gate/up K up to 8192 (K = 7168 is ks 224).
+K_SERVED = 8192
+
+
+def test_dimensions_admit_k7168_and_k8192_gate_up():
+    from tessera.fragment_geometry import require_dimensions
+
+    for k in (7168, K_SERVED):
+        require_dimensions(rr.TILE, k // rr.KSTEP)
+    with pytest.raises(GrammarError, match=f"ks {K_SERVED // rr.KSTEP + 1} outside"):
+        require_dimensions(rr.TILE, K_SERVED // rr.KSTEP + 1)
+
+
+def test_pack_rate_keeps_every_bit_of_ksa_up_to_k8192():
+    for ksa in (128, 224, K_SERVED // rr.KSTEP):
+        packed = rr.pack_rate(3, 5, ksa)
+        assert (packed & 15, (packed >> 4) & 15, packed >> 8) == (3, 5, ksa)
+    with pytest.raises(GrammarError, match=f"ksa {K_SERVED // rr.KSTEP + 1} outside"):
+        rr.pack_rate(3, 5, K_SERVED // rr.KSTEP + 1)
+
+
+def test_routed_stack_and_unit_price_admit_hidden_7168_and_8192():
+    from tessera.fragment_geometry import regdirect_unit_bytes, require_routed_stack
+    from tessera.fragment_rates import FRAGMENT_WINDOW
+
+    def gate(hidden):
+        return {"rows": 2048, "cols": hidden, "group": "w13", "window_bits": FRAGMENT_WINDOW,
+                "rates": (4,) * hidden, "projection": "gate_proj"}
+
+    prices = []
+    for hidden in (7168, K_SERVED):
+        require_routed_stack(hidden, 2048, [])
+        prices.append(regdirect_unit_bytes(gate(hidden)))
+    assert prices[0] < prices[1]
+    too_wide = K_SERVED + rr.KSTEP
+    with pytest.raises(GrammarError, match=f"ks {too_wide // rr.KSTEP} outside"):
+        require_routed_stack(too_wide, 2048, [])
+    with pytest.raises(GrammarError, match=f"ks {too_wide // rr.KSTEP} outside"):
+        regdirect_unit_bytes(gate(too_wide))
+
+
+def test_regdirect_shared_memory_fits_gb10_at_ks_max():
+    """Sum each kernel's static and dynamic shared memory from the source at KS_MAX."""
+    import re
+    from pathlib import Path
+
+    src = (Path(rr.__file__).resolve().parent / "serving" / "csrc" / "regdirect_routed.cu").read_text()
+
+    def const(name):
+        return int(re.search(rf"constexpr\s+int\s+{name}\s*=\s*(\d+);", src).group(1))
+
+    ks_max, kstep, xkc, tab = const("KS_MAX"), const("KSTEP"), const("XKC"), 1 << const("WIN")
+    assert ks_max * kstep >= K_SERVED, "s_kp cannot hold the K = 8192 gate/up permutation"
+    groups = {mode: rr.GROUPS[mode] for mode in rr.MODES.values()}
+    assert max(groups.values()) == 2
+    decode = src[src.index("rd_decode(Params p)"):src.index("template <int MODE, int RT, bool SPLIT> struct PF")]
+    prefill = src[src.index("rd_prefill(Params p)"):src.index("void launch_decode")]
+    static_sizes = {"int16_t": 2, "int": 4}
+
+    def static_bytes(body):
+        total = 0
+        for dtype, scale in re.findall(r"__shared__\s+(int16_t|int)\s+\w+(?:\[KS_MAX \* (\d+)\])?;", body):
+            total += static_sizes[dtype] * (ks_max * int(scale) if scale else 1)
+        return total
+
+    assert "__shared__ int16_t s_kp[KS_MAX * 2];" in decode and "__shared__ int16_t s_kp[KS_MAX * 2];" in prefill
+    assert len(re.findall(r"__shared__", decode)) == 3 and len(re.findall(r"__shared__", prefill)) == 2
+    # SM120/SM121: 100 KiB of shared memory per SM, 99 KiB opt-in per block, 1 KiB reserved per block.
+    per_sm, per_block, reserved = 100 * 1024, 99 * 1024, 1024
+    for mode, ng in groups.items():
+        ntab = rr.TABLES[mode]
+        assert 2 * (ntab * tab + static_bytes(decode) + reserved) <= per_sm, f"rd_decode mode {mode}"
+        for rt in (8, 16):
+            row = xkc * ng * kstep + 32
+            dynamic = ntab * tab + 2 * (8 * rt) * row
+            assert dynamic + static_bytes(prefill) <= per_block, f"rd_prefill mode {mode} RT{rt}"

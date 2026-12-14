@@ -73,8 +73,9 @@ def dequantize_nvfp4_multi_term(q, sf, a_global, *, dtype=torch.float32):
     if (sf.shape != (*q.shape[:2], q.shape[-1] // 8) or a_global.shape != q.shape[:2]
             or q.dtype != torch.uint8 or sf.dtype != torch.uint8 or a_global.dtype != torch.float32):
         raise ValueError("q, sf or a_global has an invalid shape or dtype")
-    decoded = _decode(q, sf, dtype) / a_global.to(dtype).unsqueeze(-1)
-    return decoded.clamp(-torch.finfo(dtype).max, torch.finfo(dtype).max).sum(0)
+    decoded = _decode(q, sf, torch.promote_types(torch.float32, dtype)) / a_global.unsqueeze(-1)
+    limit = torch.finfo(dtype).max
+    return decoded.clamp(-limit, limit).to(dtype).sum(0)
 
 
 def _weights(weight, name="weight"):
@@ -214,6 +215,11 @@ def nvfp4_multi_term_routed_moe_reference(
             gate, up = gu.chunk(2, dim=-1)
             gf, uf = gate.float(), up.float()
             inter = (gf / (1.0 + torch.exp(-gf)) * uf).bfloat16()
+            # exp(-g) overflows FP32 for BF16 gates at or below -89.
+            tail = (gf <= -89) & gf.isfinite()
+            g = gf[tail].double()
+            exp_g = g.exp()
+            inter[tail] = round_fp64_to_bf16((g * uf[tail]) * exp_g / (1 + exp_g))
             pi = quantize_nvfp4_multi_term(inter, num_terms)
             y = round_fp64_to_bf16(nvfp4_multi_term_oracle(pi, tuple(p[e] for p in w2_norm)))
             acc = acc + weights[row, slot] * y[0].float()

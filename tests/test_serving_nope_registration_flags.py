@@ -1,117 +1,155 @@
-"""CPU tests of the real plugin entry point; unrelated vLLM installs are stubbed."""
+"""Check stock plugin registration after the NoPE flag removal."""
+import os
 import sys
-from types import ModuleType, SimpleNamespace
+from importlib import reload
 
 import pytest
 
-from tessera.serving import flags, register
-
-
-FLAG = "TESSERA_RESEARCH_GLM53_NOPE"
-MASK_FLAG = "TESSERA_RESEARCH_MLA_MASK_SKIP"
-BACKEND_PATH = "tessera.serving.glm53_nope.TesseraGLM53NoPEBackend"
-
 
 @pytest.fixture
-def registry(monkeypatch):
-    """Keep flag parsing real without requiring vLLM, torch, or CUDA installs."""
-    def module(name, **attributes):
-        stub = ModuleType(name)
-        stub.__path__ = []
-        stub.__dict__.update(attributes)
-        monkeypatch.setitem(sys.modules, name, stub)
+def mode_reads(monkeypatch):
+    for name in tuple(os.environ):
+        if name.startswith("TESSERA_"):
+            monkeypatch.delenv(name)
+    mode_reads = []
+    getitem = type(os.environ).__getitem__
 
-    backend = SimpleNamespace(path=None)
-    backend.is_overridden = lambda: backend.path is not None
-    backend.get_path = lambda: backend.path
-    calls = []
+    def read_env(env, key):
+        if key == "TESSERA_SERVE_MODE":
+            mode_reads.append(key)
+        return getitem(env, key)
 
-    def register_backend(selected, path):
-        assert selected is backend
-        calls.append(path)
-        backend.path = path
-
-    for name in ("vllm", "vllm.model_executor", "vllm.model_executor.layers",
-                 "vllm.v1", "vllm.v1.attention", "vllm.v1.attention.backends"):
-        module(name)
-    module("vllm.model_executor.layers.quantization",
-           register_quantization_config=lambda name: lambda config: config)
-    module("vllm.v1.attention.backends.registry",
-           AttentionBackendEnum=SimpleNamespace(CUSTOM=backend),
-           register_backend=register_backend)
-    module("tessera.serving.config", TesseraConfig=object)
-    module("tessera.serving.endpoint_runtime", install=lambda: None)
-    module("tessera.serving.projection_routes", install=lambda config_type: None)
-    module("tessera.serving.pinned_embedding", install=lambda config_type: None)
-    module("tessera.serving.glm53_graphs", install_operator_pin=lambda: None)
-
-    for flag in (FLAG, MASK_FLAG):
-        flags.reset_for_tests(flag)
-        monkeypatch.delenv(flag, raising=False)
-    try:
-        yield backend, calls
-    finally:
-        for flag in (FLAG, MASK_FLAG):
-            flags.reset_for_tests(flag)
+    monkeypatch.setattr(type(os.environ), "__getitem__", read_env)
+    return mode_reads
 
 
-def test_true_is_rejected_with_accepted_spellings(registry, monkeypatch):
-    backend, calls = registry
-    monkeypatch.setenv(FLAG, "true")
-    with pytest.raises(ValueError, match=FLAG) as error:
-        register()
-    message = str(error.value)
-    assert "'1'" in message and "'0'" in message and "unset" in message
-    assert backend.path is None
-    assert calls == []
+def test_zero_tessera_environment_imports_without_torch(monkeypatch, mode_reads):
+    monkeypatch.setitem(sys.modules, "torch", None)
+    import tessera
+    from tessera import serving
+
+    reload(tessera)
+    reload(serving)
+    assert callable(serving.register)
+    assert mode_reads == []
 
 
-@pytest.mark.parametrize("initial", [None, "0", "1", " 1 "],
-                         ids=["unset", "disabled", "enabled", "whitespace"])
-def test_registration_latches_the_first_normalized_value(registry, monkeypatch, initial):
-    backend, calls = registry
-    if initial is not None:
-        monkeypatch.setenv(FLAG, initial)
-    enabled = initial is not None and initial.strip() == "1"
-    register()
-    assert backend.path == (BACKEND_PATH if enabled else None)
+def test_zero_tessera_environment(monkeypatch, tmp_path, mode_reads):
+    pytest.importorskip("torch")
+    import hashlib
+    from importlib.util import find_spec
+    from types import ModuleType, SimpleNamespace
+    from unittest.mock import Mock
 
-    # Repeated registration of the same normalized value remains idempotent.
-    if initial == " 1 ":
-        monkeypatch.setenv(FLAG, "1")
-    register()
-    assert backend.path == (BACKEND_PATH if enabled else None)
-    assert bool(calls) is enabled
+    import tessera
+    from tessera import serving
+    from tessera.serving import flags, mhc_fusion
 
-    before = list(calls)
-    monkeypatch.setenv(FLAG, "0" if enabled else "1")
-    with pytest.raises(RuntimeError, match=FLAG) as error:
-        register()
-    assert "restart" in str(error.value)
-    assert calls == before, "a changed flag must be refused before backend registration"
-    assert backend.path == (BACKEND_PATH if enabled else None)
+    monkeypatch.setattr(flags, "_LATCHED", {})
 
+    def stub(name, **attributes):
+        module = ModuleType(name)
+        vars(module).update(attributes)
+        monkeypatch.setitem(sys.modules, name, module)
+        return module
 
-def test_versioned_activation_method_registration(registry, monkeypatch):
-    from tessera.metadata import SUPPORTED_QUANT_METHODS
-    from tessera.serving.config import TesseraConfig
+    class LinearBase:
+        def __init__(self, quant_config=None, prefix=""):
+            self.quant_config = quant_config
 
-    configs = {}
+    stock_quant = object()
+    configs = {"compressed-tensors": stock_quant}
 
-    def register_method(name):
+    def register_config(name):
         def add(config):
             if name in configs:
                 raise ValueError(f"{name} already registered")
             configs[name] = config
-            return config
         return add
 
-    registry_module = sys.modules["vllm.model_executor.layers.quantization"]
-    monkeypatch.setattr(registry_module, "register_quantization_config", register_method)
-    monkeypatch.setattr(registry_module, "get_quantization_config", configs.__getitem__, raising=False)
-    register()
-    register()
-    assert configs == dict.fromkeys(SUPPORTED_QUANT_METHODS, TesseraConfig)
+    stub("vllm.model_executor.layers.quantization", register_quantization_config=register_config,
+         get_quantization_config=configs.__getitem__)
+    stub("vllm.model_executor.layers.quantization.base_config",
+         QuantizationConfig=object, QuantizeMethodBase=object)
+    class UnquantizedLinearMethod:
+        pass
+
+    stub("vllm.model_executor.layers.linear", LinearBase=LinearBase,
+         UnquantizedLinearMethod=UnquantizedLinearMethod)
+    context = SimpleNamespace(
+        quant_config=stock_quant, compilation_config=SimpleNamespace(static_forward_context={}))
+    vllm_config = stub("vllm.config", get_current_vllm_config=lambda: context,
+                       get_current_vllm_config_or_none=lambda: context)
+    stub("vllm", config=vllm_config)
+
+    from tessera.serving import stock_nvfp4_t2
+
+    class Stock:
+        is_monolithic = property(lambda self: True)
+
+        def process_weights_after_loading(self, layer):
+            return "converted"
+
+        def get_fused_moe_quant_config(self, layer):
+            return "stock"
+
+        def apply(self, layer, x, topk_weights, topk_ids, shared_experts, shared_experts_input):
+            return "stock"
+
+    stock_source = tmp_path / "stock.py"
+    stock_source.write_text("inspected stock fixture")
+    modules = [ModuleType(name) for name in stock_nvfp4_t2._MODULES]
+    for module in modules:
+        module.__file__ = str(stock_source)
+    Stock.process_weights_after_loading.__module__ = modules[0].__name__
+    setattr(modules[0], stock_nvfp4_t2._METHOD, Stock)
+    monkeypatch.setattr(stock_nvfp4_t2, "import_modules", lambda _: (modules, ""))
+    digest = hashlib.sha256(stock_source.read_bytes()).hexdigest()
+    monkeypatch.setattr(stock_nvfp4_t2, "_IMAGE",
+                        stock_nvfp4_t2.InspectedInterface("fixture", (digest,) * len(modules)))
+    # Use the real Tessera config with the test's vLLM base class.
+    config_module = "tessera.serving.config"
+    monkeypatch.setitem(sys.modules, config_module, sys.modules.get(config_module))
+    del sys.modules[config_module]
+    monkeypatch.setattr(serving, "config", None, raising=False)
+    mask_module = "tessera.serving.mla_sparse_sm120"
+    stub(mask_module, __spec__=find_spec(mask_module),
+         install=lambda: pytest.fail("stock registration installed the mask override"))
+
+    serving.register()
+    serving.register()
+    override_reads = {name: value for name, value in flags._LATCHED.items()
+                      if name.startswith(("TESSERA_RESEARCH_", "TESSERA_GLM53_"))}
+    assert override_reads == {"TESSERA_RESEARCH_MLA_MASK_SKIP": ""}
+    config_type = configs["tessera"]
+    assert configs == {"compressed-tensors": stock_quant,
+                       **dict.fromkeys(tessera.SUPPORTED_QUANT_METHODS, config_type)}
     configs["tessera"] = object()
     with pytest.raises(ValueError, match="tessera already registered"):
-        register()
+        serving.register()
+
+    assert Stock.process_weights_after_loading._stock_nvfp4_t2
+    method = Stock()
+    method.moe = object()
+    assert method.process_weights_after_loading(SimpleNamespace(layer_name="experts")) == "converted"
+    assert LinearBase(prefix="stock.proj").quant_config is None
+    assert mode_reads == []
+
+    checkpoint = {"quant_method": "tessera", "ignore": ["stock.proj"], "config_groups": {"proj": {
+        "targets": ["model.layers.0.mlp.down_proj"],
+        "scheme": {"family": "TESSERA_FP8", "grid": "E4M3", "body": "WINDOW", "plane": "CHANNEL",
+                   "q256": 1024, "rows": 1024, "columns": 2048, "wire_bytes": 262144,
+                   "roles": [["down_proj", 1024]]},
+    }}}
+    with pytest.raises(ValueError, match="TESSERA_SERVE_MODE"):
+        config_type.from_config(checkpoint)
+    assert mode_reads == ["TESSERA_SERVE_MODE"]
+    monkeypatch.setenv("TESSERA_SERVE_MODE", "resident")
+    config = config_type.from_config(checkpoint)
+    assert config._mode == "resident"
+
+    context.quant_config = config
+    install_mhc = Mock(wraps=mhc_fusion.install_mhc_fusion)
+    monkeypatch.setattr(mhc_fusion, "install_mhc_fusion", install_mhc)
+    assert isinstance(config.get_quant_method(LinearBase(), "stock.proj"), UnquantizedLinearMethod)
+    install_mhc.assert_called_once_with(context)

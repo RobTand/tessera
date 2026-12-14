@@ -1,0 +1,396 @@
+{
+  "model": "Qwen/Qwen4-35B-A3B",
+  "model_revision": "c06f0c19d9411aba77f8d5948f69ae825c7161cb",
+  "runtime_image": "192.168.1.107:5000/prismaquant/spark-vllm-nccl230@sha256:008bfe7b637722ea22255f2149c19755faee6a14bac58c1e2f9f9d9c1db8e61e",
+  "kernel_build": "legacy-toolchain/0.1.dev1+gdae9b505a/2.14.0+cu130",
+  "tessera_commit": "46de4f36c438fa23753fc10764795c7d1257b837",
+  "serving_source_sha256": "6b04bb7ac7dd7b7dc4fa601badec88954094717f4c78abcd4b628f79f3ba5ef1",
+  "tp_size": 1,
+  "ep": false,
+  "residency": "resident",
+  "execution_mode": "eager",
+  "graph_mode": "none",
+  "tessera": "1.89.0",
+  "notes": {
+    "producer": "The stock image contains tessera-quant 1.89.0. It ran both export and serving. The partition runtime target was the previously attested image bb9a79c4.",
+    "wire": "The exporter wrote Wire v2 (minor 9) by default. Each merged checkpoint stores one copy of each alphabet in tessera_shared_alphabets.safetensors. The serving job checked the sidecar digest before and after inference against the exported manifest.",
+    "head": "For each untied head, the exporter used an identity Hessian with LDLQ block size 32. The other weights kept their source precision. These runs check dispatch and residency.",
+    "construction": "The body and draft censuses used the construction script and projection_construction.py from commit 46de4f36c438 with the installed wheel.",
+    "cuda": "The image includes the Blackwell FP32 CUDA kernel changes from tessera#3108. The cells record eager routes only. No served KL or compiled cell is claimed.",
+    "cuda_graph_smoke": "The GB10 E2M1 PDL CUDA graph smoke ran with the construction censuses. All 14 selected tests passed on sm_121. The filter excluded 285 tests. No test skipped."
+  },
+  "construction_censuses": [
+    {
+      "file": "qwen4-35b-a3b-008bfe7b.json",
+      "architecture": "Qwen4MoeForConditionalGeneration",
+      "host": "sparklina",
+      "flux_job": "f8BWkEXAco1",
+      "sha256": "68e315ace1ee59c1ecbc624bf571cbe4603ad8f13147129528f33d91c1c1025a"
+    },
+    {
+      "file": "qwen4-35b-a3b-mtp-008bfe7b.json",
+      "architecture": "Qwen4ExpMTP",
+      "host": "sparklina",
+      "flux_job": "f8BWkEXAco1",
+      "sha256": "1ad1496dfae13d03e0d5630b7e443bc8cfd27e819fdb33ac99391caecfb18c8d"
+    }
+  ],
+  "cuda_graph_smoke": {
+    "host": "sparklina",
+    "flux_job": "f8BWkEXAco1",
+    "log_sha256": "41d36b18fcaf3997a0f7f9790f1d5f908f7c18db8e99063ec95c38cd6a671ac5"
+  },
+  "ladder_arms": [
+    {
+      "arm": "bf16-ladder",
+      "host": "sparklina",
+      "flux_job": "f8BeZyEKxPh",
+      "exports": [
+        {
+          "partition": "0/4",
+          "host": "sparky",
+          "flux_job": "f8BWswZQ4Kh"
+        },
+        {
+          "partition": "1/4",
+          "host": "sparklina",
+          "flux_job": "f8BYDZny2kF"
+        },
+        {
+          "partition": "2/4",
+          "host": "sparky",
+          "flux_job": "f8BbKMAwfxs"
+        },
+        {
+          "partition": "3/4",
+          "host": "sparklina",
+          "flux_job": "f8BbcNXDNLX"
+        }
+      ],
+      "merge": {
+        "host": "sparklina",
+        "flux_job": "f8BeEX9ASPR"
+      },
+      "plan_sha256": "6fcd4a003a652b2cd740d4164d3c9ef8c965d56c66e82c363b0c931404266d40",
+      "wire": {
+        "schema_minor": 9,
+        "file": "tessera_shared_alphabets.safetensors",
+        "sha256": "e395a38b354e39a8c1b181d3c4fdacf740680254f57965b183bd26142cb0534f",
+        "table_count": 1,
+        "bytes": 32904,
+        "manifest_sha256": "227db135f1c7669614bc2e799890b48d69405ca48661bfa78db55a8afd1bcca8"
+      },
+      "sha256": {
+        "census.json": "da78ea7957e04a255fc90d1c86b6c47d108bb441c686a1b8676e5d34c49eaef9",
+        "census-trace.json": "3662de9ed59b95828402363e3e7a80135f11a4b7fd0c6adb9e688d9fb754abab",
+        "config.json": "1b97dbed7afeeb4043d4153f86ecf60eea259395d55cb654e9cd8dde5eb6c105"
+      }
+    },
+    {
+      "arm": "e4m3-t1-ladder",
+      "host": "sparklina",
+      "flux_job": "f8BuA6K2QTy",
+      "exports": [
+        {
+          "partition": "0/4",
+          "host": "sparky",
+          "flux_job": "f8BeDXYzLUX"
+        },
+        {
+          "partition": "1/4",
+          "host": "sparklina",
+          "flux_job": "f8BhM5CdSCo"
+        },
+        {
+          "partition": "2/4",
+          "host": "sparky",
+          "flux_job": "f8Bi32UEsjV"
+        },
+        {
+          "partition": "3/4",
+          "host": "sparklina",
+          "flux_job": "f8BkQ4t2Qi3"
+        }
+      ],
+      "merge": {
+        "host": "sparklina",
+        "flux_job": "f8Bnrc7bVfd"
+      },
+      "plan_sha256": "149b5943c49bd70f56820db6c4714df1cc3d7eb5626f114022d29b62d16a21b3",
+      "wire": {
+        "schema_minor": 9,
+        "file": "tessera_shared_alphabets.safetensors",
+        "sha256": "60da783a0341d9c79c7af1fe8ddd45668d2a36bd49d62ef4ad8949619922f4c1",
+        "table_count": 1,
+        "bytes": 16520,
+        "manifest_sha256": "ac8b7db974cc5a01dc24a9c633ebedd740a95b2a479ba9920866440f7d35ceaa"
+      },
+      "sha256": {
+        "census.json": "2d3bd20a1141c7db3a9c1c8ac9cb449e7e5a3b606220bf7645793ff40ade2179",
+        "census-trace.json": "f9c0b1bb86b9714307211a376120c34d5b43e702de5bf931b79a918d41e1c222",
+        "config.json": "a8769ab3f8abf81aaf936791a4f0b1f59e39b72d0981cea923ea9a0237dd634f"
+      }
+    },
+    {
+      "arm": "e4m3-t2-ladder",
+      "host": "sparky",
+      "flux_job": "f8Bw9fh15Af",
+      "exports": [
+        {
+          "partition": "0/2",
+          "host": "sparky",
+          "flux_job": "f8BkpkTSucT"
+        },
+        {
+          "partition": "1/2",
+          "host": "sparklina",
+          "flux_job": "f8Bs9LcCqVZ"
+        }
+      ],
+      "merge": {
+        "host": "sparky",
+        "flux_job": "f8Bu7mnPaK9"
+      },
+      "plan_sha256": "8222b73b806e6aba4cfd4124f1083e342b95bc9e6260cef0fd35f655a1acdeeb",
+      "wire": {
+        "schema_minor": 9,
+        "file": "tessera_shared_alphabets.safetensors",
+        "sha256": "60da783a0341d9c79c7af1fe8ddd45668d2a36bd49d62ef4ad8949619922f4c1",
+        "table_count": 1,
+        "bytes": 16520,
+        "manifest_sha256": "376822a683df6977373190f1a1d406accd109e0ad2f999ffcdac9b48ed2f60d7"
+      },
+      "sha256": {
+        "census.json": "36924780b3c2200b15a12d7bf37ace051e287c2a933b7ef558dc86796a51406f",
+        "census-trace.json": "acc1c7ff0a989f847480cae5d91d0d36c93eed5c44ee0c5545a2ff994187f360",
+        "config.json": "ce0887ce8f1ff940b56d6b4bf26438c2da62e02f450d808d333ad463facb260c"
+      }
+    },
+    {
+      "arm": "e2m1-t2-ladder",
+      "host": "sparklina",
+      "flux_job": "f8C5KuqSD7D",
+      "exports": [
+        {
+          "partition": "0/4",
+          "host": "sparklina",
+          "flux_job": "f8BwbNeNoi7"
+        },
+        {
+          "partition": "1/4",
+          "host": "sparky",
+          "flux_job": "f8BoXq8ZQNK"
+        },
+        {
+          "partition": "2/4",
+          "host": "sparky",
+          "flux_job": "f8BqoEZdLTq"
+        },
+        {
+          "partition": "3/4",
+          "host": "sparky",
+          "flux_job": "f8ByTnc2iUf"
+        }
+      ],
+      "merge": {
+        "host": "sparklina",
+        "flux_job": "f8C54VZ7Ro5"
+      },
+      "plan_sha256": "305c37ff67f766586c3e3e574f5b744382febe853fc1f7d752df394ec02b3b2e",
+      "wire": {
+        "schema_minor": 9,
+        "file": "tessera_shared_alphabets.safetensors",
+        "sha256": "00d16e3be691445122ae877569bb43b8e3e268d4ccaf50d1b4791d19134a3926",
+        "table_count": 1,
+        "bytes": 16520,
+        "manifest_sha256": "80eccc6439cf3ac69f6eb2412b23a12940b2e2ed5de58138d42fd22d8282319d"
+      },
+      "sha256": {
+        "census.json": "8d0ba00b43dbef6bd32b16cae5de0774e92102e57067c15609acfd6a5333ba8b",
+        "census-trace.json": "9913b4fb5bf588111deee0b23acb0250fdb58ce29562d7a50de4af77f3454365",
+        "config.json": "dc59e29bb9728d65085472bce0675a10e79a14e5b2b47fc248f39b041f5c1543"
+      }
+    }
+  ],
+  "lm_head_arms": [
+    {
+      "arm": "bf16-lm-head",
+      "host": "sparky",
+      "flux_job": "f8CHyYPXMHZ",
+      "exports": [
+        {
+          "partition": "0/3",
+          "host": "sparky",
+          "flux_job": "f8CEYM3SATH"
+        },
+        {
+          "partition": "1/3",
+          "host": "sparky",
+          "flux_job": "f8CHBh31dL3"
+        },
+        {
+          "partition": "2/3",
+          "host": "sparky",
+          "flux_job": "f8CHVScSsFM"
+        }
+      ],
+      "merge": {
+        "host": "sparky",
+        "flux_job": "f8CHrzw9Arb"
+      },
+      "plan_sha256": "526220a8bdb21be67e4b07ea28c8018531834ee001be004e630b3411e2229943",
+      "wire": {
+        "schema_minor": 9,
+        "file": "tessera_shared_alphabets.safetensors",
+        "sha256": "e395a38b354e39a8c1b181d3c4fdacf740680254f57965b183bd26142cb0534f",
+        "table_count": 1,
+        "bytes": 32904,
+        "manifest_sha256": "81bdcd078d47529612b688f34339a3be29f5e5ecd251db9a4526ccbc3874f919"
+      },
+      "sha256": {
+        "lm_head_receipt.json": "235cd48dc777c83701dde05fd837267d8f0645e5f0b9cfd503171d6c5b4a1b78",
+        "route-decode.json": "156ff2c59c9b24eb2f73b109006aa430af5b4d08f8faf03552a06ebb6271c76d",
+        "route-batch.json": "775b544b2438280e48cb14f71a1205e34698c6b03726ac45fe8e33fdeb6ccc55",
+        "config.json": "0e4181aeb1c3054c5380232602802516bd0579f879d868f62246a4dcedb0657f"
+      }
+    },
+    {
+      "arm": "e4m3-t1-lm-head",
+      "host": "sparky",
+      "flux_job": "f8CDXXnNgrK",
+      "exports": [
+        {
+          "partition": "0/3",
+          "host": "sparky",
+          "flux_job": "f8C6c9CSZ3u"
+        },
+        {
+          "partition": "1/3",
+          "host": "sparky",
+          "flux_job": "f8C8rS65kaj"
+        },
+        {
+          "partition": "2/3",
+          "host": "sparky",
+          "flux_job": "f8CBEDirM6P"
+        }
+      ],
+      "merge": {
+        "host": "sparky",
+        "flux_job": "f8CC5pxaXBD"
+      },
+      "plan_sha256": "5c7e55ab824b88e654adf727fcd52d2581f37051552666fe49727bab68d9d18c",
+      "wire": {
+        "schema_minor": 9,
+        "file": "tessera_shared_alphabets.safetensors",
+        "sha256": "60da783a0341d9c79c7af1fe8ddd45668d2a36bd49d62ef4ad8949619922f4c1",
+        "table_count": 1,
+        "bytes": 16520,
+        "manifest_sha256": "c66a10058607b536f769e6b98967bb25f508e909d831507ebd49d1420636019a"
+      },
+      "sha256": {
+        "lm_head_receipt.json": "af6199d2567d1df09e68238fe10c724c47e81848bc13bdae93da051c17aa7f51",
+        "route-decode.json": "9e01b6c186075ed67cb780db159811c4b61652d7c68575a01978bb980a50f12a",
+        "route-batch.json": "11892fbc589241f6215e1d091850f6343510e9139bc1e0eb1b82094ec075792e",
+        "config.json": "ac66c7301d07cb647895447bcd92599869b5cb0488e6b7d7bc1d26c54759b97b"
+      }
+    },
+    {
+      "arm": "e4m3-t2-lm-head",
+      "host": "sparky",
+      "flux_job": "f8CLw2ovz1u",
+      "exports": [
+        {
+          "partition": "0/6",
+          "host": "sparky",
+          "flux_job": "f8CK2aXaPm9"
+        },
+        {
+          "partition": "1/6",
+          "host": "sparklina",
+          "flux_job": "f8C7QtG9E71"
+        },
+        {
+          "partition": "2/6",
+          "host": "sparklina",
+          "flux_job": "f8C7uWFb5Eo"
+        },
+        {
+          "partition": "3/6",
+          "host": "sparklina",
+          "flux_job": "f8C8rEtjB9h"
+        },
+        {
+          "partition": "4/6",
+          "host": "sparklina",
+          "flux_job": "f8CBEBYqQ95"
+        },
+        {
+          "partition": "5/6",
+          "host": "sparklina",
+          "flux_job": "f8CC5prea3q"
+        }
+      ],
+      "merge": {
+        "host": "sparky",
+        "flux_job": "f8CLNjWeUCX"
+      },
+      "plan_sha256": "20febb95945f3e2a3f463d9a7eca64445da685843e5158769dfabf34a5525313",
+      "wire": {
+        "schema_minor": 9,
+        "file": "tessera_shared_alphabets.safetensors",
+        "sha256": "60da783a0341d9c79c7af1fe8ddd45668d2a36bd49d62ef4ad8949619922f4c1",
+        "table_count": 1,
+        "bytes": 16520,
+        "manifest_sha256": "5e151f7725f926b0bdfa34768aac6e4c7a8cba8cdf657823ebf1efc5648a6dd5"
+      },
+      "sha256": {
+        "lm_head_receipt.json": "dc1e193b71a9a3c53c716fabdb07ae06d0e793b432662b28bc95a804470876a2",
+        "route-decode.json": "d19a4e82c2236eace7b9d6037e945af691f1d9988dc4d77c756434fe100dad96",
+        "route-batch.json": "d27af7afb695656a603c884c92f2cceb5121092d765075fd94c131e712baefd0",
+        "config.json": "36d7da8a5adab357497f29592638addec1c9cc98bf7c8732e55a078306698318"
+      }
+    },
+    {
+      "arm": "e2m1-t2-lm-head",
+      "host": "sparklina",
+      "flux_job": "f8CL7vtUR1R",
+      "exports": [
+        {
+          "partition": "0/3",
+          "host": "sparklina",
+          "flux_job": "f8CJBmp5gZu"
+        },
+        {
+          "partition": "1/3",
+          "host": "sparklina",
+          "flux_job": "f8CKG6o2UB9"
+        },
+        {
+          "partition": "2/3",
+          "host": "sparklina",
+          "flux_job": "f8CKW7V4mxb"
+        }
+      ],
+      "merge": {
+        "host": "sparklina",
+        "flux_job": "f8CKwzb1bNw"
+      },
+      "plan_sha256": "5de0292e2f995f60ebc0e0c68a3a76ddc30c69e78dc54ee8b11a9b32053aeff7",
+      "wire": {
+        "schema_minor": 9,
+        "file": "tessera_shared_alphabets.safetensors",
+        "sha256": "00d16e3be691445122ae877569bb43b8e3e268d4ccaf50d1b4791d19134a3926",
+        "table_count": 1,
+        "bytes": 16520,
+        "manifest_sha256": "8fc79faf952906f1bd32727aa03b3b76b6eff98d2ab319c91415ba428cbe1efb"
+      },
+      "sha256": {
+        "lm_head_receipt.json": "d7847ea13a30b67c9ca19e43751b0cfe231a61b8352596984b214d406f553fad",
+        "route-decode.json": "60f28d5932d17cba07b22e485495fbb545af9c80c305a8e01fe1e7c4c79ced48",
+        "route-batch.json": "92f5a62d7832c6f32b26af333eda8cf2df046df3ef4e54581790a846483ad649",
+        "config.json": "f45da2006ae5c54716599f31d740da3e432b1f5a5c3fdbd6ad97f3352fe06634"
+      }
+    }
+  ]
+}

@@ -78,6 +78,7 @@ def build_leaf(tmp_path, monkeypatch):
     """Drive one loader under a torch version and Python; return its build-directory name."""
     for name in (ext.LOAD_BUILT_ENV, backend.PLATFORM_TOKEN_ENV, "PYTORCH_ROCM_ARCH", "TESSERA_WINDOW_GEMV_PF"):
         monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(backend, "backend", lambda torch=None: "cuda")   # sm_121 is a CUDA platform
     monkeypatch.setattr(backend, "platform_token", lambda device=0, torch=None: "sm_121")
     monkeypatch.setattr(backend, "probed_platform_token", lambda device=0, torch=None: "sm_121")
     monkeypatch.setattr(backend, "ensure_toolchain_on_path", lambda torch=None: None)
@@ -125,3 +126,10 @@ def test_build_directory_carries_torch_version_and_python(build_leaf, name):
             assert fragment in leaves[label], f"{name}: {leaves[label]!r} omits {fragment!r}"
     for fragment in _fragments(*B):
         assert fragment not in leaves["a"], f"{name}: {leaves['a']!r} carries the other install's {fragment!r}"
+
+
+@pytest.mark.parametrize("name", DRIVERS)
+def test_a_rocm_torch_reaches_each_build_directory(build_leaf, monkeypatch, name):
+    """The fixture's sm_121 platform is a CUDA one under each torch build (tessera#3029)."""
+    monkeypatch.setattr(torch.version, "hip", "7.1.0")
+    assert build_leaf(DRIVERS[name], *A).endswith(ext.GUARDED_BUILD_SUFFIX)

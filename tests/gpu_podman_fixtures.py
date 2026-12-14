@@ -59,7 +59,7 @@ elif a[:2]==['container','exists']: sys.exit(int(not (p/'created').exists()))
     return command, env, out
 
 
-def controlled_submission(tmp_path, monkeypatch, *, evidence='ok'):
+def controlled_submission(tmp_path, monkeypatch, *, evidence='ok', cores=1, memory_gib=8, walltime='10m'):
     import runpy
     module = runpy.run_path(str(LAUNCHER))
     _, env, out = controlled_runtime(tmp_path)
@@ -92,6 +92,6 @@ elif a[:2]==['job','info']:
     for key in ('PATH', 'CONTROL'):
         monkeypatch.setenv(key, env[key])
     monkeypatch.setenv('EVIDENCE', evidence)
-    argv = ['flux', 'submit', '--env=-*', '--resources-shape=slot/[core=1;memory=8;gpu=1]',
-            '-n1', '-t', '10m', '--', '/bin/true']
+    argv = ['flux', 'submit', '--env=-*', f'--resources-shape=slot/[core={cores};memory={memory_gib};gpu=1]',
+            '-n1', '-t', walltime, '--', '/bin/true']
     return module, argv, out

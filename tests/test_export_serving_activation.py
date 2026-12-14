@@ -5,6 +5,8 @@ import json
 import sys
 
 import pytest
+
+from _serving_wire import inline_unit
 torch = pytest.importorskip("torch")
 from safetensors.torch import load_file, save_file
 
@@ -14,8 +16,27 @@ from tessera.serving import contract, telemetry
 from tessera.serving.dispatch_spec import FUSED_MODULE_FIELDS
 from tessera.serving_parts import dense_resident_bytes_resident_mode, merge_serving_parts, source_identity
 from tessera.serving_plan import module_scheme_key, validate_serving_plan
-from export_serving_support import activation_checkpoint
+from export_serving_support import activation_checkpoint, written_scheme
 from tessera.wire_recipes import _recipe_kwargs, served_recipe
+
+
+@pytest.mark.parametrize("grid,operator,platform,library", [
+    ("BF16", BF16_ACTIVATION_CONTRACT, None, "value"),
+    ("E4M3", "fp8_per_token_dynamic", None, "e4m3mma"),
+    ("E4M3", "fp8_per_token_dynamic", "sm_86", "e4m3"),
+    ("E4M3", FP8_T2, "sm_121", "e4m3mma"),
+    ("E4M3", "fp8_per_token_dynamic", "gfx1201", None),
+    ("E2M1x2", NVFP4_T2, None, None),
+])
+def test_dense_native_library_export(tmp_path, monkeypatch, grid, operator, platform, library):
+    monkeypatch.delenv("TESSERA_FUSED_E4M3_MMA", raising=False)
+    module, out = activation_checkpoint(tmp_path, monkeypatch, grid, 1024, operator, False, True)
+    if platform:
+        monkeypatch.setattr(sys, "argv", [*sys.argv, "--target-platform", platform])
+    export.main()
+    manifest = json.loads((out / "tessera_serving_manifest.json").read_text())
+    for record in (manifest["modules"][module], written_scheme(out, module)):
+        assert record.get("native_library") == library
 
 
 def test_activation_is_shared_and_recordable():
@@ -455,9 +476,12 @@ def test_unbacked_activation_export(tmp_path, monkeypatch, grid, rung, operator,
     path = tmp_path / "runtime-contract.json"
     path.write_text(json.dumps(payload))
     monkeypatch.setattr(contract, "contract_path", lambda: path)
+    encode = export.encode_linear_planes
     module, out = activation_checkpoint(tmp_path, monkeypatch, grid, rung, operator, routed, override)
-    monkeypatch.setattr(export, "encode_linears_planes",
-                        partial(export.encode_linears_planes, scale_refit=0))
+    # The shared helper keeps the default refit for the CUDA loader tests (#2641).
+    assert export.encode_linear_planes is encode
+    for name in ("encode_linear_planes", "encode_linears_planes"):
+        monkeypatch.setattr(export, name, partial(getattr(export, name), scale_refit=0))
     monkeypatch.setattr(sys, "argv", [*sys.argv, "--no-verify"])
     if override:
         def unnecessary(*args, **kwargs):
@@ -496,7 +520,7 @@ def test_mixed_export_reuses_every_dense_and_routed_wire(tmp_path, monkeypatch):
 
     dense = "model.layers.0.feed_forward"
     stack = "model.layers.2.feed_forward.experts"
-    hidden, inter, rung = 256, 512, 896
+    hidden, inter, rung = 256, 384, 896
     grid = export.grid_for("E2M1x2")
     recipe = {"grid": grid.name, "q256": rung}
     choices = {f"{dense}.{key}.weight": recipe.copy() for key in ("w1", "w2", "w3")}
@@ -610,7 +634,7 @@ def test_mixed_export_reuses_every_dense_and_routed_wire(tmp_path, monkeypatch):
                 blob = frozen[role["tensor"]]
                 assert role["cached_blob_sha256"] == hashlib.sha256(blob).hexdigest()
                 members = parse_fused(wires[role.get("wire", name + ".wire_bytes")])
-                assert {member.name: member.blob for member in members}[role["role"]] == blob
+                assert {member.name: inline_unit(out, member) for member in members}[role["role"]] == blob
     assert captures[0] == captures[1] == activation.config_block()
     assert digests[0] == digests[1]
     # One rank: a routed T2 stack is refused at --fit-tp-size above one (#2406).
@@ -632,3 +656,149 @@ def test_fit_tp_refuses_the_e2m1_rank_shape_the_loader_refuses():
     for tp, why in ((4, "TP4 down_proj: 128 columns"), (8, "TP8 gate_proj: 64 rows")):
         with pytest.raises(SystemExit, match=why):
             export.check_native_class_geometry(record, fit_tp_size=tp)
+
+
+def test_dense_rank_fit_admits_what_one_rank_serves_and_refuses_what_it_cannot():
+    """#2406 Option (c), at the rule: the stated axis decides each rank's tile and K."""
+    from types import SimpleNamespace
+
+    e2m1, e4m3 = export.grid_for("E2M1x2"), export.grid_for("E4M3")
+    ba = [SimpleNamespace(tensor=f"{m}.weight", role=m, rows=32) for m in ("in_proj_b", "in_proj_a")]
+    ba_plan = {part.tensor: (e2m1, 896, 32, 2048) for part in ba}
+    o_proj = [SimpleNamespace(tensor="o_proj.weight", role="o_proj", rows=2048)]
+    o_plan = {"o_proj.weight": (e4m3, 1024, 2048, 4096)}
+    static = export.module_activation_contract(export.NVFP4, {}, "in_proj_ba")
+    # Controls: a replicated 32-row E2M1 owner keeps its rows; a plain operator
+    # quantizes over the rank-local K, so a row owner may use it.
+    export.require_dense_rank_fit("gate", ba, ba_plan, static, "none", 2)
+    export.require_dense_rank_fit("o_proj", o_proj, o_plan, "fp8_per_token_dynamic", "row", 2)
+    with pytest.raises(SystemExit, match=r"role in_proj_b: rank tile \[16, 2048\]: 16 rows"):
+        export.require_dense_rank_fit("in_proj_ba", ba, ba_plan, static, "column", 2)
+    with pytest.raises(SystemExit, match=f"{FP8_T2} requires a full-logical-K"):
+        export.require_dense_rank_fit("o_proj", o_proj, o_plan, FP8_T2, "row", 2)
+    # The Triton WINDOW GEMM serves a plain BF16 or FP8 rank and masks a partial K
+    # block, so neither a 16-row BF16 tile nor a 24-column FP8 tile is refused.
+    bf16_plan = {part.tensor: (export.grid_for("BF16"), 1024, 32, 2048) for part in ba}
+    export.require_dense_rank_fit("in_proj_ba", ba, bf16_plan, BF16_ACTIVATION_CONTRACT, "column", 2)
+    narrow = {"o_proj.weight": (e4m3, 1024, 2048, 48)}
+    export.require_dense_rank_fit("o_proj", o_proj, narrow, "fp8_per_token_dynamic", "row", 2)
+    export.require_vocab_parallel_axis("lm_head.weight", "column")
+    for axis in ("row", "none"):
+        with pytest.raises(SystemExit, match=f"its tp_axis is 'column', not '{axis}'"):
+            export.require_vocab_parallel_axis("lm_head.weight", axis)
+
+def test_dense_rank_fit_holds_a_t2_rank_to_the_fused_launch():
+    """A two-term FP8 rank has no Triton fallback (``native_window._decide_lane``)."""
+    from types import SimpleNamespace
+
+    ba = [SimpleNamespace(tensor=f"{m}.weight", role=m, rows=32) for m in ("in_proj_b", "in_proj_a")]
+    plan = {part.tensor: (export.grid_for("E4M3"), 1024, 32, 2048) for part in ba}
+    # Controls: four T2 rows per rank fill the fused tile; two plain rows fall back to Triton.
+    export.require_dense_rank_fit("in_proj_ba", ba, plan, FP8_T2, "column", 8)
+    export.require_dense_rank_fit("in_proj_ba", ba, plan, "fp8_per_token_dynamic", "column", 16)
+    with pytest.raises(SystemExit, match=r"role in_proj_b: rank tile \[2, 2048\]: 2 rows; the dense identity"):
+        export.require_dense_rank_fit("in_proj_ba", ba, plan, FP8_T2, "column", 16)
+
+
+
+W2 = "model.layers.2.feed_forward.w2"
+#: q256=1025 over 256 columns is one 256-column Bresenham period, which a TP2
+#: input cut halves (``shard_geometry.column_period``). Its 128 rows cut anywhere.
+WIRE_CUTS = pytest.mark.parametrize("q256, axis, refusal", [
+    (1025, "row", rf"{W2} role w2 \(tp_axis 'row', --fit-tp-size 2\): the wire grammar refuses a TP2 column cut"),
+    (1024, "row", None),
+    (1025, "column", None),
+])
+
+
+def _w2_export(tmp_path, monkeypatch, q256, axis, out, *argv):
+    """Export one 128x256 E4M3 dense ``w2`` whose plan states ``tp_axis``."""
+    src = tmp_path / "src"
+    if not src.exists():
+        src.mkdir()
+        weight = torch.randn(128, 256, generator=torch.Generator().manual_seed(2406)).bfloat16()
+        save_file({W2 + ".weight": weight}, str(src / "model.safetensors"))
+        (src / "config.json").write_text(json.dumps({"architectures": ["Lfm2MoeForCausalLM"], "hidden_size": 256,
+                                                     "moe_intermediate_size": 256, "num_experts": 1}))
+    plan = tmp_path / "plan.json"
+    plan.write_text(json.dumps({W2 + ".weight": {"grid": "E4M3", "q256": q256, "tp_axis": axis}}))
+    monkeypatch.setattr(export, "output_partitions", lambda census, name: [128])
+    monkeypatch.setattr(export, "encode_linear_planes", partial(export.encode_linear_planes, scale_refit=0))
+    monkeypatch.setattr("sys.argv", ["export", str(src), str(out), "--plan-json", str(plan), "--device", "cpu",
+                                     "--allow-unrouted", *map(str, argv)])
+    export.main()
+    return src
+
+
+def _expect(refusal, run, out):
+    if refusal is None:
+        return run()
+    with pytest.raises(SystemExit, match=refusal):
+        run()
+    assert not (out / "model.safetensors").exists()
+
+
+@WIRE_CUTS
+def test_tp_export_refuses_a_fresh_wire_the_loader_cannot_cut(tmp_path, monkeypatch, q256, axis, refusal):
+    out = tmp_path / "out"
+    _expect(refusal, partial(_w2_export, tmp_path, monkeypatch, q256, axis, out, "--fit-tp-size", 2), out)
+
+
+@WIRE_CUTS
+def test_tp_export_refuses_a_cached_wire_the_loader_cannot_cut(tmp_path, monkeypatch, q256, axis, refusal):
+    from tessera.fused import parse_fused
+
+    one = tmp_path / "one"
+    src = _w2_export(tmp_path, monkeypatch, q256, axis, one)  # TP1 cuts nothing
+    record = json.loads((one / "tessera_serving_manifest.json").read_text())["modules"][W2]
+    assert record["tp_axis"] == written_scheme(one, W2)["tp_axis"] == axis
+    member, = parse_fused(load_file(one / "model.safetensors")[W2 + ".wire_bytes"].numpy().tobytes())
+    weight = load_file(src / "model.safetensors")[W2 + ".weight"]
+    identity = export.cached_input_identity(None, weight, W2 + ".weight", None, export.grid_for("E4M3"), q256)
+    blob = inline_unit(one, member)
+    (tmp_path / "w2.wire").write_bytes(blob)
+    cache = tmp_path / "cache.json"
+    cache.write_text(json.dumps({"schema": cached_unit.CACHE_SCHEMA, "source": source_identity(src), "units": {
+        identity["unit"]: cached_unit.make_unit_record(blob, identity, filename="w2.wire")}}))
+    monkeypatch.setattr(export, "encode_dense_role", lambda *a, **kw: pytest.fail("cache encoded a role"))
+    out = tmp_path / "cached"
+    _expect(refusal, partial(_w2_export, tmp_path, monkeypatch, q256, axis, out,
+                             "--cached-units", cache, "--fit-tp-size", 2), out)
+
+
+def test_tp_export_binds_a_native_library_only_where_each_rank_tile_is_fused(tmp_path, monkeypatch):
+    """A whole-shape library on a TP8 rank tile of 32 columns makes the loader refuse Triton."""
+    from types import SimpleNamespace
+    from tessera.routed_fused import WINDOW_BITS, fused_dense_window_supported
+
+    def bound(tp):
+        out = tmp_path / f"tp{tp}"
+        _w2_export(tmp_path, monkeypatch, 1024, "row", out, "--fit-tp-size", tp)
+        record = json.loads((out / "tessera_serving_manifest.json").read_text())["modules"][W2]
+        return written_scheme(out, W2).get("native_library"), record.get("native_library")
+
+    whole = bound(1)
+    assert whole[0] is not None and bound(2) == whole  # TP2 rank [128, 128] stays fused
+    assert bound(8) == (None, None)
+    # The rule native_window._decide_lane asks of each role refuses one TP8 rank, so a
+    # pinned library would refuse the load where an unpinned module falls back to Triton.
+    rank = SimpleNamespace(family="e4m3", device=torch.device("cuda"), window_bits=WINDOW_BITS,
+                           quantizer="native", rows=128, cols=32)
+    assert fused_dense_window_supported(rank).startswith("32 columns")
+
+
+def test_tp_axis_inference_and_explicit_override():
+    from tessera.serving_plan import dense_tp_axis
+
+    for owner in ("self_attn.qkv_proj", "attn.qkv", "conv.in_proj", "linear_attn.in_proj_ba",
+                  "mlp.gate_up_proj", "feed_forward.w13", "ple.kv_proj", "self_attn.kv_b_proj",
+                  "self_attn.in_proj_qkvbfg_a", "input_mix_weight_down_block_inject"):
+        assert dense_tp_axis(owner) == "column"
+        assert dense_tp_axis(owner, "none") == "none"
+    for owner in ("mlp.down_proj", "self_attn.o_proj", "conv.out_proj", "feed_forward.w2"):
+        assert dense_tp_axis(owner) == "row"
+        assert dense_tp_axis(owner, "column") == "column"
+    for owner in ("synthetic", "mlp.gate", "hyper_connection_mixer.up_proj", "input_mix_weight_up",
+                  "index_qk_proj", "q_a_proj", "kv_a_proj_with_mqa", "fused_qkv_a_proj"):
+        assert dense_tp_axis(owner) == "none"
+        assert dense_tp_axis(owner, "row") == "row"

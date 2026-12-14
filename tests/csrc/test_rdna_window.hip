@@ -381,13 +381,12 @@ static void sums() {
     }
     Device<uint16_t> routed(r), shared(sh), out(sh);
     for (bool add : {false, true}) {
-        sum_kernel<<<1, threads>>>(routed.p, add ? shared.p : nullptr, out.p, 2 * width, width, top);
-        hip(hipGetLastError());
+        hip(tessera::rdna::sum_routes(routed.p, add ? shared.p : nullptr, out.p, 2, top, width, nullptr));
         std::vector<uint16_t> want(2 * width, bf16(add ? 0 : 1));
         std::fill_n(want.begin(), width, bf16(add ? -1 : 0));
         equal("ordered sum", out.read(want.size()), want, want);
     }
-    // Exercise grid-stride sum_kernel when gridDim.x < ceil(count / threads).
+    // One block walks each (token, chunk) of sum_routes_kernel<1>: gridDim.x < tokens * chunks.
     constexpr int stride_tokens = 3, stride_top = 2, stride_width = 130;
     std::vector<uint16_t> sr(stride_tokens * stride_top * stride_width), swant(stride_tokens * stride_width);
     for (int t = 0; t < stride_tokens; ++t) for (int c = 0; c < stride_width; ++c) {
@@ -397,7 +396,9 @@ static void sums() {
         swant[t * stride_width + c] = bf16(a + b);
     }
     Device<uint16_t> dsr(sr), dso(std::vector<uint16_t>(swant.size(), 0xdead));
-    sum_kernel<<<1, threads>>>(dsr.p, nullptr, dso.p, int64_t(swant.size()), stride_width, stride_top);
+    hipLaunchKernelGGL(tessera::rdna::sum_routes_kernel<1>, dim3(1), dim3(tessera::rdna::launch_threads), 0, nullptr,
+                       dsr.p, nullptr, dso.p, stride_tokens, stride_top, stride_width,
+                       tessera::rdna::sum_routes_chunks(stride_width, 1));
     hip(hipGetLastError());
     equal("grid-stride sum", dso.read(swant.size()), swant, swant);
 }
@@ -518,12 +519,6 @@ static void hardware() {
 #endif
 
 int main() {
-    static_assert(sum_grid_x(0, INT32_MAX) == 0u && sum_grid_x(1, 0) == 0u);
-    static_assert(sum_grid_x(1, INT32_MAX) == 1u && sum_grid_x(128, INT32_MAX) == 1u && sum_grid_x(129, INT32_MAX) == 2u);
-    static_assert(sum_grid_x(33'554'431LL * 128, INT32_MAX) == 33'554'431u);
-    static_assert(sum_grid_x(33'554'431LL * 128 + 1, INT32_MAX) == 33'554'431u);
-    static_assert(sum_grid_x(int64_t(INT32_MAX) * 128, INT32_MAX) == 33'554'431u);
-    static_assert(sum_grid_x(33'554'431LL * 128, 1000) == 1000u);
     banks<0, 11>(); banks<0, 12>(); banks<1, 11>(); banks<1, 12>(); banks<2, 11>(); banks<2, 12>();
     host_checks<10>(); host_checks<11>(); host_checks<12>(); host_checks<13>(); host_checks<14>();
 #ifdef __HIPCC__

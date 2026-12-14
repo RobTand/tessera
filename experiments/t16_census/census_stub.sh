@@ -1,9 +1,7 @@
 #!/usr/bin/env bash
 
 # TP1 route census of one dense census stub on sparky, inside a Flux job.
-# Runs experiments/routed_fused_census.sh with the u1 stub B census settings of the
-# E4M3 cell matrix (docs/measurements/2026-09-30-e4m3-cells-census-matrix.md),
-# on the image the BF16 dense cells name.
+# Uses the stock GLM-5.3 attention in the vLLM nightly image.
 #
 #   [CENSUS_ROOT=/abs/root] census_stub.sh NAME CHECKOUT [extra census args...]
 #
@@ -19,7 +17,7 @@ NAME=${1:?}; CHECKOUT=$(realpath "${2:?}"); shift 2
 R=${CENSUS_ROOT:-/mnt/shared/tessera-measurements/t16-coverage-20260930}
 MODEL=$R/stubs/stub-$NAME
 OUT=${CENSUS_OUT:-$R/census}/$NAME-$(date -u +%Y%m%dT%H%M%SZ)
-IMG=${IMG:-localhost/prismaquant/spark-vllm-nccl230@sha256:f8dbe1a02e33ccb7416ab40b72a83e8c725dcb6fed3e90bae4a658cce5e1b7f5}
+IMG=${IMG:-localhost/prismaquant/spark-vllm-nccl230@sha256:5be13705acaecc7b4aaf342a84f80d67844c9970ff8375bf9fbeecc9c98ce84a}
 UTIL=${UTIL:-0.30}
 WINDOW=/home/rob/tmp/claude-campaign-20260926/tmp/u4-release/WINDOW_ACTIVE
 avail_gib() { awk '/^MemAvailable:/{printf "%d", $2/1048576}' /proc/meminfo; }
@@ -39,7 +37,7 @@ trap serve_lock_release EXIT
   echo "args=$*"; echo "started=$(date -u +%FT%TZ)"; } > "$OUT/census-args.txt"
 ORACLE_IMAGE="$IMG" TESSERA_SERVE_MODE=resident \
   "$CHECKOUT/experiments/routed_fused_census.sh" "$CHECKOUT" "$OUT" "$MODEL" \
-  --attention-backend CUSTOM --kv-cache-dtype fp8_ds_mla --moe-backend triton \
+  --kv-cache-dtype fp8_ds_mla --moe-backend triton \
   --kernel-config '{"enable_flashinfer_autotune": false}' --trust-remote-code \
   --gpu-memory-utilization "$UTIL" --kv-cache-memory-bytes 4294967296 --max-model-len 4096 \
   --expect-modules 21 --require-lane tessera_routed_fused_value "$@" > "$OUT/census.log" 2>&1

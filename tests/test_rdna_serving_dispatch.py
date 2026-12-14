@@ -655,12 +655,10 @@ def test_routed_fp8_t2_loader_refuses_tp2_with_the_full_k_rule(monkeypatch, hip)
     route and the export's ``--fit-tp-size`` do."""
     from tessera.metadata import FP8_T2
     from tessera.serving import moe_route
-    from tessera.serving.glm53_shared_fold import FLAG
     from tessera.serving.scheme import MODE_RESIDENT, require_full_activation_k
 
     monkeypatch.setattr(torch.version, "hip", hip)
     monkeypatch.setattr(moe_route, "_require_regdirect_device", lambda device, prefix: None)
-    monkeypatch.delenv(FLAG, raising=False)
     monkeypatch.delenv(moe_route.ENV_PIECE_MAJOR, raising=False)
     classes = [{"start": 0, "end": 2, "q256": {"w13": [1024, 1024], "w2": [1024]}}]
     declared = {"hidden_size": 256, "intermediate_size": 256, "expert_classes": classes}

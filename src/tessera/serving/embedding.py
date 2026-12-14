@@ -9,7 +9,7 @@ from ..vocab_geometry import embedding_partition, require_untied_embedding
 from .._encode_tables import grid_vector_table
 from ..planes import PlaneKind
 from ..wire import scales_from_lut, unpack_fp16
-from .scheme import STRUCTURE_EMBEDDING, parse_compact_blob_for_scheme
+from .scheme import STRUCTURE_EMBEDDING, checkpoint_shared_tables, parse_compact_blob_for_scheme
 
 
 def require_token_ids(ids, rows):
@@ -93,10 +93,10 @@ class EmbeddingShard(torch.nn.Module):
         return values.reshape(*ids.shape, self.columns).to(self.dtype)
 
 
-def prepare_embedding(blob, scheme, target, start, stop, device, dtype):
+def prepare_embedding(blob, scheme, target, start, stop, device, dtype, *, shared_tables=None):
     if scheme.get("structure") != STRUCTURE_EMBEDDING:
         raise ValueError(f"{target}: requires an {STRUCTURE_EMBEDDING} declaration")
-    (_, wire), = parse_compact_blob_for_scheme(blob, scheme, target, device="cpu")
+    (_, wire), = parse_compact_blob_for_scheme(blob, scheme, target, device="cpu", shared_tables=shared_tables)
     return EmbeddingShard(wire.metadata, start, stop, device, dtype)
 
 
@@ -139,7 +139,8 @@ def build_embedding_method(scheme, prefix, layer, mode):
         def process_weights_after_loading(self, layer):
             wire = layer.wire_bytes
             layer.gather = prepare_embedding(wire.detach().cpu().numpy().tobytes(), scheme, prefix,
-                                             start, stop, wire.device, self.dtype)
+                                             start, stop, wire.device, self.dtype,
+                                             shared_tables=checkpoint_shared_tables())
             del layer.wire_bytes
 
         def resident_tensors(self, layer):

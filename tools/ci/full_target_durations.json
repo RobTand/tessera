@@ -929,8 +929,6 @@
     "//tests:test_source_dependencies.bytes": 2.6,
     "//tests:test_source_digest_cache": 7.9,
     "//tests:test_source_digest_cache.bytes": 3.1,
-    "//tests:test_sp_tile_overlap": 7.5,
-    "//tests:test_sp_tile_overlap.bytes": 2.0,
     "//tests:test_span2_start_state": 9.4,
     "//tests:test_span2_start_state.bytes": 1.9,
     "//tests:test_span_and_lut": 38.1,

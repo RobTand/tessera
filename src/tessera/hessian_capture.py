@@ -8,7 +8,7 @@ change. Commitments are not reported as verification of unconsumed payloads.
 from __future__ import annotations
 
 from collections.abc import Mapping
-from contextlib import closing
+from contextlib import ExitStack, closing, contextmanager
 import copy
 import hashlib
 import json
@@ -191,6 +191,69 @@ class _HeldFile:
             self.fd = None
 
 
+class _ReaderGate:
+    """Freshness stats that run outside ``lock`` and that ``closing()`` waits for.
+
+    One gate per owner of held descriptors (tessera#2685, tessera#3077).  The
+    count is registered and released inside one ``try``, and the release
+    restores the count from before registration, so an interrupt at any
+    point between them cannot strand a reader.
+    """
+    def __init__(self, owner):
+        self.owner, self.closed = owner, False
+        self.lock = threading.RLock()
+        self._idle = threading.Condition(self.lock)
+        self._readers = {}  # thread ident -> open reader windows
+
+    @contextmanager
+    def reading(self, held):
+        tid, before = threading.get_ident(), None
+        try:
+            with self.lock:
+                if self.closed:
+                    raise GrammarError(f'{self.owner} is closed')
+                before = self._readers.get(tid, 0)
+                self._readers[tid] = before + 1
+            for item in held:
+                item.check()
+            yield
+        finally:
+            # An interrupt anywhere in the release must not strand close():
+            # retry until the count is restored and waiters are woken, then
+            # raise it.  The restore is unconditional, so a repeated pass
+            # completes a partial one.
+            interrupted = None
+            while True:
+                try:
+                    with self._idle:
+                        if before is not None:
+                            self._readers[tid] = before
+                            if not before:
+                                del self._readers[tid]
+                            self._idle.notify_all()
+                    break
+                except BaseException as exc:
+                    interrupted = interrupted or exc
+            if interrupted is not None:
+                raise interrupted
+
+    def reading_here(self):
+        """Whether this thread has a reader window open on this gate."""
+        with self.lock:
+            return bool(self._readers.get(threading.get_ident()))
+
+    @contextmanager
+    def closing(self):
+        """Refuse new readers, wait for open ones, then run the body under ``lock``."""
+        with self._idle:
+            # This thread's own reader window would wait for itself forever.
+            if self.reading_here():
+                raise RuntimeError(f'cannot close the {self.owner} from inside its own reader window')
+            self.closed = True
+            self._idle.wait_for(lambda: not self._readers)
+            yield
+
+
 def normalize_reference_binding(value):
     if isinstance(value, Mapping) and value.get('schema') == COLLECTION_BINDING_SCHEMA:
         if (set(value) != {'schema', 'collection_document_sha256', 'references'} or
@@ -265,10 +328,9 @@ class ReferenceHessians(Mapping):
     string. Caller-owned H values and encoder workspaces are additional.
     """
     def __init__(self, path, *, canonical_capture=None):
+        self._gate = _ReaderGate('Hessian reference owner')
         self._held = []
-        self._closed = False
         self._canonical_capture = normalize_canonical_capture(canonical_capture)
-        self._lock = threading.RLock()
         self._verified = set()
         self._identity_unit = None
         self._resident = None
@@ -389,10 +451,8 @@ class ReferenceHessians(Mapping):
             raise GrammarError('Hessian reference row proofs do not cover the exact committed roster')
 
     def require_current(self):
-        if self._closed:
-            raise GrammarError('Hessian reference owner is closed')
-        for held in self._held:
-            held.check()
+        with self._gate.reading(self._held):
+            pass
 
     @property
     def descriptor(self):
@@ -460,7 +520,7 @@ class ReferenceHessians(Mapping):
         handed, and an in-place edit of that object is refused at consumption.
         Nothing is copied -- the tensors are shared, which is the point.
         """
-        with self._lock:
+        with self._gate.lock:
             self.require_current()
             if self._resident_was_bound:
                 raise GrammarError(
@@ -567,12 +627,14 @@ class ReferenceHessians(Mapping):
         is that the canonical ``.pt`` on disk still matches: the receipt counts
         the unit under ``committed_units_served``, never ``verified_units``,
         because nothing here compared bytes.
+
+        The freshness stats run outside the owner lock, so concurrent intake
+        workers do not queue behind each other's syscalls (tessera#2685).
         """
-        with self._lock:
-            self.require_current()
+        with self._gate.reading(self._held), self._gate.lock:
             item = self._checked_commitment(name)
             self._committed_served.add(name)
-            return dict(item, shape=list(item['shape']))
+        return dict(item, shape=list(item['shape']))
 
     def verified_identity(self, name):
         """One unit's tensor identity, established by reading its bytes.
@@ -590,7 +652,7 @@ class ReferenceHessians(Mapping):
         caller's tensor is digested on each call, as the consumer always did.
         """
         from .tensor_digest import tensor_identity
-        with self._lock:
+        with self._gate.lock:
             self.require_current()
             if self._resident is None:
                 if self._identity_unit != name:
@@ -612,8 +674,8 @@ class ReferenceHessians(Mapping):
         ``__getitem__``.  ``None`` after ``close()`` as well, which is how the
         prefetch learns the owner's hold on the population has ended.
         """
-        with self._lock:
-            if self._closed or self._resident is None:
+        with self._gate.lock:
+            if self._gate.closed or self._resident is None:
                 return None
             return MappingProxyType(self._resident)
 
@@ -643,7 +705,7 @@ class ReferenceHessians(Mapping):
         has not been exposed to any external caller."""
         import torch
         from .tensor_digest import tensor_identity
-        with self._lock:
+        with self._gate.lock:
             self.require_current()
             expected = self._document['hessians'][name]
             count = self._document['counts'][name]
@@ -716,20 +778,21 @@ class ReferenceHessians(Mapping):
         their bytes: identity established from the document, no payload read.
         Three names because they are three claims.
         """
-        return dict(schema='tessera.hessian_reference_consumption.v1',
-            committed_units=len(self._document['hessians']), verified_units=sorted(self._verified),
-            committed_units_served=sorted(self._committed_served),
-            loaded_entries=self._reads, source_read_bytes=self._read_bytes,
-            peak_file_bytes=self._peak_file, peak_hessian_bytes=self._peak_h,
-            live_payloads=self._live_payloads, closed=self._closed,
-            resident_bound=self._resident_was_bound,
-            resident_units_observed=sorted(self._resident_observed))
+        with self._gate.lock:
+            return dict(schema='tessera.hessian_reference_consumption.v1',
+                committed_units=len(self._document['hessians']), verified_units=sorted(self._verified),
+                committed_units_served=sorted(self._committed_served),
+                loaded_entries=self._reads, source_read_bytes=self._read_bytes,
+                peak_file_bytes=self._peak_file, peak_hessian_bytes=self._peak_h,
+                live_payloads=self._live_payloads, closed=self._gate.closed,
+                resident_bound=self._resident_was_bound,
+                resident_units_observed=sorted(self._resident_observed))
 
     def close(self):
-        self._closed = True
-        self._resident = None
-        for held in self._held:
-            held.close()
+        with self._gate.closing(), ExitStack() as stack:
+            self._resident = None
+            for held in reversed(self._held):  # every descriptor closes even if one raises
+                stack.callback(held.close)
 
     def __enter__(self):
         self.require_current()
@@ -751,11 +814,11 @@ class ReferenceHessianCollection(Mapping):
     """
 
     def __init__(self, path, *, canonical_capture=None):
+        self._gate = _ReaderGate('Hessian reference collection')
         self._held = None
         self._children = []
         self._bindings = []
         self._owners = {}
-        self._closed = False
         try:
             self._held = _HeldFile(path, cap=MAX_METADATA_BYTES)
             raw, self.document_sha256 = self._held.read(keep=True)
@@ -805,11 +868,10 @@ class ReferenceHessianCollection(Mapping):
             raise
 
     def require_current(self):
-        if self._closed:
-            raise GrammarError('Hessian reference collection is closed')
-        self._held.check()
-        for child in self._children:
-            child.require_current()
+        # The window spans the children: close() must not close one mid-check.
+        with self._gate.reading([self._held]):
+            for child in self._children:
+                child.require_current()
 
     @property
     def provenance(self):
@@ -891,14 +953,21 @@ class ReferenceHessianCollection(Mapping):
                                      **item)
                                 for reference, binding, item in zip(
                                     self._document['references'], self._bindings, receipts)],
-                    closed=self._closed)
+                    closed=self._gate.closed)
 
     def close(self):
-        self._closed = True
-        for child in self._children:
-            child.close()
-        if self._held is not None:
-            self._held.close()
+        # Refuse before anything closes: a reader window this thread holds on
+        # the collection or on a child would otherwise wait for itself.
+        if any(gate.reading_here() for gate in (self._gate, *(child._gate for child in self._children))):
+            raise RuntimeError('cannot close the Hessian reference collection from inside its own reader window')
+        # Every child closes even if the document or another child raises.
+        # Children close outside the gate, after its readers drained.
+        with ExitStack() as stack:
+            for child in reversed(self._children):  # callbacks run last-in first-out
+                stack.callback(child.close)
+            with self._gate.closing():
+                if self._held is not None:
+                    self._held.close()
 
     def __enter__(self):
         self.require_current()

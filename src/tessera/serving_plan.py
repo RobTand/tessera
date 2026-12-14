@@ -23,6 +23,9 @@ the exporter refuses mixed NVFP4 schedules before writing bytes.
 Each grid entry can select a compatible ``activation_contract``. Omission
 selects the family's legacy operator. Fused members share one operator,
 and one routed stack selects the operator for both GEMMs.
+A dense entry may state its ``tp_axis`` (``TP_AXES``): the axis the vLLM
+Linear that serves it cuts at tensor-parallel degree above one. The producer
+states it (#2406 Option (c)); the exporter checks each rank's tile against it.
 One field name -- ``producer_annotations`` -- is the PRODUCER
 ANNOTATION: a JSON object the exporter copies through to the published plan
 verbatim and never reads (#691 item 6).  It carries whatever sidecar the
@@ -44,7 +47,8 @@ grid-to-family statement that rule and the exporter share.
 """
 
 from .metadata import TESSERA_BF16, TESSERA_FP8, TESSERA_NVFP4, module_activation_contract
-from .structure import ROUTED_UNIT_ASSIGNMENT as ROUTED_UNIT_ASSIGNMENT, STRUCTURE_DENSE
+from .structure import (ROUTED_UNIT_ASSIGNMENT as ROUTED_UNIT_ASSIGNMENT, STRUCTURE_DENSE,
+                        TP_AXES as TP_AXES, declared_tp_axis)
 
 #: The schema identity a plan object declares, or is validated against.
 SERVING_PLAN_SCHEMA = "tessera.serving_plan.v1"
@@ -61,8 +65,29 @@ PRODUCER_ANNOTATIONS = "producer_annotations"
 STACK_SUFFIX = ".experts"
 
 _PASSTHROUGH = ("PASSTHROUGH", "BF16")
-_OWNED_FIELDS = ("grid", "q256", "source_layout", "unit_q256", "activation_contract")
+_OWNED_FIELDS = ("grid", "q256", "source_layout", "unit_q256", "activation_contract", "tp_axis")
+
 _SOURCE_LAYOUTS = ("unpacked_per_expert", "out_first_chunked", "in_first_interleaved")
+
+
+def dense_tp_axis(module: str, explicit: str | None = None) -> str:
+    """Use the plan axis when given. Otherwise use the vLLM Linear owner."""
+    if explicit is not None:
+        return explicit
+    *parents, leaf = module.split(".")
+    if "hyper_connection_mixer" in parents:
+        return "none"
+    if parents and parents[-1] == "feed_forward" and leaf in ("w1", "w3", "w13", "w2"):
+        return "row" if leaf == "w2" else "column"
+    if leaf == "in_proj" and parents and parents[-1] in ("conv", "short_conv"):
+        return "column"
+    if leaf in ("lm_head", "embed_tokens", "q_proj", "k_proj", "v_proj", "qkv_proj", "qkv",
+                "gate_proj", "up_proj", "gate_up_proj", "in_proj_qkvz", "in_proj_qkv", "in_proj_z",
+                "in_proj_b", "in_proj_a", "in_proj_ba", "in_proj_qkvbfg_a", "kv_proj", "key_proj",
+                "value_proj", "q_b_proj", "kv_b_proj", "fc_embedding", "fc_hidden",
+                "input_mix_weight_down", "block_inject_weight", "input_mix_weight_down_block_inject"):
+        return "column"
+    return "row" if leaf in ("o_proj", "out_proj", "down_proj") else "none"
 
 
 def split_serving_plan(document) -> tuple[str | None, dict]:
@@ -143,6 +168,12 @@ def validate_serving_plan(entries) -> None:
                 raise ValueError(
                     f"has an invalid entry {name!r}: source_layout "
                     f"{layout!r} is not one of {_SOURCE_LAYOUTS}")
+        if "tp_axis" in spec:
+            if not isinstance(name, str) or name.endswith(STACK_SUFFIX):
+                raise ValueError(
+                    f"has an invalid entry {name!r}: tp_axis is a dense field; a "
+                    f"{STACK_SUFFIX} stack cuts each expert on its own fixed axes")
+            declared_tp_axis(spec, name)
         unit_rates = spec.get("unit_q256")
         if "unit_q256" in spec:
             if not isinstance(name, str) or not name.endswith(STACK_SUFFIX):
@@ -155,6 +186,19 @@ def validate_serving_plan(entries) -> None:
                     raise ValueError(
                         f"{name!r}: unit_q256[{unit!r}] must name a canonical projected "
                         f"unit with a positive integer rung, got {rung!r}")
+
+
+def dense_rank_shape(rows: int, cols: int, tp_axis: "str | None", tp_size: int) -> tuple[int, int]:
+    """One rank's ``(rows, cols)`` of a dense Linear cut ``tp_size`` ways on ``tp_axis``."""
+    if tp_size == 1 or tp_axis in (None, "none"):
+        return rows, cols
+    cut = TP_AXES.index(tp_axis)
+    shape = [rows, cols]
+    if shape[cut] % tp_size:
+        raise ValueError(f"tp_axis {tp_axis!r} cuts {shape[cut]} {('rows', 'columns')[cut]} "
+                         f"{tp_size} ways, which does not divide")
+    shape[cut] //= tp_size
+    return shape[0], shape[1]
 
 
 def family_for(grid) -> str:

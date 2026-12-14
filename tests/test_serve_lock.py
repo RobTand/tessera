@@ -13,11 +13,6 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 HELPER = ROOT / "experiments" / "serve_lock.sh"
-GPU_PROBES = (
-    "moe_decode_target_probe.sh",
-    "moe_route_load_probe.sh",
-    "nvfp4_moe_oracle_probe.sh",
-)
 
 
 def _environment(tmp_path: Path) -> dict[str, str]:
@@ -423,14 +418,6 @@ def test_two_dead_owner_reapers_cannot_unlink_the_new_holder(tmp_path: Path) -> 
             if process is not None and process.poll() is None:
                 os.killpg(process.pid, signal.SIGKILL)
                 process.wait()
-
-
-@pytest.mark.parametrize("name", GPU_PROBES)
-def test_gpu_probes_use_the_one_serve_lock_protocol(name: str) -> None:
-    """A copied mkdir loop would reintroduce the owner-publication gap."""
-    body = (ROOT / "experiments" / name).read_text()
-    assert "serve_lock_acquire" in body
-    assert 'until mkdir "$SERVE_LOCK"' not in body
 
 
 @pytest.mark.parametrize(("owner", "opt_in", "unrelated", "recovered"), [

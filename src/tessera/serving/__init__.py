@@ -9,19 +9,16 @@ the span-2 NVFP4 CUDA decoder, the route telemetry a census reads, and the
 ``runtime_contract.json`` a producer reads to decide whether a rung is
 servable at all.  Nothing here imports ``gridbook``; a test asserts it.
 
-The checkpoint selects the plugin through ``quantization_config.quant_method``.
-vLLM builds :class:`config.TesseraConfig`.
-The single operator knob is the residency, ``TESSERA_SERVE_MODE=resident|
-streamed`` (``lane``), which is declared rather than defaulted because it
-changes the footprint the artifact occupies, and is folded into vLLM's
-compile-cache key because it changes the traced forward.
+Stock checkpoints require no Tessera environment variables. A Tessera checkpoint
+selects :class:`config.TesseraConfig` through ``quantization_config.quant_method``.
+Set ``TESSERA_SERVE_MODE`` to ``resident`` or ``streamed`` for these checkpoints.
+This value selects residency and is part of vLLM's compile-cache key.
 
 WHAT IT NEEDS.  A vLLM process on a device whose compiled ops include the
 quantizers each route uses; the NVFP4 route additionally builds one CUDA
 extension on first use (``ext``), and the streamed FP8 route builds the window
 GEMV the same way where the lane serves the unit, falling back to its torch
-window decode where it cannot.  Nothing here is imported unless a Tessera
-checkpoint is being served: this module imports neither torch nor vLLM at
+window decode where it cannot. This module imports neither torch nor vLLM at
 module level, so a producer can read the packaged contract on a machine with
 no GPU.
 
@@ -89,21 +86,10 @@ def register() -> None:
 
     install_operator_pin()
 
-    # Separate, explicit research attention extension. It does not change the
-    # quantization contract or replace a stock attention enum implementation.
-    from .flags import latched_bool
-
-    if latched_bool("TESSERA_RESEARCH_GLM53_NOPE", meaning="GLM-5.3 NoPE CUSTOM backend registration"):
-        from vllm.v1.attention.backends.registry import AttentionBackendEnum, register_backend
-
-        backend = AttentionBackendEnum.CUSTOM
-        path = "tessera.serving.glm53_nope.TesseraGLM53NoPEBackend"
-        if backend.is_overridden() and backend.get_path() != path:
-            raise RuntimeError("Tessera GLM53 NoPE refuses to replace another CUSTOM backend")
-        register_backend(backend, path)
-
     # Independent default-off stock-backend override, published by the shared
     # contract. Its own install checks source identity and refuses conflicts.
+    from .flags import latched_bool
+
     if latched_bool("TESSERA_RESEARCH_MLA_MASK_SKIP", meaning="eager sparse-MLA prefill mask skip"):
         from .mla_sparse_sm120 import install
         install()

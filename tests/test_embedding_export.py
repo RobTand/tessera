@@ -5,6 +5,8 @@ import sys
 import threading
 
 import pytest
+
+from _serving_wire import inline_unit
 import torch
 from safetensors.torch import load_file, save_file
 
@@ -51,10 +53,11 @@ def test_cached_embedding_checkpoint(tmp_path, monkeypatch, owner, architecture,
     twin.rename(reference_twin)
     wire = load_file(reference / "model.safetensors")[owner + ".wire_bytes"]
     member, = parse_fused(wire.numpy().tobytes())
+    blob = inline_unit(reference, member)
     store = tmp_path / "store"
     store.mkdir()
     path = store / "embedding.tessera"
-    path.write_bytes(member.blob)
+    path.write_bytes(blob)
     path.chmod(0o444)
     before = path.stat()
 
@@ -64,7 +67,7 @@ def test_cached_embedding_checkpoint(tmp_path, monkeypatch, owner, architecture,
         historical = load_historical_producer(package, seal)
     identity = export_serving.cached_input_identity(historical, weight, key, None, export_serving.grid_for(grid), q256)
     assert identity["calibration"] is None
-    record = cached_unit.make_unit_record(member.blob, identity, filename=str(path))
+    record = cached_unit.make_unit_record(blob, identity, filename=str(path))
     cache = tmp_path / "receipts" / "manifest.json"
     cache.parent.mkdir()
     manifest = {"schema": cached_unit.CACHE_SCHEMA, "source": source_identity(src), "units": {owner: record}}
@@ -78,7 +81,8 @@ def test_cached_embedding_checkpoint(tmp_path, monkeypatch, owner, architecture,
                 "manifest": {"path": str(child), "sha256": hashlib.sha256(child.read_bytes()).hexdigest()},
                 "producer_package": {"path": str(package), "sha256": seal}}]}
         cache.write_text(json.dumps(doc))
-        run_export(monkeypatch, src, destination, plan, "--cached-units", cache, *capture_options, *extra)
+        pin = ["--cached-units-sha256", hashlib.sha256(cache.read_bytes()).hexdigest()] if historical else []
+        run_export(monkeypatch, src, destination, plan, "--cached-units", cache, *pin, *capture_options, *extra)
 
     monkeypatch.setattr(embedding_export, "encode_linear", lambda *a, **kw: pytest.fail("embedding re-encoded"))
     adopt(out, "--stock-twin", twin)
@@ -92,6 +96,8 @@ def test_cached_embedding_checkpoint(tmp_path, monkeypatch, owner, architecture,
     receipt = actual.pop("cached_units")
     assert receipt["planned_units"] == receipt["intake"]["blob_only_units"] == 1
     assert receipt["intake"]["units"] == 0
+    role, = actual["modules"][owner]["roles"]
+    assert role.pop("cached_blob_sha256") == record["blob_sha256"]
     assert json.dumps(actual, separators=(",", ":")).encode() == (reference / name).read_bytes()
     assert path.stat().st_ctime_ns == before.st_ctime_ns and path.stat().st_nlink == 1
 
@@ -120,13 +126,13 @@ def test_cached_embedding_checkpoint(tmp_path, monkeypatch, owner, architecture,
         with pytest.raises(ValueError, match=reason):
             adopt(tmp_path / f"wrong-{index}")
     record["identity"] = identity
-    for field, changed in (("blob_bytes", len(member.blob) + 1), ("blob_sha256", "0" * 64)):
+    for field, changed in (("blob_bytes", len(blob) + 1), ("blob_sha256", "0" * 64)):
         with monkeypatch.context() as patch:
             patch.setitem(record, field, changed)
             with pytest.raises(ValueError, match="size/sha256"):
                 adopt(tmp_path / field)
     other = store / "changed.tessera"
-    other.write_bytes(member.blob[:-1] + bytes([member.blob[-1] ^ 1]))
+    other.write_bytes(blob[:-1] + bytes([blob[-1] ^ 1]))
     record["file"] = str(other)
     with pytest.raises(ValueError, match="size/sha256"):
         adopt(tmp_path / "corrupt")
@@ -208,10 +214,11 @@ def test_partition_cached_manifest_uses_one_snapshot(tmp_path, monkeypatch):
     run_export(monkeypatch, src, fresh_out, plan)
     wire = load_file(fresh_out / "model.safetensors")[owner + ".wire_bytes"]
     member, = parse_fused(wire.numpy().tobytes())
+    blob = inline_unit(fresh_out, member)
     blob_path = tmp_path / "embed.tessera"
-    blob_path.write_bytes(member.blob)
+    blob_path.write_bytes(blob)
     identity = export_serving.cached_input_identity(None, weight, key, None, export_serving.grid_for("BF16"), 1024)
-    record = cached_unit.make_unit_record(member.blob, identity, filename=str(blob_path))
+    record = cached_unit.make_unit_record(blob, identity, filename=str(blob_path))
     manifest_v1 = {"schema": cached_unit.CACHE_SCHEMA, "source": source_identity(src), "units": {owner: record}}
     raw_v1 = json.dumps(manifest_v1, indent=2).encode()
     expected_raw_sha256 = hashlib.sha256(raw_v1).hexdigest()
@@ -221,22 +228,29 @@ def test_partition_cached_manifest_uses_one_snapshot(tmp_path, monkeypatch):
     cache.write_bytes(raw_v1)
     manifest_v2 = {"schema": cached_unit.CACHE_SCHEMA, "source": source_identity(src), "units": {}}
     swapped = []
-    real_export_identity = export_serving.export_identity
+    real_open = os.open
 
-    def swap_manifest(*args, **kwargs):
-        replacement = tmp_path / "manifest.replacement.json"
-        replacement.write_text(json.dumps(manifest_v2))
-        replacement.replace(cache)
-        swapped.append(True)
-        return real_export_identity(*args, **kwargs)
+    def swap_manifest(path, *args, **kwargs):
+        fd = real_open(path, *args, **kwargs)
+        if os.path.samestat(os.fstat(fd), cache.stat()):
+            replacement = tmp_path / "manifest.replacement.json"
+            replacement.write_text(json.dumps(manifest_v2))
+            replacement.replace(cache)
+            swapped.append(True)
+        return fd
 
-    monkeypatch.setattr(export_serving, "export_identity", swap_manifest)
+    monkeypatch.setattr(os, "open", swap_manifest)
     run_export(monkeypatch, src, part_out, plan, "--cached-units", cache,
+               "--cached-units-sha256", expected_raw_sha256,
                "--partition", "0/1", "--partition-runtime-image", "tessera/test@sha256:" + "0" * 64)
     assert swapped == [True]
     part_manifest = json.loads((part_out / export_serving.WIRE_MANIFEST_NAME).read_text())
-    assert part_manifest["export_partition"]["identity"]["options"]["cached_units_sha256"] == expected_raw_sha256
+    options = part_manifest["export_partition"]["identity"]["options"]
+    assert options["cached_units_sha256"] == expected_raw_sha256
+    assert options["cached_units_trust"] == "pinned"
     assert part_manifest["cached_units"]["manifest_sha256"] == expected_canonical_sha256
+    assert part_manifest["cached_units"]["manifest_raw_sha256"] == expected_raw_sha256
+    assert part_manifest["cached_units"]["manifest_trust"] == "pinned"
 
     fifo = tmp_path / "manifest.fifo"
     os.mkfifo(fifo)

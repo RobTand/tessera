@@ -296,6 +296,17 @@ _FRACTIONAL_ACTIVATION_BASELINE = (
     "d1b8d03e2dbaa02499fe278f1271a4a8ac0265d21772cbf1356f6597f26fd84c"
 )
 
+# SHA-256 of the q640 contribution with FP64 squares at 8c6fa26cd (#2952).
+_FP64_CUTOFF_BASELINE = (
+    "34a20dd837792ede73488959e53bf0656f3348b209d7aae0962d54764d08d656"
+)
+
+# SHA-256 of the row-weighted contributions at 30dccb581 (#2914).
+_HOUT_CHANNEL_BASELINE = "11fc5cc15c9d0550cf339bf4a3b88a542ec51863dcf826807b9cec5638786c95"
+_HOUT_LUT_BASELINE = "795d2103bb885d0a510d5b2964b26ebdbf47624bc192c96ec0d5c17a95d23dae"
+# Rare-row LUT contribution at 81435120, before the Fisher bound.
+_RARE_LUT_BASELINE = "5e0bd77426e272c7fa0cc109d8faec58bf9091c34287e852d7803fb0548287ac"
+
 _DOMAIN = b"prismaquant.tessera.v1/encoder_fixture_id"
 
 _LOCK = threading.RLock()
@@ -333,6 +344,21 @@ def _fixture_weight():
     for row in rows:
         weight[row, 0] = OUTLIER_SIGMAS + OUTLIER_SPREAD * rng.random()
     return weight
+
+
+def _fp64_cutoff_fixture():
+    """With H = I, the last half wins by 2 * eps**2 only in FP64.
+
+    FP32 rounds (1 ± eps)**2 to 1 ± 2 * eps. The terms cancel, so the
+    column index breaks the tie and gives the first half the high rate.
+    """
+    import torch
+
+    weight = torch.ones((FIXTURE_ROWS, FIXTURE_COLS), dtype=torch.float32, device="cpu")
+    eps = torch.finfo(weight.dtype).eps
+    weight[0, FIXTURE_COLS // 2:] += eps
+    weight[1, FIXTURE_COLS // 2:] -= eps
+    return weight, torch.eye(FIXTURE_COLS, dtype=weight.dtype, device="cpu")
 
 
 def _refit_cancellation_weight():
@@ -413,6 +439,17 @@ def _unraised_boundary_fixture():
     return weight, sigma, reach
 
 
+def _fixture_hout_diag(mass=True):
+    """Use explicit masses or the original outlier that sets the CHANNEL median."""
+    import torch
+
+    if mass is True:
+        rng = random.Random(FIXTURE_SEED + 3)
+        mass = [1.0 + rng.random() for _ in range(FIXTURE_ROWS)]
+        mass[0] = 2 * FIXTURE_ROWS
+    return torch.tensor(mass, dtype=torch.float64, device="cpu")
+
+
 def _fixture_hessian():
     """A deterministic PSD Hessian for the fixture's columns.
 
@@ -474,6 +511,24 @@ class Fixture:
     shard_rows: "tuple[int, int] | None" = None
     #: Select the same recipe as the serving exporter for this grid and rung.
     served: bool = False
+    #: Distinguish FP64 and FP32 squares at the fractional rate cutoff.
+    fp64_cutoff: bool = False
+    #: True selects the seeded masses. Explicit masses can span repeated rows.
+    hout_diag: bool | tuple[float, ...] = False
+
+    def inputs(self):
+        """Return fresh CPU weights and the optional calibration Hessian."""
+        if self.fp64_cutoff:
+            return _fp64_cutoff_fixture()
+        if self.unraised_boundary:
+            weight = _unraised_boundary_fixture()[0]
+        elif self.refit_cancellation:
+            weight = _refit_cancellation_weight()
+        else:
+            weight = _fixture_weight()
+        if isinstance(self.hout_diag, tuple):
+            weight = weight.repeat(len(self.hout_diag) // FIXTURE_ROWS, 1)
+        return weight, _fixture_hessian() if self.activation else None
 
     @property
     def grid(self):
@@ -614,6 +669,27 @@ def fixtures() -> "tuple[Fixture, ...]":
             scale_refit=0,
             compatibility_baseline=_FRACTIONAL_ACTIVATION_BASELINE,
         ),
+        Fixture(
+            "e4m3-640/channel+activation-fp64-cutoff", "E4M3", 640,
+            activation=True, scale_refit=0, fp64_cutoff=True,
+            compatibility_baseline=_FP64_CUTOFF_BASELINE,
+        ),
+        Fixture(
+            "e4m3-1024/channel+hout-diag", "E4M3", 1024,
+            activation=True, scale_refit=0, hout_diag=True,
+            compatibility_baseline=_HOUT_CHANNEL_BASELINE,
+        ),
+        Fixture(
+            "e2m1x2-768/lut+hout-diag", "E2M1x2", 768,
+            activation=True, scale_refit=1, hout_diag=True,
+            compatibility_baseline=_HOUT_LUT_BASELINE,
+        ),
+        # One dominant row in 32 makes the ridge alone exceed the cap.
+        Fixture(
+            "e2m1x2-512/lut-rare+hout-diag", "E2M1x2", 512,
+            activation=True, scale_refit=1, hout_diag=(1.,) + (1e-16,) * (2 * FIXTURE_ROWS - 1),
+            compatibility_baseline=_RARE_LUT_BASELINE,
+        ),
     )
 
 
@@ -669,12 +745,7 @@ def _fixture_blob(case: Fixture) -> bytes:
         return _shard_blob(case)
     if case.released_positions is not None:
         return _release_blob(case)
-    if case.unraised_boundary:
-        weight = _unraised_boundary_fixture()[0]
-    elif case.refit_cancellation:
-        weight = _refit_cancellation_weight()
-    else:
-        weight = _fixture_weight()
+    weight, hessian = case.inputs()
     kwargs: dict = {}
     if case.scale_refit is not None:
         kwargs["scale_refit"] = case.scale_refit
@@ -693,10 +764,12 @@ def _fixture_blob(case: Fixture) -> bytes:
                 plane is ScalePlaneKind.CHANNEL and case.scale_refit != 0
             ),
         }
-        if case.scale_refit == 0:
+        if case.scale_refit == 0 or case.hout_diag:
             source_kwargs["refit_objective"] = "plain"
+        if case.hout_diag:
+            source_kwargs.update(ldlq_sigma=None, hout_diags={"fixture": _fixture_hout_diag(case.hout_diag)})
         source = ActivationSource(
-            {"fixture": _fixture_hessian()},
+            {"fixture": hessian},
             {"text_sha256": "fixture", "fit_tokens": 0, "fit_ids_sha256": "fixture"},
             **source_kwargs,
         )

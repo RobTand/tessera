@@ -27,7 +27,8 @@ if __package__:
         source_part_identity, source_roster_identity, tensor_names, unique_json_pairs,
         write_serving_manifest)
     from .resident_pricing import (
-        DENSE_BF16_RATE_MAX, DENSE_FUSED_LIBRARIES, DENSE_NATIVE_LANES, E2M1_TAIL_TUPLES, FUSED_DENSE_MIN_COLS,
+        DENSE_BF16_RATE_MAX, DENSE_FUSED_LIBRARIES, DENSE_NATIVE_LANES, DenseLaneError, DenseLibraryError,
+        E2M1_TAIL_TUPLES, FUSED_DENSE_MIN_COLS,
         FUSED_DENSE_ROW_QUANTUM, FUSED_RATE_MAX, NATIVE_TILE_ROWS, NATIVE_WINDOW_BITS,
         RDNA_PRICING_PLATFORMS, RDNA_TILE_ROWS, ROUTED_FUSED_BDESC_INTS, ROUTED_FUSED_BLOCK_COLS,
         ROUTED_FUSED_RUN_PAIR_INTS, _require_native_window_bits, dense_fused_role_refusal,
@@ -37,7 +38,7 @@ if __package__:
         rdna_roles_eligible, rdna_routed_stack_resident_bytes, require_resident_pricing_backend,
         routed_fused_table_bytes, routed_window_unit_resident_bytes)
     from .metadata import (
-        FP8_T2, SUPPORTED_QUANT_METHODS, activation_quant_method, fp4_predicate_record,
+        FP8_T2, SUPPORTED_QUANT_METHODS, activation_quant_method, dense_native_library, fp4_predicate_record,
         manifest_role_source, module_activation_contract, require_manifest_roles,
         requires_input_global_scale, routed_native_library)
 else:
@@ -92,6 +93,7 @@ else:
     FP8_T2 = _metadata.FP8_T2
     SUPPORTED_QUANT_METHODS = _metadata.SUPPORTED_QUANT_METHODS
     activation_quant_method = _metadata.activation_quant_method
+    dense_native_library = _metadata.dense_native_library
     fp4_predicate_record = _metadata.fp4_predicate_record
     manifest_role_source = _metadata.manifest_role_source
     module_activation_contract = _metadata.module_activation_contract
@@ -104,7 +106,7 @@ else:
         contract = import_module(".serving.contract", _namespace)
         return contract.require_part_runtime_names(config, output_keys, **kwargs)
 
-from .checkpoint_files import wire_input_scale_key
+from .checkpoint_files import tensor_header, wire_input_scale_key
 from .window_layout import DENSE_WINDOW_RATE_MAX as NATIVE_DENSE_WINDOW_RATE_MAX
 
 SCHEMA = "tessera.serving-part.v1"
@@ -134,10 +136,12 @@ def _output_payloads(loaded) -> list:
     A part whose index cannot name them contributes nothing here; the merge
     refuses it at its own check.
     """
+    from .shared_alphabet import SIDECAR_NAME
+
     payloads = []
     for _rank, path, _part, _manifest, _config, index in loaded:
         try:
-            payloads.extend([path / _leaf(name) for name in sorted(set(index["weight_map"].values()))])
+            payloads.extend([path / _leaf(name) for name in sorted(set(index["weight_map"].values()) - {SIDECAR_NAME})])
         except Exception:
             continue
     return payloads
@@ -320,7 +324,7 @@ def dense_resident_bytes_resident_mode(family: str, rows: int, cols: int,
     if family not in ("TESSERA_BF16", "TESSERA_FP8", "TESSERA_NVFP4"):
         raise ValueError(f"no resident-mode accounting for family {family!r}")
     if lane is not None and (type(lane) is not str or lane not in DENSE_NATIVE_LANES):
-        raise ValueError(f"unknown dense native lane {lane!r}; expected one of {DENSE_NATIVE_LANES}")
+        raise DenseLaneError(f"unknown dense native lane {lane!r}; expected one of {DENSE_NATIVE_LANES}")
     scale_bytes = static_input_scale_bytes(family, activation_contract, "tied_vocab" if tied_vocab else None)
     on_rdna = is_rdna_pricing_backend(backend)
     if on_rdna:
@@ -430,44 +434,23 @@ def dense_resident_bytes_resident_mode(family: str, rows: int, cols: int,
         raise ValueError("native dense role rows do not cover the fused module")
     if native_library is not None:
         fused_table_element_bytes(family, native_library)
-    if on_rdna:
-        resolved_lane = "triton"
+    fused = False
+    if not on_rdna:
+        refusal = next((reason for count, width, rates, bits, tile in parsed_roles
+                        if (reason := dense_fused_role_refusal(
+                            family, count, width, rates, window_bits=bits, tile_rows=tile)) is not None), None)
+        if lane == "fused" and refusal is not None:
+            raise DenseLaneError(f"LANE_FUSED dense {family} refuses role: {refusal}")
+        fused = lane != "triton" and refusal is None
+        if activation_contract == FP8_T2 and not fused:
+            reason = ", not 'triton'" if lane == "triton" else f": {refusal}"
+            raise DenseLaneError(f"{FP8_T2} requires LANE_FUSED{reason}")
+    if fused:
+        price, options = dense_fused_role_resident_bytes, dict(native_library=native_library, backend=backend)
     else:
-        refusal = next(
-            (reason for count, width, rates, bits, tile in parsed_roles
-             if (reason := dense_fused_role_refusal(
-                 family, count, width, rates, window_bits=bits, tile_rows=tile)) is not None),
-            None,
-        )
-        if lane == "fused":
-            if refusal is not None:
-                raise ValueError(f"LANE_FUSED dense {family} refuses role: {refusal}")
-            resolved_lane = "fused"
-        elif lane == "triton":
-            if activation_contract == FP8_T2:
-                raise ValueError(f"{FP8_T2} requires LANE_FUSED, not 'triton'")
-            resolved_lane = "triton"
-        elif refusal is None:
-            resolved_lane = "fused"
-        else:
-            if activation_contract == FP8_T2:
-                raise ValueError(f"{FP8_T2} requires LANE_FUSED: {refusal}")
-            resolved_lane = "triton"
-    total = rows * 4
-    if resolved_lane == "fused":
-        # Fail closed when native_library is omitted rather than guessing table width.
-        fused_table_element_bytes(family, native_library)
-        for count, width, rates, bits, tile in parsed_roles:
-            total += dense_fused_role_resident_bytes(
-                family, count, width, rates, window_bits=bits, tile_rows=tile,
-                native_library=native_library, backend=backend,
-            )
-    else:
-        for count, width, rates, bits, tile in parsed_roles:
-            total += dense_triton_role_resident_bytes(
-                family, count, width, rates, window_bits=bits, tile_rows=tile,
-            )
-    return total
+        price, options = dense_triton_role_resident_bytes, {}
+    return rows * 4 + sum(price(family, count, width, rates, window_bits=bits, tile_rows=tile, **options)
+                          for count, width, rates, bits, tile in parsed_roles)
 
 
 def routed_window_part_resident_bytes(experts: int, *, backend: str = "cuda") -> int:
@@ -599,7 +582,7 @@ def per_rank_fit_items(*, tp_size: int, routed_bytes_by_rank, mtp_duplicate_byte
         "mtp_draft_layers": int(mtp_layers),
         "note": ("routed_moe_resident_mode_bytes is each rank's cut of every routed stack "
                  "(native packed words, scales, init, selected composed tables, launch "
-                 "descriptors, the expert inverse and class counters); "
+                 "descriptors and the expert inverse); "
                  "mtp_draft_embed_head_duplicate_bytes is the MTP draft's own rank-local "
                  "embed_tokens + lm_head (0 when the config declares no draft layers, or when "
                  "its architecture's stock draft shares the target's vocabulary modules; that 0 "
@@ -631,11 +614,16 @@ def shared_candidate_pricing(modules: dict, module_groups: dict) -> dict:
     return build_pricing(modules, module_groups)
 
 
-def summarize_modules(modules: dict, passthrough_bytes: int, checkpoint_bytes: int) -> dict:
+def summarize_modules(modules: dict, passthrough_bytes: int, checkpoint_bytes: int,
+                      sidecar_bytes: int = 0) -> dict:
+    """The checkpoint's totals.  ``checkpoint_bytes`` is every safetensors file it holds,
+    and ``sidecar_bytes`` the shared-table sidecar among them (tessera#2934), which
+    ``on_disk_bytes`` charges once beside the containers that no longer hold its tables."""
     roles = [role for module in modules.values() for role in module["roles"]]
     params = sum(r["rows"] * r["cols"] for r in roles)
     wire = sum(m["wire_bytes"] for m in modules.values())
-    containers = sum(m.get("checkpoint_tensor_bytes", m["container_bytes"]) for m in modules.values())
+    containers = sidecar_bytes + sum(m.get("checkpoint_tensor_bytes", m["container_bytes"])
+                                     for m in modules.values())
     resident = sum(m["resident_bytes_resident_mode"] for m in modules.values())
     families = {}
     for family in sorted({m["family"] for m in modules.values()}):
@@ -655,13 +643,25 @@ def summarize_modules(modules: dict, passthrough_bytes: int, checkpoint_bytes: i
             "resident_mode_bpp": resident * 8 / params if params else None,
             "streamed_mode_note": "dense streamed working storage is reader-specific; routed native WINDOW classes require resident mode and do not materialize expert tiles",
             "by_family": families, "passthrough_bytes": passthrough_bytes,
-            "checkpoint_bytes": checkpoint_bytes}
+            "checkpoint_bytes": checkpoint_bytes,
+            **({"shared_alphabet_bytes": sidecar_bytes} if sidecar_bytes else {})}
 
 
 def checkpoint_quant_method(config_groups):
     methods = (activation_quant_method(module_activation_contract(
         group["scheme"]["family"], group["scheme"], name)) for name, group in config_groups.items())
     return max(methods, key=SUPPORTED_QUANT_METHODS.index, default=SUPPORTED_QUANT_METHODS[0])
+
+
+def _part_axes(record, target):
+    from .structure import MOE_GROUPS, declared_tp_axis
+
+    if record.get("structure") != "routed_moe":
+        return declared_tp_axis(record, target)
+    groups = record.get("groups", {})
+    if not isinstance(groups, dict) or any(not isinstance(groups.get(g, {}), dict) for g in MOE_GROUPS):
+        raise ValueError(f"{target}: expected routed groups with tp_axis metadata")
+    return tuple(declared_tp_axis(groups.get(g, {}), target, group=g) for g in MOE_GROUPS)
 
 
 def _validate_part_schemes(qconfig, modules, rank, options):
@@ -683,15 +683,20 @@ def _validate_part_schemes(qconfig, modules, rank, options):
         if module_activation_contract(scheme["family"], scheme, target) != module_activation_contract(
                 module["family"], module, target):
             raise ValueError(f"partition {rank}: {target} activation_contract disagrees with manifest")
-        if module.get("structure") == "routed_moe":
-            library = routed_native_library(module["family"], module, target)
-            if routed_native_library(scheme["family"], scheme, target) != library:
-                raise ValueError(f"partition {rank}: {target} native_library disagrees with manifest")
-            if "native_libraries" in options:
-                sealed = options["native_libraries"]
-                if (not isinstance(sealed, dict) or target not in sealed
-                        or not (library == sealed[target] == module.get("native_library") == scheme.get("native_library"))):
-                    raise ValueError(f"partition {rank}: {target} native_library disagrees with sealed export identity")
+        structure = module.get("structure", "dense")
+        if _part_axes(scheme, target) != _part_axes(module, target):
+            raise ValueError(f"partition {rank}: {target} tp_axis disagrees with manifest")
+        if structure not in ("dense", "routed_moe"):
+            continue
+        resolve = routed_native_library if structure == "routed_moe" else dense_native_library
+        library = resolve(module["family"], module, target)
+        if resolve(scheme["family"], scheme, target) != library:
+            raise ValueError(f"partition {rank}: {target} native_library disagrees with manifest")
+        if structure == "routed_moe" and "native_libraries" in options:
+            sealed = options["native_libraries"]
+            if (not isinstance(sealed, dict) or target not in sealed
+                    or not (library == sealed[target] == module.get("native_library") == scheme.get("native_library"))):
+                raise ValueError(f"partition {rank}: {target} native_library disagrees with sealed export identity")
     return declared
 
 
@@ -700,16 +705,25 @@ def source_input_scale_key(tensor: str) -> str:
     return tensor.removesuffix(".weight") + ".input_global_scale"
 
 
+def _module_wires(name: str, module: dict) -> list:
+    """``[(wire, record)]``: each wire tensor a module writes, and the record its input scale
+    binds to -- one per role of a routed stack, one ``.wire_bytes`` for any other module."""
+    if module.get("structure") == "routed_moe":
+        return [(role["tensor"].removesuffix(".weight") + ".wire", role) for role in module["roles"]]
+    return [(name + ".wire_bytes", module)]
+
+
 def _expected_outputs(owned: set[str], modules: dict) -> set[str]:
+    from .vocab_geometry import EMBEDDING_OWNERS
+
     consumed, outputs = set(), set()
     for name, module in modules.items():
         roles = require_manifest_roles(module, name)
         structure = module.get("structure")
-        static = requires_input_global_scale(module_activation_contract(module["family"], module, name))
+        operator = module_activation_contract(module["family"], module, name)
+        static = name not in EMBEDDING_OWNERS and requires_input_global_scale(operator)
         consumed.update(manifest_role_source(structure, role) for role in roles)
-        wires = ([(r["tensor"].removesuffix(".weight") + ".wire", r) for r in roles]
-                 if structure == "routed_moe" else [(name + ".wire_bytes", module)])
-        for wire, record in wires:
+        for wire, record in _module_wires(name, module):
             scale = wire_input_scale_key(wire)
             if static != ("input_global_scale" in record):
                 raise ValueError(f"{wire}: input_global_scale disagrees with activation_contract")
@@ -1084,7 +1098,7 @@ def _require_dense_head_layout(meta, local_rows, family, operator, options):
 
 
 def _prove_head_container(shard, scheme, module, target, source_shard, source_name, source_config, identity,
-                          *, input_global):
+                          *, input_global, shared_tables):
     from safetensors import SafetensorError, safe_open
 
     from .e2m1_scales import static_global_ratio
@@ -1099,7 +1113,8 @@ def _prove_head_container(shard, scheme, module, target, source_shard, source_na
             if tensor.get_dtype() != "U8" or len(tensor.get_shape()) != 1:
                 raise ValueError(f"{key}: expected a one-dimensional uint8 tensor")
             blob = handle.get_tensor(key).numpy().tobytes()
-        wires = parse_compact_blob_for_scheme(blob, scheme, target, device="cpu", lm_head=True)
+        wires = parse_compact_blob_for_scheme(blob, scheme, target, device="cpu", lm_head=True,
+                                              shared_tables=shared_tables)
     except (SafetensorError, TesseraError) as exc:
         raise ValueError(f"{key}: {exc}") from exc
     roles = module["roles"]
@@ -1108,7 +1123,7 @@ def _prove_head_container(shard, scheme, module, target, source_shard, source_na
     (name, wire), = wires
     meta = wire.metadata
     shared = {"family": scheme["family"], "grid": meta.grid.name, "q256": scheme["q256"],
-              "rows": meta.rows, "cols": meta.columns, "wire_bytes": meta.terminal.exact_bytes}
+              "rows": meta.rows, "cols": meta.columns, "wire_bytes": meta.logical_wire_bytes}
     for scope, record, expected in (
         ("module", {"structure": "dense", **module},
          {**shared, "structure": scheme.get("structure", "dense"), "container_bytes": len(blob)}),
@@ -1214,7 +1229,12 @@ def _prove_part_contents(rank, count, path, part, manifest, index, whole, source
         raise ValueError(f"partition {rank}: plan disagrees with sealed export identity")
     if set(local_map) != _expected_outputs(owned, modules):
         raise ValueError(f"partition {rank}: written tensor coverage disagrees with source and encoded modules")
+    from .shared_alphabet import SIDECAR_NAME
+
     files = set(local_map.values())
+    if SIDECAR_NAME in files:
+        raise ValueError(f"partition {rank}: the index names {SIDECAR_NAME} as a weight shard; "
+                         "that file name is reserved for the part's shared WINDOW tables")
     if files != set(part["output_sha256"]):
         raise ValueError(f"partition {rank}: output sha256 coverage disagrees with index")
 
@@ -1229,10 +1249,12 @@ def _prove_part_contents(rank, count, path, part, manifest, index, whole, source
                 raise ValueError(f"tensor appears in two files: {name}")
             actual[name] = filename
         payloads.append((payload, filename))
-    if files != {p.name for p in path.glob("*.safetensors")} or (owned and not files):
+    if files != {p.name for p in path.glob("*.safetensors")} - {SIDECAR_NAME} or (owned and not files):
         raise ValueError(f"partition {rank}: output shard coverage disagrees with directory")
     if actual != local_map:
         raise ValueError(f"partition {rank}: index disagrees with actual tensor headers")
+    validate_explicit_plan(plan, modules, qconfig["config_groups"], partition=(rank, count))
+    tables = _part_tables(rank, path, manifest, qconfig, local_map)
     for target, source_name in heads.items():
         wire = f"{target}.wire_bytes"
         module = modules[target]
@@ -1242,9 +1264,8 @@ def _prove_part_contents(rank, count, path, part, manifest, index, whole, source
             input_global = _prove_head_input_scale(path / local_map[key], key, module["input_global_scale"])
         _prove_head_container(path / local_map[wire], schemes[target], module, target,
                               source / whole["tensors"][source_name], source_name, source_config, part["identity"],
-                              input_global=input_global)
-    _prove_part_embedding(rank, path, manifest, local_map, schemes, options.get("fit_tp_size"))
-    validate_explicit_plan(plan, modules, qconfig["config_groups"], partition=(rank, count))
+                              input_global=input_global, shared_tables=tables)
+    _prove_part_embedding(rank, path, manifest, local_map, schemes, options.get("fit_tp_size"), tables)
 
     field = "research_selected_moe"
     execution = None
@@ -1255,11 +1276,11 @@ def _prove_part_contents(rank, count, path, part, manifest, index, whole, source
         if (execution is None or not _same_json(qconfig.get(field), execution.config.as_checkpoint())
                 or not _same_json(manifest.get(field), execution.record())):
             raise ValueError(f"partition {rank}: {field} disagrees with sealed export identity")
-    return owned, local_map, payloads, execution
+    return owned, local_map, payloads, execution, tables
 
 
 
-def _prove_part_embedding(rank, path, manifest, local_map, schemes, tp):
+def _prove_part_embedding(rank, path, manifest, local_map, schemes, tp, shared_tables):
     """A part's embedding module, priced from its written wire, and every per-rank embedding claim.
 
     An embedding weight is served in a part only as ``embedding_gather`` (a
@@ -1307,7 +1328,7 @@ def _prove_part_embedding(rank, path, manifest, local_map, schemes, tp):
             if len(members) != 1:
                 raise ValueError(f"{wire}: expected one embed_tokens member, got {len(members)}")
             member, = members
-            meta = parse_unit_metadata(member.blob)
+            meta = parse_unit_metadata(member.blob, shared_tables=shared_tables)
         except (SafetensorError, TesseraError) as exc:
             raise ValueError(f"{wire}: {exc}") from exc
         priced = [EmbeddingLayout(meta, *embedding_partition(meta.rows, tp, r)[1:]).resident_bytes()
@@ -1315,14 +1336,14 @@ def _prove_part_embedding(rank, path, manifest, local_map, schemes, tp):
         for scope, record, want in (
             ("member", {"role": member.name, "rows": member.rows}, {"role": "embed_tokens", "rows": meta.rows}),
             ("module", module, {"rows": meta.rows, "cols": meta.columns, "grid": meta.grid.name,
-                                "wire_bytes": meta.terminal.exact_bytes, "container_bytes": len(blob),
+                                "wire_bytes": meta.logical_wire_bytes, "container_bytes": len(blob),
                                 "resident_bytes_resident_mode": EmbeddingLayout(meta, 0, meta.rows).resident_bytes(),
                                 "resident_bytes_by_rank": priced}),
             ("scheme", scheme, {"rows": meta.rows, "columns": meta.columns, "grid": meta.grid.name,
                                 "body": meta.body.name, "plane": meta.manifest.scale_plane.kind.name,
                                 "wire_bytes": len(blob), "roles": [["embed_tokens", meta.rows]]}),
             ("role", module["roles"][0], {"role": "embed_tokens", "rows": meta.rows, "cols": meta.columns,
-                                          "grid": meta.grid.name, "wire_bytes": meta.terminal.exact_bytes,
+                                          "grid": meta.grid.name, "wire_bytes": meta.logical_wire_bytes,
                                           "blob_bytes": len(member.blob)}),
         ):
             for field, value in want.items():
@@ -1377,6 +1398,112 @@ def _merged_batch_widths(loaded) -> dict | None:
     return dict(sorted(widths.items(), key=lambda item: int(item[0])))
 
 
+def _module_wire_tables(label, path: Path, local_map, modules, referenced=None, *, require_shared=False) -> dict:
+    """``{sha256 hex: bytes}`` of each shared table the part's wires name (tessera#2934).
+
+    Every wire is read once, in file order, and must be a 1-D uint8
+    fused container of Tessera artifacts.  Only each member's header and
+    manifest are parsed (``container.parse_head``), so a part without a
+    minor-9 member resolves no grid.  A minor-9 member's table length is its
+    own grid's ``2^L`` codes (``unit_codec.window_table_bytes``).
+    """
+    from .container import parse_head
+    from .manifest import BodyKind
+    from .errors import TesseraError
+    from .fused_frame import parse_fused
+
+    by_file = {}
+    for name, module in modules.items():
+        for wire, _record in _module_wires(name, module):
+            by_file.setdefault(local_map[wire], []).append(wire)
+    referenced = {} if referenced is None else referenced.copy()
+    for filename, wires in sorted(by_file.items()):
+        start, header = tensor_header(path / filename)
+        with (path / filename).open("rb") as handle:
+            for wire in sorted(wires, key=lambda name: header[name]["data_offsets"][0]):
+                lo, hi = header[wire]["data_offsets"]
+                if header[wire].get("dtype") != "U8" or header[wire].get("shape") != [hi - lo]:
+                    raise ValueError(f"{label}: {wire}: a wire is a one-dimensional "
+                                     "uint8 tensor")
+                handle.seek(start + lo)
+                try:
+                    heads = [parse_head(member.blob).manifest for member in parse_fused(handle.read(hi - lo))]
+                    for head in heads:
+                        if require_shared and head.body is BodyKind.WINDOW and head.shared_alphabet_sha256 is None:
+                            raise ValueError(f"{label}: {wire}: a minor-9 part requires WINDOW "
+                                             "members to declare shared_alphabet_sha256")
+                        if head.shared_alphabet_sha256 is not None:
+                            from .unit_codec import window_table_bytes
+
+                            key, nbytes = head.shared_alphabet_sha256.hex(), window_table_bytes(head)
+                            if referenced.setdefault(key, nbytes) != nbytes:
+                                raise ValueError(f"{label}: {wire}: shared table {key} is "
+                                                 f"{nbytes} bytes here and {referenced[key]} elsewhere")
+                except TesseraError as exc:
+                    raise ValueError(f"{label}: {wire}: {exc}") from exc
+    return referenced
+
+
+def _part_tables(rank, path: Path, manifest, qconfig, local_map) -> dict:
+    """Check each part against its declared wire minor before the merge."""
+    from .container import SHARED_ALPHABET_SCHEMA_MINOR
+
+    label = f"partition {rank}"
+    minor = qconfig.get("schema_minor")
+    shared = minor == SHARED_ALPHABET_SCHEMA_MINOR
+    referenced = _module_wire_tables(label, path, local_map, manifest["modules"], require_shared=shared)
+    if referenced and not shared:
+        raise ValueError(f"{label}: schema_minor {minor!r} cannot reference shared tables")
+    return checkpoint_shared_tables(label, path, manifest, referenced)[1]
+
+
+def checkpoint_shared_tables(label, path: Path, manifest, referenced) -> tuple:
+    """``(sidecar bytes, tables)`` of the checkpoint or part in ``path``: its sidecar proved
+    against its manifest's ``shared_alphabets`` record, and holding exactly the tables its
+    wires name (``referenced``, from ``_module_wire_tables``; tessera#2934).
+
+    The sidecar is read once, as a regular file and never through a symlink
+    (``shared_alphabet.sidecar_bytes``), and its digest and tables are taken
+    from those same bytes.
+    """
+    from .errors import TesseraError
+    from .shared_alphabet import SIDECAR_NAME, parse_shared_tables, sidecar_bytes
+
+    record = manifest.get("shared_alphabets")
+    try:
+        data = sidecar_bytes(path / SIDECAR_NAME)
+    except TesseraError as exc:
+        raise ValueError(f"{label}: {exc}") from exc
+    if record is None:
+        if data is not None:
+            raise ValueError(f"{label}: {SIDECAR_NAME} is present and its "
+                             "manifest declares no shared_alphabets")
+        tables = {}
+    elif (record.get("file") != SIDECAR_NAME or data is None
+            or hashlib.sha256(data).hexdigest() != record.get("sha256")):
+        raise ValueError(f"{label}: {SIDECAR_NAME} is not the file its manifest's "
+                         "shared_alphabets record names")
+    else:
+        try:
+            tables = parse_shared_tables(data, path / SIDECAR_NAME)
+        except TesseraError as exc:
+            raise ValueError(f"{label}: {exc}") from exc
+        if {key: len(table) for key, table in tables.items()} != record.get("tables"):
+            raise ValueError(f"{label}: {SIDECAR_NAME} holds other tables than its "
+                             "manifest's shared_alphabets record lists")
+    held = {key: len(table) for key, table in tables.items()}
+    if data is not None and not held:
+        raise ValueError(f"{label}: {SIDECAR_NAME} is empty")
+    if held != referenced:
+        other = sorted((key, held[key], referenced[key]) for key in held.keys() & referenced.keys()
+                       if held[key] != referenced[key])
+        raise ValueError(
+            f"{label}: {SIDECAR_NAME} must hold exactly the shared tables its wires "
+            f"name: missing {sorted(referenced.keys() - held.keys())}, unnamed "
+            f"{sorted(held.keys() - referenced.keys())}, of another length (held, named) {other}")
+    return data or b"", tables
+
+
 def merge_serving_parts(paths, out: Path, source: Path, *, move=False,
                         source_digest_cache=None) -> dict:
     """Prove identities, ownership and written tensor coverage before publishing.
@@ -1388,6 +1515,9 @@ def merge_serving_parts(paths, out: Path, source: Path, *, move=False,
     reused. Without it the pass hashes every shard and no ``source_proof`` is
     written. Output shards are always hashed.
     """
+    from .container import SHARED_ALPHABET_SCHEMA_MINOR
+    from .shared_alphabet import SIDECAR_NAME, checkpoint_sidecar
+
     out, source = Path(out), Path(source)
     if out.exists():
         raise ValueError(f"merge output already exists: {out}")
@@ -1431,7 +1561,7 @@ def merge_serving_parts(paths, out: Path, source: Path, *, move=False,
     # above one rank rather than reading as permission (tessera#328).
     base_format = base_slicing = research_execution = None
     plan_schema = loaded[0][3].get("plan_schema")
-    modules, groups, weight_map, copies = {}, {}, {}, []
+    modules, groups, weight_map, copies, tables = {}, {}, {}, [], {}
     ignore, covered = set(), set()
     passthrough_bytes = 0
     # Every part's output shards hash ahead on a bounded pool (tessera#499);
@@ -1439,8 +1569,10 @@ def merge_serving_parts(paths, out: Path, source: Path, *, move=False,
     # loop hashed that file, so a refusal names the file it named before.
     with _HashAhead(_output_payloads(loaded)) as hashed:
         for rank, path, part, manifest, config, index in loaded:
-            owned, local_map, payloads, research_execution = _prove_part_contents(
+            owned, local_map, payloads, research_execution, part_tables = _prove_part_contents(
                 rank, count, path, part, manifest, index, whole, source, source_config, hashed.sha256, config=config)
+            # A digest key names its bytes, so two parts that share a table agree on it.
+            tables.update(part_tables)
             if not _same_json(manifest.get("plan_schema"), plan_schema):
                 raise ValueError(f"partition {rank}: the parts disagree on plan_schema")
             if covered & owned:
@@ -1482,16 +1614,17 @@ def merge_serving_parts(paths, out: Path, source: Path, *, move=False,
             "resident")
     execution_config = ({"research_selected_moe": research_execution.config.as_checkpoint()}
                         if research_execution is not None else {})
-    config["quantization_config"] = {"quant_method": checkpoint_quant_method(groups), "format": base_format,
-                                      **base_slicing,
-                                      **execution_config,
-                                      "config_groups": groups, "ignore": sorted(ignore)}
+    if groups or base_slicing.get("schema_minor") != SHARED_ALPHABET_SCHEMA_MINOR:
+        config["quantization_config"] = {
+            "quant_method": checkpoint_quant_method(groups), "format": base_format,
+            **base_slicing, **execution_config, "config_groups": groups, "ignore": sorted(ignore)}
     manifest = copy.deepcopy(loaded[0][3])
     manifest.pop("export_partition")
     manifest["requires_lanes"] = canonical_required_lanes(identity["options"].get("require_lane"))
     if "vllm_fp4_predicate" in manifest:
+        quant = config.get("quantization_config") or {}
         manifest["vllm_fp4_predicate"] = fp4_predicate_record(
-            config["quantization_config"]["quant_method"], base_format, manifest["vllm_fp4_predicate"]["attested"])
+            quant.get("quant_method"), quant.get("format", ""), manifest["vllm_fp4_predicate"]["attested"])
     observed = _merged_batch_widths(loaded)
     if observed is not None:
         manifest["encode_batch_observed"] = observed
@@ -1514,7 +1647,10 @@ def merge_serving_parts(paths, out: Path, source: Path, *, move=False,
     moe["disposition"] = ("quantized" if moe["quantized_stacks"] and not moe["modules"]
                           else "mixed" if moe["quantized_stacks"] else "passed_through_bf16")
     size = sum(payload.stat().st_size for payload, _ in copies)
-    manifest["totals"] = summarize_modules(modules, passthrough_bytes, size)
+    # The merged sidecar is priced from the bytes written below, before anything is published.
+    sidecar, shared_record = checkpoint_sidecar(tables)
+    manifest["totals"] = summarize_modules(modules, passthrough_bytes, size + len(sidecar), len(sidecar))
+    manifest.pop("shared_alphabets", None)
     # Each part proved its own embedding module and claims; the merge holds them to one module.
     embedded = [name for name, module in modules.items() if module.get("structure") == "embedding_gather"]
     if len(embedded) > 1:
@@ -1549,6 +1685,10 @@ def merge_serving_parts(paths, out: Path, source: Path, *, move=False,
         # including root-squashed containers on NFS. Copy-mode source parts
         # keep their private modes; only the destination gains read bits.
         make_artifact_readable(destination)
+    if tables:
+        (out / SIDECAR_NAME).write_bytes(sidecar)
+        make_artifact_readable(out / SIDECAR_NAME)
+        manifest["shared_alphabets"] = shared_record
     for pattern in ("*.json", "*.txt", "*.jinja", "*.model"):
         for aux in source.glob(pattern):
             if aux.name not in ("config.json", "model.safetensors.index.json", "tessera_serving_manifest.json", "tessera_part_config.json"):

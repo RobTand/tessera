@@ -53,7 +53,7 @@ import torch
 from ..rdna_regdirect_launch import RDNA_DENSE_BF16_PAIR
 from .compile_identity import note_traced_dispatch
 from .ext import WINDOW_GEMV_MODULE_NAME
-from .scheme import MODES
+from .scheme import MODES, checkpoint_shared_tables
 from .residency import layer_resident_tensors
 from .native_window import prepare_dense_native_module
 from .scheme import (FUSED_WINDOW_DENSE_SYMBOL, ROUTES, TESSERA_BF16, WINDOW_GEMM_SYMBOL,
@@ -794,9 +794,11 @@ def build_tessera_bf16_method(scheme, prefix: str, mode: str):
             if device.type != "cuda":
                 device = torch.device("cuda")
             roles = parse_compact_blob_for_scheme(
-                blob.contiguous().numpy().tobytes(), scheme, prefix, device=device)
+                blob.contiguous().numpy().tobytes(), scheme, prefix, device=device,
+                shared_tables=checkpoint_shared_tables())
             prepared = prepare_dense_native_module(
-                roles, layer.tessera_shard_plan, family=TESSERA_BF16, device=device)
+                roles, layer.tessera_shard_plan, family=TESSERA_BF16, device=device,
+                native_library=declared.get("native_library"))
             if prepared.launch_pair not in DENSE_LAUNCHES:
                 # ``apply`` stamps the module's pair; a module on another
                 # arithmetic or a launch this route does not publish would

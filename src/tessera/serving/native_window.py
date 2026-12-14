@@ -50,16 +50,12 @@ N-tail) is served by that kernel's dense case instead:
 the functional custom op ``tessera::fused_window_dense`` launches
 ``routed_fused_kernel<FP8, 2, DENSE>`` into each role's column slice of one
 ``[M, rows]`` output (no concatenation), splitting K at decode shapes so
-every SM has an item -- once per role with a reduce launch after a split by
-default, and under ``TESSERA_DENSE_MODULE_LAUNCH=1`` on the E4M3 libraries
-once per module, every role and the split's reduction in one launch
-(tessera#750 WP2; ``routed_fused.ENV_DENSE_MODULE``) -- and stamps
+every SM has an item -- once per role, with a reduce launch after a split --
+and stamps
 ``native_fused_window_dense`` /
-``native_fused_window_dense_bf16``.  The lane is decided ONCE at
-preparation for the whole module -- a module stamps one decoder -- and the
-Triton op above stays the dispatch for every module the predicate refuses,
-for a box whose toolchain cannot build the library (the ``when_unavailable``
-substitution, logged), and for ``TESSERA_DENSE_FUSED=0``.  Both identities
+``native_fused_window_dense_bf16``. Preparation selects one decoder per module.
+Only unpinned one-term CUDA modules can use Triton after a refusal,
+a build failure or ``TESSERA_DENSE_FUSED=0``. Both identities
 compute the same function of the wire (the family's published decoder and
 fp32 operation order); their MMA accumulation orders differ, so agreement is
 held to the reference product's bound, not bitwise
@@ -241,7 +237,6 @@ def _run_dense(x, a_scale, words, tables, inits, has_inits, wscales, runs, bdesc
 
     require_resolved(x, "x")
     require_resolved(a_scale, "a_scale")
-    module_launch = rf.dense_module_launch_enabled()
     family = "e4m3" if family_e4m3 else "value"
     m = int(x.shape[0])
     total = int(sum(role_rows))
@@ -255,28 +250,6 @@ def _run_dense(x, a_scale, words, tables, inits, has_inits, wscales, runs, bdesc
         for i, rows in enumerate(role_rows)]
     if two_term:
         x, a_scale = rf.quantize_e4m3_two_term_packed(x.contiguous(), library=roles[0].library)
-    if family == "e4m3" and module_launch:
-        # The E4M3 libraries take the module's roles in one launch and reduce
-        # a K split in-kernel (tessera#750 WP2): one fill and one kernel.
-        # Opt-in until tessera#778's decode measurement: read per call, so a
-        # captured forward keeps the launch it was captured with.
-        # Sibling roles at distinct rungs (tile_words, slot_words) group into
-        # contiguous same-rung launches so mixed-rung modules (e.g. q/k/v)
-        # still run under module launch without weakening dense_forward_roles
-        # (tessera#2941).
-        offset = 0
-        start = 0
-        while start < len(roles):
-            key = (roles[start].tile_words, roles[start].slot_words)
-            end = start + 1
-            while end < len(roles) and (roles[end].tile_words, roles[end].slot_words) == key:
-                end += 1
-            group = roles[start:end]
-            rows = sum(r.rows for r in group)
-            rf._dense_roles(group, x, a_scale, out.narrow(1, offset, rows), fixup=True, two_term=two_term)
-            offset += rows
-            start = end
-        return out
     # One in-stream fill zeroes every role's slot, so the launches add none
     # (``zeroed=True``): at small M this op's host time, not its kernels, sets
     # the eager forward's time.
@@ -285,7 +258,7 @@ def _run_dense(x, a_scale, words, tables, inits, has_inits, wscales, runs, bdesc
     for i, role in enumerate(roles):
         view, slot = out.narrow(1, offset, role.rows), counter[i:i + 1]
         if two_term:
-            rf._dense_roles([role], x, a_scale, view, fixup=False, two_term=True, counter_slot=slot, zeroed=True)
+            rf._dense_roles([role], x, a_scale, view, counter_slot=slot, zeroed=True)
         else:
             rf._dense_forward(role, x, a_scale, view, slot, zeroed=True)
         offset += role.rows
@@ -629,6 +602,7 @@ def prepare_dense_native_module(
     block_n: int = 64,
     block_k: int = 64,
     two_term: bool = False,
+    native_library: str | None = None,
 ) -> PreparedDenseNativeModule:
     """``[(role, CompactWire)]`` + the layer's plan -> the packed bundles.
 
@@ -642,13 +616,9 @@ def prepare_dense_native_module(
     No reference decode runs here; the expanded reference preparations remain
     the test oracle.
 
-    The lane is decided here, once per module: the fused window kernel's dense
-    identity when ``routed_fused.fused_dense_window_supported`` admits every
-    role and ``TESSERA_DENSE_FUSED`` is not ``0`` (its libraries are built or
-    loaded HERE, so a toolchain that cannot compile them fails at load into
-    the Triton lane -- a substitution the extension row's ``when_unavailable``
-    cannot state, tessera#2754 -- and not on a serve's first forward); the Triton GEMM otherwise, with the reason kept
-    on the module (``lane_reason``) and logged.
+    CUDA requires the fused lane for a priced library or two-term FP8.
+    Other CUDA modules can use Triton if admission or the native build fails.
+    RDNA selects its own lane from the wire.
     """
     from .. import window_gemm as wg
     from . import rdna_target as rd_target
@@ -717,7 +687,8 @@ def prepare_dense_native_module(
                                          device=device, family=window_family,
                                          lane=LANE_TRITON, fused_roles=None,
                                          lane_reason=rdna_refusal, two_term=False)
-    lane, fused, reason = _decide_lane(roles, window_family, two_term=two_term)
+    lane, fused, reason = _decide_lane(roles, window_family, two_term=two_term,
+                                       native_library=native_library, target=plan.prefix)
     return PreparedDenseNativeModule(roles, rows=offset, columns=columns,
                                      device=device, family=window_family,
                                      lane=lane, fused_roles=fused, lane_reason=reason, two_term=two_term)
@@ -737,34 +708,31 @@ def _warm_rdna_window_extensions(device: torch.device, family: str) -> None:
         raise ValueError(f"unsupported RDNA dense family {family!r}")
 
 
-def _decide_lane(roles, window_family: str, *, two_term=False):
-    """``(lane, fused_roles, reason)`` for a module's prepared roles.
-
-    Every role must pass the predicate (one decoder per module); the first
-    refusal is the module's reason.  A build or load failure of the family's
-    library after the predicate admitted the module keeps the Triton lane, with
-    a warning naming the cause.  The extension row publishes ``refused``, which
-    is the routed stack's answer; tessera#2754 owns the dense one.
-    """
+def _decide_lane(roles, window_family: str, *, two_term=False, native_library=None, target=None):
+    """Select one lane for all roles. Only unpinned one-term modules can use Triton."""
     from .. import routed_fused as rf
     from ..errors import GrammarError
 
     options = {"two_term": True} if two_term else {}
+    required = (f"{target}: priced native_library={native_library!r}" if native_library is not None
+                else "two-term dense FP8" if two_term else None)
     for role in roles:
         reason = rf.fused_dense_window_supported(role.bundle, **options)
         if reason is not None:
-            if two_term:
-                raise ValueError(f"two-term dense FP8 refuses role {role.name!r}: {reason}")
+            if required:
+                raise ValueError(f"{required} refuses role {role.name!r}: {reason}")
             _log.info("Triton dense window GEMM kept for a %s module of %d role(s): role %r: %s",
                       window_family, len(roles), role.name, reason)
             return LANE_TRITON, None, f"role {role.name!r}: {reason}"
     fused = []
     try:
         for role in roles:
-            fused.append(rf.prepare_dense_role(role.bundle, **options))
+            fused.append(rf.prepare_dense_role(role.bundle, native_library=native_library, target=target, **options))
     except Exception as exc:  # noqa: BLE001 -- the native build is what may fail here
-        if two_term:
-            raise RuntimeError(f"two-term dense FP8 refuses role {role.name!r}: {exc}") from exc
+        if native_library is not None and isinstance(exc, ValueError):
+            raise
+        if required:
+            raise RuntimeError(f"{required} refuses role {role.name!r}: {exc}") from exc
         if isinstance(exc, GrammarError):
             raise
         reason = f"native build unavailable ({type(exc).__name__}: {exc})"

@@ -21,12 +21,13 @@ import hashlib
 import pytest
 import torch
 
+from _column_precision import square_columns_in_fp32
 from tessera import encoder_identity as ei
 from tessera.alphabet import E4M3_GRID, SERIALISABLE_GRIDS
 from tessera.container import SCHEMA_MINOR, SCHEMA_MINORS_READ, parse
 from tessera.errors import ManifestError, TesseraError
 from tessera.export import encode_linear, encode_linear_planes, recipe_table
-from tessera.manifest import Manifest
+from tessera.manifest import ArrangementMode, Manifest
 from tessera.planes import PlaneLayout
 from tessera.unit_artifact import _resolve_fixture_id, build_unit_artifact
 
@@ -303,19 +304,108 @@ def test_a_compatibility_witness_contributes_exactly_when_its_bytes_moved(
         assert (contribution == b"") is neutral, case.label
         if not neutral:
             assert contribution.endswith(encoded), case.label
-        # The layout change (#144), refit fix (#360) and fractional importance
-        # placement (#2727) moved these witnesses.
+        # Layout, refit, fractional placement and bounded Fisher weights
+        # moved these witnesses. Keep their original baselines.
         if case.label in {
             "e4m3-1024/window-channel-unraised-boundary",
             "e4m3-1024/window-channel-refit-cancellation",
             "e2m1-768/s6b", "e2m1-768/diagonals", "e2m1-256/completion",
             "e2m1-768/release", "e2m1-768/shard",
             "e4m3-640/channel+activation-fractional",
+            "e4m3-1024/channel+hout-diag", "e2m1x2-768/lut+hout-diag",
+            "e2m1x2-512/lut-rare+hout-diag",
         }:
             assert not neutral, f"{case.label} matches its superseded baseline {computed}"
 
     payload = b"".join(contribution for _, contribution in contributions)
     assert identity == hashlib.sha256(ei._DOMAIN + payload).digest()
+    prior = b"".join(value for case, value in contributions if not case.fp64_cutoff)
+    assert identity == hashlib.sha256(ei._DOMAIN + prior).digest()
+    prior = b"".join(value for case, value in contributions if not case.label.endswith("+hout-diag"))
+    assert identity != hashlib.sha256(ei._DOMAIN + prior).digest()
+
+
+@pytest.mark.parametrize("label, branch", [
+    ("e4m3-1024/channel+hout-diag", "median"),
+    ("e4m3-1024/channel+hout-diag", "trellis"),
+    ("e2m1x2-768/lut+hout-diag", "trellis"),
+    ("e2m1x2-512/lut-rare+hout-diag", "refit"),
+    ("e2m1x2-512/lut-rare+hout-diag", "cap"),
+])
+def test_identity_sees_hout_diag(label, branch, identity, monkeypatch, fixture_blobs):
+    """Remove one use of the Fisher weights or just the range bound."""
+    import tessera.encode as enc
+    import tessera.scale_channel as sc
+
+    if branch == "median":
+        globals_ = sc._channel_globals
+        monkeypatch.setattr(sc, "_channel_globals", lambda scales, row_weights=None: globals_(scales))
+    elif branch == "cap":
+        def uncapped(w, sv):
+            assert sv is None
+            z = 3 * w + w.mean()
+            return (z / z.max()).float()
+
+        monkeypatch.setattr(enc, "shared_row_weight", uncapped)
+    elif branch == "refit":
+        refit = enc._refit_scales_lut_steps
+
+        def plain(*args, metric=None, row_weight=None, **kwargs):
+            assert metric is None and row_weight is not None
+            return refit(*args, **kwargs)
+
+        monkeypatch.setattr(enc, "_refit_scales_lut_steps", plain)
+    else:
+        run = enc._run_pass
+
+        def scale_only(passes, *args, **kwargs):
+            p, = passes
+            weights = (p.scale / p.scale.amax(dim=0, keepdim=True)).square()
+            assert not torch.equal(p.weights, weights)
+            return run([dataclasses.replace(p, weights=weights)], *args, **kwargs)
+
+        monkeypatch.setattr(enc, "_run_pass", scale_only)
+
+    # Rebuild only this witness so the other trellis cannot move the ID for it.
+    build = ei._fixture_blob
+
+    def isolated(case):
+        return build(case) if case.label == label else fixture_blobs[case.label][1]
+
+    monkeypatch.setattr(ei, "_fixture_blob", isolated)
+    monkeypatch.setattr(ei, "_MEMO", [])
+    moved = ei.encoder_fixture_id()
+    assert moved != identity, f"{label} {branch} left encoder_fixture_id at {identity.hex()}"
+    digest = ei.fixture_digests()[label]
+    print(label, branch, "digest", digest, "IDs", identity.hex(), moved.hex())
+    assert digest != fixture_blobs[label][0].compatibility_baseline
+
+
+def test_the_identity_sees_fp32_column_squares(identity, monkeypatch, replay_baseline_solves):
+    """A q640 tie in FP32 reverses the two halves of the stored schedule."""
+    case, = (c for c in ei.fixtures() if c.fp64_cutoff)
+    assert case.activation and case.scale_refit == 0
+    weight, _ = case.inputs()
+    half = ei.FIXTURE_COLS // 2
+    assert weight.square().sum(0, dtype=torch.float64).unique().tolist() == [ei.FIXTURE_ROWS]
+    assert weight.double().square().sum(0).unique().tolist() == [
+        ei.FIXTURE_ROWS, ei.FIXTURE_ROWS + 2 * torch.finfo(torch.float32).eps**2,
+    ]
+
+    def probe(first, last):
+        with ei._fixture_build():
+            manifest = parse(ei._fixture_blob(case)).manifest
+            encoded = ei._encode_fixture(case)
+        assert manifest.arrangement is ArrangementMode.STORED
+        assert manifest.rates == (first,) * half + (last,) * half
+        return hashlib.sha256(encoded).hexdigest()
+
+    assert probe(2, 3) == case.compatibility_baseline
+    square_columns_in_fp32(monkeypatch)
+    assert probe(3, 2) != case.compatibility_baseline
+    moved = ei.encoder_fixture_id()
+    print("FP64 and FP32 IDs", identity.hex(), moved.hex())
+    assert moved != identity, "FP32 column squares did not move encoder_fixture_id"
 
 
 def test_the_identity_sees_the_s6b_scale_plane(identity, monkeypatch, replay_baseline_solves):
@@ -758,14 +848,15 @@ def test_the_identity_round_trips_through_the_container(manifest_inputs):
 def test_the_identity_minor_is_readable_and_the_current_one_carries_it():
     # Minor 6 is the identity-bearing envelope; minor 7 (the LADDER layout,
     # tessera#144) is what every recipe writes and carries the same field.
-    # Minor 8 (the MX scale plane, tessera#443) is readable and is declared
-    # only by an opt-in MX unit, so the recipe minor stays 7 and the read
-    # range runs one past it (``container.MX_SCHEMA_MINOR``).
-    from tessera.container import MX_SCHEMA_MINOR
+    # Minors 8 (the MX scale plane, tessera#443) and 9 (a shared WINDOW
+    # table, tessera#2934) are readable and are declared only by opt-in units,
+    # so the recipe minor stays 7 and the read range runs to the last opt-in
+    # minor (``container.SHARED_ALPHABET_SCHEMA_MINOR``).
+    from tessera.container import MX_SCHEMA_MINOR, SHARED_ALPHABET_SCHEMA_MINOR
 
     assert SCHEMA_MINOR == 7 and MX_SCHEMA_MINOR == 8
     assert 6 in SCHEMA_MINORS_READ and 7 in SCHEMA_MINORS_READ
-    assert tuple(SCHEMA_MINORS_READ) == tuple(range(MX_SCHEMA_MINOR + 1))
+    assert tuple(SCHEMA_MINORS_READ) == tuple(range(SHARED_ALPHABET_SCHEMA_MINOR + 1))
 
 
 def test_a_malformed_identity_is_refused(manifest_inputs):
@@ -824,8 +915,8 @@ def test_identity_sees_refit_improvements_below_the_rounded_loss_ulp(identity, m
 
     current = sc.refit_channel_scale
 
-    def rounded_loss_guard(work, units, stored, global_scale, metric=None, floor=None):
-        new_stored, effective = current(work, units, stored, global_scale, metric, floor)
+    def rounded_loss_guard(work, units, stored, global_scale, metric=None, floor=None, **kwargs):
+        new_stored, effective = current(work, units, stored, global_scale, metric, floor, **kwargs)
         if metric is not None or floor is not None:
             return new_stored, effective
         W, U = work.float(), units.float()

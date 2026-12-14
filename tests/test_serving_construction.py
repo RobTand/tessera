@@ -6,11 +6,17 @@ available, but do not add a second active row for an architecture.
 """
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
+import copy
+import importlib.resources
 import json
+import os
+import threading
 from pathlib import Path
 
 import pytest
 
+from tessera.serving import contract
 from tessera.serving.contract import (
     CONSTRUCTION_CENSUS_SCHEMA, CONSTRUCTION_SCHEMA, classify_construction,
     construction_entry, construction_entry_from_receipt, load_serving_contract,
@@ -86,6 +92,106 @@ def test_lfm_routes_the_routed_expert_stack():
         entry, "model.layers.2.feed_forward.experts")
     assert verdict == "offered", (verdict, pattern)
     assert pattern == "model.layers.*.feed_forward.experts"
+
+
+@pytest.fixture
+def parses(monkeypatch):
+    """Each JSON parse during the test: the packaged contract costs one per load."""
+    calls, real = [], json.loads
+    monkeypatch.setattr(json, "loads", lambda *args, **kwargs: (calls.append(1), real(*args, **kwargs))[1])
+    return calls
+
+
+def test_construction_entry_parses_an_unchanged_packaged_contract_once(parses):
+    expected = construction_entry(["Qwen3ForCausalLM"])
+    parses.clear()
+    assert [construction_entry(["Qwen3ForCausalLM"]) for _ in range(3)] == [expected] * 3
+    assert parses == [], "an unchanged packaged contract was parsed and validated again"
+
+
+def _respaced(raw):
+    """The same contract in different bytes of the same length."""
+    at = raw.index(b'": ')
+    return raw[:at] + b'" :' + raw[at + 3:]
+
+
+def _serve_packaged(monkeypatch, resource):
+    """Serve ``resource`` as the packaged directory through the real ``contract_path()``."""
+    real = importlib.resources.files
+    monkeypatch.setattr(importlib.resources, "files",
+                        lambda package: resource if package == contract.__package__ else real(package))
+
+
+def test_a_same_size_rewrite_that_keeps_mtime_is_parsed_again(parses, monkeypatch, tmp_path):
+    """#3084 R1: a stat key would serve the old contract after this rewrite."""
+    packaged = tmp_path / contract.CONTRACT_FILENAME
+    packaged.write_bytes(contract.contract_path().read_bytes())
+    _serve_packaged(monkeypatch, tmp_path)
+    expected = construction_entry(["Qwen3ForCausalLM"])
+    before = packaged.stat()
+    packaged.write_bytes(_respaced(packaged.read_bytes()))
+    os.utime(packaged, ns=(before.st_atime_ns, before.st_mtime_ns))
+    after = packaged.stat()
+    assert [getattr(after, key) for key in ("st_dev", "st_ino", "st_mtime_ns", "st_size")] == [
+        getattr(before, key) for key in ("st_dev", "st_ino", "st_mtime_ns", "st_size")]
+    parses.clear()
+    assert [construction_entry(["Qwen3ForCausalLM"]) for _ in range(2)] == [expected] * 2
+    assert parses == [1], "changed packaged bytes must be parsed exactly once"
+
+
+def test_a_changed_resource_with_no_file_behind_it_is_parsed_again(parses, monkeypatch):
+    """#3084 R1: a Traversable that is not a path must not be served from a process cache."""
+    class Resource:
+        raw = contract.contract_path().read_bytes()
+        def joinpath(self, name):
+            return self
+        def read_bytes(self):
+            return self.raw
+        def read_text(self, encoding):
+            return self.raw.decode(encoding)
+    resource = Resource()
+    _serve_packaged(monkeypatch, resource)
+    expected = construction_entry(["Qwen3ForCausalLM"])
+    resource.raw = _respaced(resource.raw)
+    parses.clear()
+    assert [construction_entry(["Qwen3ForCausalLM"]) for _ in range(2)] == [expected] * 2
+    assert parses == [1], "changed resource bytes must be parsed exactly once"
+
+
+def test_concurrent_first_lookups_parse_the_packaged_contract_once(parses, monkeypatch, tmp_path):
+    packaged = tmp_path / contract.CONTRACT_FILENAME
+    packaged.write_bytes(contract.contract_path().read_bytes())
+    _serve_packaged(monkeypatch, tmp_path)
+    expected = construction_entry(["Qwen3ForCausalLM"])
+    packaged.write_bytes(_respaced(packaged.read_bytes()))
+    parses.clear()
+    barrier = threading.Barrier(4, timeout=5)
+    def lookup():
+        barrier.wait()
+        return construction_entry(["Qwen3ForCausalLM"])
+    with ThreadPoolExecutor(4) as pool:
+        assert [future.result() for future in [pool.submit(lookup) for _ in range(4)]] == [expected] * 4
+    assert parses == [1], "concurrent first lookups parsed the same contract more than once"
+
+
+def test_mutating_a_returned_entry_does_not_change_the_next_answer():
+    entry = construction_entry(["Qwen3ForCausalLM"])
+    expected = copy.deepcopy(entry)
+    for value in entry.values():
+        if isinstance(value, (dict, list)):
+            value.clear()
+    entry.clear()
+    assert construction_entry(["Qwen3ForCausalLM"]) == expected
+
+
+@pytest.mark.parametrize("name", ["load_serving_contract", "contract_path", "validate_serving_contract"])
+def test_a_replaced_contract_loader_is_called_on_every_lookup(name, monkeypatch):
+    construction_entry(["Qwen3ForCausalLM"])
+    calls, real = [], getattr(contract, name)
+    monkeypatch.setattr(contract, name, lambda *args, **kwargs: (calls.append(1), real(*args, **kwargs))[1])
+    construction_entry(["Qwen3ForCausalLM"])
+    construction_entry(["Qwen3ForCausalLM"])
+    assert calls == [1, 1], f"a replaced {name} was bypassed by the construction cache"
 
 
 def test_an_uncensused_architecture_answers_none_rather_than_yes():

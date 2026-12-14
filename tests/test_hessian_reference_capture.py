@@ -1,4 +1,5 @@
 """The public capture reader consumes committed canonical H one unit at a time."""
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import os
@@ -6,6 +7,8 @@ from pathlib import Path
 import struct
 import subprocess
 import sys
+import threading
+import time
 
 import pytest
 import torch
@@ -19,7 +22,7 @@ from tessera.export import ActivationSource, _SEAL_PREFETCH_ENV
 from tessera.errors import GrammarError
 from tessera.compensate import regularize_hessian
 from tessera import hessian_capture
-from tessera.hessian_capture import ReferenceHessians, capture_sha256_from_units
+from tessera.hessian_capture import ReferenceHessianCollection, ReferenceHessians, capture_sha256_from_units
 from tessera.manifest import ScalePlaneKind
 from reuse_authority_fixture import CANONICAL_CAPTURE
 from hessian_reference_support import POLICY, PROVENANCE, build_reference, reference, write_json
@@ -93,7 +96,7 @@ def test_zero_count_expert_loads_and_regularizes(zero_count, resident):
         assert torch.equal(regularize_hessian(actual, count=owner.counts['a'], sigma_reg=0.25),
                            1.25 * torch.eye(4))
         channel = source.for_unit('a.weight', 4, scale_plane=ScalePlaneKind.CHANNEL)
-        assert torch.equal(channel['refit_metric'], actual)
+        assert torch.equal(channel['refit_metric'], 1.25 * torch.eye(4))
         kwargs = source.for_unit('a.weight', 4, scale_plane=ScalePlaneKind.LUT)
         assert torch.equal(kwargs['ldl'], torch.eye(4))
         assert torch.equal(kwargs['refit_metric'], torch.ones(4))
@@ -172,9 +175,114 @@ def test_reference_refuses_oversized_zero_count_width_before_hashing(zero_count,
             owner.commitment('a')
 
 
+def test_concurrent_commitments_stat_outside_the_owner_lock(reference):
+    """#2685: intake workers must not queue on the lock across freshness stats."""
+    handoff, payload, *_ = reference
+    owner = ReferenceHessians(handoff, canonical_capture=CANONICAL_CAPTURE)
+    held = owner._held[0]
+    check, barrier = held.check, threading.Barrier(2, timeout=5)
+    held.check = lambda: (barrier.wait(), check())
+    with ThreadPoolExecutor(2) as pool:
+        served = [future.result() for future in
+                  [pool.submit(owner.commitment, name) for name in ('a', 'b')]]
+    del held.check
+    assert served == [payload['hessians']['a'], payload['hessians']['b']]
+    assert owner.receipt()['committed_units_served'] == ['a', 'b']
+    replacement = handoff.with_suffix('.new')
+    replacement.write_bytes(handoff.read_bytes())
+    replacement.replace(handoff)
+    with pytest.raises(GrammarError, match='changed or was replaced'):
+        owner.commitment('a')
+    owner.close()
+
+
+def test_close_waits_for_an_in_flight_commitment_then_refuses(reference, monkeypatch):
+    """#2685: a stat outside the lock must never meet a descriptor close() closed."""
+    handoff, payload, *_ = reference
+    owner = ReferenceHessians(handoff, canonical_capture=CANONICAL_CAPTURE)
+    fds, held = {item.fd for item in owner._held}, owner._held[0]
+    check, entered, release, events = held.check, threading.Event(), threading.Event(), []
+    def parked():
+        assert not entered.is_set(), 'only the in-flight commitment may stat'
+        entered.set()
+        assert release.wait(5)
+        check()
+        events.append('checked')
+    held.check = parked
+    original = os.close
+    monkeypatch.setattr(os, 'close', lambda fd: (fd in fds and events.append('close'), original(fd)))
+    with ThreadPoolExecutor(2) as pool:
+        try:
+            flight = pool.submit(owner.commitment, 'a')
+            assert entered.wait(5)
+            closer = pool.submit(owner.close)
+            deadline = time.monotonic() + 5
+            while not owner.receipt()['closed']:
+                assert time.monotonic() < deadline and not closer.done()
+            with pytest.raises(GrammarError, match='Hessian reference owner is closed'):
+                owner.commitment('b')
+            assert events == [], 'close() released a descriptor under an in-flight stat'
+        finally:
+            release.set()
+        assert flight.result() == payload['hessians']['a']
+        closer.result()
+    assert events == ['checked'] + ['close']*len(fds)
+    assert owner.receipt()['committed_units_served'] == ['a']
+
+
+def _returns(call):
+    """Run ``call`` on a daemon thread so a deadlock fails the test, not pytest."""
+    outcome = []
+    worker = threading.Thread(target=lambda: outcome.append(call()), daemon=True)
+    worker.start()
+    worker.join(5)
+    assert not worker.is_alive(), f'{call} deadlocked'
+    return outcome[0]
+
+
+def test_close_from_inside_a_reader_window_is_refused_not_deadlocked(reference):
+    """A close() re-entered from a commitment's own reader window must refuse."""
+    handoff, payload, *_ = reference
+    owner = ReferenceHessians(handoff, canonical_capture=CANONICAL_CAPTURE)
+    class Closing(str):
+        def __hash__(self):
+            owner.close()
+    def reenter():
+        with pytest.raises(RuntimeError, match='from inside its own reader window') as caught:
+            owner.commitment(Closing('a'))
+        return caught
+    _returns(reenter)
+    assert not owner.receipt()['closed']
+    assert owner.commitment('a') == payload['hessians']['a']
+    _returns(owner.close)
+    assert owner.receipt()['closed']
+
+
+@pytest.mark.parametrize('kind, fixture', [(ReferenceHessians, 'reference'),
+                                           (ReferenceHessianCollection, 'collection')])
+def test_an_interrupt_while_registering_a_reader_cannot_strand_close(kind, fixture, request):
+    """An interrupt as the registering lock exits must still release the reader."""
+    owner = kind(request.getfixturevalue(fixture)[0], canonical_capture=CANONICAL_CAPTURE)
+    gate = owner._gate
+    lock = gate.lock
+    class Interrupting:
+        def __enter__(self):
+            return lock.__enter__()
+        def __exit__(self, *exc):
+            lock.__exit__(*exc)
+            gate.lock = lock
+            raise KeyboardInterrupt
+    gate.lock = Interrupting()
+    with pytest.raises(KeyboardInterrupt):
+        owner.require_current()
+    assert gate.lock is lock
+    _returns(owner.close)
+    assert owner.receipt()['closed']
+
+
 @pytest.mark.parametrize('H, expected_shapes, expected_weights', [
     pytest.param(torch.diag(torch.tensor([0.0, 1.0, 0.0, 3.0])),
-                 [(4,)], [0.0, 1.0, 0.0, 3.0], id='nonzero-diagonal'),
+                 [(4,)], [1.0, 0.75, 1.0, 1.25], id='nonzero-diagonal'),
     pytest.param(torch.zeros(4, 4), [(4,), (4, 4)], [1.0]*4, id='all-zero'),
     pytest.param(torch.eye(4).flip(0), [(4,), (4, 4)], None, id='off-diagonal'),
 ])
@@ -496,6 +604,192 @@ def collection(tmp_path):
     return document, paths, merged, dict(PROVENANCE)
 
 
+@pytest.mark.parametrize('kind, fixture', [(ReferenceHessians, 'reference'),
+                                           (ReferenceHessianCollection, 'collection')])
+def test_an_interrupt_while_releasing_a_reader_cannot_strand_close(kind, fixture, request):
+    """#3084 R1: an interrupt as the release takes the lock must still release the reader."""
+    owner = kind(request.getfixturevalue(fixture)[0], canonical_capture=CANONICAL_CAPTURE)
+    gate = owner._gate
+    idle = gate._idle
+    class Interrupting:
+        def __enter__(self):
+            gate._idle = idle
+            raise KeyboardInterrupt
+        def __exit__(self, *exc):
+            raise AssertionError('never entered')
+    gate._idle = Interrupting()
+    with pytest.raises(KeyboardInterrupt):
+        owner.require_current()
+    assert gate._idle is idle
+    _returns(owner.close)
+    assert owner.receipt()['closed']
+
+
+@pytest.mark.parametrize('kind, fixture', [(ReferenceHessians, 'reference'),
+                                           (ReferenceHessianCollection, 'collection')])
+def test_an_interrupt_inside_a_partial_release_cannot_strand_close(kind, fixture, request):
+    """#3084 R1: an interrupt between the count restore and its removal must still release."""
+    owner = kind(request.getfixturevalue(fixture)[0], canonical_capture=CANONICAL_CAPTURE)
+    class Interrupting(dict):
+        armed = True
+        def __delitem__(self, key):
+            if self.armed:
+                self.armed = False
+                raise KeyboardInterrupt
+            super().__delitem__(key)
+    owner._gate._readers = Interrupting()
+    with pytest.raises(KeyboardInterrupt):
+        owner.require_current()
+    assert not owner._gate._readers.armed
+    _returns(owner.close)
+    assert owner.receipt()['closed']
+
+
+def test_collection_close_waits_for_an_in_flight_check_then_refuses(collection, monkeypatch):
+    """#3077: the collection's own stat must never meet a descriptor close() closed."""
+    owner = ReferenceHessianCollection(collection[0], canonical_capture=CANONICAL_CAPTURE)
+    held = owner._held
+    fd, check, entered, release, events = held.fd, held.check, threading.Event(), threading.Event(), []
+    def parked():
+        entered.set()
+        assert release.wait(5)
+        check()
+        events.append('checked')
+    held.check = parked
+    original = os.close
+    monkeypatch.setattr(os, 'close', lambda n: (n == fd and events.append('close'), original(n)))
+    with ThreadPoolExecutor(2) as pool:
+        try:
+            flight = pool.submit(owner.require_current)
+            assert entered.wait(5)
+            closer = pool.submit(owner.close)
+            deadline = time.monotonic() + 5
+            while not owner.receipt()['closed']:
+                assert time.monotonic() < deadline and not closer.done()
+            with pytest.raises(GrammarError, match='Hessian reference collection is closed'):
+                owner.require_current()
+            assert events == [], 'close() released a descriptor under an in-flight stat'
+        finally:
+            release.set()
+        flight.result()
+        closer.result()
+    assert events == ['checked', 'close']
+    assert all(item['closed'] for item in owner.receipt()['references'])
+
+
+def test_collection_close_waits_for_a_reader_between_its_own_and_child_checks(collection):
+    """#3084 R1: close() must not close a child that an open collection reader is yet to check."""
+    owner = ReferenceHessianCollection(collection[0], canonical_capture=CANONICAL_CAPTURE)
+    child = owner._children[0]
+    check, entered, release = child.require_current, threading.Event(), threading.Event()
+    def parked():
+        entered.set()
+        assert release.wait(5)
+        check()
+    child.require_current = parked
+    with ThreadPoolExecutor(2) as pool:
+        try:
+            flight = pool.submit(owner.require_current)
+            assert entered.wait(5)
+            closer = pool.submit(owner.close)
+            deadline = time.monotonic() + 5
+            while not owner._gate.closed:
+                assert time.monotonic() < deadline
+            assert not closer.done() and not child.receipt()['closed']
+        finally:
+            release.set()
+        flight.result()
+        closer.result()
+    assert all(item['closed'] for item in owner.receipt()['references'])
+
+
+def test_concurrent_collection_checks_stat_outside_the_lock(collection):
+    """#3077: two readers must stat the collection document at the same time."""
+    document = collection[0]
+    owner = ReferenceHessianCollection(document, canonical_capture=CANONICAL_CAPTURE)
+    held = owner._held
+    check, barrier = held.check, threading.Barrier(2, timeout=5)
+    held.check = lambda: (barrier.wait(), check())
+    with ThreadPoolExecutor(2) as pool:
+        [future.result() for future in [pool.submit(owner.require_current) for _ in range(2)]]
+    del held.check
+    replacement = document.with_suffix('.new')
+    replacement.write_bytes(document.read_bytes())
+    replacement.replace(document)
+    with pytest.raises(GrammarError, match='changed or was replaced'):
+        owner.require_current()
+    owner.close()
+
+
+def test_collection_close_from_inside_its_reader_window_is_refused_not_deadlocked(collection):
+    """#3077: a close() re-entered from the collection's own stat must refuse."""
+    owner = ReferenceHessianCollection(collection[0], canonical_capture=CANONICAL_CAPTURE)
+    held = owner._held
+    check = held.check
+    held.check = lambda: (owner.close(), check())
+    def reenter():
+        with pytest.raises(RuntimeError, match='from inside its own reader window') as caught:
+            owner.require_current()
+        return caught
+    _returns(reenter)
+    del held.check
+    assert not owner.receipt()['closed']
+    owner.require_current()
+    _returns(owner.close)
+    assert owner.receipt()['closed']
+    assert all(item['closed'] for item in owner.receipt()['references'])
+
+
+def test_collection_close_from_inside_a_child_reader_closes_nothing(collection):
+    """#3084 R1: a refused close() must leave the collection and every child open."""
+    owner = ReferenceHessianCollection(collection[0], canonical_capture=CANONICAL_CAPTURE)
+    held = owner._children[0]._held[0]
+    check = held.check
+    held.check = lambda: (owner.close(), check())
+    def reenter():
+        with pytest.raises(RuntimeError, match='from inside its own reader window'):
+            owner._children[0].require_current()
+    _returns(reenter)
+    del held.check
+    receipt = owner.receipt()
+    assert not receipt['closed'] and not any(item['closed'] for item in receipt['references'])
+    owner.require_current()
+    _returns(owner.close)
+    assert all(item['closed'] for item in owner.receipt()['references'])
+
+
+@pytest.mark.parametrize('failing', ['document', 'first child'])
+def test_a_failing_close_still_closes_every_other_collection_descriptor(collection, failing):
+    """#3084 R1: one raising close() must not leave the remaining children open."""
+    owner = ReferenceHessianCollection(collection[0], canonical_capture=CANONICAL_CAPTURE)
+    target = owner if failing == 'document' else owner._children[0]
+    held = target._held if failing == 'document' else target._held[0]
+    def refused():
+        del held.close
+        raise OSError('injected close failure')
+    held.close = refused
+    with pytest.raises(OSError, match='injected close failure'):
+        owner.close()
+    assert all(child.receipt()['closed'] for child in owner._children[1:])
+    owner.close()
+    assert held.fd is None
+
+
+def test_a_failing_descriptor_close_still_closes_the_other_reference_descriptors(reference):
+    """#3084 R1: one raising descriptor close must not leave the owner's others open."""
+    owner = ReferenceHessians(reference[0], canonical_capture=CANONICAL_CAPTURE)
+    held = owner._held[0]
+    def refused():
+        del held.close
+        raise OSError('injected close failure')
+    held.close = refused
+    with pytest.raises(OSError, match='injected close failure'):
+        owner.close()
+    assert len(owner._held) > 1 and all(item.fd is None for item in owner._held[1:])
+    owner.close()
+    assert held.fd is None
+
+
 def test_collection_preserves_per_unit_cached_identity_and_lazy_uncached_read(collection, monkeypatch):
     document, paths, hessians, _ = collection
     original = torch.load
@@ -657,7 +951,7 @@ def test_for_unit_digests_a_reference_hessian_once(reference, monkeypatch):
         'a.weight', H['a'].shape[0], 'cpu', scale_plane=ScalePlaneKind.CHANNEL,
     )
     assert digests.calls == 1
-    assert torch.equal(kwargs['refit_metric'], H['a'].float())
+    assert torch.equal(kwargs['refit_metric'], regularize_hessian(H['a'], sigma_reg=1.))
     source.hessians.close()
 
 
@@ -758,19 +1052,14 @@ def test_sealing_a_resident_binding_digests_no_unit(resident_binding, monkeypatc
 
 
 def test_consuming_a_bound_unit_reads_no_canonical_payload(resident_binding, monkeypatch):
-    """``for_unit`` serves the caller's object, and touches no source file.
-
-    Before the fix the only source that seals cheaply is one that reads every
-    H back through ``torch.load``.
-    """
+    """Regularise the resident object without reading its source file."""
     handoff, _, H = resident_binding
     loads = counted(monkeypatch, torch, 'load')
     source = bound_source(handoff, H)
     served = source.hessians['a']
     assert served is H['a'], 'the bound owner must serve the caller\'s exact object'
     kwargs = encode_kwargs(source)
-    assert kwargs['refit_metric'] is served, (
-        'the encoder must receive the caller\'s own tensor, not a copy of it')
+    assert torch.equal(kwargs['refit_metric'], regularize_hessian(served, sigma_reg=1.))
     assert loads == [], 'a bound owner must not read the canonical H payloads'
     source.hessians.close()
 
@@ -854,7 +1143,7 @@ def test_a_resident_cuda_h_is_served_as_itself(resident_binding):
     assert served is device['a']
     assert served.device.type == 'cuda'
     kwargs = encode_kwargs(source, device='cuda')
-    assert kwargs['refit_metric'] is served
+    assert torch.equal(kwargs['refit_metric'], regularize_hessian(served, sigma_reg=1.))
     assert source.hessians.receipt()['loaded_entries'] == 0
     source.hessians.close()
 

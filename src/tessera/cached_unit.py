@@ -1069,22 +1069,14 @@ class ProducerCachedUnitIdentities:
                               for seal, identity in sorted(self.identities.items())}}
 
 
-def read_manifest_snapshot(path: Path) -> tuple[dict, str]:
-    """Read a cached-unit manifest once, returning ``(document, raw_sha256)``.
-
-    Partition identity stamping and bundle construction consume these exact
-    bytes so a replacement between digest and parse cannot split them.
-    """
-    descriptor = os.open(os.fspath(path), os.O_RDONLY | os.O_CLOEXEC | os.O_NONBLOCK)
-    try:
-        info = os.fstat(descriptor)
-        if not stat.S_ISREG(info.st_mode):
-            raise ValueError(f"cached unit manifest must be a regular file: {path}")
-        with open(descriptor, "rb", closefd=False) as handle:
-            raw = handle.read()
-    finally:
-        os.close(descriptor)
-    return json.loads(raw, object_pairs_hook=unique_json_pairs), hashlib.sha256(raw).hexdigest()
+def read_manifest_snapshot(path: Path, *, expected_sha256: str | None = None) -> tuple[dict, str]:
+    """Check the optional caller pin and parse the same regular-file snapshot."""
+    raw = _read_regular_file_bytes(
+        Path(path).absolute(), error_message="cached unit manifest must be a regular file")
+    digest = hashlib.sha256(raw).hexdigest()
+    if expected_sha256 is not None and digest != expected_sha256:
+        raise ValueError(f"--cached-units-sha256 mismatch for {path}: expected {expected_sha256}, actual {digest}")
+    return json.loads(raw, object_pairs_hook=unique_json_pairs), digest
 
 
 def read_manifest(path: Path) -> dict:

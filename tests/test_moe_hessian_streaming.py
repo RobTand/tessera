@@ -10,6 +10,7 @@ import os
 import pytest
 import torch
 
+import tessera.moe_hessian_streaming as streaming
 from tessera.errors import GrammarError
 from tessera.moe_hessian_streaming import (DEFAULT_EPS, _finalize, convex_eps, stream_layer,
                                            stream_layers)
@@ -201,9 +202,134 @@ def test_a_budget_chunks_the_experts_and_changes_no_bit():
 
 
 def test_a_budget_that_holds_no_expert_is_refused_by_name():
+    minimum = 4 * D * D + 4 * 8
+    for budget in (4 * D * D, minimum - 1):
+        with pytest.raises(GrammarError, match=rf"budget_bytes.*width {D}.*{minimum} bytes"):
+            stream_layer(lambda: pytest.fail("read before admission"), width=D, experts=E,
+                         sink=lambda *_: None, budget_bytes=budget)
+
+
+@pytest.mark.parametrize("width,mode", [(7168, "resident"), (8192, "both")])
+def test_wide_layer_plans_without_allocating_the_grams(width, mode):
+    area = width ** 2
+    minimum = 4 * area + 32
+    for budget, expected in ((36 * area, "chunk"), (1 << 30, mode),
+                             (1 << 29, "both"), (minimum, "both")):
+        plan = streaming._plan_layer(width, E, budget)
+        assert (plan.mode, plan.chunk) == (expected, 1)
+        assert minimum <= plan.peak_bytes <= budget
+        if budget != minimum:
+            passes = sum(1 for _ in streaming._tiles(width, plan.cells))
+            assert passes == (area + plan.cells - 1) // plan.cells
+        if expected == "chunk":
+            assert plan.peak_bytes == 36 * area
+    with pytest.raises(GrammarError, match=rf"budget_bytes.*width {width}.*{minimum} bytes"):
+        streaming._plan_layer(width, E, minimum - 1)
+
+
+@pytest.mark.parametrize("width", [29, 32, 7168, 8192])
+def test_more_memory_never_increases_tile_passes(width):
+    area = width ** 2
+    budgets = (range(4 * area + 32, 40 * area + 1) if width <= 32 else
+               sorted((12 * area, 12 * area + 16, 13 * area, 1 << 30, 20 * area, 36 * area)))
+    previous = (area + 1) // 2
+    cells = None
+    for budget in budgets:
+        plan = streaming._plan_layer(width, E, budget)
+        if plan.cells == cells:
+            continue
+        cells = plan.cells
+        for passes, _ in enumerate(streaming._tiles(width, plan.cells), 1):
+            assert passes <= previous, (width, budget, plan.cells)
+        if budget == 4 * area + 32:
+            assert passes == (area + 1) // 2
+        if width >= 7168 and budget in (12 * area, 12 * area + 16, 13 * area):
+            assert passes == 2
+        previous = passes
+
+
+def test_untiled_gram_rounds_each_batch_product_before_addition(monkeypatch):
+    def refuse_fusion(*args, **kwargs):
+        pytest.fail("untiled addmm_ can fuse the batch product with the previous sum")
+
+    monkeypatch.setattr(torch.Tensor, "addmm_", refuse_fusion)
+    delta = 2.0 ** -27
+    x = torch.tensor([[1., -1.], [1. + delta, 1. - delta]], dtype=torch.float64)
+    p = torch.tensor([[1., 0.], [1., 0.]])
+    outputs = []
+    stream_layer(_batches(x, p, 1), width=2, experts=2, eps=0.,
+                 sink=lambda e, H: outputs.append(H))
+    # The second product rounds to 1 in FP64. A fused add retains -delta².
+    assert [H[0, 1].item() for H in outputs] == [0., 0.]
+
+
+@pytest.mark.parametrize("width", [16, 29, 32])
+@pytest.mark.parametrize("eps", [0.0, DEFAULT_EPS, 1.0])
+@pytest.mark.parametrize("factor", [21, 16, 8, 4])
+def test_tiled_grams_preserve_the_layer(width, eps, factor):
+    g = torch.Generator().manual_seed(17)
+    x = torch.randn(2 * width, width, generator=g, requires_grad=True)
+    p = torch.rand(2 * width, 3, generator=g)
+    p[::2, 0] = 0
+    p[:, 1] = 0
+    source = _batches(x, p, width + 1)
+    expected, actual = [], []
+
+    def run(budget, outputs):
+        def sink(e, H):
+            assert e == len(outputs)
+            outputs.append(H)
+        return stream_layer(source, width=width, experts=3, eps=eps, budget_bytes=budget, sink=sink)
+
+    budget = factor * width ** 2 + (32 if factor == 4 else 0)
+    whole = run(None, expected)
+    tiled = run(budget, actual)
+    plan = streaming._plan_layer(width, 3, budget)
+    assert tiled.chunk == 1 and tiled.peak_bytes == plan.peak_bytes <= budget
+    assert tiled.peak_batch_bytes == 8 * (width + 1) * (3 * width + 1)
+    assert tiled.tokens == whole.tokens == len(x)
+    assert tiled.routed_mass == whole.routed_mass
+    assert tiled.routed_tokens == whole.routed_tokens
+    assert tiled.zero_mass_experts == whole.zero_mass_experts == (1,)
+    assert tiled.calibration_sha256 == whole.calibration_sha256
+    assert len(actual) == tiled.experts == 3
+    if factor == 21:
+        assert tiled.passes == 3
+    if factor == 16 and width % 2 == 0:
+        assert tiled.passes == 6
+    for e, H in enumerate(actual):
+        assert H.dtype == torch.float32 and torch.equal(H, H.T)
+        assert not H.requires_grad and H.grad_fn is None
+        eigs = torch.linalg.eigvalsh(H.double())
+        assert eigs.min() >= -width * F32 * eigs.max()
+        shared, routed = _dense(x.detach(), p, e)
+        ref = shared if e == 1 else (1 - eps) * routed + eps * shared
+        assert torch.allclose(H, ref.float(), rtol=0, atol=_bound(ref))
+        assert torch.allclose(H, expected[e], rtol=0, atol=_bound(expected[e]))
+        if factor == 21:
+            assert torch.equal(H, expected[e])
+        if eps == 1:
+            assert torch.equal(H, actual[0])
+    assert torch.linalg.matrix_rank(actual[1].double()) == width
+
+
+@pytest.mark.parametrize("factor", [16, 8])
+def test_replay_checks_later_tiles_before_the_first_sink(factor):
     x, p = _tokens()
-    with pytest.raises(GrammarError, match="budget_bytes"):
-        _run(x, p, budget_bytes=8 * D * D)
+    passes = iter(((x, p), (x.flip(0), p)))
+    with pytest.raises(GrammarError, match="not replayable"):
+        stream_layer(lambda: [next(passes)], width=D, experts=E, budget_bytes=factor * D * D,
+                     sink=lambda *_: pytest.fail("published a partial expert"))
+
+
+@pytest.mark.parametrize("factor", [21, 16, 8])
+def test_tiled_overflow_never_reaches_the_sink(factor):
+    x, p = _tokens()
+    for inputs, weights, field in ((torch.full_like(x, 2.0 ** 64), p, "H_e: expert 0"),
+                                   (x, torch.full_like(p.double(), 1e307), "routing_weights")):
+        with pytest.raises(GrammarError, match=field):
+            stream_layer(_batches(inputs, weights), width=D, experts=E, budget_bytes=factor * D * D,
+                         sink=lambda *_: pytest.fail("published a non-finite Hessian"))
 
 
 def test_a_one_shot_iterator_cannot_feed_a_second_pass():
@@ -212,6 +338,26 @@ def test_a_one_shot_iterator_cannot_feed_a_second_pass():
     with pytest.raises(GrammarError, match="not replayable"):
         stream_layer(lambda: stream, width=D, experts=E, sink=lambda *a: None,
                      budget_bytes=3 * 8 * D * D + 4 * D * D + 8 * D * D)
+
+
+@pytest.mark.parametrize("change", ["dtype", "boundaries", "order", "stride"])
+def test_replay_binds_batch_metadata_and_order_but_ignores_storage(change):
+    x = torch.arange(8.0).reshape(4, 2)[:, ::2]
+    p = torch.ones(4, 4)[:, ::2]
+    first = list(_batches(x, p, 2)())
+    second = {"dtype": _batches(x, p.double(), 2)(), "boundaries": _batches(x, p, 3)(),
+              "order": reversed(first), "stride": _batches(x.contiguous(), p.contiguous(), 2)()}
+    passes = iter((first, second[change]))
+
+    def run():
+        return stream_layer(lambda: next(passes), width=1, experts=2, budget_bytes=36,
+                            sink=lambda *_: None)
+
+    if change == "stride":
+        assert len(bytes.fromhex(run().calibration_sha256)) == 32
+    else:
+        with pytest.raises(GrammarError, match="not replayable"):
+            run()
 
 
 def test_experts_reach_the_sink_in_ascending_order_each_exactly_once():
@@ -259,6 +405,8 @@ def test_streaming_writes_nothing_to_disk(monkeypatch):
     monkeypatch.setattr(torch, "save", lambda *a, **k: attempts.append(("save", a)))
     stream_layers([("l0", _batches(x, p)), ("l1", _batches(x, p))], width=D, experts=E,
                   sink=lambda *a: None, budget_bytes=3 * 8 * D * D + 4 * D * D + 8 * D * D)
+    for factor in (21, 16, 8):
+        _run(x, p, budget_bytes=factor * D * D)
     assert attempts == []
 
 
@@ -309,3 +457,16 @@ def test_a_routed_mass_that_overflows_float64_is_refused_by_field():
     p = torch.full((N, E), 1e307, dtype=torch.float64)     # each finite; their sum is not
     with pytest.raises(GrammarError, match="routing_weights: the routed mass"):
         _run(x, p)
+
+
+@pytest.mark.parametrize("changed", ["inputs", "routing_weights"])
+def test_equal_token_counts_do_not_prove_replay(changed):
+    def batches():
+        x, p = torch.ones(1, 2)[:, ::2], torch.full((1, 2), 0.5)
+        if next(replay):
+            (x if changed == "inputs" else p)[0, 0] = 3
+        yield x, p
+
+    replay = iter((False, True))
+    with pytest.raises(GrammarError, match="not replayable"):
+        stream_layer(batches, width=1, experts=2, budget_bytes=36, sink=lambda *_: None)

@@ -234,4 +234,3 @@ def test_the_backends_and_the_nope_switch_are_published_in_the_receipt():
     source = TOOL.read_text()
     assert '"engine_backends": engine_backend_kwargs(args),' in source
     assert "**engine_backend_kwargs(args)," in source
-    assert '"TESSERA_RESEARCH_GLM53_NOPE": os.environ.get("TESSERA_RESEARCH_GLM53_NOPE")' in source

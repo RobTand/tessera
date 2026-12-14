@@ -55,7 +55,7 @@ def log(*a):
 
 
 class Forced:
-    """``compute_num_split`` answering for ``full_batch`` tokens (SplitForcer's rule), recording calls."""
+    """``compute_num_split`` answering for ``full_batch`` tokens, recording calls."""
 
     def __init__(self, tk, full_batch):
         self.tk, self.stock, self.full_batch, self.seen = tk, tk.compute_num_split, full_batch, []

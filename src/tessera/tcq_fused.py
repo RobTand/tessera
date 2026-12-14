@@ -66,8 +66,8 @@ float32)``), and converts them exactly with ``.float()``.  Float64 promotes
 the reference's front to float64 and is refused here, as are arities above
 2: ``tcq_fused_refusal`` names the reason, ``encode.viterbi_columns``'s
 ``auto`` falls back to the captured graph, and an explicit ``impl="fused"``
-raises.  NaN targets are outside the contract, as they are for the window
-kernels: the strict scans do not propagate NaN the way torch's reductions do.
+raises. Invalid metrics mark the column cost so the encoder can reject the
+batch at its next host read.
 """
 from __future__ import annotations
 
@@ -335,7 +335,8 @@ def _build():
                         if HAS_W:
                             f = _mul(f, w1)
                         g = g + f
-                    e = tl.where(g < e, g, e)
+                    e = tl.where(tl.abs(g) < float("inf"), tl.where(g < e, g, e), -float("inf"))
+            e = tl.where(tl.abs(e) < float("inf"), e, -float("inf"))
             take = e < bst
             bst = tl.where(take, e, bst)
             pt = tl.where(take, p, pt)
@@ -564,8 +565,17 @@ def _resolve_int(name: str, default: int) -> int:
     return value
 
 
+def _tcq_cost(final, want_sse, nonfinite, bits):
+    if nonfinite is not None:
+        nonfinite.logical_or_(~final.isfinite().all())
+    elif not want_sse:
+        bits.masked_fill_(~final.isfinite(), -1)
+    return float(final.sum()) if want_sse else None
+
+
 def viterbi_columns_fused(targets: torch.Tensor, weights: "torch.Tensor | None",
-                          forest, code, completion: int, span: int, want_sse: bool = True):
+                          forest, code, completion: int, span: int, want_sse: bool = True,
+                          nonfinite: torch.Tensor | None = None):
     """The fused CUDA path behind ``encode.viterbi_columns``.
 
     Same arguments, same returns -- ``(anchor_index[steps, cols],
@@ -610,7 +620,7 @@ def viterbi_columns_fused(targets: torch.Tensor, weights: "torch.Tensor | None",
         bits = torch.empty_like(anchors)
         final_cost = torch.empty(cols, dtype=torch.float32, device=device)
         ext.tcq_viterbi_fused(x, w, ctabs, anchors, bits, final_cost, span)
-        return anchors, bits, float(final_cost.sum()) if want_sse else None
+        return anchors, bits, _tcq_cost(final_cost, want_sse, nonfinite, bits)
 
     import triton
 
@@ -664,4 +674,6 @@ def viterbi_columns_fused(targets: torch.Tensor, weights: "torch.Tensor | None",
             SHIFT=points.bit_length() - 1, BC=tbc,
             num_warps=twarps, enable_fp_fusion=False,
         )
-        return anchors, bits, float(cost.gather(1, end.unsqueeze(1)).sum()) if want_sse else None
+        final = cost.gather(1, end.unsqueeze(1)).flatten()
+        final.masked_fill_(~best.isfinite().all(dim=(1, 2)), torch.inf)
+        return anchors, bits, _tcq_cost(final, want_sse, nonfinite, bits)

@@ -28,10 +28,13 @@ from __future__ import annotations
 import dataclasses
 import hashlib
 import json
+import struct
 from functools import partial
 from pathlib import Path
 
 import pytest
+
+from _serving_wire import legacy_export
 
 torch = pytest.importorskip("torch")
 safetensors_torch = pytest.importorskip("safetensors.torch")
@@ -46,6 +49,7 @@ from tessera.serving.contract import (classify_construction,  # noqa: E402
 from tessera.serving.scheme import (MOE_GROUPS, expert_role_declarations,  # noqa: E402
                                     parse_tessera_expert_blob,
                                     validate_tessera_moe_scheme)
+from tessera.shared_alphabet import checkpoint_tables
 from tessera.moe_execution import ResearchSelectedMoeConfig
 
 from export_moe_write_support import (
@@ -261,7 +265,8 @@ def _encode_canonical_wire(matrix, expert, projection, device="cuda"):
         matrix.to(device, torch.float32).contiguous(),
         grid=export.grid_for("E4M3"), q256=896,  # the plans' rung (contract v38)
         name=f"{STACK}.{expert}.{projection}.weight", verify=True)
-    return pack_fused([(projection, exported.rows, exported.blob)])
+    from tessera.shared_alphabet import strip_shared_alphabet
+    return pack_fused([(projection, exported.rows, strip_shared_alphabet(exported.blob)[0])])
 
 
 def _written_wires(out: Path):
@@ -568,7 +573,7 @@ def test_a_planned_stack_is_written_as_the_plugin_reads_it(tmp_path, monkeypatch
                 # wrong; nothing caught it because the case is @cuda-gated and
                 # the CPU suite skips it.  It is the check, not a formality:
                 # the parse compares the wire's columns against the sidecar's.)
-                (name, parsed), = parse_tessera_expert_blob(blob, role, STACK)
+                (name, parsed), = parse_tessera_expert_blob(blob, role, STACK, shared_tables=checkpoint_tables(out))
                 assert name == projection
                 assert parsed.manifest.geometry.columns == declaration["columns"]
         assert max(lengths) == stride, (
@@ -757,6 +762,8 @@ def test_an_nvfp4_stack_writes_a_static_input_scale_beside_each_wire(tmp_path, m
     manifest = json.loads((after / "tessera_serving_manifest.json").read_text())
     stack_record = manifest["modules"][STACK]
     assert stack_record["family"] == TESSERA_NVFP4
+    for name, axis in (("w13", "column"), ("w2", "row")):
+        assert declared["groups"][name]["tp_axis"] == stack_record["groups"][name]["tp_axis"] == axis
     scale_of = {f"{STACK}.{record['expert']}.{record['role']}.input_global_scale":
                 record["input_global_scale"] for record in stack_record["roles"]}
     assert scale_of == scales
@@ -769,7 +776,7 @@ def test_an_nvfp4_stack_writes_a_static_input_scale_beside_each_wire(tmp_path, m
             for role in expert_role_declarations(declared["groups"][group_name]):
                 projection = role["roles"][0][0]
                 blob = handle.get_tensor(f"{STACK}.0.{projection}.wire").numpy().tobytes()
-                parsed = parse_tessera_expert_blob(blob, role, STACK)
+                parsed = parse_tessera_expert_blob(blob, role, STACK, shared_tables=checkpoint_tables(after))
                 assert len(parsed) == 1
 
 
@@ -864,6 +871,230 @@ def test_an_nvfp4_stack_pairs_logical_input_scales_with_storage_wires(
             expected_scale = scales[f"{STACK}.{logical}.{projection}.input_global_scale"]
             assert record["input_global_scale"] == expected_scale
             assert handle.get_tensor(f"{STACK}.{storage}.{projection}.input_global_scale").tolist() == [expected_scale]
+
+
+def _manifest_bytes(blob: bytes) -> int:
+    """The manifest length a Tessera artifact's header declares."""
+    return struct.unpack_from("<I", blob, 16)[0]
+
+
+def test_removed_table_option(monkeypatch, capsys, tmp_path):
+    flag = "--dedup-window-tables"
+    monkeypatch.setattr("sys.argv", ["export", str(tmp_path), str(tmp_path / "out"), flag, "--encode-batch", "0"])
+    with pytest.raises(SystemExit) as error:
+        export.main()
+    assert "unrecognized arguments: " + flag in capsys.readouterr().err
+    assert error.value.code == 2
+
+
+def test_export_shares_window_tables_and_serves_the_same_units(
+        tmp_path, monkeypatch, cpu_trellis_patch):
+    """Compare the checkpoint and its merged parts with self-contained v88 units."""
+    from tessera import serving_parts
+    from tessera.container import SCHEMA_MINOR, SHARED_ALPHABET_SCHEMA_MINOR, parse
+    from tessera.errors import SchemaError
+    from tessera.serving.scheme import parse_compact_tessera_expert_blob
+    from tessera.shared_alphabet import SIDECAR_NAME, hydrate_shared_alphabet, read_shared_tables
+    from tessera.unit_artifact import read_unit_artifact
+
+    monkeypatch.setattr(*cpu_trellis_patch)
+    monkeypatch.setattr(export, "encode_linear_planes", partial(export.encode_linear_planes, scale_refit=0))
+    scales, plan = _nvfp4_scales(experts=2), {STACK: {"grid": "E2M1x2", "q256": 896}}
+    outs = {}
+    part = ("--partition", "0/1", "--partition-runtime-image", "test/image@sha256:" + "b" * 64)
+    for name, extra in (("legacy", ()), ("shared", ()), ("part", part)):
+        root = tmp_path / name
+        root.mkdir()
+        with monkeypatch.context() as patch:
+            if name == "legacy":
+                legacy_export(patch)
+            outs[name] = _export(root, patch, _nvfp4_stack_tensors(experts=2), plan, "--device", "cpu",
+                                 "--input-scales", str(_input_scales_file(root, scales)), *extra,
+                                 config=_nvfp4_config(experts=2))
+    legacy, shared = outs["legacy"], outs["shared"]
+    config = json.loads((shared / "config.json").read_text())["quantization_config"]
+    assert config["schema_minor"] == SHARED_ALPHABET_SCHEMA_MINOR
+    assert (shared / SIDECAR_NAME).is_file()
+    merged = tmp_path / "merged"
+    serving_parts.merge_serving_parts([outs.pop("part")], merged, tmp_path / "part" / "src")
+    assert not (legacy / SIDECAR_NAME).exists() and not (legacy / "model.safetensors.index.json").exists()
+    for out in (shared, merged):
+        index = json.loads((out / "model.safetensors.index.json").read_text())["weight_map"]
+        assert SIDECAR_NAME not in set(index.values()), out
+    tables = read_shared_tables(shared / SIDECAR_NAME)
+    assert (merged / SIDECAR_NAME).read_bytes() == (shared / SIDECAR_NAME).read_bytes()
+    assert json.loads((merged / "config.json").read_text()) == json.loads((shared / "config.json").read_text())
+    # Codex R1 P1-3 on #3086: the sidecar is a checkpoint file.  Its bytes, header and
+    # all, are in checkpoint_bytes and once in on_disk_bytes and on_disk_bpp.
+    records = {name: json.loads((out / "tessera_serving_manifest.json").read_text())
+               for name, out in outs.items()}
+    merged_record = json.loads((merged / "tessera_serving_manifest.json").read_text())
+    totals = {name: record["totals"] for name, record in records.items()}
+    totals["merged"] = merged_record["totals"]
+    sidecar = (shared / SIDECAR_NAME).stat().st_size
+    assert sidecar > sum(map(len, tables.values()))
+    assert totals["shared"]["shared_alphabet_bytes"] == totals["merged"]["shared_alphabet_bytes"] == sidecar
+    assert "shared_alphabet_bytes" not in totals["legacy"]
+    for name, out in (("legacy", legacy), ("shared", shared), ("merged", merged)):
+        shards = ({"model.safetensors"} if name == "legacy" else {SIDECAR_NAME, *json.loads(
+            (out / "model.safetensors.index.json").read_text())["weight_map"].values()})
+        assert totals[name]["checkpoint_bytes"] == sum((out / shard).stat().st_size for shard in shards), name
+        assert totals[name]["on_disk_bpp"] == totals[name]["on_disk_bytes"] * 8 / totals[name]["quantized_params"]
+    whole = safetensors_torch.load_file(str(shared / "model.safetensors"))
+    pieces = {}
+    for shard in set(index.values()):
+        pieces.update(safetensors_torch.load_file(str(merged / shard)))
+    assert pieces.keys() == whole.keys() and all(torch.equal(pieces[n], whole[n]) for n in whole)
+    old, new = (safetensors_torch.load_file(str(out / "model.safetensors")) for out in (legacy, shared))
+    wires = sorted(n for n in old if n.startswith(f"{STACK}.") and n.endswith(".wire"))
+    assert len(wires) == 2 * 3 and old.keys() == new.keys()
+    assert all(torch.equal(old[n], new[n]) for n in old if n not in wires)
+    from tessera.unit_codec import window_table_bytes
+
+    saved = growth = 0
+    named = set()
+    for name in wires:
+        (one,), (two,) = (parse_fused(t[name].numpy().tobytes()) for t in (old, new))
+        assert (one.blob[10], two.blob[10]) == (SCHEMA_MINOR, SHARED_ALPHABET_SCHEMA_MINOR), name
+        assert hydrate_shared_alphabet(two.blob, tables, window_table_bytes) == one.blob, name
+        assert torch.equal(read_unit_artifact(two.blob, shared_tables=tables), read_unit_artifact(one.blob))
+        named.add(parse(two.blob).manifest.shared_alphabet_sha256.hex())
+        saved += old[name].numel() - new[name].numel()
+        growth += _manifest_bytes(two.blob) - _manifest_bytes(one.blob)
+    (each,) = {len(table) for table in tables.values()}
+    assert named == tables.keys() and len(tables) < len(wires)
+    assert saved == len(wires) * each - growth
+    # The shared export saves the stripped tables less the one file that keeps them.
+    assert totals["legacy"]["on_disk_bytes"] - totals["shared"]["on_disk_bytes"] == saved - sidecar
+
+    assert "shared_alphabets" not in records["legacy"]
+    assert records["shared"]["shared_alphabets"] == {
+        "file": SIDECAR_NAME, "sha256": hashlib.sha256((shared / SIDECAR_NAME).read_bytes()).hexdigest(),
+        "tables": {key: len(table) for key, table in sorted(tables.items())}}
+    assert merged_record["shared_alphabets"] == records["shared"]["shared_alphabets"]
+    assert config["tp_agnostic"] is True
+
+    (group,) = [g for g in config["config_groups"].values() if STACK in g["targets"]]
+    declared = validate_tessera_moe_scheme(group["scheme"], STACK)
+    for group_name in MOE_GROUPS:
+        for role in expert_role_declarations(declared["groups"][group_name]):
+            blob = new[f"{STACK}.0.{role['roles'][0][0]}.wire"].numpy().tobytes()
+            for read in (parse_tessera_expert_blob, partial(parse_compact_tessera_expert_blob, device="cpu")):
+                assert len(read(blob, role, STACK, shared_tables=tables)) == 1
+                with pytest.raises(SchemaError, match="shared_alphabet_sha256"):
+                    read(blob, role, STACK)
+
+
+def test_a_source_shard_named_as_the_sidecar_is_refused_before_any_encode(
+        tmp_path, monkeypatch, cpu_trellis_patch):
+    """Codex R1 P0-1 on #3086: an exported shard keeps its source name.  A source shard
+    named ``tessera_shared_alphabets.safetensors`` would be overwritten by the sidecar while
+    the weight index still names it, and the loader would read it as a
+    sidecar.  The exporter refuses it by name before it encodes or writes a shard."""
+    import export_moe_write_support as support
+    from tessera.shared_alphabet import SIDECAR_NAME
+
+    write = support._write
+
+    def named_as_the_sidecar(root, tensors, config=None):
+        src = write(root, tensors, config)
+        (src / "model.safetensors").rename(src / SIDECAR_NAME)
+        return src
+
+    monkeypatch.setattr(support, "_write", named_as_the_sidecar)
+    monkeypatch.setattr(*cpu_trellis_patch)
+    monkeypatch.setattr(export, "encode_linear_planes", partial(export.encode_linear_planes, scale_refit=0))
+    scales, plan = _nvfp4_scales(experts=2), {STACK: {"grid": "E2M1x2", "q256": 896}}
+    with pytest.raises(SystemExit, match=f"source shard {SIDECAR_NAME}: that file name is reserved"):
+        _export(tmp_path, monkeypatch, _nvfp4_stack_tensors(experts=2), plan, "--device", "cpu",
+                "--input-scales", str(_input_scales_file(tmp_path, scales)),
+                config=_nvfp4_config(experts=2))
+    assert not (tmp_path / "out" / SIDECAR_NAME).exists()
+    assert not (tmp_path / "out" / "config.json").exists()
+
+
+def test_an_indexed_source_shard_that_resolves_to_the_sidecar_is_refused_before_any_encode(
+        tmp_path, monkeypatch, cpu_trellis_patch):
+    """Codex R3 P0-1 on #3086: the index's shard name ``./tessera_shared_alphabets.safetensors``
+    passed the literal ``SIDECAR_NAME in shards`` check, and ``out / name`` is the sidecar's
+    path.  The exporter refuses each indexed shard that is not a bare file name before it
+    encodes or writes a shard."""
+    import export_moe_write_support as support
+    from tessera.shared_alphabet import SIDECAR_NAME
+
+    write = support._write
+
+    def indexed_as_the_sidecar(root, tensors, config=None):
+        src = write(root, tensors, config)
+        (src / "model.safetensors").rename(src / SIDECAR_NAME)
+        (src / "model.safetensors.index.json").write_text(json.dumps(
+            {"weight_map": dict.fromkeys(tensors, "./" + SIDECAR_NAME)}))
+        return src
+
+    monkeypatch.setattr(support, "_write", indexed_as_the_sidecar)
+    monkeypatch.setattr(*cpu_trellis_patch)
+    monkeypatch.setattr(export, "encode_linear_planes", partial(export.encode_linear_planes, scale_refit=0))
+    scales, plan = _nvfp4_scales(experts=2), {STACK: {"grid": "E2M1x2", "q256": 896}}
+    with pytest.raises(ValueError, match=f"shard must be a local filename: '\\./{SIDECAR_NAME}'"):
+        _export(tmp_path, monkeypatch, _nvfp4_stack_tensors(experts=2), plan, "--device", "cpu",
+                "--input-scales", str(_input_scales_file(tmp_path, scales)),
+                config=_nvfp4_config(experts=2))
+    assert not (tmp_path / "out" / SIDECAR_NAME).exists()
+    assert not (tmp_path / "out" / "config.json").exists()
+
+
+def test_a_minor_9_role_is_cut_from_its_store_spans_and_its_fetched_table():
+    """Codex R1 P1-6 on #3086: ``serving.sharding.shard_role_from_spans`` took no
+    ``shared_tables``, so the serving seam refused every minor-9 role.  A rank fetches the
+    role's spans and its one table from a ``TierStore`` (``fetch_shared_tables``) and builds
+    the shard that the self-contained unit builds, held whole and cut on both axes: the
+    decoded weights are bit-exact, and only the parent digest names the other parent."""
+    from tessera.container import parse_head
+    from tessera.decode import reconstruct_unit
+    from tessera.export import encode_linear
+    from tessera.serving.sharding import (AXIS_COLUMNS, AXIS_ROWS, RoleShard, ShardPlan, role_byte_spans,
+                                          shard_role_from_spans)
+    from tessera.serving.tier_store import (LoopbackRdmaTransport, RdmaRemoteRamdiskTier, TierStore,
+                                            fetch_shared_tables)
+    from tessera.shared_alphabet import strip_shared_alphabet
+    from tessera.tp_byte_slices import verified_generations
+
+    weights = torch.randn(48, 96, generator=torch.Generator().manual_seed(3))
+    v1 = encode_linear(weights, grid=E4M3_GRID, q256=1024, scale_refit=0, trellis_weighting="scale").blob
+    v2, key, table = strip_shared_alphabet(v1)
+    uid = parse_head(v2).manifest.branch.unit_id
+    store = TierStore([RdmaRemoteRamdiskTier(
+        LoopbackRdmaTransport({uid: v2, f"alphabet.{key}": table}, generations=verified_generations({uid: v2})),
+        memoryview(bytearray(max(len(v2), len(table)))), bandwidth_bytes_per_s=1.0)])
+    tables = fetch_shared_tables(store, {key: len(table)})
+    assert tables == {key: table}
+
+    def fetch(blob, spans, read=None):
+        fetched = {}
+        for span in spans:
+            if read is None:
+                fetched[span] = blob[span.offset_bytes:span.offset_bytes + span.length_bytes]
+            else:
+                buffer = torch.empty(span.length_bytes, dtype=torch.uint8)
+                read(span, buffer)
+                fetched[span] = buffer.numpy().tobytes()
+        return fetched
+
+    plans = [ShardPlan("m", 48, 96, 48, 96, 0, 1, None, (RoleShard("weight", 48, 0, 48, 1),)),
+             ShardPlan("m", 48, 96, 24, 96, 1, 2, AXIS_ROWS, (RoleShard("weight", 48, 24, 48, 2),)),
+             ShardPlan("m", 48, 96, 48, 32, 2, 3, AXIS_COLUMNS, (RoleShard("weight", 96, 64, 96, 3),))]
+    for plan in plans:
+        (role,) = plan.roles
+        spans = role_byte_spans(v2, plan, role)
+        got = shard_role_from_spans(v2, fetch(v2, spans, store.read_into), plan, role, shared_tables=tables)
+        want = shard_role_from_spans(v1, fetch(v1, role_byte_spans(v1, plan, role)), plan, role)
+        assert torch.equal(reconstruct_unit(got.unit, got.forests, got.code),
+                           reconstruct_unit(want.unit, want.forests, want.code)), plan.axis
+        if plan.axis is None:
+            assert got.manifest.shared_alphabet_sha256.hex() == key
+        else:
+            assert got.unit.parent_digest == parse_head(v2).manifest.manifest_digest()
+            assert got.manifest.payload_digest == want.manifest.payload_digest, plan.axis
 
 
 def test_validate_nvfp4_routed_input_scales_uses_logical_expert_and_source_projection():

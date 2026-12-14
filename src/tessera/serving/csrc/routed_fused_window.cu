@@ -12,8 +12,7 @@
 // after row ``n``, looked up in the expert's table.  The row scale multiplies
 // the fp32 accumulator once per output, after the dot, on both families: the
 // BF16 (value) family ``acc * row_scale[n]``, the E4M3 family
-// ``(acc * a_scale[row]) * row_scale[n]``. The E4M3 operation order stays
-// unchanged. The E4M3 table
+// ``(acc * a_scale[row]) * row_scale[n]``. Only a scale overflow uses FP64. The E4M3 table
 // entry ``native[codes[state]]`` is composed on the host into an f16 table
 // (exact: e4m3 -> f16 is lossless) and the fp8 activation is converted to f16
 // on the way into shared memory (also exact), so the E4M3 stack runs on the
@@ -51,14 +50,9 @@
 // an fp32 workspace ``[S, M, N]`` and ``dense_reduce_kernel`` sums the ``S``
 // partials in fixed order and applies the epilogue -- deterministic, and the
 // same fp32 operation order as the unsplit epilogue once the sum is formed.
-// On the E4M3 libraries (``MULTI``, tessera#750 WP2) one launch takes all of a
-// merged Linear's roles -- their 128-row blocks are one item list, each role's
-// planes its own tensors (``DenseRoles``) -- and the split is reduced in the
-// kernel: the last split of a tile to arrive (a per-tile arrival count) sums
-// the partials in the same fixed order and applies the same epilogue, so the
-// output is bitwise the two-launch one.  A split reduced in the kernel keeps
-// at least STAGES + 1 K chunks per item, which is what keeps an item's
-// descriptor and row-scale slot live until its fixup is done with it.
+// On the E4M3 libraries (``MULTI``, tessera#750 WP2) an unsplit launch can take
+// a merged Linear's roles -- their 128-row blocks are one item list, each
+// role's planes its own tensors (``DenseRoles``); a split launch takes one role.
 // The dense identity is ``tessera::fused_window_dense`` (``serving.native_
 // window``), decoders ``native_fused_window_dense`` / ``native_fused_window_dense_bf16``.
 //
@@ -75,8 +69,7 @@
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
 #if TESSERA_ROUTED_FUSED_FP4
-#include <cuda_fp4.h>
-#include <cfloat>
+#include "nvfp4_quant.cuh"
 #endif
 #include <cstdint>
 #include "dense_schedule.cuh"
@@ -465,7 +458,6 @@ __host__ __device__ constexpr PairKey pair_of(int tile_words, int K) {
 constexpr int BAR_FULL0 = 1;
 constexpr int BAR_EMPTY0 = 3;
 constexpr int BAR_PROD = 5;
-[[maybe_unused]] constexpr int BAR_CONS = 6;       // MULTI && SPLIT: the consumers' split fixup
 
 __device__ __forceinline__ void bar_sync(int id, int count) {
     asm volatile("bar.sync %0, %1;" :: "r"(id), "r"(count) : "memory");
@@ -539,13 +531,43 @@ __device__ __forceinline__ uint16_t bf16_bits_rn(float f) {
 __device__ __forceinline__ float bf16_bits_to_f32(uint32_t bits) {
     return __uint_as_float(bits << 16);
 }
+// Preserve the ordinary FP32 order and signed zero. If an intermediate
+// overflows, restart from both dots and apply all scales before narrowing.
+__device__ __forceinline__ float scaled_fp8(float hi, float a, float w, float lo = 0.f,
+                                            float b = 0.f, float route = 1.f) {
+    float sum = __fmul_rn(hi, a);
+    if ((lo != 0.f && b != 0.f) || !isfinite(lo) || !isfinite(b))
+        sum = __fmaf_rn(lo, b, sum);
+    const float y = __fmul_rn(sum, w);
+    if (!isfinite(y) && isfinite(w) && isfinite(hi) && isfinite(a) && isfinite(lo) && isfinite(b))
+        return float((double(hi) * a + double(lo) * b) * w * route);
+    return __fmul_rn(y, route);
+}
+
+// -89 is the first BF16 gate for which expf(-g) overflows.
+__device__ __forceinline__ __nv_bfloat16 swiglu_bf16(float g, float u) {
+    if (g >= 18.f) return __float2bfloat16_rn(__fmul_rn(g, u));
+    if (g <= -89.f && isfinite(g)) {
+        if (g < -186.f) return __float2bfloat16_rn(__fmul_rn(-0.f, u));
+        float e = expf(__fmul_rn(g, 0.25f));
+        float p = __fmul_rn(__fmul_rn(__fmul_rn(__fmul_rn(u, e), e), e), __fmul_rn(e, g));
+        float ap = fabsf(p);
+        if (ap < 0x1p-135f) return __float2bfloat16_rn(__fmul_rn(-0.f, u));
+        int low16 = int(__float_as_uint(p) & 0xffffu);
+        if (ap >= 0x1p-126f && abs(low16 - 0x8000) > 128) return __float2bfloat16_rn(p);
+        const double ed = exp(double(g));
+        return __double2bfloat16((double(g) * u) * ed / (1.0 + ed));
+    }
+    return __float2bfloat16_rn(__fmul_rn(__fdiv_rn(g, 1.f + expf(-g)), u));
+}
+
 __device__ __forceinline__ uint16_t swiglu_bits(float gate, float up, float limit) {
     float g = bf16_bits_to_f32(bf16_bits_rn(gate));
     float u = bf16_bits_to_f32(bf16_bits_rn(up));
     if (g > limit) g = limit;
     if (u > limit) u = limit;
     if (u < -limit) u = -limit;
-    return bf16_bits_rn(__fmul_rn(g / (1.0f + expf(-g)), u));
+    return __bfloat16_as_ushort(swiglu_bf16(g, u));
 }
 // The B tile is [k][n] 16-bit with n contiguous (16 chunks of 16 B per k row).
 // The swizzle keeps ldmatrix's eight k-rows of one logical chunk on eight bank
@@ -875,10 +897,7 @@ struct Params {
     int dense_sb_group;            // DENSE: consecutive superblocks per group
     float* partial;                // DENSE && SPLIT: fp32 [S, M, N] raw accumulators
     // ---- appended (tessera#750 WP2): the E4M3 libraries' dense launch (MULTI)
-    // takes a module's roles in one launch and reduces its K split in-kernel.
-    // The fields above keep their offsets, so no other launch moves.
-    int fixup;                     // MULTI && SPLIT: 1 = the last split of a tile reduces it
-    int32_t* tile_sem;             // MULTI && SPLIT && fixup: [n_blocks * superblocks] arrivals
+    // takes a module's roles in one launch.
     DenseRoles roles;              // MULTI: the module's roles (N = the module's total rows)
     unsigned long long* executed;
     // ---- appended (tessera#2560): the routed tables' expert strides, in
@@ -891,14 +910,11 @@ struct Params {
 
 [[maybe_unused]] __device__ __forceinline__ uint16_t dense_t2_bits(float2 dot, float hi, float lo, float weight,
                                                                    unsigned long long* executed, bool first_column) {
-    float sum = __fmul_rn(dot.x, hi);
-    if ((dot.y != 0.f && lo != 0.f) || !isfinite(dot.y) || !isfinite(lo))
-        sum = __fmaf_rn(dot.y, lo, sum);
     if (first_column && executed) {
         atomicAdd(executed, 1ULL);
         atomicAdd(executed + 1, 1ULL);
     }
-    return bf16_bits_rn(__fmul_rn(sum, weight));
+    return bf16_bits_rn(scaled_fp8(dot.x, hi, weight, dot.y, lo));
 }
 
 [[maybe_unused]] __device__ __forceinline__ float2 reduce_term_pair(const Params& p, long m, int n) {
@@ -954,9 +970,9 @@ __global__ void __launch_bounds__(THREADS, 1) routed_fused_kernel(const Params p
     // The activation ring (MMA8_A_RING): the routed two-run launches.
     constexpr bool A_RING = MMA8_A_RING && TWO && !DENSE;
     constexpr bool PREFETCH_A = PREFETCH_DISTANCE > 0 && !DENSE && !TWO && !A_RING;
-    // The E4M3 libraries' dense launch: a module's roles in one launch, its K
-    // split reduced in-kernel (``DenseRoles``, ``fixup``).  The value family's
-    // dense launch and every routed launch keep their code.
+    // The E4M3 libraries' dense launch: a module's roles in one launch
+    // (``DenseRoles``).  The value family's dense launch and every routed
+    // launch keep their code.
     constexpr bool MULTI = DENSE && FP8;
     // #793: only single-run MMA8 launches stage stream history.
     // Keep PREV_REGION_BYTES allocated so layout/ABI and bank mapping stay fixed.
@@ -1708,14 +1724,13 @@ __global__ void __launch_bounds__(THREADS, 1) routed_fused_kernel(const Params p
                 col0 = role_pick(p.roles.col, e);
             }
             // This warp's 16-row MMA blocks (16 routes for T1, 8 paired routes
-            // for T2) that hold a live route.  On the wide T1 superblock and
-            // on both T2 superblocks a block wholly past ``mb`` is padding:
-            // its rows are never written (the epilogue's ``r >= mb``), so its
-            // fragment loads and MMAs are skipped.  ``mb`` is warp-uniform
-            // around ``mma.sync``; every live row sees identical MMAs.  The
-            // 64-route T1 launch keeps its published code (every block live).
-            const int live = (!T2 && BMT == BM) ? MI :
-                min(MI, max(0, (mb - (WROWS / (T2 ? 2 : 1)) * mw + (T2 ? 7 : 15)) >> (T2 ? 3 : 4)));
+            // for T2) that hold a live route.  On every superblock a block
+            // wholly past ``mb`` is padding: its rows are never written (the
+            // epilogue's ``r >= mb``), so its fragment loads and MMAs are
+            // skipped, and a warp with no live block loads no B fragment.
+            // ``mb`` is warp-uniform around ``mma.sync``; every live row sees
+            // identical MMAs.  The barriers stay outside the skip.
+            const int live = min(MI, max(0, (mb - (WROWS / (T2 ? 2 : 1)) * mw + (T2 ? 7 : 15)) >> (T2 ? 3 : 4)));
             float acc[MI][4][4];
             #pragma unroll
             for (int mi = 0; mi < MI; ++mi)
@@ -1726,87 +1741,89 @@ __global__ void __launch_bounds__(THREADS, 1) routed_fused_kernel(const Params p
             for (int ic = 0; ic < nkc / L::MICROS; ++ic, ++gc) {
                 stage = gc & 1;
                 if (ic > 0) bar_sync(BAR_FULL0 + stage, THREADS);
-                #pragma unroll
-                for (int u = 0; u < L::MICROS; ++u) {
-                    const int micro = stage * L::MICROS + u;
-                    const uint8_t* A = As + micro * A_STAGE;
-                    const uint8_t* B = Bs + micro * B_STAGE_BYTES;
-                    if constexpr (FAMILY_MMA8) {
-                        // One k32 step (see E4M3 MMA LAYOUT).  acc[mi][2G + parity]:
-                        // column group G's even-n (0) and odd-n (1) MMA.
-                        uint32_t a[MI][4];
-                        #pragma unroll
-                        for (int mi = 0; mi < MI; ++mi) {
-                            if (mi >= live) break;
-                            const int row = WROWS * mw + 16 * mi + 8 * ((lane >> 3) & 1) + (lane & 7);
-                            ldmatrix_x4(a[mi], A + row * BK + (((lane >> 4) ^ ((row >> 2) & 1)) << 4));
-                        }
-                        auto load_b = [&](int G, uint32_t (&be)[2], uint32_t (&bo)[2]) {
-                            uint32_t X[4];
-                            // lane l addresses row l of matrix l >> 3: k = lane
-                            ldmatrix_x4_trans(X, B + lane * BN + ((((2 * nw + G) ^ b8swz(lane)) & 7) << 4));
-                            be[0] = __byte_perm(X[0], X[1], 0x6420);
-                            be[1] = __byte_perm(X[2], X[3], 0x6420);
-                            bo[0] = __byte_perm(X[0], X[1], 0x7531);
-                            bo[1] = __byte_perm(X[2], X[3], 0x7531);
-                        };
-                        if constexpr (MMA8_GATE_UP_B_PREFETCH && MODE == 0 && !DENSE && !TWO && RL == 4) {
-                            uint32_t be[2][2], bo[2][2];
+                if (live > 0) {
+                    #pragma unroll
+                    for (int u = 0; u < L::MICROS; ++u) {
+                        const int micro = stage * L::MICROS + u;
+                        const uint8_t* A = As + micro * A_STAGE;
+                        const uint8_t* B = Bs + micro * B_STAGE_BYTES;
+                        if constexpr (FAMILY_MMA8) {
+                            // One k32 step (see E4M3 MMA LAYOUT).  acc[mi][2G + parity]:
+                            // column group G's even-n (0) and odd-n (1) MMA.
+                            uint32_t a[MI][4];
                             #pragma unroll
-                            for (int G = 0; G < 2; ++G) load_b(G, be[G], bo[G]);
-                            #pragma unroll
-                            for (int G = 0; G < 2; ++G) {
+                            for (int mi = 0; mi < MI; ++mi) {
+                                if (mi >= live) break;
+                                const int row = WROWS * mw + 16 * mi + 8 * ((lane >> 3) & 1) + (lane & 7);
+                                ldmatrix_x4(a[mi], A + row * BK + (((lane >> 4) ^ ((row >> 2) & 1)) << 4));
+                            }
+                            auto load_b = [&](int G, uint32_t (&be)[2], uint32_t (&bo)[2]) {
+                                uint32_t X[4];
+                                // lane l addresses row l of matrix l >> 3: k = lane
+                                ldmatrix_x4_trans(X, B + lane * BN + ((((2 * nw + G) ^ b8swz(lane)) & 7) << 4));
+                                be[0] = __byte_perm(X[0], X[1], 0x6420);
+                                be[1] = __byte_perm(X[2], X[3], 0x6420);
+                                bo[0] = __byte_perm(X[0], X[1], 0x7531);
+                                bo[1] = __byte_perm(X[2], X[3], 0x7531);
+                            };
+                            if constexpr (MMA8_GATE_UP_B_PREFETCH && MODE == 0 && !DENSE && !TWO && RL == 4) {
+                                uint32_t be[2][2], bo[2][2];
                                 #pragma unroll
-                                for (int mi = 0; mi < MI; ++mi) {
-                                    if (mi >= live) break;
-                                    mma16832_e4m3(acc[mi][2 * G], a[mi], be[G]);
-                                    mma16832_e4m3(acc[mi][2 * G + 1], a[mi], bo[G]);
+                                for (int G = 0; G < 2; ++G) load_b(G, be[G], bo[G]);
+                                #pragma unroll
+                                for (int G = 0; G < 2; ++G) {
+                                    #pragma unroll
+                                    for (int mi = 0; mi < MI; ++mi) {
+                                        if (mi >= live) break;
+                                        mma16832_e4m3(acc[mi][2 * G], a[mi], be[G]);
+                                        mma16832_e4m3(acc[mi][2 * G + 1], a[mi], bo[G]);
+                                    }
+                                }
+                            } else {
+                                #pragma unroll
+                                for (int G = 0; G < 2; ++G) {
+                                    uint32_t be[2], bo[2];
+                                    load_b(G, be, bo);
+                                    #pragma unroll
+                                    for (int mi = 0; mi < MI; ++mi) {
+                                        if (mi >= live) break;
+                                        mma16832_e4m3(acc[mi][2 * G], a[mi], be);
+                                        mma16832_e4m3(acc[mi][2 * G + 1], a[mi], bo);
+                                    }
                                 }
                             }
                         } else {
                             #pragma unroll
-                            for (int G = 0; G < 2; ++G) {
-                                uint32_t be[2], bo[2];
-                                load_b(G, be, bo);
+                            for (int s = 0; s < BK / 16; ++s) {
+                                uint32_t a[MI][4];
+                                const int q = lane >> 3;
                                 #pragma unroll
                                 for (int mi = 0; mi < MI; ++mi) {
                                     if (mi >= live) break;
-                                    mma16832_e4m3(acc[mi][2 * G], a[mi], be);
-                                    mma16832_e4m3(acc[mi][2 * G + 1], a[mi], bo);
+                                    const int row = WROWS * mw + 16 * mi + 8 * (q & 1) + (lane & 7);
+                                    const int kch = 2 * s + (q >> 1);
+                                    ldmatrix_x4(a[mi], A + row * (BK * 2) + (aswz(kch, row) << 4));
+                                }
+                                uint32_t b[4][2];
+                                #pragma unroll
+                                for (int pair = 0; pair < 2; ++pair) {
+                                    const int rk = 16 * s + 8 * (q & 1) + (lane & 7);
+                                    const int ch = 4 * nw + 2 * pair + (q >> 1);
+                                    uint32_t r[4];
+                                    ldmatrix_x4_trans(r, B + rk * (BN * 2) + (bswz(ch, rk) << 4));
+                                    b[2 * pair][0] = r[0]; b[2 * pair][1] = r[1];
+                                    b[2 * pair + 1][0] = r[2]; b[2 * pair + 1][1] = r[3];
+                                }
+                                #pragma unroll
+                                for (int mi = 0; mi < MI; ++mi) {
+                                    if (mi >= live) break;
+                                    #pragma unroll
+                                    for (int nt = 0; nt < 4; ++nt) mma16816<FP8>(acc[mi][nt], a[mi], b[nt]);
                                 }
                             }
                         }
-                    } else {
-                        #pragma unroll
-                        for (int s = 0; s < BK / 16; ++s) {
-                            uint32_t a[MI][4];
-                            const int q = lane >> 3;
-                            #pragma unroll
-                            for (int mi = 0; mi < MI; ++mi) {
-                                if (mi >= live) break;
-                                const int row = WROWS * mw + 16 * mi + 8 * (q & 1) + (lane & 7);
-                                const int kch = 2 * s + (q >> 1);
-                                ldmatrix_x4(a[mi], A + row * (BK * 2) + (aswz(kch, row) << 4));
-                            }
-                            uint32_t b[4][2];
-                            #pragma unroll
-                            for (int pair = 0; pair < 2; ++pair) {
-                                const int rk = 16 * s + 8 * (q & 1) + (lane & 7);
-                                const int ch = 4 * nw + 2 * pair + (q >> 1);
-                                uint32_t r[4];
-                                ldmatrix_x4_trans(r, B + rk * (BN * 2) + (bswz(ch, rk) << 4));
-                                b[2 * pair][0] = r[0]; b[2 * pair][1] = r[1];
-                                b[2 * pair + 1][0] = r[2]; b[2 * pair + 1][1] = r[3];
-                            }
-                            #pragma unroll
-                            for (int mi = 0; mi < MI; ++mi) {
-                                if (mi >= live) break;
-                                #pragma unroll
-                                for (int nt = 0; nt < 4; ++nt) mma16816<FP8>(acc[mi][nt], a[mi], b[nt]);
-                            }
-                        }
-                    }
-                }  // original per-accumulator K32 order: u0, then u1
+                    }  // original per-accumulator K32 order: u0, then u1
+                }
                 bar_arrive(BAR_EMPTY0 + stage, THREADS);
             }
             // ------------------------------------------------------ epilogue
@@ -1899,8 +1916,8 @@ __global__ void __launch_bounds__(THREADS, 1) routed_fused_kernel(const Params p
                                 float g = accv(mi, sg, c, hr);
                                 float u = accv(mi, sg + NSEG / 2, c, hr);
                                 if constexpr (FP8) {
-                                    g = __fmul_rn(__fmul_rn(g, a_s), wsc[slot * BN + cb + c]);
-                                    u = __fmul_rn(__fmul_rn(u, a_s), wsc[slot * BN + cb + 16 + c]);
+                                    g = scaled_fp8(g, a_s, wsc[slot * BN + cb + c]);
+                                    u = scaled_fp8(u, a_s, wsc[slot * BN + cb + 16 + c]);
                                 } else {
                                     // the row scale on the fp32 accumulator, after the dot
                                     g = __fmul_rn(g, wsc[slot * BN + cb + c]);
@@ -1922,7 +1939,7 @@ __global__ void __launch_bounds__(THREADS, 1) routed_fused_kernel(const Params p
                             #pragma unroll
                             for (int c = 0; c < SEGW; ++c) {
                                 float y = accv(mi, sg, c, hr);
-                                if constexpr (FP8) y = __fmul_rn(__fmul_rn(y, a_s), wsc[slot * BN + cb + c]);
+                                if constexpr (FP8) y = scaled_fp8(y, a_s, wsc[slot * BN + cb + c]);
                                 else y = __fmul_rn(y, wsc[slot * BN + cb + c]);
                                 w[c >> 1] |= (uint32_t)bf16_bits_rn(y) << (16 * (c & 1));
                             }
@@ -1942,86 +1959,13 @@ __global__ void __launch_bounds__(THREADS, 1) routed_fused_kernel(const Params p
                             #pragma unroll
                             for (int c = 0; c < SEGW; ++c) {
                                 float y = accv(mi, sg, c, hr);
-                                if constexpr (FP8) y = __fmul_rn(__fmul_rn(y, a_s), wsc[slot * BN + cb + c]);
-                                else y = __fmul_rn(y, wsc[slot * BN + cb + c]);
-                                if (!DENSE && p.mul_weight) y = __fmul_rn(y, rw);
+                                const float wscale = wsc[slot * BN + cb + c];
+                                if constexpr (FP8) y = scaled_fp8(y, a_s, wscale, 0.f, 0.f, rw);
+                                else y = __fmul_rn(__fmul_rn(y, wscale), rw);
                                 w[c >> 1] |= (uint32_t)bf16_bits_rn(y) << (16 * (c & 1));
                             }
                             const long col = col0 + n0 + cb;
                             store_seg(out + (long)flat * p.out_stride + col, w);
-                        }
-                    }
-                }
-            }
-            if constexpr (MULTI && SPLIT) {
-                if (p.fixup) {
-                    // The split fixup.  Every split of a tile has written its
-                    // raw partial; the one that arrives last sums the S
-                    // partials in split order from 0.f -- dense_reduce_kernel's
-                    // operation order -- and applies the epilogue, so the
-                    // output is bitwise the two-launch one.  ``wsc[slot]`` is
-                    // still this item's: every item has at least STAGES + 1
-                    // chunks (the host refuses a split that leaves fewer), so
-                    // the producers cannot reach item + 2's slot before the
-                    // consumers start item + 1.
-                    __threadfence();
-                    bar_sync(BAR_CONS, THREADS - PRODUCER_THREADS);
-                    if (tid == PRODUCER_THREADS) {
-                        const int sb = desc[slot * 8 + 2];
-                        const int tile = (role_pick(p.roles.block0, e) + nb) * dense_nsb + sb;
-                        const int before = atomicAdd(p.tile_sem + tile, 1);
-                        __threadfence();
-                        claim[1] = before == p.k_split - 1;
-                    }
-                    bar_sync(BAR_CONS, THREADS - PRODUCER_THREADS);
-                    if (claim[1]) {
-                        #pragma unroll
-                        for (int mi = 0; mi < MI; ++mi) {
-                            #pragma unroll
-                            for (int hr = 0; hr < (T2 ? 1 : 2); ++hr) {
-                                const int r = (WROWS * mw + 16 * mi) / (T2 ? 2 : 1) + 8 * hr + (lane >> 2);
-                                if (r >= mb) continue;
-                                const int pos = pos0 + r;
-                                const float a_s = p.a_scale[pos];
-                                #pragma unroll
-                                for (int sg = 0; sg < NSEG; ++sg) {
-                                    const int cb = 32 * nw + SEGSTRIDE * sg + SEGW * q4;
-                                    if (n0 + cb >= n_role) continue;
-                                    if constexpr (T2) {
-                                        const int col = col0 + n0 + cb;
-                                        uint32_t w[SEGW / 2] = {};
-                                        #pragma unroll
-                                        for (int c = 0; c < SEGW; ++c) {
-                                            const auto dot = reduce_term_pair(p, pos, col + c);
-                                            const auto bits = dense_t2_bits(dot, a_s, p.a_scale[(long)p.rows_x + pos],
-                                                                            wsc[slot * BN + cb + c], p.executed, col + c == 0);
-                                            w[c >> 1] |= uint32_t(bits) << (16 * (c & 1));
-                                        }
-                                        store_seg(out + (long)pos * p.out_stride + col, w);
-                                    } else {
-                                        float y[SEGW];
-                                        #pragma unroll
-                                        for (int c = 0; c < SEGW; ++c) y[c] = 0.f;
-                                        for (int s = 0; s < p.k_split; ++s) {
-                                            const float* src = p.partial + ((long)s * p.rows_x + pos) * p.N + col0 + n0 + cb;
-                                            if constexpr (SEGW == 4) {
-                                                const float4 v = __ldcg(reinterpret_cast<const float4*>(src));
-                                                y[0] += v.x; y[1] += v.y; y[2] += v.z; y[3] += v.w;
-                                            } else {
-                                                const float2 v = __ldcg(reinterpret_cast<const float2*>(src));
-                                                y[0] += v.x; y[1] += v.y;
-                                            }
-                                        }
-                                        uint32_t w[SEGW / 2] = {};
-                                        #pragma unroll
-                                        for (int c = 0; c < SEGW; ++c) {
-                                            const float v = __fmul_rn(__fmul_rn(y[c], a_s), wsc[slot * BN + cb + c]);
-                                            w[c >> 1] |= (uint32_t)bf16_bits_rn(v) << (16 * (c & 1));
-                                        }
-                                        store_seg(out + (long)pos * p.out_stride + col0 + n0 + cb, w);
-                                    }
-                                }
-                            }
                         }
                     }
                 }
@@ -2426,7 +2370,7 @@ unsigned vector_grid(int64_t vectors) {
 
 // Return the grid for the separate reduction. Empty work still makes its terminal claims.
 unsigned check_dense_output(const torch::Tensor& out, const torch::Tensor& partial, const torch::Tensor& counter,
-                            int64_t M, int64_t N, int64_t split, int64_t bm, int64_t blocks, int64_t grid, bool fixup, int terms = 1) {
+                            int64_t M, int64_t N, int64_t split, int64_t bm, int64_t blocks, int64_t grid, int terms = 1) {
     check_counter(counter);
     TORCH_CHECK(M <= CLAIM_MAX, "x rows must fit int32");
     TORCH_CHECK(out.is_cuda() && out.dim() == 2 && out.scalar_type() == torch::kBFloat16
@@ -2434,17 +2378,12 @@ unsigned check_dense_output(const torch::Tensor& out, const torch::Tensor& parti
                 && out.stride(0) % 2 == 0, "out must be a bf16 [M, N] view with unit column stride and an even row stride");
     const int64_t nsb = ceil_blocks(M, bm);
     check_work(nsb, split, blocks, grid);
-    check_alignment(out, split > 1 && !fixup ? 8 : 4, "out");
+    check_alignment(out, split > 1 ? 8 : 4, "out");
     if (split == 1) return 0;
-    check_alignment(partial, fixup && !FAMILY_MMA8 ? 8 : 16, "partial");
+    check_alignment(partial, 16, "partial");
     TORCH_CHECK(partial.is_cuda() && partial.scalar_type() == torch::kFloat32 && partial.is_contiguous()
                 && partial.numel() % split == 0 && partial.numel() / split == M * N * terms,
                 "partial must be contiguous fp32 [S, M, N]");
-    if (fixup) {
-        TORCH_CHECK(counter.numel() >= 1 + blocks * nsb, "an in-kernel split fixup needs ",
-                    1 + blocks * nsb, " zeroed counter slots: one work counter and one arrival count per tile");
-        return 0;
-    }
     TORCH_CHECK(out.stride(0) % 4 == 0, "a split-K launch needs out's row stride to be a multiple of 4 elements");
     return vector_grid(M * (N / 4));
 }
@@ -2526,7 +2465,7 @@ __global__ void dense_reduce_kernel(const float* __restrict__ partial, const flo
     if constexpr (FP8) {
         const float a_s = a_scale[m];
         #pragma unroll
-        for (int i = 0; i < 4; ++i) y[i] = __fmul_rn(__fmul_rn(y[i], a_s), wscale[n + i]);
+        for (int i = 0; i < 4; ++i) y[i] = scaled_fp8(y[i], a_s, wscale[n + i]);
     } else {
         #pragma unroll
         for (int i = 0; i < 4; ++i) y[i] = __fmul_rn(y[i], wscale[n + i]);
@@ -2787,55 +2726,7 @@ __device__ __forceinline__ ColMap4 col_map4(const int32_t* d, int n_lo, int w_hi
     return m;
 }
 
-// Quantize one full row per CTA. The second pass reads the FP32 residual.
-template <bool LOW>
-__global__ void quantize_term(const __nv_bfloat16* x, float* residual, uint8_t* q,
-                              uint8_t* sf, float* globals, int k) {
-    constexpr int threads = 256;
-    __shared__ float peaks[threads / 32];
-    const int tid = threadIdx.x;
-    const long start = (long)blockIdx.x * k;
-    auto value = [&](int col) {
-        return LOW ? residual[start + col] : __bfloat162float(x[start + col]);
-    };
-    float peak = 0;
-    for (int i = tid; i < k; i += threads) {
-        float v = value(i);
-        if (!isfinite(v)) __trap();
-        peak = fmaxf(peak, fabsf(v));
-    }
-    for (int d = 16; d; d >>= 1) peak = fmaxf(peak, __shfl_xor_sync(0xffffffff, peak, d));
-    if (!(tid & 31)) peaks[tid >> 5] = peak;
-    __syncthreads();
-    peak = (tid & 31) < threads / 32 ? peaks[tid & 31] : 0.f;
-    for (int d = 4; d; d >>= 1) peak = fmaxf(peak, __shfl_xor_sync(0xffffffff, peak, d, 8));
-    peak = __shfl_sync(0xffffffff, peak, 0);
-    float a = __fdiv_rn(peak, 2688.f) == 0 ? 1.f : fminf(FLT_MAX, __fdiv_rn(2688.f, peak));
-    const long row = (LOW ? (long)gridDim.x : 0) + blockIdx.x;
-    if (!tid) globals[row] = a;
-    for (int pair = tid; pair < k / 2; pair += threads) {
-        float l = value(2 * pair), h = value(2 * pair + 1);
-        float group = fmaxf(fabsf(l), fabsf(h));
-        for (int d = 4; d; d >>= 1) group = fmaxf(group, __shfl_xor_sync(0xffffffff, group, d, 8));
-        __nv_fp8_e4m3 scale(__fmul_rn(__fdiv_rn(group, 6.f), a));
-        float f = float(scale);
-        long index = row * (k / 2) + pair;
-        if (!(pair & 7)) sf[index / 8] = scale.__x;
-        float2 v = f ? make_float2(__fdiv_rn(l * a, f), __fdiv_rn(h * a, f)) : make_float2(0, 0);
-        uint8_t bits = __nv_cvt_float2_to_fp4x2(v, __NV_E2M1, cudaRoundNearest);
-        q[index] = bits;
-        if constexpr (!LOW) {
-            auto subtract = [&](float input, uint8_t nibble) {
-                __nv_fp4_e2m1 code;
-                code.__x = nibble;
-                return __fsub_rn(input, fminf(FLT_MAX, fmaxf(-FLT_MAX, __fdiv_rn(float(code) * f, a))));
-            };
-            residual[start + 2 * pair] = subtract(l, bits & 15);
-            residual[start + 2 * pair + 1] = subtract(h, bits >> 4);
-        }
-    }
-}
-
+// Both terms in one launch of the shared register-resident quantizer.
 std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> quantize_t2(torch::Tensor x) {
     TORCH_CHECK(x.is_cuda() && x.dim() == 2 && x.scalar_type() == torch::kBFloat16,
                 "x must be CUDA bf16 [M, K]");
@@ -2847,17 +2738,11 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> quantize_t2(torch::Tenso
     auto q = torch::empty({2, m, k / 2}, x.options().dtype(torch::kUInt8));
     auto sf = torch::empty({2, m, k / 16}, q.options());
     auto a = torch::empty({2, m}, x.options().dtype(torch::kFloat32));
-    if (m) {
-        auto residual = torch::empty({m, k}, a.options());
-        auto stream = at::cuda::getCurrentCUDAStream();
-        auto input = reinterpret_cast<const __nv_bfloat16*>(x.data_ptr());
-        quantize_term<false><<<m, 256, 0, stream>>>(input, residual.data_ptr<float>(), q.data_ptr<uint8_t>(),
-                                                   sf.data_ptr<uint8_t>(), a.data_ptr<float>(), k);
-        C10_CUDA_KERNEL_LAUNCH_CHECK();
-        quantize_term<true><<<m, 256, 0, stream>>>(input, residual.data_ptr<float>(), q.data_ptr<uint8_t>(),
-                                                  sf.data_ptr<uint8_t>(), a.data_ptr<float>(), k);
-        C10_CUDA_KERNEL_LAUNCH_CHECK();
-    }
+    if (m)
+        tessera::nvfp4_quant::launch_quantize<false>(
+            reinterpret_cast<const __nv_bfloat16*>(x.data_ptr()), q.data_ptr<uint8_t>(), sf.data_ptr<uint8_t>(),
+            a.data_ptr<float>(), nullptr, nullptr, nullptr, (int)m, 1, (int)k, 2, x.get_device(),
+            at::cuda::getCurrentCUDAStream());
     return {q, sf, a};
 }
 
@@ -3387,7 +3272,7 @@ __global__ void __launch_bounds__(THREADS, 1) routed_fused_fp4_kernel(const Para
         }
     } else {
         // ------------------------------------------------------------ consumers
-        // Warp (mw, nw): routes 32 mw .. + 31 of the superblock, B rows 64 nw
+        // Warp (mw, nw): A rows 32 mw .. + 31 of the superblock, B rows 64 nw
         // .. + 63 of the item (gate/up: 32 gate rows then the same 32 up rows).
         const int cw = (tid - PRODUCER_THREADS) >> 5;
         const int mw = cw >> 2;
@@ -3407,13 +3292,7 @@ __global__ void __launch_bounds__(THREADS, 1) routed_fused_fp4_kernel(const Para
             // ``mb`` is never stored, so its loads and MMAs are skipped (the
             // branch is warp-uniform, and a live row sees the same MMAs).
             const int live = min(MI, max(0, ((T2 ? 2 * mb : mb) - WROWS * mw + 15) >> 4));
-            float acc[MI][8][4];
-            #pragma unroll
-            for (int mi = 0; mi < MI; ++mi)
-                #pragma unroll
-                for (int t = 0; t < 8; ++t)
-                    #pragma unroll
-                    for (int i = 0; i < 4; ++i) acc[mi][t][i] = 0.f;
+            float acc[MI][8][4] = {};
             for (int ic = 0; ic < nkc; ++ic, ++gc) {
                 stage = gc & 1;
                 if (ic > 0) bar_sync(BAR_FULL0 + stage, THREADS);
@@ -3453,7 +3332,7 @@ __global__ void __launch_bounds__(THREADS, 1) routed_fused_fp4_kernel(const Para
                 bar_arrive(BAR_EMPTY0 + stage, THREADS);
             }
             // ------------------------------------------------------ epilogue
-            // acc[mi][t][2 hr + c]: route row 32 mw + 16 mi + 8 hr + (lane >> 2),
+            // acc[mi][t][2 hr + c]: A row 32 mw + 16 mi + 8 hr + (lane >> 2),
             // B row 64 nw + 8 t + 2 (lane & 3) + c.  Gate/up: tile t < 4 is gate
             // row 32 nw + 8 t + ..., tile t + 4 the same up row.
             const int q4 = lane & 3;
@@ -3768,8 +3647,8 @@ struct TermInputs {
 // at a runtime rate, and the window state is the last 14 bits of the column's
 // stream ending after the row (the E2M1 family: the tuple), preceded by the
 // previous tile's last word, the cut's start state, or zero.  The value is the
-// table entry times the row scale (E2M1: e2m1 x (ue4m3 x global)), rounded once
-// to BF16.  An ID outside [0, N) writes a zero row and reads no plane; a run
+// table entry times the row scale, rounded to BF16. If an E2M1 scale
+// overflows, apply the global factor last.  An ID outside [0, N) writes a zero row and reads no plane; a run
 // pair or column rank that would address outside the role writes zeros, so the
 // launch never traps.  The descriptor bytes are a block permutation by
 // construction (``block_desc``, ``chunk_desc``).  One launch, no host synchronisation, graph-capturable.
@@ -3854,17 +3733,21 @@ __device__ __forceinline__ bool gather_weight(const GatherParams& g, int n, int 
     const float mag = e ? __uint_as_float(((e + 126u) << 23) | (mant << 22)) : 0.5f * float(mant);
     const uint32_t sb = g.plane[int64_t(c.col >> 4) * (g.N >> 1) + (n >> 1)];
     const float value = (nib & 8u) ? -mag : mag;
-    const float scale = __fmul_rn(gather_e4m3(g.lut[(n & 1) ? sb & 15u : sb >> 4]), g.scale[0]);
+    const float group = gather_e4m3(g.lut[(n & 1) ? sb & 15u : sb >> 4]);
+    const float scale = __fmul_rn(group, g.scale[0]);
+    // The E2M1 times UE4M3 product is exact in FP32.
+    const float result = isinf(scale) ? __fmul_rn(__fmul_rn(value, group), g.scale[0])
+                                      : __fmul_rn(value, scale);
 #else
     if (!gather_map(g, j, c) || !gather_state(g, c, n, state)) return false;
     float value;
     if constexpr (FAMILY_MMA8) value = gather_e4m3(static_cast<const uint8_t*>(g.table)[state]);
     else if constexpr (FAMILY_FP8) value = __half2float(__ushort_as_half(static_cast<const uint16_t*>(g.table)[state]));
     else value = bf16_bits_to_f32(static_cast<const uint16_t*>(g.table)[state]);
-    const float scale = g.scale[n];
+    const float result = __fmul_rn(value, g.scale[n]);
 #endif
     col = c.col;
-    bits = bf16_bits_rn(__fmul_rn(value, scale));
+    bits = bf16_bits_rn(result);
     return true;
 }
 
@@ -4140,12 +4023,10 @@ void routed_fused_forward(
 // The dense launch: the roles of a dense Linear (route m = row m, no weight)
 // into ``out``, a ``[M, sum(N_r)]`` view whose rows may be strided, role r at
 // column ``sum(N_<r)``.  ``k_split`` > 1 accumulates each split's K range into
-// ``partial`` ([S, M, sum(N_r)] fp32); ``fixup`` reduces it in-kernel (the
-// last split of a tile to arrive, tessera#750 WP2; the E4M3 libraries only,
-// arrival counts in ``counter[1 ..]``), otherwise ``dense_reduce_kernel``
-// reduces it after the launch (one role).  Both sum in split order from 0.f.
-// More than one role needs the E4M3 libraries' launch (``DenseRoles``).  The
-// caller zeroes ``counter`` in-stream before the call.
+// ``partial`` ([S, M, sum(N_r)] fp32), and ``dense_reduce_kernel`` reduces it
+// after the launch (one role), in split order from 0.f.  More than one role
+// needs the E4M3 libraries' launch (``DenseRoles``).  The caller zeroes
+// ``counter`` in-stream before the call.
 template<bool T2 = false>
 void dense_launch(
     bool fp8, const torch::Tensor& x, const torch::Tensor& a_scale,
@@ -4153,7 +4034,7 @@ void dense_launch(
     c10::ArrayRef<torch::Tensor> inits, c10::ArrayRef<torch::Tensor> has_inits,
     c10::ArrayRef<torch::Tensor> wscales, c10::ArrayRef<torch::Tensor> runs,
     c10::ArrayRef<torch::Tensor> bdescs, int64_t tile_words, int64_t slot_words, const torch::Tensor& counter,
-    int64_t k_split, const torch::Tensor& partial, const torch::Tensor& out, int64_t grid, int64_t bm, bool fixup,
+    int64_t k_split, const torch::Tensor& partial, const torch::Tensor& out, int64_t grid, int64_t bm,
     const torch::Tensor& executed = {}, bool zero_counter = false) {
     TORCH_CHECK(fp8 == FAMILY_FP8, "this library serves the ", FAMILY_FP8 ? "E4M3" : "value",
                 " family only; the other family's library is a separate native extension");
@@ -4175,7 +4056,6 @@ void dense_launch(
                 && (int)wscales.size() == R && (int)runs.size() == R && (int)bdescs.size() == R,
                 "every role plane takes one tensor per role");
     TORCH_CHECK(R == 1 || FAMILY_FP8, "more than one role per launch is the E4M3 libraries' dense launch");
-    TORCH_CHECK(!fixup || FAMILY_FP8, "the in-kernel split fixup is the E4M3 libraries' dense launch");
     if (fp8) {
         TORCH_CHECK(x.scalar_type() == torch::kFloat8_e4m3fn, "the E4M3 family takes an e4m3 x");
         TORCH_CHECK(a_scale.is_cuda() && a_scale.scalar_type() == torch::kFloat32
@@ -4243,20 +4123,11 @@ void dense_launch(
     // launch's bound on the same protocol (tessera#805).
     TORCH_CHECK(k_split >= 1 && k_split <= nk / 2, "k_split must be in [1, K / ", 2 * BK,
                 "]: every split item keeps two K chunks, so no descriptor slot is rewritten before it is read");
-    // Every item of a split the kernel reduces itself keeps at least
-    // STAGES + 1 chunks: the producers run at most STAGES chunks ahead of the
-    // consumers, so a slot two items back (its descriptor, its row scales) is
-    // never rewritten before the fixup has finished with it.  A split reduced
-    // after the launch (``fixup`` false: the one-role entry) keeps the bound
-    // of the check above (tessera#805): two chunks per item, K / (2 * BK).
-    TORCH_CHECK(k_split == 1 || !fixup || k_split <= nk / (STAGES + 1), "k_split ", k_split,
-                " leaves a split fewer than ", STAGES + 1, " of the ", nk,
-                " K chunks; the in-kernel fixup takes at most ", nk / (STAGES + 1));
     TORCH_CHECK(has_width(FAMILY_FP8, FAMILY_MMA8, 2, bm) && (bm == BM || k_split == 1), "bm ", bm,
                 ": the dense launch takes ", BM, "-row superblocks, or ", BM_WIDE,
                 " unsplit in the E4M3 family's library");
-    TORCH_CHECK(k_split == 1 || fixup || R == 1, "a split reduced after the launch takes one role");
-    const unsigned reduce_grid = check_dense_output(out, partial, counter, M, n_total, k_split, T2 ? bm / 2 : bm, blocks_total, grid, fixup, T2 ? 2 : 1);
+    TORCH_CHECK(k_split == 1 || R == 1, "a split reduced after the launch takes one role");
+    const unsigned reduce_grid = check_dense_output(out, partial, counter, M, n_total, k_split, T2 ? bm / 2 : bm, blocks_total, grid, T2 ? 2 : 1);
     if constexpr (T2) {
         TORCH_CHECK(k_split == 1 || (partial.dim() == 4 && partial.size(0) == k_split &&
                     partial.size(1) == M && partial.size(2) == n_total && partial.size(3) == 2),
@@ -4307,8 +4178,6 @@ void dense_launch(
     p.rows_x = (int)M;
     p.k_split = (int)k_split;
     p.partial = k_split > 1 ? partial.data_ptr<float>() : nullptr;
-    p.fixup = (k_split > 1 && fixup) ? 1 : 0;
-    p.tile_sem = p.fixup ? counter.data_ptr<int32_t>() + 1 : nullptr;
     p.roles = roles;
     if constexpr (T2) {
         if (executed.defined()) p.executed = reinterpret_cast<unsigned long long*>(executed.data_ptr<int64_t>());
@@ -4350,21 +4219,9 @@ void dense_forward(
                  c10::ArrayRef<torch::Tensor>(&table, 1), c10::ArrayRef<torch::Tensor>(&init, 1),
                  c10::ArrayRef<torch::Tensor>(&has_init, 1), c10::ArrayRef<torch::Tensor>(&wscale, 1),
                  c10::ArrayRef<torch::Tensor>(&runs, 1), c10::ArrayRef<torch::Tensor>(&bdesc, 1),
-                 tile_words, slot_words, counter, k_split, partial, out, grid, bm, false);
+                 tile_words, slot_words, counter, k_split, partial, out, grid, bm);
 }
 
-// A merged Linear's roles in one launch, the split reduced in-kernel: the E4M3
-// libraries' dense entry (tessera#750 WP2).
-void dense_forward_roles(
-    bool fp8, torch::Tensor x, torch::Tensor a_scale,
-    std::vector<torch::Tensor> words, std::vector<torch::Tensor> tables, std::vector<torch::Tensor> inits,
-    std::vector<torch::Tensor> has_inits, std::vector<torch::Tensor> wscales, std::vector<torch::Tensor> runs,
-    std::vector<torch::Tensor> bdescs, int64_t tile_words, int64_t slot_words, torch::Tensor counter,
-    int64_t k_split, torch::Tensor partial, torch::Tensor out, int64_t grid, int64_t bm, bool fixup) {
-    TORCH_CHECK(FAMILY_FP8, "dense_forward_roles is the E4M3 libraries' entry");
-    dense_launch(fp8, x, a_scale, words, tables, inits, has_inits, wscales, runs, bdescs, tile_words, slot_words,
-                 counter, k_split, partial, out, grid, bm, fixup);
-}
 #if TESSERA_ROUTED_FUSED_FP8
 std::tuple<at::Tensor, at::Tensor> quantize_t2_packed(const at::Tensor& x, bool pad) {
     if (x.dim() != 2 || x.size(0) != 0) return tessera_two_term_fp8_quant::packed(x, pad);
@@ -4381,9 +4238,9 @@ void dense_forward_roles_t2(
     std::vector<torch::Tensor> inits, std::vector<torch::Tensor> has_inits, std::vector<torch::Tensor> wscales,
     std::vector<torch::Tensor> runs, std::vector<torch::Tensor> bdescs, int64_t tile_words, int64_t slot_words,
     torch::Tensor counter, int64_t split, torch::Tensor partial, torch::Tensor out, int64_t grid,
-    int64_t bm, bool fixup, std::optional<torch::Tensor> executed, bool zero_counter) {
+    int64_t bm, std::optional<torch::Tensor> executed, bool zero_counter) {
     dense_launch<true>(true, x, scale, words, tables, inits, has_inits, wscales, runs, bdescs, tile_words,
-                       slot_words, counter, split, partial, out, grid, bm, fixup,
+                       slot_words, counter, split, partial, out, grid, bm,
                        executed.value_or(torch::Tensor()), zero_counter);
 }
 #endif
@@ -4551,7 +4408,7 @@ void dense_forward_fp4(
                 "]: every split item keeps two K chunks, so no descriptor slot is rewritten before it is read");
     const int blocks = (int)ceil_blocks(N, fp4::BN);
     const unsigned reduce_grid = check_dense_output(out, partial, counter, M, N, k_split, T2 ? fp4::BM_T2 : BM,
-                                                   blocks, grid, false, T2 ? 2 : 1);
+                                                   blocks, grid, T2 ? 2 : 1);
     fp4::check_fp4_slot(2, slot_words, x);
 
     fp4::Params p{};
@@ -4739,7 +4596,6 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("quantize_t2_packed", &quantize_t2_packed,
           pybind11::arg("x"), pybind11::arg("pad_zero_row") = false);
 #endif
-    if constexpr (FAMILY_FP8) m.def("dense_forward_roles", &dense_forward_roles);
     m.attr("MAX_ROLES") = MAX_ROLES;
     m.attr("STAGES") = STAGES;
     m.attr("BM") = BM;

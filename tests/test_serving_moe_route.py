@@ -27,10 +27,25 @@ from serving_moe_route_support import (
 )
 
 
-def test_the_expert_stack_decodes_to_the_stock_pair_byte_for_byte():
+@pytest.mark.parametrize("minor", [7, 9])
+def test_the_expert_stack_decodes_to_the_stock_pair_byte_for_byte(minor, monkeypatch):
     """Gate at rows [0:N], up at [N:2N] -- the order RoutedExperts._load_w13
     narrows to -- and every byte is materialize_stock's."""
     w13_blobs, w2_blobs, scheme, reference = _stack()
+    if minor == 9:
+        from tessera.fused import pack_fused, parse_fused
+        from tessera.shared_alphabet import strip_shared_alphabet
+
+        tables = {}
+        def share(blob):
+            member, = parse_fused(blob)
+            stripped, key, tables_value = strip_shared_alphabet(member.blob)
+            tables[key] = tables_value
+            return pack_fused([(member.name, member.rows, stripped)])
+
+        w13_blobs = [[share(blob) for blob in pair] for pair in w13_blobs]
+        w2_blobs = [share(blob) for blob in w2_blobs]
+        monkeypatch.setattr(moe_route, "checkpoint_shared_tables", lambda: tables)
     declared = validate_tessera_moe_scheme(scheme, "m")
     prepared = moe_route.prepare_tessera_moe_experts(
         {"w13": w13_blobs, "w2": [[b] for b in w2_blobs]}, declared, "m", device="cpu")
