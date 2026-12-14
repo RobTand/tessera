@@ -191,7 +191,8 @@ class A4Fragment:
         # index plane before caching its bounds, including for direct construction.
         for name in ("expert_offsets", "rate_offsets", "kperm", "table_index"):
             plane = getattr(self, name)
-            if plane is not None and plane.is_inference():
+            # Cloning can erase a bad stride or a lazy sign before the ABI check.
+            if plane is not None and plane.is_inference() and plane.is_contiguous() and not plane.is_neg():
                 with torch.inference_mode(False):
                     object.__setattr__(self, name, plane.clone())
 
