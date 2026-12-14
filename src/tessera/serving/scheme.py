@@ -1025,7 +1025,8 @@ def checked_activation_map(family, fields, target, contract=None):
             required = FP8_T2 if tied and operator == FP8_T1_UNFLOORED else operator
             if (contract is None and family == TESSERA_NVFP4 and operator == BF16_ACTIVATION_CONTRACT and not tied
                     and token in platforms and launch_pairs(family, platform=token, activation_contract=operator,
-                                                           structure=fields.get("structure", STRUCTURE_DENSE))):
+                                                           structure=fields.get("structure", STRUCTURE_DENSE),
+                                                           include_experimental=True)):
                 # Local RDNA dispatch support does not qualify an export or a runtime cell.
                 continue
             if required not in platforms.get(token, {}).get("activation_contracts", {}).get(payload, ()):

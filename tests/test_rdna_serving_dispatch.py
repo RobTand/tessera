@@ -187,7 +187,9 @@ def test_rdna_launch_spec_and_platform_filter():
     assert set(RDNA_REGDIRECT_PAIRS) == {(row["symbol"], row["decoder"]) for launches in spec.ROUTE_LAUNCHES.values()
                                            for row in launches if row["decoder"] in RDNA_REGDIRECT_DECODERS}
     assert RDNA_REGDIRECT_DECODERS <= telemetry.DECODERS
-    assert not set(RDNA_REGDIRECT_PAIRS) & spec.EXPERIMENTAL_LAUNCHES  # left at contract v82
+    experimental_a4 = {RDNA_DENSE_A4_BF16_PAIR, RDNA_ROUTED_A4_BF16_PAIR}
+    assert not (set(RDNA_REGDIRECT_PAIRS) - experimental_a4) & spec.EXPERIMENTAL_LAUNCHES  # left at contract v82
+    assert experimental_a4 <= spec.EXPERIMENTAL_LAUNCHES
     assert bf16_route.DENSE_RDNA_LAUNCH == RDNA_DENSE_BF16_PAIR
     assert bf16_route.DENSE_RDNA_LAUNCH in bf16_route.DENSE_LAUNCHES
     assert fp8_route.DENSE_RDNA_LAUNCH == RDNA_DENSE_FP8_PAIR
@@ -211,10 +213,16 @@ def test_rdna_launch_spec_and_platform_filter():
         assert len(rows) == len(expected_pairs)
         assert all(row["lane"] == expected_lane and row["activation_contract"] == contract for row in rows)
         for structure in (spec.STRUCTURE_DENSE, spec.STRUCTURE_ROUTED_MOE):
-            # Out of EXPERIMENTAL_LAUNCHES since contract v82: the gfx1201 cells name them.
-            # Which platforms a cell may name them on is the receipts' question
-            # (tests/test_gfx1201_v82_census.py), not this table's.
-            assert spec.qualification_launch_pairs(family, structure=structure, platform="gfx1201") & expected_pairs
+            if expected_pairs <= experimental_a4:
+                assert not (spec.qualification_launch_pairs(
+                    family, structure=structure, platform="gfx1201") & expected_pairs)
+                assert spec.launch_pairs(
+                    family, structure=structure, platform="gfx1201", include_experimental=True) & expected_pairs
+            else:
+                # Out of EXPERIMENTAL_LAUNCHES since contract v82: the gfx1201 cells name them.
+                # Which platforms a cell may name them on is the receipts' question
+                # (tests/test_gfx1201_v82_census.py), not this table's.
+                assert spec.qualification_launch_pairs(family, structure=structure, platform="gfx1201") & expected_pairs
 
     for _sym, decoder in RDNA_REGDIRECT_PAIRS:
         for ok in ("gfx1151", "gfx1201", None, ""):

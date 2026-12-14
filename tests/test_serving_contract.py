@@ -2200,3 +2200,30 @@ def test_triton_e4m3_qualification_platform(platform, suffix):
         pairs = scheme.qualification_launch_pairs(scheme.TESSERA_FP8, structure=structure, platform=platform)
         expected = {(symbol, "native_window_gemm" if structure == "dense" else "native_window_moe_compact")}
         assert {pair for pair in pairs if pair[0] == symbol} == (set() if suffix else expected)
+
+
+def test_unattested_rdna_a4_bf16_pairs_are_experimental_and_refused(contract):
+    from tessera.serving import dispatch_spec as spec
+
+    w4a16 = {spec.RDNA_DENSE_A4_BF16_PAIR, spec.RDNA_ROUTED_A4_BF16_PAIR}
+    assert w4a16 <= spec.EXPERIMENTAL_LAUNCHES
+    for platform in ("gfx1201", "gfx1151"):
+        for structure in (spec.STRUCTURE_DENSE, spec.STRUCTURE_ROUTED_MOE):
+            assert not (spec.qualification_launch_pairs(
+                spec.TESSERA_NVFP4, structure=structure, platform=platform) & w4a16)
+    entry = owner.format_entry("TESSERA_E2M1_K2", contract)
+    doc = copy.deepcopy(contract)
+    unmeasured = "192.168.1.107:5000/prismaquant/vllm-rocm@sha256:" + "a" * 64
+    mutated = 0
+    for cell in doc["lane_eligibility"]["cells"]:
+        if cell["platform"] == "gfx1201" and cell["family"] == "TESSERA_E2M1_K2":
+            pair = (spec.RDNA_DENSE_A4_BF16_PAIR if cell["structure"] == spec.STRUCTURE_DENSE
+                    else spec.RDNA_ROUTED_A4_BF16_PAIR)
+            gfx1151_cell = {**cell, "platform": "gfx1151", "runtime_image": unmeasured}
+            assert owner.derive_cell_executes(gfx1151_cell, spec.TESSERA_NVFP4, entry, contract) == set()
+            cell["runtime_image"] = unmeasured
+            cell["executes"] = [{"symbol": pair[0], "decoder": pair[1]}]
+            mutated += 1
+    assert mutated == 4
+    with pytest.raises(ValueError, match="executes"):
+        validate_serving_contract(doc)

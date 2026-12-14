@@ -729,9 +729,11 @@ ROUTE_LAUNCHES: dict[str, tuple[dict, ...]] = {
 #: receipts match on platform, so a gfx1151 cell naming one is still refused.
 #:
 # v68 scopes BF16 dense and class receipts to TP1, IMG-N and the named rungs.
+# RDNA A4 W4A16 pairs (tessera#3131) stay experimental until a served census adds contract cells.
 EXPERIMENTAL_LAUNCHES: frozenset = frozenset({
     DENSE_WINDOW_NVFP4_T2, ROUTED_WINDOW_NVFP4_T2, DENSE_WINDOW_FP8_T2, DENSE_WINDOW_FP8_E4M3MMA_T2,
     REGDIRECT_T2_PAIR, DENSE_WINDOW_FP8_F16,
+    RDNA_DENSE_A4_BF16_PAIR, RDNA_ROUTED_A4_BF16_PAIR,
     (DECODE_ONCE_DENSE_SYMBOL, _DECODER_NATIVE_WINDOW_DECODE_ONCE_E4M3),
     (WINDOW_GEMM_SYMBOL, _DECODER_NATIVE_WINDOW_GEMM_BF16),
     (FUSED_WINDOW_DENSE_SYMBOL, _DECODER_NATIVE_FUSED_WINDOW_DENSE_BF16),
