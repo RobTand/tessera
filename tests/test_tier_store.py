@@ -493,6 +493,7 @@ def test_measured_latency_changes_the_winner_by_slice_length(monkeypatch):
                            bandwidth_bytes_per_s=1.5e9, small_read_latency_us=5)
     remote = RdmaRemoteRamdiskTier(LoopbackRdmaTransport({"u": b"r" * n}), memoryview(bytearray(n)),
                                    bandwidth_bytes_per_s=12.5e9, small_read_latency_us=25)
+    assert type(remote.small_read_latency_us) is float
     store = TierStore([local, remote])
     assert store.tiers == ("rdma_ramdisk", "pinned_host")
     out = torch.empty(n, dtype=torch.uint8)
@@ -504,8 +505,21 @@ def test_measured_latency_changes_the_winner_by_slice_length(monkeypatch):
     assert mixed.read_into(rank_slice("u", 8, 0, 1), out[:8]) == "rdma_ramdisk"
 
 
-@pytest.mark.parametrize("latency", [-1, float("inf"), float("nan")])
-def test_latency_requires_nonnegative_finite_measurements(latency):
-    with pytest.raises(ValueError, match="small_read_latency_us"):
-        RdmaRemoteRamdiskTier(LoopbackRdmaTransport({}), memoryview(bytearray(1)),
-                              bandwidth_bytes_per_s=1, small_read_latency_us=latency)
+@pytest.mark.parametrize("field", ["bandwidth_bytes_per_s", "small_read_latency_us"])
+@pytest.mark.parametrize("value", [-1.0, float("inf"), float("nan"), True, False, "1", 1j])
+def test_tier_rejects_invalid_measurements(field, value):
+    measurements = {"bandwidth_bytes_per_s": 1, field: value}
+    with pytest.raises(ValueError, match=field):
+        RdmaRemoteRamdiskTier(LoopbackRdmaTransport({}), memoryview(bytearray(1)), **measurements)
+
+
+@pytest.mark.parametrize("field", ["bandwidth_bytes_per_s", "small_read_latency_us"])
+@pytest.mark.parametrize("value", [-1.0, float("inf"), float("nan"), True, False, "1", 1j])
+def test_store_validates_custom_tiers_even_without_complete_latency(field, value):
+    class Custom:
+        name, bandwidth_bytes_per_s = "custom", 1
+
+    tier = Custom()
+    setattr(tier, field, value)
+    with pytest.raises(ValueError, match=field):
+        TierStore([_rdma_tier({}), tier])

@@ -25,6 +25,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import math
+from numbers import Real
 import threading
 from typing import Iterable, Mapping, Protocol, Sequence
 
@@ -122,12 +123,25 @@ class TierBackend(Protocol):
     def read_into(self, desc: ByteSliceDescriptor, out: torch.Tensor) -> None: ...
 
 
+def _finite_real(name, value):
+    if isinstance(value, Real) and not isinstance(value, bool):
+        try:
+            value = float(value)
+        except OverflowError:
+            raise ValueError(f"{name} exceeds the float range") from None
+        if math.isfinite(value):
+            return value
+    raise ValueError(f"{name} must be a finite real number")
+
+
 def _measurements(bandwidth, latency):
-    bandwidth = float(bandwidth)
-    if not math.isfinite(bandwidth) or bandwidth <= 0:
+    bandwidth = _finite_real("bandwidth_bytes_per_s", bandwidth)
+    if bandwidth <= 0:
         raise ValueError("bandwidth_bytes_per_s must be positive and finite")
-    if latency is not None and (not math.isfinite(latency) or latency < 0):
-        raise ValueError("small_read_latency_us must be nonnegative and finite")
+    if latency is not None:
+        latency = _finite_real("small_read_latency_us", latency)
+        if latency < 0:
+            raise ValueError("small_read_latency_us must be nonnegative and finite")
     return bandwidth, latency
 
 
@@ -348,7 +362,11 @@ class TierStore:
     """Use service time only with complete latency measurements. Otherwise use bandwidth."""
 
     def __init__(self, backends):
-        self.backends = tuple(sorted(backends, key=lambda b: (-b.bandwidth_bytes_per_s, b.name)))
+        def by_bandwidth(backend):
+            rate, _ = _measurements(backend.bandwidth_bytes_per_s, getattr(backend, "small_read_latency_us", None))
+            return -rate, backend.name
+
+        self.backends = tuple(sorted(backends, key=by_bandwidth))
         self._timed = len(self.backends) > 1 and all(
             getattr(b, "small_read_latency_us", None) is not None for b in self.backends)
 

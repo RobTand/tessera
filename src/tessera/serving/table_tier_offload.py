@@ -7,7 +7,6 @@ from contextlib import AbstractContextManager, ExitStack, nullcontext
 from dataclasses import dataclass, field
 from functools import cached_property
 from itertools import zip_longest
-import math
 import os
 from queue import PriorityQueue
 import stat
@@ -40,9 +39,13 @@ class FileSpan:
     offset_bytes: int = 0
 
 
+def _physical(tensor):
+    return (isinstance(tensor, torch.Tensor) and tensor.layout == torch.strided
+            and not tensor.is_nested and not tensor.is_meta and not tensor.is_neg())
+
+
 def _check_output(out: torch.Tensor, shape: tuple[int, ...], name: str) -> None:
-    if (out.dtype != torch.uint8 or out.shape != shape or not out.is_contiguous()
-            or out.is_neg() or out.is_meta):
+    if not _physical(out) or out.dtype != torch.uint8 or out.shape != shape or not out.is_contiguous():
         raise ValueError(f"{name} must be a contiguous physical torch.uint8 tensor of shape {shape}")
 
 
@@ -79,7 +82,8 @@ class PosixPreadFileTier:
         flags = os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
         with ExitStack() as stack:
             for unit, source in units.items():
-                path = os.fspath(source.path if isinstance(source, FileSpan) else source)
+                raw = os.fsdecode(source.path if isinstance(source, FileSpan) else source)
+                path = raw if os.path.isabs(raw) else os.path.join(os.getcwd(), raw)
                 if path not in files:
                     fd = os.open(path, flags)
                     stack.callback(os.close, fd)
@@ -239,6 +243,20 @@ class PrefetchRequest:
     out: torch.Tensor
     companion_out: torch.Tensor | None = None
 
+    def _checked_outputs(self):
+        spec, indices = self.table.spec, self.indices
+        if not _physical(indices) or indices.dtype not in (
+                torch.int8, torch.int16, torch.int32, torch.int64,
+                torch.uint8, torch.uint16, torch.uint32, torch.uint64):
+            raise ValueError("indices must be a physical integer tensor")
+        _check_output(self.out, (*indices.shape, spec.row_bytes), "out")
+        if self.companion_out is None:
+            return (self.out,)
+        if spec.companion_unit_id is None:
+            raise ValueError("companion_out requires companion_unit_id")
+        _check_output(self.companion_out, (*indices.shape, spec.companion_row_bytes), "companion_out")
+        return self.out, self.companion_out
+
 
 class TieredRowTable(AbstractContextManager):
     """Reuse one bounded set of workers across synchronous gathers."""
@@ -253,7 +271,8 @@ class TieredRowTable(AbstractContextManager):
             raise ValueError("max_coalesce_gap_rows must be a nonnegative integer")
         if type(coalesce_page_bytes) is not int or coalesce_page_bytes < 0:
             raise ValueError("coalesce_page_bytes must be a nonnegative integer")
-        if not math.isfinite(max_read_amplification) or max_read_amplification < 1:
+        max_read_amplification = tier_store._finite_real("max_read_amplification", max_read_amplification)
+        if max_read_amplification < 1:
             raise ValueError("max_read_amplification must be finite and at least one")
         self.spec, self.store = spec, store
         capacities = (b._staging.nbytes for b in store.backends if isinstance(b, RdmaRemoteRamdiskTier))
@@ -293,7 +312,8 @@ class TieredRowTable(AbstractContextManager):
     def gather_rows(self, indices: torch.Tensor, out: torch.Tensor,
                     companion_out: torch.Tensor | None = None) -> GatherStats:
         req = PrefetchRequest(self.spec.unit_id, self, indices, out, companion_out)
-        return self._prefetcher.submit([req]).wait(req.key)
+        with self._prefetcher.submit([req]) as handle:
+            return handle.wait(req.key)
 
 
 class _Plane:
@@ -362,18 +382,6 @@ class _Gather:
         self.table = request.table
         indices, out, companion_out = request.indices, request.out, request.companion_out
         spec = self.table.spec
-        _check_output(out, (*indices.shape, spec.row_bytes), "out")
-        if companion_out is not None:
-            if spec.companion_unit_id is None:
-                raise ValueError("companion_out requires companion_unit_id")
-            _check_output(companion_out, (*indices.shape, spec.companion_row_bytes), "companion_out")
-            if views_overlap(out, companion_out) or views_overlap(companion_out, indices):
-                raise ValueError("companion_out overlaps out or indices")
-        if views_overlap(out, indices):
-            raise ValueError("out overlaps indices")
-        if indices.dtype not in (torch.int8, torch.int16, torch.int32, torch.int64,
-                                  torch.uint8, torch.uint16, torch.uint32, torch.uint64):
-            raise ValueError("indices must be integers")
         ids = indices.to(device="cpu", dtype=torch.int64).reshape(-1)
         lower = 0 if indices.dtype == torch.uint64 else -1
         if ((ids < lower) | (ids >= spec.num_rows)).any():
@@ -523,16 +531,19 @@ class TablePrefetcher(AbstractContextManager):
             if self._closed:
                 raise ValueError("prefetcher is closed")
             occupied = [p.out for plan in self._live if not plan.future.done() for p in plan.planes]
-            plans = {}
-            for key, req in by_key.items():
+            outputs = []
+            for req in by_key.values():
                 if req.table._prefetcher._closed:
                     raise ValueError("table is closed")
-                for out in (req.out, req.companion_out):
-                    if out is not None:
-                        if any(views_overlap(out, other) for other in occupied):
-                            raise ValueError("prefetch outputs overlap")
-                        occupied.append(out)
-                plans[key] = _Gather(req)
+                outputs.extend(req._checked_outputs())
+                if any(views_overlap(out, req.indices) for out in occupied):
+                    raise ValueError(f"{req.key}: indices overlap a live prefetch output")
+            occupied.extend(req.indices for req in by_key.values())
+            for out in outputs:
+                if any(views_overlap(out, other) for other in occupied):
+                    raise ValueError("prefetch output overlaps another output or indices")
+                occupied.append(out)
+            plans = {key: _Gather(req) for key, req in by_key.items()}
             self._live.update(plans.values())
             return PrefetchHandle(plans, order, self._pool, self._workers)
 

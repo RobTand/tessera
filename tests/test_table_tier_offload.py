@@ -140,7 +140,18 @@ def test_file_span_is_bounded_generation_bound_and_safe_for_parallel_reads(adapt
         read(0)
 
 
-@pytest.mark.parametrize("rate", [0, -1, float("nan"), float("inf")])
+def test_relative_file_survives_a_change_of_directory(adapter, tmp_path, monkeypatch):
+    (tmp_path / "data").write_bytes(b"x")
+    (tmp_path / "other").mkdir()
+    monkeypatch.chdir(tmp_path)
+    with adapter.PosixPreadFileTier({"x": "data"}, bandwidth_bytes_per_s=1) as tier:
+        monkeypatch.chdir(tmp_path / "other")
+        out = torch.empty(1, dtype=torch.uint8)
+        tier.read_into(ByteSlice("x", "rows", 0, 1, 0, 1), out)
+        assert out.item() == ord("x")
+
+
+@pytest.mark.parametrize("rate", [0, -1, float("nan"), float("inf"), True, False, "1", 1j])
 def test_file_bandwidth_requires_a_positive_finite_value(adapter, rate):
     with pytest.raises(ValueError, match="bandwidth"):
         adapter.PosixPreadFileTier({}, bandwidth_bytes_per_s=rate)
@@ -205,12 +216,13 @@ def test_invalid_requests_fail_before_reads_or_writes(adapter):
     out = torch.full((2, 2), 255, dtype=torch.uint8)
     spec = adapter.TableSpec("a", 2, 2, companion_unit_id="b", companion_row_bytes=2)
     table = adapter.TieredRowTable(spec, TierStore([]))
-    for ids in (torch.tensor([0, -2]), torch.tensor([2, 1]), torch.ones(2), torch.ones(2, dtype=torch.bool),
+    for ids in (None, torch.arange(2, device="meta"), torch.tensor([0, -2]), torch.tensor([2, 1]),
+                torch.ones(2), torch.ones(2, dtype=torch.bool),
                 torch.tensor([0, 2**64 - 1], dtype=torch.uint64)):
         with pytest.raises(ValueError, match="indices"):
             table.gather_rows(ids, out)
     ids = torch.tensor([0, 1])
-    for bad in (out.T, out.view(-1), out.int(), torch._neg_view(out)):
+    for bad in (object(), out.to("meta"), out.T, out.view(-1), out.int(), torch._neg_view(out)):
         with pytest.raises(ValueError):
             table.gather_rows(ids, bad)
         with pytest.raises(ValueError):
@@ -377,8 +389,8 @@ def test_page_merges_obey_byte_budget_and_measure_per_read_quantiles(adapter):
 
 
 @pytest.mark.parametrize("option, value", [("max_workers", 0), ("max_inflight_reads", False),
-                                          ("coalesce_page_bytes", -1), ("max_read_amplification", 0.9),
-                                          ("max_read_amplification", float("nan"))])
+                                          ("coalesce_page_bytes", -1)] + [
+    ("max_read_amplification", x) for x in (0.9, float("nan"), True, False, "1", 1j)])
 def test_gather_rejects_invalid_limits(adapter, option, value):
     with pytest.raises(ValueError, match=option):
         adapter.TieredRowTable(adapter.TableSpec("a", 1, 1), TierStore([]), **{option: value})
@@ -460,9 +472,10 @@ def test_prefetch_checks_keys_and_all_outputs_before_dispatch(adapter):
         assert not out.any()
 
 
-def test_cancel_skips_queued_reads_and_prevents_output_publication(adapter, monkeypatch):
+@pytest.fixture
+def blocked_read(monkeypatch):
     entered, release = threading.Event(), threading.Event()
-    store = _store({"a": b"abc"})
+    store = _store({"a": b"abc", "b": b"xyz"})
     read = store.read_into
     calls = []
 
@@ -473,6 +486,64 @@ def test_cancel_skips_queued_reads_and_prevents_output_publication(adapter, monk
         return read(desc, out)
 
     monkeypatch.setattr(store, "read_into", gate)
+    return store, entered, release, calls
+
+
+@pytest.fixture(params=["out", "companion_out"])
+def overlapping_requests(adapter, blocked_read, request):
+    spec = adapter.TableSpec("a", 3, 1, companion_unit_id="b", companion_row_bytes=1)
+    with adapter.TieredRowTable(spec, blocked_read[0]) as table:
+        out = torch.zeros((1, 1), dtype=torch.uint8)
+        first = adapter.PrefetchRequest("first", table, torch.tensor([0]), out, out.clone())
+        ids = getattr(first, request.param).view(-1)
+        yield first, adapter.PrefetchRequest("second", table, ids, out.clone())
+
+
+def test_prefetch_rejects_cross_request_overlap_before_dispatch(adapter, overlapping_requests, monkeypatch):
+    with adapter.TablePrefetcher() as pool:
+        monkeypatch.setattr(pool._pool, "submit", lambda *_: pytest.fail("dispatched invalid batch"))
+        for batch in (overlapping_requests, overlapping_requests[::-1]):
+            with pytest.raises(ValueError, match="overlap"):
+                pool.submit(batch)
+
+
+def test_prefetch_never_reads_indices_from_live_outputs(adapter, overlapping_requests, blocked_read, monkeypatch):
+    first, second = overlapping_requests
+    _, entered, release, _ = blocked_read
+    monkeypatch.setattr(second.indices, "to", lambda **kw: pytest.fail("read live output as indices"))
+    with adapter.TablePrefetcher(max_workers=1) as pool, pool.submit([first]) as handle:
+        try:
+            assert entered.wait(30)
+            with pytest.raises(ValueError, match="overlap"):
+                pool.submit([second])
+        finally:
+            release.set()
+        handle.wait("first")
+
+
+def test_interrupted_gather_cancels_and_drains_reads(adapter, blocked_read, monkeypatch):
+    store, entered, release, calls = blocked_read
+    jobs = []
+
+    def interrupt(handle, key):
+        assert entered.wait(30)
+        jobs.extend(handle._jobs)
+        handle._results[key].add_done_callback(lambda _: release.set())
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(adapter.PrefetchHandle, "wait", interrupt)
+    with adapter.TieredRowTable(adapter.TableSpec("a", 3, 1), store, max_workers=1) as table:
+        out = torch.zeros((2, 1), dtype=torch.uint8)
+        try:
+            with pytest.raises(KeyboardInterrupt):
+                table.gather_rows(torch.tensor([0, 2]), out)
+            assert jobs[0].done() and calls == [0] and not out.any()
+        finally:
+            release.set()
+
+
+def test_cancel_skips_queued_reads_and_prevents_output_publication(adapter, blocked_read):
+    store, entered, release, calls = blocked_read
     with adapter.TieredRowTable(adapter.TableSpec("a", 3, 1), store) as table:
         out = torch.zeros((2, 1), dtype=torch.uint8)
         req = adapter.PrefetchRequest("a", table, torch.tensor([0, 2]), out)
