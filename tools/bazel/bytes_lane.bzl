@@ -146,6 +146,7 @@ BYTES_UNCOLLECTABLE = {
     "tests/test_packed_stock_fixed_tolerance.py": "skips without torch",
     "tests/test_pair_grid_drop.py": "skips without torch",
     "tests/test_pass_memory_perf.py": "imports torch",
+    "tests/test_passthrough_quantization.py": "skips without torch",
     "tests/test_payload_grid.py": "imports torch",
     "tests/test_per_unit_rung_loader.py": "skips without torch",
     "tests/test_piece_major_layout_contract.py": "imports torch",

@@ -3468,6 +3468,7 @@ ts_py_library(
         "test_parked_e2m1_record.py",
         "test_parse_digest_once.py",
         "test_pass_memory_perf.py",
+        "test_passthrough_quantization.py",
         "test_payload_grid.py",
         "test_per_platform_arithmetic.py",
         "test_per_unit_rung_loader.py",
@@ -11782,6 +11783,7 @@ ts_py_library(
         "test_parked_e2m1_record.py",
         "test_parse_digest_once.py",
         "test_pass_memory_perf.py",
+        "test_passthrough_quantization.py",
         "test_payload_grid.py",
         "test_per_platform_arithmetic.py",
         "test_per_unit_rung_loader.py",
@@ -16905,6 +16907,52 @@ ts_py_library(
         "//src/tessera:export",
         "//src/tessera:linear_encoding",
         "//src/tessera:manifest",
+    ],
+)
+
+ts_py_test(
+    name = "test_passthrough_quantization",
+    path = "tests/test_passthrough_quantization.py",
+    library = ":test_passthrough_quantization_lib",
+    deps = [
+        "//src/tessera:identity",
+    ],
+    lane = "torch",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_test(
+    name = "test_passthrough_quantization.bytes",
+    path = "tests/test_passthrough_quantization.py",
+    library = ":test_passthrough_quantization_lib",
+    deps = [
+        "//src/tessera:identity",
+    ],
+    lane = "bytes",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_library(
+    name = "test_passthrough_quantization_lib",
+    srcs = [
+        "test_passthrough_quantization.py",
+    ],
+    deps = [
+        "//src/tessera:__init__",
+        "//src/tessera:export_serving",
+        "//src/tessera:serving/__init__",
+        "//src/tessera:serving/config",
+        "//src/tessera:serving/lane",
+        "//src/tessera:serving/weights_mapper",
+        ":export_serving_support",
+        ":serving_dispatch_support",
+        ":window_nvfp4_serving_support",
     ],
 )
 
