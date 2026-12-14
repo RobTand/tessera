@@ -106,11 +106,11 @@ else:
         contract = import_module(".serving.contract", _namespace)
         return contract.require_part_runtime_names(config, output_keys, **kwargs)
 
+from .source_descriptor import BODY_LAYER, LAYOUTS, classify_scale_companion
 from .checkpoint_files import tensor_header, wire_input_scale_key
 from .window_layout import DENSE_WINDOW_RATE_MAX as NATIVE_DENSE_WINDOW_RATE_MAX
 
 SCHEMA = "tessera.serving-part.v1"
-BODY_LAYER = re.compile(r"^model\.(?:[^.]+\.)*layers\.(\d+)\.")
 
 
 def parse_partition(value: str) -> tuple[int, int]:
@@ -525,7 +525,8 @@ def merged_mtp_draft_layers(config, recorded) -> int:
 #: both as the target's objects, with 1.600 GiB drafter-only bytes. The 0 holds for the
 #: default speculative config only: ``draft_lm_head_quantization`` (fp8 or nvfp4) installs a
 #: separate quantized copy of the head (``quantized_lm_head_copy``), which is not priced here.
-MTP_DRAFT_SHARES_TARGET_VOCABULARY = frozenset({"Qwen4MoeForConditionalGeneration"})
+MTP_DRAFT_SHARES_TARGET_VOCABULARY = frozenset(
+    name for name, layout in LAYOUTS.items() if layout.draft and layout.draft.shared_vocabulary)
 
 
 def mtp_draft_duplicates_vocabulary(config) -> bool:
@@ -713,6 +714,10 @@ def _module_wires(name: str, module: dict) -> list:
     return [(name + ".wire_bytes", module)]
 
 
+def _source_planes(consumed, inventory):
+    return consumed | {key for name in consumed if (key := classify_scale_companion(name, inventory))}
+
+
 def _expected_outputs(owned: set[str], modules: dict) -> set[str]:
     from .vocab_geometry import EMBEDDING_OWNERS
 
@@ -734,7 +739,7 @@ def _expected_outputs(owned: set[str], modules: dict) -> set[str]:
                 outputs.add(scale)
     if not consumed <= owned:
         raise ValueError(f"module consumes source tensors outside its partition: {sorted(consumed - owned)[:3]}")
-    return (owned - consumed) | outputs
+    return (owned - _source_planes(consumed, owned)) | outputs
 
 
 def routed_role_wire(stack: str, role, declared: str | None = None) -> str:
@@ -864,7 +869,7 @@ def validate_explicit_plan(plan, modules: dict, config_groups: dict, *, source_t
                 consumed = {r.get("source_tensor", r["tensor"]) for r in roles}
                 source_scales = {source_input_scale_key(r["tensor"])
                                  for r in roles if "tensor" in r}
-                if consumed != expected_sources - source_scales:
+                if _source_planes(consumed, expected_sources) != expected_sources - source_scales:
                     raise ValueError(f"explicit plan stack {name}: source projection coverage differs")
             if record.get("grid") != wanted_grid or scheme.get("grid") != wanted_grid:
                 raise ValueError(f"explicit plan stack {name}: manifest/declared grid differs from plan")
@@ -1563,6 +1568,9 @@ def merge_serving_parts(paths, out: Path, source: Path, *, move=False,
     # artifact that declares nothing -- which the loader gate then refuses
     # above one rank rather than reading as permission (tessera#328).
     base_format = base_slicing = research_execution = None
+    passthrough_key = "passthrough_quantization_config"
+    first = loaded[0][4]["quantization_config"]
+    passthrough = {passthrough_key: first[passthrough_key]} if passthrough_key in first else {}
     plan_schema = loaded[0][3].get("plan_schema")
     modules, groups, weight_map, copies, tables = {}, {}, {}, [], {}
     ignore, covered = set(), set()
@@ -1582,6 +1590,8 @@ def merge_serving_parts(paths, out: Path, source: Path, *, move=False,
                 raise ValueError(f"partition {rank}: source tensor coverage disagrees with ownership")
             covered.update(owned)
             qconfig = config["quantization_config"]
+            if not _same_json({k: qconfig[k] for k in (passthrough_key,) if k in qconfig}, passthrough):
+                raise ValueError(f"partition {rank}: the parts disagree on {passthrough_key}")
             slicing = {k: qconfig[k] for k in ("schema_minor", "tp_agnostic") if k in qconfig}
             if rank == 0:
                 base_format, base_slicing = qconfig["format"], slicing
@@ -1620,7 +1630,9 @@ def merge_serving_parts(paths, out: Path, source: Path, *, move=False,
     if groups or base_slicing.get("schema_minor") not in (SHARED_ALPHABET_SCHEMA_MINOR, SCALE_GRID_SCHEMA_MINOR):
         config["quantization_config"] = {
             "quant_method": checkpoint_quant_method(groups), "format": base_format,
-            **base_slicing, **execution_config, "config_groups": groups, "ignore": sorted(ignore)}
+            **base_slicing, **execution_config, **passthrough, "config_groups": groups, "ignore": sorted(ignore)}
+    elif passthrough:
+        config["quantization_config"] = passthrough[passthrough_key]
     manifest = copy.deepcopy(loaded[0][3])
     manifest.pop("export_partition")
     manifest["requires_lanes"] = canonical_required_lanes(identity["options"].get("require_lane"))
