@@ -3469,6 +3469,7 @@ ts_py_library(
         "test_parse_digest_once.py",
         "test_pass_memory_perf.py",
         "test_payload_grid.py",
+        "test_per_class_table_plan_and_h10_pricing.py",
         "test_per_platform_arithmetic.py",
         "test_per_unit_rung_loader.py",
         "test_piece_major_comparison_protocol.py",
@@ -11783,6 +11784,7 @@ ts_py_library(
         "test_parse_digest_once.py",
         "test_pass_memory_perf.py",
         "test_payload_grid.py",
+        "test_per_class_table_plan_and_h10_pricing.py",
         "test_per_platform_arithmetic.py",
         "test_per_unit_rung_loader.py",
         "test_piece_major_comparison_protocol.py",
@@ -16942,6 +16944,55 @@ ts_py_library(
         "//src/tessera:encode",
         "//src/tessera:errors",
         "//src/tessera:trellis",
+    ],
+)
+
+ts_py_test(
+    name = "test_per_class_table_plan_and_h10_pricing",
+    path = "tests/test_per_class_table_plan_and_h10_pricing.py",
+    library = ":test_per_class_table_plan_and_h10_pricing_lib",
+    deps = [
+        "//src/tessera:identity",
+        "//src/tessera:serving/tied_vocab",
+    ],
+    lane = "torch",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_test(
+    name = "test_per_class_table_plan_and_h10_pricing.bytes",
+    path = "tests/test_per_class_table_plan_and_h10_pricing.py",
+    library = ":test_per_class_table_plan_and_h10_pricing_lib",
+    deps = [
+        "//src/tessera:identity",
+        "//src/tessera:serving/tied_vocab",
+    ],
+    lane = "bytes",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_library(
+    name = "test_per_class_table_plan_and_h10_pricing_lib",
+    srcs = [
+        "test_per_class_table_plan_and_h10_pricing.py",
+    ],
+    deps = [
+        "//src/tessera:__init__",
+        "//src/tessera:calculator",
+        "//src/tessera:embedding_export",
+        "//src/tessera:expert_classes",
+        "//src/tessera:resident_pricing",
+        "//src/tessera:routed_fused",
+        "//src/tessera:routed_fused_e2m1",
+        "//src/tessera:table_plan",
+        ":_tied_vocab",
+        ":routed_window_classes_support",
     ],
 )
 
