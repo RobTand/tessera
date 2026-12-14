@@ -185,8 +185,8 @@ def test_composed_tables_are_held_once_and_fall_back_per_expert(monkeypatch, fam
     allow_cpu(monkeypatch)
     if choice is not None:
         monkeypatch.setenv(rf.ENV_E4M3_MMA, choice)
-    packed = PackedWindowMoeBundles(*[projection(family=family) for _ in range(3)], family=family,
-                                    expert_classes=descriptors())
+    packed = PackedWindowMoeBundles(*[projection((3,) * 4, family=family) for _ in range(3)], family=family,
+                                    expert_classes=descriptors(((0, 4, 768),)))
     if flip is not None:
         _flip(packed, *flip, family)
     adapter = packed.adapter()
@@ -209,6 +209,29 @@ def test_composed_tables_are_held_once_and_fall_back_per_expert(monkeypatch, fam
     from tessera.serving.residency import resident_storage_bytes
     assert resident_storage_bytes(owner.named_tensors()) == resident_storage_bytes(
         (n, t) for n, t in owner.named_tensors() if "table" not in n.split(".")[-1]) + tables
+
+
+    # The same change affects only the class that contains the modified expert.
+    mixed = PackedWindowMoeBundles(*[projection(family=family) for _ in range(3)], family=family,
+                                   expert_classes=descriptors())
+    if flip is not None:
+        _flip(mixed, *flip, family)
+    adapter = mixed.adapter()
+    shared = None
+    for cls in adapter.classes:
+        for role in ("gate", "up", "down"):
+            view = getattr(cls, f"table_{role}")
+            changed = flip and role == flip[0] and cls.start <= flip[1] < cls.end
+            assert view.shape == (2 if changed else 1, rf.TABLE_ENTRIES)
+            want = rf.compose_table(getattr(mixed, role), adapter.library)[cls.start:cls.end]
+            assert torch.equal(view.expand_as(want).view(torch.uint8), want.view(torch.uint8))
+            if not changed:
+                if shared is None:
+                    shared = view
+                assert view is shared
+    tensors = list(mixed.native_owner().named_tensors())
+    other = resident_storage_bytes((n, t) for n, t in tensors if "table" not in n.split(".")[-1])
+    assert resident_storage_bytes(tensors) - other == (3 if flip else 1) * rf.TABLE_ENTRIES * element_bytes
 
 
 def _layouts(keys):

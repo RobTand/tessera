@@ -122,6 +122,26 @@ def test_class_launch_broadcasts_only_its_own_table(monkeypatch, family):
     assert sum(storages.values()) == 2 * gate.nbytes
 
 
+def test_three_class_banks_match_the_384_expert_price():
+    torch = pytest.importorskip("torch")
+    from tessera import routed_fused as rf
+
+    classes = _classes(128, 128, 128)
+    rows = torch.arange(384) // 128
+    tables = [(rows == p).byte()[:, None].expand(-1, rf.TABLE_ENTRIES).clone() for p in range(3)]
+    banks, views = rf.class_table_banks(tables, 384, classes)
+    keys = [[B if flag else A for flag in t[:, 0].tolist()] for t in tables]
+    physical = {t.untyped_storage().data_ptr(): t.untyped_storage().nbytes() for t in banks}
+    assert sum(physical.values()) == 2 << 14
+    assert price.held_table_bytes(_layouts(keys), 384, element_bytes=1, table_plan=routed_table_plan,
+                                  expert_classes=classes) == sum(physical.values())
+    for i, row in enumerate(views):
+        for p, table in enumerate(row):
+            assert table.shape == (1, rf.TABLE_ENTRIES)
+            assert table is views[0][0 if i == p else 1]
+            assert torch.equal(table.expand(128, -1), tables[p][i*128:(i+1)*128])
+
+
 def _unit(rows, cols, **kwargs):
     return price.routed_window_unit_resident_bytes(NV, rows, cols, (4,) * cols,
                                                    tile_rows=512, window_bits=14, **kwargs)
