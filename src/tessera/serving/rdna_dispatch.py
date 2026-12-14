@@ -1,7 +1,7 @@
 """Unified public facade for RDNA register-direct serving dispatch.
 
 Serving routes import only their family-scoped dispatch module
-(``rdna_window_dispatch`` for W4A16/W4A8 or ``rdna_a4_dispatch`` for W4A4) so
+(``rdna_window_dispatch`` for BF16/E4M3 or ``rdna_a4_dispatch`` for E2M1 W4A4/W4A16) so
 dense/routed routes keep loose cross-family coupling. This facade exposes the
 combined preparation and custom-op surface for direct callers and tests.
 """
