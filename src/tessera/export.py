@@ -60,6 +60,7 @@ from .unit_artifact import build_unit_artifact, parse_unit_artifact, read_unit_a
 from .activation_source import (
     ActivationSource, DEFAULT_LDLQ_BLOCK, DEFAULT_LDLQ_SIGMA, DEFAULT_REFIT_OBJECTIVE,
     _SEAL_PREFETCH_ENV, _prefetch_seal_digests, _tensor_signature, device_fingerprint,
+    HoutDiagsSubset, build_hout_diags_index, load_hout_diags_subset,
 )
 from .wire_recipes import (
     BF16_CHANNEL_SIGMA, BF16_RECIPE, BF16_WINDOW_BITS, DEFAULT_BODY, DEFAULT_CHANNEL_SIGMA,
@@ -94,6 +95,9 @@ __all__ = [
     "DEFAULT_REFIT_OBJECTIVE",
     "HESSIAN_IDENTITY",
     "ActivationSource",
+    "HoutDiagsSubset",
+    "build_hout_diags_index",
+    "load_hout_diags_subset",
     "E4M3_RECIPE",
     "BF16_RECIPE",
     "E2M1X2_SUBCAP_RECIPE",

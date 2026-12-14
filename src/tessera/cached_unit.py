@@ -243,13 +243,9 @@ def encoding_input_identity(weight, unit_name: str, grid, q256: int, *,
                    else tensor_digest.tensor_identity(hessians[name]))
         if hessian["shape"] != [weight.shape[1], weight.shape[1]]:
             raise ValueError(f"{name}: cached unit Hessian shape disagrees with columns")
-        settings = activation.config_block()
+        settings = activation._unit_config_block()
         # Paths and prose are not calibration identity. Every numerical setting
         # in the owner's config remains, including trailing objectives/sweeps.
-        settings.pop("note", None)
-        # The whole-map digest would tie this unit to every other unit's
-        # vector; ``calibration.hout_diag`` binds this unit's own.
-        settings.pop("hout_diag_sha256", None)
         settings["hessian"] = {key: activation.provenance[key] for key in HESSIAN_IDENTITY}
         calibration = _calibration(activation, name, settings, hessian,
                                    row_slice=row_slice, parent_rows=parent_rows)
@@ -375,7 +371,7 @@ class CachedUnitIdentity:
         -- H read, digested -- and the spliced form is required to equal it
         before any other unit is served; that witness also fixes
         ``calibration.settings``, which is unit-independent (it is the
-        owner's ``config_block`` less prose, the same for every unit).
+        owner's shared settings, without the per-unit row weights).
 
     Only a checked reference owner has commitments; a plain mapping is
     digested whatever was asked, and no activation means no calibration

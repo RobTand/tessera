@@ -462,3 +462,132 @@ def test_source_identity_skips_only_the_weight_digest(reference, monkeypatch):
             got["source"]["shape"].clear()
         assert len(calls) == len(FORMATS)
         assert digest == original(WEIGHT)
+
+
+def test_hout_subset_reads_exact_ranges_and_preserves_unit_identities(reference, tmp_path, monkeypatch):
+    import hashlib
+    import os
+    from safetensors.torch import save_file
+    from tessera import activation_source as source
+
+    _, payload, hessians, _ = reference
+    path = tmp_path / "hout.safetensors"
+    weights = {"a": torch.arange(1., 9.), "b": torch.arange(3., 11., dtype=torch.float64)}
+    save_file(weights, path)
+    raw = path.read_bytes()
+    start = 8 + int.from_bytes(raw[:8], "little")
+    header = json.loads(raw[8:start])
+    pin = hashlib.sha256(raw).hexdigest()
+
+    def activation(hout):
+        return ActivationSource(hessians, payload["provenance"], ldlq_sigma=None,
+                                refit_objective="hessian", hout_diags=hout)
+
+    full = activation(weights)
+    index = source.build_hout_diags_index(path)
+    assert index["file_sha256"] == pin and index["file_bytes"] == len(raw)
+    assert index["header_sha256"] == hashlib.sha256(raw[8:start]).hexdigest()
+    assert index["hout_diag_sha256"] == full.config_block()["hout_diag_sha256"]
+    assert index["units"] == {k: dict(header[k], sha256=full.hout_identity(k)["sha256"]) for k in weights}
+    reads = []
+    pread = os.pread
+
+    def record(fd, size, offset):
+        data = pread(fd, size, offset)
+        reads.append((offset, len(data)))
+        return data
+
+    for key in weights:
+        begin, end = header[key]["data_offsets"]
+        for indexed in (True, False):
+            reads.clear()
+            with monkeypatch.context() as patch:
+                patch.setattr(os, "pread", record)
+                subset = source.load_hout_diags_subset(path, [key], expected_file_sha256=pin,
+                                                        index=index if indexed else None)
+            if indexed:
+                assert reads == [(0, 8), (8, start - 8), (start + begin, end - begin)]
+            else:
+                assert (start + begin, end - begin) in reads
+                assert sum(n for _, n in reads) == len(raw) + start + end - begin
+            assert set(subset) == {key}
+            subset[key].zero_()
+            selected = activation(subset)
+            # Reusing a source's mapping must preserve its scope.
+            for source_copy in (selected, activation(selected.hout_diags)):
+                if indexed:
+                    assert source_copy.config_block() == full.config_block()
+                else:
+                    with pytest.raises(GrammarError, match="index"):
+                        source_copy.config_block()
+            for bounds in ({}, dict(row_slice=(2, 4), parent_rows=8)):
+                assert selected.hout_identity(key, **bounds) == full.hout_identity(key, **bounds)
+                assert torch.equal(selected.for_unit(key, 4, **bounds)["row_weight"],
+                                   full.for_unit(key, 4, **bounds)["row_weight"])
+                w = WEIGHT[:4] if bounds else WEIGHT
+                assert encoding_input_identity(w, key, *FORMATS[0], activation=selected, **bounds) == (
+                    encoding_input_identity(w, key, *FORMATS[0], activation=full, **bounds))
+            other, = weights.keys() - {key}
+            with pytest.raises(GrammarError, match="no hout_diag"):
+                selected.for_unit(other, 4)
+            with pytest.raises(GrammarError, match="no hout_diag"):
+                selected.hout_identity(other)
+
+
+def test_hout_subset_refuses_unpinned_changed_or_invalid_files(tmp_path, monkeypatch):
+    import hashlib
+    import os
+    from safetensors.torch import save_file
+    from tessera import activation_source as source
+
+    path = tmp_path / "hout.safetensors"
+    save_file({"a": torch.ones(8), "b": torch.ones(8)}, path)
+    raw = path.read_bytes()
+    index = source.build_hout_diags_index(path)
+    pin = index["file_sha256"]
+    load = source.load_hout_diags_subset
+    with pytest.raises(GrammarError):
+        load(path, ["a"])
+    for mode in (dict(index=index), {}):
+        with pytest.raises(GrammarError, match="missing"):
+            load(path, ["missing"], expected_file_sha256=pin, **mode)
+        with pytest.raises(GrammarError, match="sha256|checksum"):
+            load(path, ["a"], expected_file_sha256="0" * 64, **mode)
+    link = tmp_path / "link"
+    link.symlink_to(path)
+    with pytest.raises(GrammarError):
+        load(link, ["a"], index=index)
+    for change in (dict(schema="bad"), dict(extra=1), dict(hout_diag_sha256="0" * 64),
+                   dict(units={"a": index["units"]["a"]})):
+        with pytest.raises(GrammarError):
+            load(path, ["a"], index=index | change)
+    start = 8 + int.from_bytes(raw[:8], "little")
+    for changed in (raw + b"x", raw.replace(b'"a"', b'"c"'),
+                    raw[:start] + bytes([raw[start] ^ 1]) + raw[start + 1:]):
+        path.write_bytes(changed)
+        with pytest.raises(GrammarError):
+            load(path, ["a", "b"], index=index)
+    for header in (b'{"a":{},"a":{}}', b'{"a":{"dtype":"F32","shape":[1],"data_offsets":[1,5]}}',
+                   b'{"a":{"dtype":"F32","shape":[1,1],"data_offsets":[0,4]}}'):
+        path.write_bytes(len(header).to_bytes(8, "little") + header + bytes(4))
+        with pytest.raises(GrammarError):
+            source.build_hout_diags_index(path)
+    for value in (0., -1., float("nan")):
+        save_file({"a": torch.tensor([value])}, path)
+        with pytest.raises(GrammarError, match="positive"):
+            source.build_hout_diags_index(path)
+        with pytest.raises(GrammarError, match="positive"):
+            load(path, ["a"], expected_file_sha256=hashlib.sha256(path.read_bytes()).hexdigest())
+    path.write_bytes(raw)
+    pread = os.pread
+
+    def replace_file(fd, size, offset):
+        data = pread(fd, size, offset)
+        if offset >= start:
+            path.rename(tmp_path / "old")
+            path.write_bytes(raw)
+        return data
+
+    monkeypatch.setattr(os, "pread", replace_file)
+    with pytest.raises(GrammarError, match="changed|replaced"):
+        load(path, ["a"], index=index)
