@@ -102,6 +102,10 @@ ts_py_library(
     srcs = [
         "activation_operators.py",
     ],
+    deps = [
+        ":__init__",
+        ":platform_token",
+    ],
 )
 
 ts_py_library(
@@ -138,6 +142,10 @@ ts_py_library(
     name = "arithmetic_models",
     srcs = [
         "arithmetic_models.py",
+    ],
+    deps = [
+        ":__init__",
+        ":platform_token",
     ],
 )
 
@@ -1302,6 +1310,13 @@ ts_py_library(
 )
 
 ts_py_library(
+    name = "platform_token",
+    srcs = [
+        "platform_token.py",
+    ],
+)
+
+ts_py_library(
     name = "producer_authority",
     srcs = [
         "producer_authority.py",
@@ -1999,9 +2014,11 @@ ts_py_library(
     ],
     deps = [
         ":__init__",
+        ":activation_operators",
         ":e4m3_operands",
         ":metadata",
         ":serving/__init__",
+        ":serving/backend",
         ":serving/compile_identity",
         ":serving/contract",
         ":serving/embedding",
@@ -3009,6 +3026,7 @@ ts_py_library(
     ],
     deps = [
         ":__init__",
+        ":activation_operators",
         ":checkpoint_files",
         ":checkpoint_identity",
         ":container",

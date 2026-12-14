@@ -185,7 +185,7 @@ from tessera.serving.contract import (  # noqa: E402
 from tessera.errors import GrammarError
 from tessera.embedding_export import encode_embedding, is_embedding_weight, pack_embedding, plan_embedding
 from tessera.metadata import (FP8_T2, MOE_OWNER, MOE_ROUTER, SUPPORTED_QUANT_METHODS, activation_quant_method, fused_module,
-                              module_activation_contract, passthrough_quant_method, requires_input_global_scale,
+                              module_activation_contract, module_activation_selection, passthrough_quant_method, requires_input_global_scale,
                               routed_native_library)
 from tessera.serving.dense_ownership import (  # noqa: E402
     partition_members, source_padding_rows)
@@ -194,7 +194,7 @@ from tessera.serving.scheme import (  # noqa: E402
     MOE_SHARD_PROJECTIONS as SHARD_PROJECTION, STRUCTURE_DENSE,
     STRUCTURE_ROUTED_MOE, MOE_SOURCE_IN_FIRST_INTERLEAVED,
     MOE_SOURCE_OUT_FIRST_CHUNKED, MOE_SOURCE_UNPACKED,
-    attested_cells, refuse_a_family_with_no_expert_route, refuse_unserveable_wire,
+    attested_cells, checked_activation_map, refuse_a_family_with_no_expert_route, refuse_unserveable_wire,
     require_head_admission, require_head_source_shape, require_lane_compatibility, validate_tessera_moe_scheme)
 from tessera.stock import (  # noqa: E402
     FLOAT_QUANTIZED, MIXED_PRECISION, NVFP4_PACK_QUANTIZED, materialize_stock,
@@ -733,7 +733,7 @@ def validate_nvfp4_routed_input_scales(
     """
     resolved: dict[str, tuple[str, float]] = {}
     for stack, record in sorted(stack_plan.items()):
-        if not requires_input_global_scale(module_activation_contract(record["family"], record, stack)):
+        if not requires_input_global_scale(module_activation_selection(record["family"], record, stack)):
             continue
         for unit in expert_work_units(stack, record):
             wire = unit["wire"]
@@ -921,12 +921,30 @@ def grid_for(name: str):
 # imported above and re-exported here unchanged for the same callers.
 
 
+def _activation_fields(family, selection, target, platform, contract=None):
+    """Bind the resident price to one platform and keep every declared operator on disk."""
+    try:
+        operator = module_activation_contract(family, selection, target, platform=platform)
+        bindings = (checked_activation_map(family, selection, target, contract)
+                    if "activation_operators" in selection else None)
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from exc
+    fields = {"activation_contract": operator}
+    if bindings:
+        fields["activation_operators"] = bindings
+    return fields
+
+
+def _activation_bindings(fields, platform=None):
+    return fields.get("activation_operators", {platform: fields["activation_contract"]})
+
+
 def check_recipe(grid, q256: int, where: "str | None" = None, *,
                  allow_unserveable: bool = False, overrides: "list | None" = None,
                  structure: str = STRUCTURE_DENSE, research_selected=None,
                  research_records: "list | None" = None,
                  platforms: "frozenset[str] | None" = None,
-                 activation_contract: "str | None" = None):
+                 activation_contract: "str | None" = None, activation_operators=None):
     """The recipe this plugin build publishes a decode for, or a refusal.
 
     THE SEAM IS HERE, and it is the export-time half of the load-time gate.
@@ -967,6 +985,15 @@ def check_recipe(grid, q256: int, where: "str | None" = None, *,
     """
     recipe = served_recipe(grid, q256, structure)
     target = where or f"--grid {grid.name} --q256 {q256}"
+    bindings = {None: activation_contract}
+    if activation_operators is not None:
+        selection = {"activation_operators": activation_operators}
+        if activation_contract is not None:
+            selection["activation_contract"] = activation_contract
+        try:
+            bindings = checked_activation_map(family_for(grid), selection, target)
+        except ValueError as exc:
+            raise SystemExit(str(exc)) from exc
     if research_selected is not None and structure == STRUCTURE_ROUTED_MOE:
         try:
             family = research_selected.require_wire_recipe(
@@ -984,10 +1011,11 @@ def check_recipe(grid, q256: int, where: "str | None" = None, *,
         # reads THAT route's published range rather than resolving the route
         # from the grid alone -- ambiguous the moment two routes hold one
         # grid, with the winner decided by dict order (#51).
-        refuse_unserveable_wire(grid.name, q256, recipe.body.name, recipe.scale_plane.name,
-                                family=family_for(grid), span=recipe.span, target=target,
-                                structure=structure, platforms=platforms,
-                                activation_contract=activation_contract)
+        for token, operator in bindings.items():
+            refuse_unserveable_wire(grid.name, q256, recipe.body.name, recipe.scale_plane.name,
+                                    family=family_for(grid), span=recipe.span, target=target,
+                                    structure=structure, platforms=frozenset([token]) if token else platforms,
+                                    activation_contract=operator)
     except ValueError as exc:
         if not allow_unserveable:
             raise SystemExit(
@@ -1618,7 +1646,7 @@ def plan_expert_stack(stack: str, experts: dict, grid, q256: int, *,
               "experts": len(indices), "hidden_size": hidden, "intermediate_size": inter,
               "source_layout": source_layout, "groups": groups, "units": units}
     selection = {} if selection is None else selection
-    record["activation_contract"] = module_activation_contract(family, selection, stack)
+    record.update(_activation_fields(family, selection, stack, target_platform))
     record["native_library"] = None
     if is_rdna_pricing_backend(target_platform):
         from tessera.metadata import NVFP4_T2
@@ -2006,9 +2034,9 @@ def reprice_routed_tables(manifest: dict, read_wire, *, shared_tables=None) -> d
                             "rates": tuple(int(r) for r in meta.rates),
                             "window_bits": int(meta.manifest.window_bits), "table_sha256": served_table_sha256(meta)})
         routed_table_keys(layouts, record["experts"])   # every projection and expert, exactly once
-        activation_contract = module_activation_contract(record["family"], record, name)
-        native_library = routed_native_library(
-            record["family"], {**record, "activation_contract": activation_contract}, name)
+        platform = manifest.get("target_platform")
+        activation_contract = module_activation_contract(record["family"], record, name, platform=platform)
+        native_library = routed_native_library(record["family"], record, name, platform=platform)
         price = functools.partial(
             routed_stack_resident_bytes, record["family"], record["experts"], layouts,
             expert_classes=record["expert_classes"], native_library=native_library,
@@ -2179,13 +2207,18 @@ def check_native_class_geometry(record, *, fit_tp_size=1, allow_unserveable=Fals
     A routed ``down`` is K-sharded at any TP above one, so the loader's
     full-logical-K refusal is asked here, by the loader's own rule.
     """
+    fields = _activation_fields(record["family"], record, record["stack"], target_platform)
+    for platform, operator in _activation_bindings(fields, target_platform).items():
+        _check_class_geometry(record, fit_tp_size, allow_unserveable, overrides, platform, operator, placement_may_vary)
+
+
+def _check_class_geometry(record, fit_tp_size, allow_unserveable, overrides, target_platform, operator, placement_may_vary):
     from tessera.serving.scheme import require_full_activation_k
 
     if type(fit_tp_size) is not int or fit_tp_size < 1:
         raise SystemExit(f"--fit-tp-size {fit_tp_size!r} is not a tensor-parallel size")
     try:
-        require_full_activation_k(record["stack"], module_activation_contract(record["family"], record, record["stack"]),
-                                  fit_tp_size > 1)
+        require_full_activation_k(record["stack"], operator, fit_tp_size > 1)
     except ValueError as exc:
         raise SystemExit(str(exc)) from exc
     if record["family"] == NVFP4:
@@ -2272,7 +2305,7 @@ def check_native_class_geometry(record, *, fit_tp_size=1, allow_unserveable=Fals
                                 overrides.append({"target": record["stack"], "structure": STRUCTURE_ROUTED_MOE,
                                                   "refusal": refusal})
         return
-    if record.get("activation_contract") == FP8_T2:
+    if operator == FP8_T2:
         from tessera.fragment_geometry import require_routed_stack
 
         require_routed_stack(record["hidden_size"], record["intermediate_size"], record["expert_classes"])
@@ -3623,17 +3656,11 @@ def _main(resources):
                 structure = (STRUCTURE_ROUTED_MOE if name in stacks or name in packed_stacks
                              else STRUCTURE_DENSE)
                 if name not in selected_heads:
-                    act = None
-                    if structure == STRUCTURE_ROUTED_MOE:
-                        fam = family_for(g)
-                        if fam is not None:
-                            try:
-                                act = module_activation_contract(fam, spec, name)
-                            except ValueError as exc:
-                                raise SystemExit(str(exc)) from exc
+                    activation_fields = (_activation_fields(family_for(g), spec, name, args.target_platform, contract)
+                                         if structure == STRUCTURE_ROUTED_MOE or "activation_operators" in spec else {})
                     check_recipe(g, int(spec["q256"]), where=name, structure=structure,
                                  allow_unserveable=args.allow_unserveable, overrides=gate_overrides,
-                                 platforms=serves_on, activation_contract=act,
+                                 platforms=serves_on, **activation_fields,
                                  research_selected=(research_execution.config
                                                     if research_execution is not None else None),
                                  research_records=research_gate_records)
@@ -3746,6 +3773,7 @@ def _main(resources):
                 check_recipe(grid, rung, where=unit["tensor"], structure=STRUCTURE_ROUTED_MOE,
                              allow_unserveable=args.allow_unserveable, overrides=gate_overrides,
                              platforms=serves_on, activation_contract=record["activation_contract"],
+                             activation_operators=record.get("activation_operators"),
                              research_selected=(research_execution.config
                                                 if research_execution is not None else None),
                              research_records=research_gate_records)
@@ -3806,7 +3834,7 @@ def _main(resources):
     # BF16 passthrough.  Implicit --grid/--q256 defaults keep their deliberate
     # passthrough fallbacks; explicit "PASSTHROUGH"/"BF16" stays a passthrough.
     explicit = {name for name, spec in overrides.items() if spec is not None}
-    operators: dict[str, str] = {}
+    dense_activations = {}
     plan: dict[str, tuple] = {}          # tensor -> (grid, q256, rows, cols)
     passthrough: list[str] = []
     for name, (rows, cols) in shapes.items():
@@ -3843,7 +3871,7 @@ def _main(resources):
                     "PASSTHROUGH to keep it at source precision deliberately.")
             passthrough.append(name); continue
         selection = plan_snapshot.entries[name] if name in explicit else {}
-        operators[name] = module_activation_contract(family, selection, name)
+        dense_activations[name] = _activation_fields(family, selection, name, args.target_platform, contract)
         plan[name] = (grid, q256, rows, cols)
     # Group by vLLM module: every role quantizable, and every role on the same
     # ``module_scheme_key`` -- one family, grid, body, plane, and activation. The rate may differ
@@ -3859,7 +3887,8 @@ def _main(resources):
         key, members = fused
         if key in modules:
             continue
-        recipes = {module_scheme_key(*plan[m][:2], activation_contract=operators[m])
+        recipes = {(module_scheme_key(*plan[m][:2], activation_contract=dense_activations[m]["activation_contract"]),
+                    tuple(dense_activations[m].get("activation_operators", {}).items()))
                    for m in members if m in plan}
         if all(m in plan for m in members) and len(recipes) == 1:
             modules[key] = list(members)
@@ -4029,7 +4058,7 @@ def _main(resources):
             recipe = served_recipe(grid, q256)
             scheme = {"family": family_for(grid), "q256": q256, "rows": part.rows, "columns": cols,
                       "padding_rows": part.padding_rows, "source_rows": part.source_rows,
-                      "activation_contract": operators[name]}
+                      "activation_contract": dense_activations[name]["activation_contract"]}
             try:
                 require_head_admission(scheme, module, grid, (rows, cols), body=recipe.body,
                                        plane=recipe.scale_plane, span=recipe.span, window_bits=recipe.window_bits,
@@ -4048,8 +4077,10 @@ def _main(resources):
                 if reason is not None:
                     raise SystemExit(f"{module} role {part.role}: {reason}")
         if axis is not None and args.fit_tp_size > 1:
-            require_dense_rank_fit(module, parts, plan, operators[members[0]], axis, args.fit_tp_size,
-                                   target_platform=args.target_platform, required_lanes=required_lanes)
+            bindings = _activation_bindings(dense_activations[members[0]], args.target_platform)
+            for token, operator in bindings.items():
+                require_dense_rank_fit(module, parts, plan, operator, axis, args.fit_tp_size,
+                                       target_platform=token, required_lanes=required_lanes)
             if axis != "none":
                 cut_axes[module] = axis
         unfit = [part for part in parts
@@ -4084,8 +4115,9 @@ def _main(resources):
         check_lanes(required_lanes, default_grid, args.q256)
     if args.stock_twin is not None:
         for name in plan:
-            if activation_quant_method(operators[name]) != SUPPORTED_QUANT_METHODS[0]:
-                raise SystemExit(f"{name}: --stock-twin cannot execute activation_contract {operators[name]!r}")
+            for operator in _activation_bindings(dense_activations[name]).values():
+                if activation_quant_method(operator) != SUPPORTED_QUANT_METHODS[0]:
+                    raise SystemExit(f"{name}: --stock-twin cannot execute activation_contract {operator!r}")
         for family in (NVFP4, FP8):
             paths = (selected_heads.get(member, module_of(member)) for members in modules.values()
                      if family_for(plan[members[0]][0]) == family for member in members)
@@ -4136,7 +4168,7 @@ def _main(resources):
                 for family, operators_for_family in
                 contract["lane_eligibility"]["platforms"][key]["activation_contracts"].items()
                 for operator in operators_for_family}
-    selections = {module: (family_for(plan[first][0]), operators[first])
+    selections = {module: (family_for(plan[first][0]), dense_activations[first]["activation_contract"])
                   for module, (first, *_) in modules.items() if module not in head_modules}
     selections.update((stack, (record["family"], record["activation_contract"]))
                       for stack, record in stack_plan.items())
@@ -4174,10 +4206,11 @@ def _main(resources):
         raise SystemExit("cached export requires a nonempty planned unit roster")
     if cached_export and args.out.exists():
         raise SystemExit("cached export requires a fresh output directory")
+    scale_selections = {name: _activation_bindings(fields) for name, fields in dense_activations.items()}
     scale_free = {module_of(member) for members in modules.values() for member in members
-                  if not requires_input_global_scale(operators[member])}
+                  if not requires_input_global_scale(scale_selections[member])}
     scale_free.update(module_of(unit["tensor"]) for spec in stack_plan.values()
-                      if not requires_input_global_scale(spec["activation_contract"]) for unit in spec["units"])
+                      if not requires_input_global_scale(_activation_bindings(spec)) for unit in spec["units"])
     omitted_scales = {name + ".input_global_scale" for name in scale_free}
     input_scales, input_scales_sha256 = read_input_scales(args.input_scales, omitted=omitted_scales)
     embedding_scale = None
@@ -4194,7 +4227,7 @@ def _main(resources):
         scale_modules = {m: members for m, members in modules.items()
                          if owns(m) or (args.cached_units and m in sliced_modules)}
     dense_input_scales = validate_nvfp4_dense_input_scales(
-        scale_modules, plan, input_scales, args.input_scales, operators=operators)
+        scale_modules, plan, input_scales, args.input_scales, operators=scale_selections)
     slice_scales = {}
     if args.cached_units:
         slice_scales = {dense_role_unit_key(p, plan[p.tensor][2]): dense_input_scales.get(m)
@@ -4491,7 +4524,9 @@ def _main(resources):
             expert_units.setdefault(unit["source_tensor"], []).append(unit)
     # An unbacked operator has empty attested_by only under --allow-unserveable.
     # Reader-only admission and mixed rungs can also lack a serving cell.
-    moe_records = {stack: {"family": record["family"], "activation_contract": record["activation_contract"], "grid": record["grid"].name,
+    moe_records = {stack: {"family": record["family"], "activation_contract": record["activation_contract"],
+                           **({"activation_operators": record["activation_operators"]} if "activation_operators" in record else {}),
+                           "grid": record["grid"].name,
                            "q256": record["q256"], "experts": record["experts"],
                            "expert_ids": record["expert_ids"],
                            "expert_classes": record["expert_classes"],
@@ -4724,11 +4759,12 @@ def _main(resources):
                                     f"{unit['tensor']}: the wire's manifest says "
                                     f"{layout['rows']}x{layout['cols']} for a unit exported as "
                                     f"{exported.rows}x{exported.columns}")
-                        require_plannable_unit_layout(
-                            layout, unit_q256, unit["tensor"],
-                            manifest=unit_manifest, fit_tp_size=args.fit_tp_size,
-                            arity=unit_grid.arity, target_platform=args.target_platform,
-                            allow_unserveable=args.allow_unserveable, overrides=gate_overrides)
+                        for platform in stack_spec.get("activation_operators", (args.target_platform,)):
+                            require_plannable_unit_layout(
+                                layout, unit_q256, unit["tensor"],
+                                manifest=unit_manifest, fit_tp_size=args.fit_tp_size,
+                                arity=unit_grid.arity, target_platform=platform,
+                                allow_unserveable=args.allow_unserveable, overrides=gate_overrides)
                         if not is_rdna_pricing_backend(_pricing_backend(args.target_platform)):
                             try:
                                 stack_record["resident_bytes_resident_mode"] += _routed_unit_bytes(
@@ -4775,7 +4811,7 @@ def _main(resources):
             members = modules[module]
             grid, _q0, _r, _c = plan[members[0]]
             family = family_for(grid)
-            operator = operators[members[0]]
+            operator = dense_activations[members[0]]["activation_contract"]
             # The module-level facts, which the grouping key already proved every
             # member shares.  The RATE is read per member below.
             recipe = served_recipe(grid, plan[members[0]][1])
@@ -4873,7 +4909,7 @@ def _main(resources):
             # theirs when they do not, the same spelling the scheme uses (#37).
             module_q256 = rungs[0] if len(set(rungs)) == 1 else list(rungs)
             record = {
-                "family": family, "activation_contract": operator, "grid": grid.name, "q256": module_q256, "roles": role_records,
+                "family": family, **dense_activations[members[0]], "grid": grid.name, "q256": module_q256, "roles": role_records,
                 "container_bytes": len(blob), "rows": rows_total, "cols": cols,
                 "wire_bytes": sum(r["wire_bytes"] for r in role_records),
                 # Whether the roles above are the runtime's attested output
@@ -4943,7 +4979,7 @@ def _main(resources):
                 # loop writes ``dense`` -- one blob per LinearBase.  The other
                 # value the plugin serves, ``routed_moe``, is declared after
                 # the shard loop, where the expert stacks' strides are known.
-                "family": family, "structure": STRUCTURE_DENSE, "activation_contract": operator,
+                "family": family, "structure": STRUCTURE_DENSE, **dense_activations[members[0]],
                 "grid": grid.name, "body": recipe.body.name, "plane": recipe.scale_plane.name,
                 # An int when every role took the same rung -- what every
                 # checkpoint before #37 carries -- and one rung per role, in
@@ -5005,6 +5041,7 @@ def _main(resources):
                 "roles": spec["groups"][group]["roles"], "wire_stride": max(lengths)}
         scheme = {
             "family": spec["family"], "structure": STRUCTURE_ROUTED_MOE, "activation_contract": spec["activation_contract"],
+            **({"activation_operators": spec["activation_operators"]} if "activation_operators" in spec else {}),
             "source_layout": spec["source_layout"], "native_library": spec["native_library"],
             "expert_ids": spec["expert_ids"], "expert_classes": spec["expert_classes"],
             "grid": spec["grid"].name, "body": recipe.body.name,
@@ -5013,7 +5050,8 @@ def _main(resources):
         # The reader is the gate, so the writer is held to it here rather than
         # at load: this is the exact function ``TesseraConfig`` calls, on the
         # exact dict about to be written.
-        validate_tessera_moe_scheme(scheme, stack)
+        for platform in spec.get("activation_operators", (args.target_platform,)):
+            validate_tessera_moe_scheme(scheme, stack, platform=platform)
         config_groups[f"tessera_{stack.replace('.', '_')}"] = {
             "format": "TESSERA", "targets": [stack], "scheme": scheme}
         stack_record["structure"] = STRUCTURE_ROUTED_MOE

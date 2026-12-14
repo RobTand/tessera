@@ -1680,6 +1680,59 @@ ts_py_library(
 )
 
 ts_py_test(
+    name = "test_activation_operator_map",
+    path = "tests/test_activation_operator_map.py",
+    library = ":test_activation_operator_map_lib",
+    deps = [
+        "//src/tessera:identity",
+    ],
+    lane = "torch",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_test(
+    name = "test_activation_operator_map.bytes",
+    path = "tests/test_activation_operator_map.py",
+    library = ":test_activation_operator_map_lib",
+    deps = [
+        "//src/tessera:identity",
+    ],
+    lane = "bytes",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_library(
+    name = "test_activation_operator_map_lib",
+    srcs = [
+        "test_activation_operator_map.py",
+    ],
+    deps = [
+        "//src/tessera:__init__",
+        "//src/tessera:activation_operators",
+        "//src/tessera:export_serving",
+        "//src/tessera:metadata",
+        "//src/tessera:serving/__init__",
+        "//src/tessera:serving/backend",
+        "//src/tessera:serving/lane",
+        "//src/tessera:serving/nvfp4_moe_route",
+        "//src/tessera:serving/nvfp4_route",
+        "//src/tessera:serving/scheme",
+        "//src/tessera:serving_parts",
+        "//src/tessera:shared_alphabet",
+        ":export_serving_support",
+        ":serving_dispatch_support",
+        ":serving_nvfp4_moe_route_support",
+        ":window_nvfp4_serving_support",
+    ],
+)
+
+ts_py_test(
     name = "test_activation_source_multirate_cache",
     path = "tests/test_activation_source_multirate_cache.py",
     library = ":test_activation_source_multirate_cache_lib",
@@ -3176,6 +3229,7 @@ ts_py_library(
         "test_activation_attestation_row_terms_cuda.py",
         "test_activation_attestation_row_terms_rocm.py",
         "test_activation_attestation_runtime.py",
+        "test_activation_operator_map.py",
         "test_activation_source_multirate_cache.py",
         "test_adjimp_fractional_rates.py",
         "test_allowable_rungs.py",
@@ -11332,6 +11386,7 @@ ts_py_library(
         "//src/tessera:native_window_moe.py",
         "//src/tessera:native_wire.py",
         "//src/tessera:planes.py",
+        "//src/tessera:platform_token.py",
         "//src/tessera:producer_authority.py",
         "//src/tessera:producer_plan.py",
         "//src/tessera:projection.py",
@@ -11557,6 +11612,7 @@ ts_py_library(
         "test_activation_attestation_row_terms_cuda.py",
         "test_activation_attestation_row_terms_rocm.py",
         "test_activation_attestation_runtime.py",
+        "test_activation_operator_map.py",
         "test_activation_source_multirate_cache.py",
         "test_adjimp_fractional_rates.py",
         "test_allowable_rungs.py",
@@ -24484,6 +24540,7 @@ ts_py_library(
         "//src/tessera:kernel_window_gemv",
         "//src/tessera:load_built",
         "//src/tessera:native_identity",
+        "//src/tessera:platform_token",
         "//src/tessera:regdirect_routed",
         "//src/tessera:serving/__init__",
         "//src/tessera:serving/backend",

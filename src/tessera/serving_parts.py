@@ -647,10 +647,21 @@ def summarize_modules(modules: dict, passthrough_bytes: int, checkpoint_bytes: i
             **({"shared_alphabet_bytes": sidecar_bytes} if sidecar_bytes else {})}
 
 
+def _selection(record, target, family=None):
+    from .metadata import module_activation_selection
+
+    return module_activation_selection(family or record["family"], record, target)
+
+
 def checkpoint_quant_method(config_groups):
-    methods = (activation_quant_method(module_activation_contract(
-        group["scheme"]["family"], group["scheme"], name)) for name, group in config_groups.items())
-    return max(methods, key=SUPPORTED_QUANT_METHODS.index, default=SUPPORTED_QUANT_METHODS[0])
+    from .activation_operators import activation_quant_method_for_operators
+
+    def operators():
+        for name, group in config_groups.items():
+            selection = _selection(group["scheme"], name)
+            yield from (selection,) if isinstance(selection, str) else selection.values()
+
+    return activation_quant_method_for_operators(operators())
 
 
 def _part_axes(record, target):
@@ -680,17 +691,23 @@ def _validate_part_schemes(qconfig, modules, rank, options):
         raise ValueError(f"partition {rank}: config targets disagree with manifest modules")
     for target, scheme in declared.items():
         module = modules[target]
-        if module_activation_contract(scheme["family"], scheme, target) != module_activation_contract(
-                module["family"], module, target):
+        selection = _selection(scheme, target)
+        if selection != _selection(module, target):
             raise ValueError(f"partition {rank}: {target} activation_contract disagrees with manifest")
+        platform = options.get("target_platform")
+        if isinstance(selection, dict):
+            priced = module_activation_contract(module["family"], module, target, platform=platform)
+            if any(record.get("activation_contract", priced) != priced for record in (scheme, module)):
+                raise ValueError(f"partition {rank}: {target} activation_contract disagrees with {platform}")
         structure = module.get("structure", "dense")
         if _part_axes(scheme, target) != _part_axes(module, target):
             raise ValueError(f"partition {rank}: {target} tp_axis disagrees with manifest")
         if structure not in ("dense", "routed_moe"):
             continue
         resolve = routed_native_library if structure == "routed_moe" else dense_native_library
-        library = resolve(module["family"], module, target)
-        if resolve(scheme["family"], scheme, target) != library:
+        kwargs = {"platform": platform} if structure == "routed_moe" else {}
+        library = resolve(module["family"], module, target, **kwargs)
+        if resolve(scheme["family"], scheme, target, **kwargs) != library:
             raise ValueError(f"partition {rank}: {target} native_library disagrees with manifest")
         if structure == "routed_moe" and "native_libraries" in options:
             sealed = options["native_libraries"]
@@ -720,7 +737,7 @@ def _expected_outputs(owned: set[str], modules: dict) -> set[str]:
     for name, module in modules.items():
         roles = require_manifest_roles(module, name)
         structure = module.get("structure")
-        operator = module_activation_contract(module["family"], module, name)
+        operator = _selection(module, name)
         static = name not in EMBEDDING_OWNERS and requires_input_global_scale(operator)
         consumed.update(manifest_role_source(structure, role) for role in roles)
         for wire, record in _module_wires(name, module):
@@ -843,7 +860,9 @@ def validate_explicit_plan(plan, modules: dict, config_groups: dict, *, source_t
         if name in planned_stacks:
             record, scheme = modules[name], stack_schemes[name]
             roles = record.get("roles", ())
-            declared = validate_tessera_moe_scheme(scheme, f"explicit plan {name}")
+            selection = _selection(scheme, name)
+            for platform in selection if isinstance(selection, dict) else (None,):
+                declared = validate_tessera_moe_scheme(scheme, f"explicit plan {name}", platform=platform)
             experts = declared["experts"]
             from .expert_classes import inverse_expert_ids
 
@@ -928,9 +947,9 @@ def validate_explicit_plan(plan, modules: dict, config_groups: dict, *, source_t
             if "structure" in record and "structure" not in spec
             else spec
         )
-        operator = module_activation_contract(record["family"], spec_for_operator, name)
-        if (module_activation_contract(record["family"], record, target) != operator
-                or module_activation_contract(scheme["family"], scheme, target) != operator):
+        operator = _selection(spec_for_operator, name, record["family"])
+        if (_selection(record, target) != operator or _selection(scheme, target) != operator
+                or isinstance(operator, dict) and record.get("activation_contract") != scheme.get("activation_contract")):
             raise ValueError(f"explicit plan {name}: manifest or scheme differs from activation_contract {operator!r}")
         for role in roles:
             overrides = spec.get("unit_q256", {})

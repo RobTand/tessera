@@ -71,7 +71,7 @@ from ..grammar import require_column_groups, vocab_parallel_rows
 from ..metadata import (
     BF16_ACTIVATION_CONTRACT, FP8_ACTIVATION_CONTRACT, FP8_T2, NVFP4_ACTIVATION_CONTRACT, NVFP4_T2,
     DECODE_ONCE_MIN_M, FUSED, GLM_FUSED, QWEN4_FUSED, TESSERA_FAMILIES, decide_lane_requirements,
-    dense_native_library, module_activation_contract, routed_native_library,
+    dense_native_library, module_activation_contract, module_activation_operators, routed_native_library,
 )
 from ..rdna_regdirect_launch import RDNA_REGDIRECT_PLATFORMS
 from ..shared_alphabet import checkpoint_shared_tables
@@ -1006,7 +1006,22 @@ def require_head_admission(scheme, prefix, grid, source_shape, *, body, plane, s
                      f"with --partition-runtime-image={runtime_image!r}{lanes}")
 
 
-def validate_tessera_scheme(scheme: Mapping, target: str, *, lm_head: bool = False) -> dict:
+def checked_activation_map(family, fields, target, contract=None):
+    """Require positive runtime support for every declared binding."""
+    from .contract import PAYLOAD_FAMILY_BY_ROUTE, cached_serving_contract
+
+    bindings = module_activation_operators(family, fields, target)
+    if bindings:
+        platforms = (contract if contract is not None else cached_serving_contract())["lane_eligibility"]["platforms"]
+        payload = PAYLOAD_FAMILY_BY_ROUTE[family]
+        for token, operator in bindings.items():
+            if operator not in platforms.get(token, {}).get("activation_contracts", {}).get(payload, ()):
+                raise ValueError(f"{target}: platform {token!r} does not support {operator!r} for {payload}")
+    return bindings
+
+
+def validate_tessera_scheme(scheme: Mapping, target: str, *, lm_head: bool = False,
+                            platform: str | None = None) -> dict:
     """Resolve a declared Tessera scheme without parsing the blob.
 
     Returns the normalised scheme; raises ``ValueError`` on anything no route
@@ -1026,7 +1041,7 @@ def validate_tessera_scheme(scheme: Mapping, target: str, *, lm_head: bool = Fal
             f"tessera target {target!r}: structure {structure!r} is not served; this plugin "
             f"serves {(*STRUCTURES, STRUCTURE_EMBEDDING, STRUCTURE_TIED_VOCAB)} today. No method is registered for this structure.")
     if structure == STRUCTURE_ROUTED_MOE:
-        return validate_tessera_moe_scheme(scheme, target)
+        return validate_tessera_moe_scheme(scheme, target, platform=platform)
     missing = [f for f in _REQUIRED if f not in scheme]
     if missing:
         raise ValueError(
@@ -1035,13 +1050,16 @@ def validate_tessera_scheme(scheme: Mapping, target: str, *, lm_head: bool = Fal
     declared = _validate_group(scheme, family, target, byte_field="wire_bytes")
     if "tp_axis" in scheme:
         declared["tp_axis"] = declared_tp_axis(scheme, target, vocab=lm_head)
-    declared["activation_contract"] = module_activation_contract(family, scheme, target)
+    if "activation_operators" in scheme:
+        checked_activation_map(family, scheme, target)
+    declared["activation_contract"] = module_activation_contract(family, scheme, target, platform=platform)
     if structure == STRUCTURE_DENSE and "native_library" in scheme:
         declared["native_library"] = dense_native_library(family, scheme, target)
     if structure == STRUCTURE_TIED_VOCAB:
         if target != VOCAB_OWNER or declared["roles"] != [("embed_tokens", declared["rows"])]:
             raise ValueError(f"{target}: tied_vocab requires {VOCAB_OWNER} with one embed_tokens role")
-        if "activation_contract" not in scheme or declared["activation_contract"] == NVFP4_T2:
+        if (not ("activation_contract" in scheme or "activation_operators" in scheme)
+                or NVFP4_T2 in scheme.get("activation_operators", {}).values() or declared["activation_contract"] == NVFP4_T2):
             raise ValueError(f"{target}: tied_vocab requires a supported explicit activation_contract")
         if declared["columns"] % 16:
             raise ValueError(f"{target}: tied_vocab requires complete 16-column groups on every platform")
@@ -1053,7 +1071,7 @@ def validate_tessera_scheme(scheme: Mapping, target: str, *, lm_head: bool = Fal
     return declared
 
 
-def validate_tessera_moe_scheme(scheme: Mapping, target: str) -> dict:
+def validate_tessera_moe_scheme(scheme: Mapping, target: str, *, platform: str | None = None) -> dict:
     """Resolve a routed-MoE scheme: E experts, two groups, one route.
 
     THE SHAPE, AND WHY IT IS NOT THE DENSE ONE.  A dense scheme describes one
@@ -1098,8 +1116,10 @@ def validate_tessera_moe_scheme(scheme: Mapping, target: str) -> dict:
             "fused-MoE kernel reads, so a third group names a tile no kernel takes and a "
             "missing one names a tile with no bytes")
     shared = {k: scheme.get(k) for k in ("family", "grid", "body", "plane")}
-    operator = module_activation_contract(family, scheme, target)
-    library = routed_native_library(family, scheme, target)
+    if "activation_operators" in scheme:
+        checked_activation_map(family, scheme, target)
+    operator = module_activation_contract(family, scheme, target, platform=platform)
+    library = routed_native_library(family, scheme, target, platform=platform)
     declared_groups: dict[str, dict] = {}
     for name in MOE_GROUPS:
         group = groups[name]
