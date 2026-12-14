@@ -3382,6 +3382,7 @@ ts_py_library(
         "test_fused_member_rungs.py",
         "test_fused_qkv_architecture.py",
         "test_gate_boundary.py",
+        "test_gate_c_pilot.py",
         "test_gate_contract.py",
         "test_gate_evidence.py",
         "test_gate_fail_closed.py",
@@ -9407,6 +9408,52 @@ ts_py_library(
 )
 
 ts_py_test(
+    name = "test_gate_c_pilot",
+    path = "tests/test_gate_c_pilot.py",
+    library = ":test_gate_c_pilot_lib",
+    data = [
+        "//src/tessera:identity.py",
+        "//src/tessera:projection.py",
+    ],
+    lane = "torch",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_test(
+    name = "test_gate_c_pilot.bytes",
+    path = "tests/test_gate_c_pilot.py",
+    library = ":test_gate_c_pilot_lib",
+    data = [
+        "//src/tessera:identity.py",
+        "//src/tessera:projection.py",
+    ],
+    lane = "bytes",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_library(
+    name = "test_gate_c_pilot_lib",
+    srcs = [
+        "test_gate_c_pilot.py",
+    ],
+    deps = [
+        "//src/tessera:__init__",
+        "//src/tessera:cached_unit",
+        "//src/tessera:export",
+        "//src/tessera:tensor_digest",
+        "//tools:__init__",
+        "//tools:gate_c_pilot",
+        ":hessian_reference_support",
+    ],
+)
+
+ts_py_test(
     name = "test_gate_contract",
     path = "tests/test_gate_contract.py",
     library = ":test_gate_contract_lib",
@@ -11771,6 +11818,7 @@ ts_py_library(
         "test_fused_member_rungs.py",
         "test_fused_qkv_architecture.py",
         "test_gate_boundary.py",
+        "test_gate_c_pilot.py",
         "test_gate_contract.py",
         "test_gate_evidence.py",
         "test_gate_fail_closed.py",
