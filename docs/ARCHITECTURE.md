@@ -13107,6 +13107,29 @@ names the method, and the residency knob is `TESSERA_SERVE_MODE`
 has to resolve without vLLM present, because the producer imports the same
 package on a box that has none; `tests/test_packaging.py` holds it to that.
 
+**Source quantization for ignored layers.** When an export writes Tessera groups,
+it copies the source quantization settings into
+`quantization_config.passthrough_quantization_config`. A pure copy keeps the
+original top-level settings. BF16 sources omit the nested field. In that case,
+ignored Linear layers use `UnquantizedLinearMethod` and ignored MoE layers
+return `None`.
+
+The nested object must name a nonempty string `quant_method`. The exporter
+and plugin reject recursive Tessera methods. For ignored Linear and MoE layers,
+`TesseraConfig` asks vLLM for the source method with the runtime layer and prefix.
+It probes custom overrides first, then built-in overrides in registry order.
+The first match selects the method. An override cannot select Tessera.
+Declared layers keep their Tessera routes. The plugin rejects Linear and MoE
+layers with neither declaration nor ignore entry.
+
+The plugin resolves the source method on first use, including public attribute
+reads such as `weight_block_size`. A new Hugging Face config makes the plugin
+resolve the method again from the original settings and reapply the body mapper.
+Outside the vLLM context, the plugin keeps the last resolved method.
+A draft mapper leaves the body settings intact. On each lookup, the source
+quantizer gets vLLM's current `packed_modules_mapping` so it can check the
+ignore list for the individual shards of a fused layer.
+
 ### 5.1.1 Stock GLM-5.3 attention
 
 The supported vLLM image selects its stock GLM-5.3 attention backend.
