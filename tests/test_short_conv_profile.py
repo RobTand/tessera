@@ -48,6 +48,7 @@ def load_fp8_experts(monkeypatch, two_term):
     monkeypatch.setattr(backend, "require_platform_backs", lambda *a, **kw: None)
     monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
     layer = _layer()
+    layer.global_num_experts = 2
     scheme = _stack_scheme(2, 128, 256, 1024, 4096, 4096)
     if two_term:
         scheme.update(activation_contract=FP8_T2, native_library="tessera_regdirect_routed")
