@@ -748,14 +748,14 @@ static void gather_ids_check(Params a, int64_t words_numel, const std::vector<fl
 static void gather_rows_check(const Params& a, int64_t words_numel, const std::vector<float>& scales,
                               const std::vector<uint8_t>& decoded, int N, int K, std::mt19937& gen) {
     std::vector<int64_t> ids{0, N - 1, -1, N, N - 1, 0, (N - 1) / 2, int64_t(1) << 40};
-    // Cover every row % 64 position (all 4 waves and odd/even rows) inside a full tile.
-    for (int r = 0; r < 64 && 64 + r < N; ++r) ids.push_back(64 + r);
+    for (int r = 0; r < 128 && r < N; ++r) ids.push_back(r);
     for (int i = 0; i < 61; ++i) ids.push_back(gen() % N);
     gather_ids_check(a, words_numel, scales, decoded, N, K, ids);
     gather_ids_check(a, words_numel, scales, decoded, N, K, std::vector<int32_t>(ids.begin(), ids.begin() + 7));
     gather_ids_check(a, words_numel, scales, decoded, N, K, std::vector<int32_t>{});
 }
 
+template<bool Full = false>
 static void exercise(int L, int E, int P, int NT, int M, int a_mode, bool dump_only = false,
                      bool global_table = false, float limit = 2.117f, int G = 8, int N = 135,
                      bool rate4 = false, int guard = 1, bool positive = false, int budget = 0,
@@ -781,7 +781,8 @@ static void exercise(int L, int E, int P, int NT, int M, int a_mode, bool dump_o
     std::mt19937 gen(1049 + L);
     std::vector<int32_t> words, perm, sums;
     std::vector<int64_t> expert_offsets{0};
-    std::vector<int16_t> seeds(E * T * P * G * 4 * 16);
+    const int S = Full ? T : 1, W = Full ? 4 : 1;
+    std::vector<int16_t> seeds(E * S * P * G * W * 16);
     int table_experts = global_table ? 1 : E;
     std::vector<uint8_t> tables(table_experts * NT * size), decoded(E * P * N * K);
     std::vector<float> scales(E * P * N);
@@ -808,7 +809,9 @@ static void exercise(int L, int E, int P, int NT, int M, int a_mode, bool dump_o
                 unsigned state = 1 + gen() % (size - 1);
                 for (int n = 0; n < T * 64; ++n) {
                     int t = n / 64, b = n % 64 / 16, u = n % 16;
-                    if (!u) seeds[((((e * T + t) * P + p) * G + s) * 4 + b) * 16 + c] = state;
+                    // Give each full wave a distinct start so a compact read cannot pass by accident.
+                    if (Full && n && !u) state ^= size - 1;
+                    if (!n || (Full && !u)) seeds[((((e * S + t) * P + p) * G + s) * W + b) * 16 + c] = state;
                     unsigned code = n < N ? gen() % (1 << r) : 0;
                     // Scatter each scalar bit to its specified dword, independent of the GPU reader.
                     for (int bit = 0; bit < r; ++bit) {
@@ -829,6 +832,7 @@ static void exercise(int L, int E, int P, int NT, int M, int a_mode, bool dump_o
     Buffer<int16_t> sd(seeds);
     Buffer<uint8_t> tab(tables), bytes(std::vector<uint8_t>(decoded.size(), 0xad));
     Params a{};
+    a.seed_tiles = S; a.seed_waves = W;
     a.words = w.ptr; a.expert_offsets = eo.ptr; a.kperm = kp.ptr; a.rate_offsets = rs.ptr;
     a.seeds = sd.ptr; a.tables = tab.ptr; a.dump = bytes.ptr;
     a.experts = E; a.table_experts = table_experts; a.rows = N; a.groups = G; a.window = L;
@@ -970,8 +974,8 @@ static void exercise(int L, int E, int P, int NT, int M, int a_mode, bool dump_o
 }
 
 // Check live paired tiles, ordered Split-K reduction, and untouched inactive slices.
-static void exercise_paired_collapse(PairedCollapseCase c) {
-    constexpr int L = PairedCollapseCase::window;
+template<bool Full = false>
+static void exercise_paired_collapse(PairedCollapseCase c, int L = PairedCollapseCase::window, bool mixed = false) {
     const int E = c.bm ? 4 : 1, top = c.bm ? 3 : 1;
     const int routes = c.routes, M = routes / top, guard = c.guard;
     const int P = c.projections, N = c.rows, G = c.groups, budget = c.capacity, want_live = c.live;
@@ -1005,7 +1009,8 @@ static void exercise_paired_collapse(PairedCollapseCase c) {
     std::mt19937 gen(4099 + 17 * P + N + budget);
     std::vector<int32_t> words, perm, sums;
     std::vector<int64_t> expert_offsets{0};
-    std::vector<int16_t> seeds(E * T * P * G * 4 * 16);
+    const int S = Full ? T : 1, W = Full ? 4 : 1;
+    std::vector<int16_t> seeds(E * S * P * G * W * 16);
     std::vector<uint8_t> tables(E * NT * size), decoded(E * P * N * K);
     std::vector<float> scales(E * P * N);
     for (auto& v : tables) v = palette[gen() % std::size(palette)];
@@ -1015,22 +1020,24 @@ static void exercise_paired_collapse(PairedCollapseCase c) {
         std::iota(order.begin(), order.end(), 0);
         perm.insert(perm.end(), order.begin(), order.end());
         sums.push_back(0);
-        for (int g = 0; g < G; ++g) sums.push_back(sums.back() + 4);
+        for (int g = 0; g < G; ++g) sums.push_back(sums.back() + (mixed ? g + 1 : 4));
         const int stride = sums.back() * 32;
         words.resize(expert_offsets.back() + T * P * stride);
         for (int p = 0; p < P; ++p) for (int s = 0; s < G; ++s) {
+            const int r = mixed ? s + 1 : 4;
             for (int c = 0; c < 16; ++c) {
                 unsigned state = 1 + gen() % (size - 1);
                 for (int n = 0; n < T * 64; ++n) {
                     int t = n / 64, b = n % 64 / 16, u = n % 16;
-                    if (!u) seeds[((((e * T + t) * P + p) * G + s) * 4 + b) * 16 + c] = state;
-                    unsigned code = n < N ? gen() % 16 : 0;
-                    for (int bit = 0; bit < 4; ++bit) {
-                        int i = (8 * b + c % 8) * 4 + bit;
+                    if (Full && n && !u) state ^= size - 1;
+                    if (!n || (Full && !u)) seeds[((((e * S + t) * P + p) * G + s) * W + b) * 16 + c] = state;
+                    unsigned code = n < N ? gen() % (1 << r) : 0;
+                    for (int bit = 0; bit < r; ++bit) {
+                        int i = (8 * b + c % 8) * r + bit;
                         int64_t base = expert_offsets.back() + (t * P + p) * stride + 32 * sums[e * (G + 1) + s];
                         words[base + 32 * (i / 32) + u + 16 * (c / 8)] |= ((code >> bit) & 1u) << (i % 32);
                     }
-                    state = ((state << 4) | code) & (size - 1);
+                    state = ((state << r) | code) & (size - 1);
                     if (n < N) decoded[((e * P + p) * N + n) * K + s * 16 + c] =
                         tables[(e * NT + (NT == 1 ? 0 : p)) * size + state];
                 }
@@ -1060,6 +1067,7 @@ static void exercise_paired_collapse(PairedCollapseCase c) {
     size_t carry_elems = carry_planes ? size_t(carry_planes) * shape.blocks * P * shape.mt * 8 * launch_threads : 0;
     Buffer<float> carry(std::vector<float>(carry_elems, NAN));
     Params a{};
+    a.seed_tiles = S; a.seed_waves = W;
     a.words = w.ptr; a.expert_offsets = eo.ptr; a.kperm = kp.ptr; a.rate_offsets = rs.ptr;
     a.seeds = sd.ptr; a.tables = tab.ptr; a.w_scale = ws.ptr;
     a.a_scale = axs.ptr; a.a_scale_lo = axs_lo.ptr;
@@ -1354,6 +1362,7 @@ static void fp8_products() {
     Buffer<float> scale(std::vector<float>(256, 1.f));
     Buffer<uint16_t> out(std::vector<uint16_t>(want.size(), 0xdead));
     Params p{};
+    p.seed_tiles = 4; p.seed_waves = 4;
     p.words = w.ptr; p.kperm = perm.ptr; p.rate_offsets = rates.ptr; p.seeds = seed.ptr; p.expert_offsets = pos.ptr;
     p.x = acts.ptr; p.tables = tab.ptr; p.a_scale = p.w_scale = scale.ptr; p.out = out.ptr;
     p.experts = p.table_experts = p.top_k = p.groups = 1; p.rows = p.routes = 256; p.window = 10;
@@ -1378,6 +1387,7 @@ static void refuse_grid_overflow() {
     Buffer<int64_t> pos({0, 32});
     Buffer<uint8_t> tab(std::vector<uint8_t>(1024, 0)), out(std::vector<uint8_t>(64 * 16, 0xad));
     Params p{};
+    p.seed_tiles = 1; p.seed_waves = 4;
     p.words = w.ptr; p.kperm = perm.ptr; p.rate_offsets = rates.ptr; p.seeds = seed.ptr; p.expert_offsets = pos.ptr;
     p.tables = tab.ptr; p.dump = out.ptr;
     p.experts = p.table_experts = p.top_k = p.groups = 1; p.rows = 64; p.window = 10;
@@ -1397,6 +1407,11 @@ static void refuse_grid_overflow() {
     expect_invalid("w4a8_items_over_limit", launch_shape(64, 0, int(max_blocks + 1), 1, 1, 0, true, 128, 32, bytes, gfx1151, false));
     expect_invalid("w4a8_items_gt_blocks", {1, 1, 1, 128, 32, 2, 2, 1});
     expect_invalid("w4a8_dump_parts_gt_1", {1, 1, 2, 128, 32, 1, 1, 1});
+    for (int waves : {0, 2, 3, 5}) {
+        Params bad = p;
+        bad.seed_waves = waves;
+        if (launch(bad, 1, 1, true, nullptr, {}, bytes) != hipErrorInvalidValue) std::exit(1);
+    }
     // Non-dump fail-closed checks on invalid parts and missing carry scratch (#1864).
     p.groups = 32;
     auto expect_status = [&](const char* label, LaunchShape bad, hipError_t want) {
@@ -1506,6 +1521,7 @@ static void exercise_deterministic_split_order() {
             Buffer<float> carry(std::vector<float>(cplanes ? size_t(cplanes) * s.blocks * P * s.mt * 8 * launch_threads : 0, NAN));
             Buffer<uint16_t> out(std::vector<uint16_t>(size_t(M) * N, 0xdead));
             Params a{};
+            a.seed_tiles = T; a.seed_waves = 4;
             a.words = w.ptr; a.expert_offsets = eo.ptr; a.kperm = kp.ptr; a.rate_offsets = rs.ptr;
             a.seeds = sd.ptr; a.tables = tab.ptr; a.w_scale = ws.ptr; a.a_scale = axs.ptr; a.x = ax.ptr;
             a.out = out.ptr; a.partials = s.splits > 1 ? partials.ptr : nullptr; a.carry = cplanes ? carry.ptr : nullptr;
@@ -1598,6 +1614,7 @@ static void exercise_deterministic_split_order() {
                     cplanes ? size_t(cplanes) * s.blocks * proj * s.mt * 8 * launch_threads : 0u, NAN));
                 Buffer<uint16_t> out(std::vector<uint16_t>(N32, 0xdead));
                 Params a{};
+                a.seed_tiles = T32; a.seed_waves = 4;
                 a.words = w32.ptr; a.expert_offsets = eo32.ptr; a.kperm = kp.ptr; a.rate_offsets = rs.ptr;
                 a.seeds = sd32.ptr; a.tables = tab32.ptr; a.w_scale = ws32.ptr; a.a_scale = axs32.ptr;
                 a.x = ax32_hi.ptr; a.out = out.ptr; a.limit = INFINITY;
@@ -1669,9 +1686,19 @@ int main() {
     check_variant(14, 2, 2, 2, false, kernel<14, 2, 2, 2, false>);
     for (int L : {10, 11, 12, 13, 14}) for (int P : {1, 2})
         for (int tables = 1; tables <= P; ++tables) exercise(L, 4, P, tables, 0, 0, true);
-    // Gather every window and rate at a partial last tile and at the LFM2.5 vocabulary.
-    for (int L : {10, 11, 12, 13, 14}) for (int N : {130, 135})
+    for (int L : {10, 11, 12, 13, 14}) for (int N : {64, 130, 135}) {
         exercise(L, 1, 1, 1, 0, 0, true, false, INFINITY, 8, N);
+        exercise<true>(L, 1, 1, 1, 0, 0, true, false, INFINITY, 8, N);
+        for (int E : {1, 4}) {
+            exercise(L, E, 1, 1, 3, 0, false, false, INFINITY, 8, N);
+            exercise<true>(L, E, 1, 1, 3, 0, false, false, INFINITY, 8, N);
+        }
+        for (auto c : {PairedCollapseCase{1, N, 128, 1, 1, processors, 8, 1, 0, 7},
+                       PairedCollapseCase{2, N, 128, 1, 1, processors, 8, 3, 8, 12}}) {
+            exercise_paired_collapse(c, L, true);
+            exercise_paired_collapse<true>(c, L, true);
+        }
+    }
     exercise(14, 1, 1, 1, 0, 0, true, false, INFINITY, 8, 128000);
     for (int M : {0, 1, 5, 16, 17, 33}) {
         exercise(12, 1, 1, 1, M, 0);

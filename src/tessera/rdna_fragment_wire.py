@@ -1,4 +1,4 @@
-"""Load-time W4A8 fragment layout for RDNA Wave32. Disk BODY uses original column order."""
+"""Load-time W4A8 and W4A16 layout for RDNA Wave32. Disk BODY uses original column order."""
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -14,7 +14,7 @@ from .wire import unpack_body
 @dataclass(frozen=True)
 class RDNAFragmentWire:
     words: torch.Tensor           # int32, expert / tile / projection / sorted group / dword / lane
-    seeds: torch.Tensor           # int16 [E, tiles, P, groups, 4 waves, 16 columns]
+    seeds: torch.Tensor           # int16 [E, S, P, groups, W, 16], (S,W) = (1,1) or (tiles,4)
     kperm: torch.Tensor           # int32 [E, groups], original K/16 index
     rate_offsets: torch.Tensor    # int32 [E, groups + 1], prefix sums of sorted rates
     expert_offsets: torch.Tensor  # int64 [E + 1], dwords
@@ -33,11 +33,62 @@ class RDNAFragmentWire:
 
     def tile_rows(self, tiles) -> RDNAFragmentWire:
         """Keep the given 64-row tiles of a one-expert wire, in order, as complete tiles."""
+        e, t, p, g = window_shape(self.seeds, self.rows)
         index = torch.as_tensor(tiles, dtype=torch.long, device="cpu")
-        t, p = self.seeds.shape[1:3]
-        words = self.words[int(self.expert_offsets[0]):int(self.expert_offsets[1])].reshape(t, p, -1)[index]
-        return RDNAFragmentWire(words.reshape(-1), self.seeds[:, index], self.kperm, self.rate_offsets,
+        if e != 1 or index.ndim != 1 or not len(index) or ((index < 0) | (index >= t)).any():
+            raise GrammarError("RDNA tile_rows needs one expert and valid tile indices")
+        source = self.words.reshape(t, p, -1)
+        words = source[index]
+        seeds = self.seeds
+        if seeds.shape[4] == 4:
+            seeds = seeds[:, index]
+        elif index.tolist() != list(range(len(index))):
+            # Only a selected tile and its predecessor can contain bits of its wave states.
+            needed = torch.unique(torch.cat((index, (index - 1).clamp_min(0))))
+            selected = torch.searchsorted(needed, index).numpy()
+            packed = source[needed].cpu().numpy()
+            initial = seeds[0, 0, :, :, 0].cpu().numpy()
+            full = np.empty((1, len(index), p, g, 4, 16), dtype=np.int16)
+            prefix = self.rate_offsets[0].tolist()
+            for slot, (lo, hi) in enumerate(zip(prefix, prefix[1:])):
+                codes = _slot_codes(packed, lo, hi)
+                full[0, :, :, slot] = _wave_seeds(codes, initial[:, slot], self.window_bits, hi - lo)[selected]
+            seeds = torch.from_numpy(full).to(seeds.device)
+        return RDNAFragmentWire(words.reshape(-1), seeds, self.kperm, self.rate_offsets,
                                 self.expert_offsets.new_tensor([0, words.numel()]), 64 * len(index), self.window_bits)
+
+
+def window_shape(seeds, rows):
+    """Return the word geometry. A one-tile wire can have one or four seed waves."""
+    if seeds.ndim != 6 or rows <= 0:
+        raise GrammarError("RDNA seeds need six dimensions and a positive row count")
+    e, s, p, g, waves, cols = seeds.shape
+    tiles = (rows + 63) // 64
+    if e < 1 or p not in (1, 2) or g < 1 or cols != 16 or (s, waves) not in ((1, 1), (tiles, 4)):
+        raise GrammarError(f"RDNA seeds need [E, 1, P, G, 1, 16] or [E, {tiles}, P, G, 4, 16], got {tuple(seeds.shape)}")
+    return e, tiles, p, g
+
+
+def _slot_codes(words, first, last):
+    tiles, p, _ = words.shape
+    r = last - first
+    lane = words[:, :, 32 * first:32 * last].reshape(tiles, p, r, 32).swapaxes(-1, -2)
+    octets = np.ascontiguousarray(lane, dtype="<i4").view(np.uint8)
+    bits = np.unpackbits(octets, axis=-1, bitorder="little").reshape(tiles, p, 32, 32, r)
+    codes = (bits << np.arange(r, dtype=np.uint8)).sum(-1, dtype=np.uint8)
+    return codes.reshape(tiles, p, 2, 16, 4, 8).transpose(0, 1, 4, 3, 2, 5).reshape(tiles, p, 4, 16, 16)
+
+
+def _wave_seeds(codes, initial, window, rate):
+    """Each 16-row wave replaces all L bits of the incoming state."""
+    tiles, p = codes.shape[:2]
+    blocks = codes.swapaxes(1, 2).reshape(tiles * 4, p, 16, 16)
+    history = np.zeros((tiles * 4, p, 16), dtype=np.uint16)
+    history[0] = initial
+    for tap in range((window + rate - 1) // rate):
+        history[1:] |= blocks[:-1, :, 15 - tap].astype(np.uint16) << (tap * rate)
+    history &= (1 << window) - 1
+    return history.reshape(tiles, 4, p, 16).swapaxes(1, 2)
 
 
 def _projection_count(group):
@@ -105,7 +156,7 @@ def repack_codes(codes, rates, *, projection_group, window_bits, start_state=Non
     offsets = np.zeros(e + 1, dtype=np.int64)
     np.cumsum(prefix[:, -1].astype(np.int64) * (32 * tiles * p), out=offsets[1:])
     words = np.empty(int(offsets[-1]), dtype=np.int32)
-    seeds = np.empty((e, tiles, p, g, 4, 16), dtype=np.int16)
+    seeds = np.empty((e, 1, p, g, 1, 16), dtype=np.int16)
     for expert in range(e):
         dest = words[offsets[expert]:offsets[expert + 1]].reshape(tiles, p, -1)
         for slot, original in enumerate(perm[expert]):
@@ -116,13 +167,7 @@ def repack_codes(codes, rates, *, projection_group, window_bits, start_state=Non
                 raise GrammarError(f"BODY code exceeds rate {rate} in expert {expert}, group {original}")
             padded = np.zeros((p, tiles * 64, 16), dtype=np.uint8)
             padded[:, :n] = data
-            # A wave boundary needs at most ceil(L/R) preceding codes, all inside one block of 16.
-            blocks = padded.reshape(p, tiles * 4, 16, 16)
-            history = np.zeros((p, tiles * 4, 16), dtype=np.uint16)
-            history[:, 0] = state[expert, :, col]
-            for tap in range((window_bits + rate - 1) // rate):
-                history[:, 1:] |= blocks[:, :-1, 15 - tap].astype(np.uint16) << (tap * rate)
-            seeds[expert, :, :, slot] = (history & (size - 1)).reshape(p, tiles, 4, 16).transpose(1, 0, 2, 3)
+            seeds[expert, 0, :, slot, 0] = state[expert, :, col]
             # [p,t,b,u,h,j] -> [t,p,h,u,b,j]. Field zero starts at bit zero of dword zero.
             lane = padded.reshape(p, tiles, 4, 16, 2, 8).transpose(1, 0, 4, 3, 2, 5).reshape(tiles, p, 32, 32)
             bits = (lane[..., None] >> np.arange(rate, dtype=np.uint8)) & 1
@@ -182,8 +227,8 @@ def table_view(tables, experts, projections, window_bits):
 
 
 def decode_rdna_fragment(wire, tables):
-    """Decode each wave independently. Return CPU uint8 [E,P,N,K] in original column order."""
-    e, tiles, p, g = wire.seeds.shape[:4]
+    """Return CPU uint8 [E,P,N,K] in original column order."""
+    e, tiles, p, g = window_shape(wire.seeds, wire.rows)
     tab = table_view(tables, e, p, wire.window_bits)
     if wire.words.device.type != "cpu" or tab.device.type != "cpu":
         raise GrammarError("the RDNA reference decoder needs CPU words and tables")
@@ -196,12 +241,10 @@ def decode_rdna_fragment(wire, tables):
         for slot, original in enumerate(wire.kperm[expert].tolist()):
             first, last = wire.rate_offsets[expert, slot:slot + 2].tolist()
             r = last - first
-            lane = tiles_view[:, :, 32 * first:32 * last].reshape(tiles, p, r, 32).swapaxes(-1, -2)
-            octets = np.ascontiguousarray(lane, dtype="<i4").view(np.uint8)
-            bits = np.unpackbits(octets, axis=-1, bitorder="little").reshape(tiles, p, 32, 32, r)
-            codes = (bits << np.arange(r, dtype=np.uint8)).sum(-1, dtype=np.uint8)
-            codes = codes.reshape(tiles, p, 2, 16, 4, 8).transpose(0, 1, 4, 3, 2, 5).reshape(tiles, p, 4, 16, 16)
-            state = wire.seeds[expert, :, :, slot].numpy().astype(np.uint16)
+            codes = _slot_codes(tiles_view, first, last)
+            state = wire.seeds[expert, :, :, slot].numpy().view(np.uint16)
+            if wire.seeds.shape[4] == 1:
+                state = _wave_seeds(codes, state[0, :, 0], wire.window_bits, r)
             decoded = np.empty_like(codes)
             for u in range(16):
                 state = ((state << r) | codes[:, :, :, u]) & mask
