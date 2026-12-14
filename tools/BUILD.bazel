@@ -375,6 +375,34 @@ filegroup(
 )
 
 ts_py_library(
+    name = "gate_c_pilot",
+    srcs = [
+        "gate_c_pilot.py",
+    ],
+    deps = [
+        "//src/tessera:__init__",
+        "//src/tessera:activation_source",
+        "//src/tessera:alphabet",
+        "//src/tessera:cached_unit",
+        "//src/tessera:checkpoint_files",
+        "//src/tessera:compensate",
+        "//src/tessera:container",
+        "//src/tessera:decode",
+        "//src/tessera:encode",
+        "//src/tessera:errors",
+        "//src/tessera:export",
+        "//src/tessera:hessian_capture",
+        "//src/tessera:linear_encoding",
+        "//src/tessera:manifest",
+        "//src/tessera:producer_authority",
+        "//src/tessera:shared_alphabet",
+        "//src/tessera:source_descriptor",
+        "//src/tessera:tensor_digest",
+        "//src/tessera:wire_recipes",
+    ],
+)
+
+ts_py_library(
     name = "glm_cpu_cached_pack_probe",
     srcs = [
         "glm_cpu_cached_pack_probe.py",
