@@ -236,6 +236,32 @@ __device__ __forceinline__ auto decode8(uint64_t bits, History history, const En
         return pack(0) | (uint64_t(pack(4)) << 32);
     }
 }
+
+template<int L, class Entry>
+__device__ __forceinline__ auto decode8_r4_prev(uint32_t cur, uint32_t prev_word, const Entry* table, int lane) {
+    uint32_t pairs[2], older[2];
+    tessera::rdna::r4_windows_from_prev(cur, prev_word, lane, pairs, older);
+    uint32_t bytes[8];
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        unsigned byte = j / 2;
+        unsigned state = __builtin_amdgcn_perm(older[j % 2], pairs[j % 2], 0x0400 + 0x0101 * byte);
+        bytes[j] = table[state & ((1u << L) - 1)];
+    }
+    if constexpr (sizeof(Entry) == 2) {
+        Vec<uint32_t, 4> out;
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) out[i] = bytes[2 * i] | (bytes[2 * i + 1] << 16);
+        return out;
+    } else {
+        auto pack = [&](int i) {
+            auto lo = __builtin_amdgcn_perm(bytes[i + 1], bytes[i], 0x0400);
+            auto hi = __builtin_amdgcn_perm(bytes[i + 3], bytes[i + 2], 0x0400);
+            return unsigned(__builtin_amdgcn_perm(hi, lo, 0x05040100));
+        };
+        return pack(0) | (uint64_t(pack(4)) << 32);
+    }
+}
 #endif
 
 template<int L, int P, int NT, int MT, bool Dump, bool Paired>
@@ -411,14 +437,78 @@ __device__ __forceinline__ void kernel_impl(Params p, unsigned items) {
                     }
                 };
                 if constexpr (R == 4 && !Dump) {
-                    auto current = load(s);
-                    for (int step = s + 1; step < stop; ++step) {
-                        auto next = load(step);
-                        __builtin_amdgcn_sched_barrier(0);
-                        consume(current);
-                        current = next;
+                    if (!seed_step) {
+                        const uint32_t* prev_first = static_cast<const uint32_t*>(hist_base)
+                            + (int64_t(prefix[s]) + prev_wave) * 32 + (lane & 16) + 12 + (lane & 3);
+                        struct FastGroup {
+                            uint32_t bits[P];
+                            uint32_t prev[P];
+                            Activation a[prefetched];
+                            int64_t col;
+                        };
+                        auto load_fast = [&](int step) {
+                            FastGroup g{};
+                            g.col = int64_t(p.kperm[int64_t(e) * p.groups + step]) * 16;
+                            #pragma unroll
+                            for (int proj = 0; proj < P; ++proj) {
+                                g.bits[proj] = uint32_t(wire_bits<4, MT == 1>(
+                                    first + proj * stride + int64_t(step - s) * 128, wave));
+                                g.prev[proj] = prev_first[proj * stride + int64_t(step - s) * 128];
+                            }
+                            #pragma unroll
+                            for (int m = 0; m < prefetched; ++m) {
+                                if (m && row_tile * m >= available) continue;
+                                g.a[m] = load_activation(m, g.col);
+                            }
+                            return g;
+                        };
+                        auto consume_fast = [&](const FastGroup& g) {
+                            Operand b[P];
+                            #pragma unroll
+                            for (int proj = 0; proj < P; ++proj) {
+                                auto bytes = decode8_r4_prev<L>(g.bits[proj], g.prev[proj],
+                                                                table + (NT == 1 ? 0 : proj * size), lane);
+                                b[proj] = weight_operand(bytes, lane);
+                            }
+                            #pragma unroll
+                            for (int m = 0; m < MT; ++m) {
+                                if (m && row_tile * m >= available) continue;
+                                auto bytes = m < prefetched ? g.a[m] : load_activation(m, g.col);
+                                auto a = activation_operand<act_lut>(bytes, table + NT * size);
+                                #pragma unroll
+                                for (int proj = 0; proj < P; ++proj)
+                                    acc[proj][m] = RDNA_WMMA(a, b[proj], acc[proj][m]);
+                            }
+                        };
+                        auto current = load_fast(s);
+                        for (int step = s + 1; step < stop; ++step) {
+                            auto next = load_fast(step);
+                            __builtin_amdgcn_sched_barrier(0);
+                            consume_fast(current);
+                            current = next;
+                        }
+                        consume_fast(current);
+                    } else {
+                        auto load_seed = [&](int step) {
+                            Group g{};
+                            g.col = int64_t(p.kperm[int64_t(e) * p.groups + step]) * 16;
+                            #pragma unroll
+                            for (int proj = 0; proj < P; ++proj) {
+                                g.bits[proj] = wire_bits<4, MT == 1>(
+                                    first + proj * stride + int64_t(step - s) * 128, wave);
+                                const int16_t* seed = static_cast<const int16_t*>(hist_base)
+                                    + (int64_t(proj) * p.groups + step) * seed_step + (lane >> 4) * 8;
+                                __builtin_memcpy(&g.history[proj], __builtin_assume_aligned(seed, 16), 16);
+                            }
+                            #pragma unroll
+                            for (int m = 0; m < prefetched; ++m) {
+                                if (m && row_tile * m >= available) continue;
+                                g.a[m] = load_activation(m, g.col);
+                            }
+                            return g;
+                        };
+                        for (int step = s; step < stop; ++step) consume(load_seed(step));
                     }
-                    consume(current);
                 } else {
                     for (int step = s; step < stop; ++step) consume(load(step));
                 }

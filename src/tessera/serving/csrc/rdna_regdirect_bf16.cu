@@ -84,7 +84,7 @@ template<int R>
 __device__ __forceinline__ Half decode8(uint64_t bits, Half history, const uint16_t* table, int lane, int window) {
     unsigned u = lane & 15;
     Half values;
-    unsigned mask = (1u << window) - 1, shift = ((u + 1) * R) & 31;
+    unsigned mask = (1u << window) - 1, shift = min((u + 1) * unsigned(R), 16u);
     uint32_t pairs[2], older[2];
     if constexpr (R == 4) {
         // Each byte holds two rows of one column. Three DPPs serve all eight columns.
@@ -104,6 +104,20 @@ __device__ __forceinline__ Half decode8(uint64_t bits, Half history, const uint1
             state = with_history<R>((bits >> (j * R)) & ((1u << R) - 1));
         }
         values[j] = table[(state | (unsigned(history[j]) << shift)) & mask];
+    }
+    return values;
+}
+
+__device__ __forceinline__ Half decode8_r4_prev(uint32_t cur, uint32_t prev_word, const uint16_t* table, int lane, int window) {
+    uint32_t pairs[2], older[2];
+    tessera::rdna::r4_windows_from_prev(cur, prev_word, lane, pairs, older);
+    Half values;
+    unsigned mask = (1u << window) - 1;
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        unsigned byte = j / 2;
+        unsigned state = __builtin_amdgcn_perm(older[j % 2], pairs[j % 2], 0x0400 + 0x0101 * byte);
+        values[j] = table[state & mask];
     }
     return values;
 }
@@ -245,14 +259,77 @@ __global__ __launch_bounds__(128) void kernel(Params p, unsigned items) {
                     }
                 };
                 if constexpr (R == 4 && !Dump) {
-                    auto current = load(s);
-                    for (int step = s + 1; step < stop; ++step) {
-                        auto next = load(step);
-                        __builtin_amdgcn_sched_barrier(0);
-                        consume(current);
-                        current = next;
+                    if (!prev.use_seed) {
+                        const uint32_t* p4 = prev.plane
+                            + (int64_t(prefix[s]) + __builtin_amdgcn_readfirstlane(prev.wave)) * 32
+                            + (lane & 16) + 12 + (lane & 3);
+                        struct FastGroup {
+                            uint32_t bits[P];
+                            uint32_t prev[P];
+                            Half a[prefetched];
+                            int64_t col;
+                        };
+                        auto load_fast = [&](int step) {
+                            FastGroup g{};
+                            g.col = int64_t(p.kperm[int64_t(e) * p.groups + step]) * 16;
+                            #pragma unroll
+                            for (int proj = 0; proj < P; ++proj) {
+                                g.bits[proj] = uint32_t(wire_bits<4, MT == 1>(
+                                    first + proj * stride + int64_t(step - s) * 128, wave));
+                                g.prev[proj] = p4[proj * stride + int64_t(step - s) * 128];
+                            }
+                            #pragma unroll
+                            for (int m = 0; m < prefetched; ++m) {
+                                if (m && 16 * m >= available) continue;
+                                g.a[m] = activation(m, g.col);
+                            }
+                            return g;
+                        };
+                        auto consume_fast = [&](const FastGroup& g) {
+                            Bf16Fragment b[P];
+                            #pragma unroll
+                            for (int proj = 0; proj < P; ++proj) {
+                                auto bytes = decode8_r4_prev(g.bits[proj], g.prev[proj],
+                                                             table + (NT == 1 ? 0 : proj * size), lane, p.window);
+                                b[proj] = operand(bytes, lane);
+                            }
+                            #pragma unroll
+                            for (int m = 0; m < MT; ++m) {
+                                if (m && 16 * m >= available) continue;
+                                auto a = operand(m < prefetched ? g.a[m] : activation(m, g.col), lane);
+                                #pragma unroll
+                                for (int proj = 0; proj < P; ++proj)
+                                    acc[proj][m] = wmma_f32_bf16(a, b[proj], acc[proj][m]);
+                            }
+                        };
+                        auto current = load_fast(s);
+                        for (int step = s + 1; step < stop; ++step) {
+                            auto next = load_fast(step);
+                            __builtin_amdgcn_sched_barrier(0);
+                            consume_fast(current);
+                            current = next;
+                        }
+                        consume_fast(current);
+                    } else {
+                        auto load_seed = [&](int step) {
+                            Group g{};
+                            g.col = int64_t(p.kperm[int64_t(e) * p.groups + step]) * 16;
+                            #pragma unroll
+                            for (int proj = 0; proj < P; ++proj) {
+                                g.bits[proj] = wire_bits<4, MT == 1>(
+                                    first + proj * stride + int64_t(step - s) * 128, wave);
+                                auto seed = seeds + (int64_t(proj) * p.groups + step) * seed_stride + (lane >> 4) * 8;
+                                __builtin_memcpy(&g.history[proj], __builtin_assume_aligned(seed, 16), 16);
+                            }
+                            #pragma unroll
+                            for (int m = 0; m < prefetched; ++m) {
+                                if (m && 16 * m >= available) continue;
+                                g.a[m] = activation(m, g.col);
+                            }
+                            return g;
+                        };
+                        for (int step = s; step < stop; ++step) consume(load_seed(step));
                     }
-                    consume(current);
                 } else {
                     for (int step = s; step < stop; ++step) consume(load(step));
                 }

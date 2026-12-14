@@ -507,6 +507,33 @@ __device__ __forceinline__ unsigned previous(unsigned x) {
     // DPP row_shr zeroes the first Past lanes of each 16-lane row.
     return __builtin_amdgcn_mov_dpp(x, 0x110 + Past, 15, 15, true);
 }
+
+template<int Next>
+__device__ __forceinline__ unsigned following(unsigned x) {
+    // DPP row_shl zeroes the last Next lanes of each 16-lane row.
+    return __builtin_amdgcn_mov_dpp(x, 0x100 + Next, 15, 15, true);
+}
+
+// Reconstruct all 16 lanes' R=4 16-bit windows (pairs/older) from this wave's 32-bit code word
+// `cur` and the previous wave's tail word `w` loaded at `(lane & 16) + 12 + (lane & 3)`
+// (u=1: row -3, u=2: row -2, u=3: row -1). Straight-line full-wave DPP + mask (no branch)
+// so lanes 2..3 always populate p0/p1 before following<2> reads them, and load() stays waitcnt-free.
+__device__ __forceinline__ void r4_windows_from_prev(
+        uint32_t cur, uint32_t w, int lane, uint32_t pairs[2], uint32_t older[2]) {
+    constexpr uint32_t nibble_mask = 0x0f0f0f0f;
+    const unsigned u = lane & 15;
+    const uint32_t m0 = -uint32_t(u == 0);
+    const uint32_t m2 = -uint32_t(u < 2);
+    // previous<1>(cur) is zero at u==0 and previous<2>(pairs) is zero at u<2 (bound_ctrl=true).
+    const uint32_t prev = previous<1>(cur) | (following<3>(w) & m0);
+    pairs[0] = (cur & nibble_mask) | ((prev & nibble_mask) << 4);
+    pairs[1] = ((cur >> 4) & nibble_mask) | (prev & ~nibble_mask);
+    const uint32_t w_prev = previous<1>(w);
+    const uint32_t p0 = (w & nibble_mask) | ((w_prev & nibble_mask) << 4);
+    const uint32_t p1 = ((w >> 4) & nibble_mask) | (w_prev & ~nibble_mask);
+    older[0] = previous<2>(pairs[0]) | (following<2>(p0) & m2);
+    older[1] = previous<2>(pairs[1]) | (following<2>(p1) & m2);
+}
 #endif
 
 // Route tables for every routed binding: one stable counting sort of [tokens, top_k] expert IDs.
