@@ -1835,8 +1835,12 @@ def _check_target_platform_backing(target_platform: str | None, family: str, tar
 
 def routed_stack_resident_bytes(family: str, experts: int, layouts, *,
                                 expert_classes, native_library, activation_contract=None, backend: str = "cuda",
-                                tp_size: int = 1, tp_rank: int = 0) -> tuple[int, int]:
+                                tp_size: int = 1, tp_rank: int = 0, ep_size: int = 1, ep_rank: int = 0,
+                                expert_ids=None, expert_map=None) -> tuple[int, int]:
     """Native retained unit and stack bytes at the explicitly selected library.
+
+    Layouts use checkpoint storage slots. Supply expert_ids for class-sorted
+    checkpoints and expert_map for noncontiguous placement.
 
     CUDA FP8/BF16: class views alias the global words, scales, init and
     composed tables. Raw compact planes and run offsets have no retained
@@ -1852,6 +1856,23 @@ def routed_stack_resident_bytes(family: str, experts: int, layouts, *,
                                             ("activation_contract", activation_contract)) if value is not None}
     module_activation_contract(family, fields, "routed stack")
     routed_native_library(family, fields, "routed stack")
+    if family == NVFP4 and not is_rdna_pricing_backend(backend):
+        return _e2m1_stack_resident_bytes(
+            experts, layouts, expert_classes=expert_classes, activation_contract=activation_contract,
+            tp_size=tp_size, tp_rank=tp_rank, ep_size=ep_size, ep_rank=ep_rank,
+            expert_ids=expert_ids, expert_map=expert_map)
+    if ep_size != 1 or ep_rank != 0:
+        from tessera.expert_parallel import ep_stack
+
+        cuts, count, classes, inverse = ep_stack(layouts, experts, expert_classes, ep_size, ep_rank,
+                                                expert_ids, expert_map)
+        units, stack = routed_stack_resident_bytes(
+            family, count, cuts, expert_classes=classes, native_library=native_library,
+            activation_contract=activation_contract, backend=backend, tp_size=tp_size, tp_rank=tp_rank)
+        # EP1 FP8/BF16 owners always retain the inverse. EP only needs it for reordered or mixed stacks.
+        if stack:
+            stack += 4 * count * (int(inverse is not None) - int(family != NVFP4))
+        return units, stack
     if is_rdna_pricing_backend(backend):
         from tessera.table_plan import rdna_routed_table_plan
 
@@ -1864,9 +1885,6 @@ def routed_stack_resident_bytes(family: str, experts: int, layouts, *,
         from tessera.fragment_geometry import regdirect_stack_resident_bytes
 
         return regdirect_stack_resident_bytes(experts, layouts, tp_size=tp_size, tp_rank=tp_rank, backend=backend)
-    if family == NVFP4:
-        return _e2m1_stack_resident_bytes(experts, layouts, expert_classes=expert_classes,
-                                          activation_contract=activation_contract, tp_size=tp_size, tp_rank=tp_rank)
     from tessera.expert_classes import normalize_expert_classes
 
     normalize_expert_classes(expert_classes, experts)
@@ -2024,7 +2042,8 @@ def reprice_routed_tables(manifest: dict, read_wire, *, shared_tables=None) -> d
 
 
 def _e2m1_stack_resident_bytes(experts: int, layouts, *, expert_classes, tp_size: int = 1,
-                               tp_rank: int = 0, activation_contract=None) -> tuple[int, int]:
+                               tp_rank: int = 0, activation_contract=None, ep_size: int = 1, ep_rank: int = 0,
+                               expert_ids=None, expert_map=None) -> tuple[int, int]:
     """Price rank-local E2M1 unit tensors and stack-level launch tensors.
 
     Each projection owns its packed words, scale plane and code table.
@@ -2037,7 +2056,15 @@ def _e2m1_stack_resident_bytes(experts: int, layouts, *, expert_classes, tp_size
     from tessera.resident_pricing import held_table_bytes
     from tessera.table_plan import routed_table_plan
 
-    classes = normalize_expert_classes(expert_classes, experts)
+    if ep_size != 1 or ep_rank != 0:
+        from tessera.expert_parallel import ep_stack
+
+        layouts, experts, classes, inverse = ep_stack(layouts, experts, expert_classes, ep_size, ep_rank,
+                                                     expert_ids, expert_map)
+        has_inverse = inverse is not None
+    else:
+        classes = normalize_expert_classes(expert_classes, experts)
+        has_inverse = len(classes) > 1
     class_of = [i for i, c in enumerate(classes) for _ in range(c["start"], c["end"])]
     layouts = list(layouts)
     units_total, parts, refused, fused_total = 0, set(), False, 0
@@ -2064,7 +2091,7 @@ def _e2m1_stack_resident_bytes(experts: int, layouts, *, expert_classes, tp_size
         raise SystemExit("the fused E2M1 stack has unequal expert schedules within a class or gate/up strides")
     stack_total = len(parts) * routed_window_part_resident_bytes(experts)
     codes = held_table_bytes(layouts, experts, element_bytes=1, table_plan=routed_table_plan)
-    inverse = 4 * experts if len(classes) > 1 else 0
+    inverse = 4 * experts if has_inverse else 0
     return units_total, (stack_total + codes + fused_total + inverse
                          + 2 * static_input_scale_bytes(NVFP4, activation_contract))
 

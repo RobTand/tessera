@@ -87,8 +87,8 @@ def bind(parameters: dict, kernel, device) -> tuple:
 class ResidentRegDirect:
     """Retain the fragment planes and dispatch resources for one routed T2 stack."""
 
-    def __init__(self, prepared, top_k):
-        from . import regdirect_binding, regdirect_routed, routed_fused, two_term_fp8_cuda
+    def __init__(self, prepared, top_k, compact_routes=False):
+        from . import regdirect_binding, routed_class_dispatch
         from .regdirect_launch import REGDIRECT_T2_PAIR
 
         self.launch_pair = REGDIRECT_T2_PAIR
@@ -103,6 +103,16 @@ class ResidentRegDirect:
             prepared.gate, prepared.up, prepared.down, classes, self.device,
             top_k=top_k, two_term_act=True)
         self.gate_up, self.down, _, _, self.resources, self.key = bind(parameters, kernel, self.device)
+        self.compact_key = None
+        if compact_routes and top_k != 1:
+            compact = regdirect_binding.RegDirectClassKernel(kernel.experts, 1, self.device, two_term_act=True)
+            self.compact = routed_class_dispatch._make_dispatch_resources(self.device, compact)
+            self.compact_key = routed_class_dispatch._retain_dispatch_resources(self.compact)
+        self._warm()
+
+    def _warm(self):
+        from . import regdirect_routed, routed_fused, two_term_fp8_cuda
+
         with torch.cuda.device(self.device):
             regdirect_routed._ext()
             two_term_fp8_cuda._ext()
@@ -116,9 +126,12 @@ class ResidentRegDirect:
                 yield f"{group}.{name}", tensor
 
     def __call__(self, x, expert_ids, weights, *, apply_router_weight_on_input, swiglu_limit):
-        if expert_ids.shape[1] != self.top_k:
+        key = self.key
+        if expert_ids.shape[1] == 1 and self.compact_key is not None:
+            key = self.compact_key
+        elif expert_ids.shape[1] != self.top_k:
             raise ValueError(f"register-direct expects top_k={self.top_k}, got {expert_ids.shape[1]}")
         return routed_regdirect_classes(
             x, expert_ids, weights, None, self.gate_up, self.down, [], [],
-            self.starts, self.ends, self.order, self.key, apply_router_weight_on_input,
+            self.starts, self.ends, self.order, key, apply_router_weight_on_input,
             float("inf") if swiglu_limit is None else swiglu_limit)

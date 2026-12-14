@@ -2120,12 +2120,32 @@ servable one/two-run schedules are retained. Invalid geometry or gate/up
 pairing is refused by field; only an explicit unservable screen can continue,
 with its refusal recorded. Research inputs cannot bypass native geometry.
 
-E4M3 and BF16 WINDOW serving use one `FusedRoutedWindowMoE` native owner.
-The loader consumes storage-named wires into the exact rank-local
-flat axis, builds one int32 original-to-storage inverse at load, and remaps
-router ids once per invocation without reordering weights or top-k positions.
-The layer's EP `expert_map` remains EP-owned and is not rewritten.
-The native WINDOW builder refuses expert bias before it binds or loads the layer.
+### Expert parallelism in resident WINDOW stacks
+
+`expert_parallel.py` projects the checkpoint classes onto each rank.
+The loader reads the EP rank and size from `moe_parallel_config`.
+It checks that `expert_map` assigns each local ID exactly once. Remote entries must be `-1`.
+Without a map, ranks own equal contiguous ranges of global IDs.
+The loader rejects EPLB and redundant physical experts. Research selection still requires EP1.
+
+Each wire and scale callback names a global storage slot. The loader uses
+`expert_ids` to find its global router ID and checks ownership before it reads the payload.
+It checks the original declaration and writes the unit to a local slot in class order.
+Every owned projection must arrive. Its length must be positive and fit the global stride.
+Only a full stack must attain that stride. NVFP4 T1 reduces the owned input scales on each rank.
+Only tensor parallelism within an expert cuts K. Both T2 operators require full K.
+
+vLLM owns routing, shared experts and reduction across ranks.
+The eager EP path checks global IDs and removes remote routes and padding (`-1`) before native execution.
+It passes all-local batches directly and returns zeros when no route is local.
+For mixed batches it runs one route per gathered row, adds the results by token in FP32 and restores the input dtype.
+FP8 T2 uses a separate top-k-one dispatch over the same weight planes.
+This data-dependent path requires eager execution. CPU checks do not qualify a GPU serving cell.
+
+`routed_stack_resident_bytes` prices the same local slots and shared tables.
+Pass `expert_ids` for class-sorted storage and `expert_map` for custom placement.
+An EP rank holds one int32 inverse per local expert if it has multiple classes or a nonidentity storage order.
+EP1 keeps its original inverse policy. vLLM retains its own map.
 
 Each class projection must hold every padded tile for every expert.
 BF16 and E4M3 tiles cover 512 weight rows. E2M1 tiles cover 512 pairs of weight rows.
@@ -10972,13 +10992,9 @@ with or without a research-selected block. Contract v59 withdraws all
 historical BF16 routed cells. A production BF16 expert export needs the
 explicit unqualified override until a new served census supplies cells.
 Plain source BF16 passthrough uses
-`quantization_config.ignore`. Both production routes refuse, by name:
-expert parallelism and EPLB (the stride invariant needs every expert's blob
-and the parameter is `[E, ...]` by global id), a residency other than
-`resident`, a non-gated MoE, and any expert/hidden/intermediate size that
-disagrees with the sidecar; the FP8 route additionally refuses tensor
-parallelism inside an expert outside the research-selected path, where the
-NVFP4 route cuts it at load. When a checkpoint carries
+`quantization_config.ignore`. The resident routes reject EPLB, ungated experts and dimensions that disagree with the sidecar.
+They can split the experts across ranks as described in [Expert parallelism](#expert-parallelism-in-resident-window-stacks).
+When a checkpoint carries
 `research_selected_moe`, only the stacks that block serves
 (`ResearchSelectedMoeConfig.applies_to`: FP8/E4M3, BF16/BF16) take the
 selected owner; an NVFP4 stack beside them takes its production builder, and

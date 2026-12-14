@@ -513,6 +513,17 @@ ts_py_library(
 )
 
 ts_py_library(
+    name = "expert_parallel",
+    srcs = [
+        "expert_parallel.py",
+    ],
+    deps = [
+        ":__init__",
+        ":expert_classes",
+    ],
+)
+
+ts_py_library(
     name = "export",
     srcs = [
         "export.py",
@@ -557,6 +568,7 @@ ts_py_library(
         ":encoder_identity",
         ":errors",
         ":expert_classes",
+        ":expert_parallel",
         ":export",
         ":fragment_geometry",
         ":fused",
@@ -2374,6 +2386,7 @@ ts_py_library(
         ":decode",
         ":errors",
         ":expert_classes",
+        ":expert_parallel",
         ":fragment_geometry",
         ":grammar",
         ":kernel_window_gemv",
@@ -2500,7 +2513,6 @@ ts_py_library(
         ":__init__",
         ":compact_prep",
         ":errors",
-        ":expert_classes",
         ":moe_layout",
         ":native_window_moe",
         ":rdna_quant",
@@ -2514,7 +2526,6 @@ ts_py_library(
         ":serving/native_ops",
         ":serving/padding_mask",
         ":serving/rdna_a4_dispatch",
-        ":serving/rdna_routing",
         ":serving/rdna_target",
         ":serving/residency",
         ":serving/scheme",

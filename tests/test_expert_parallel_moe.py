@@ -1,5 +1,6 @@
 """Exercise rank-local WINDOW loads and routing on CPU with real checkpoint wires."""
 from functools import cache
+from types import SimpleNamespace
 
 import pytest
 
@@ -10,7 +11,7 @@ from serving_nvfp4_moe_route_support import _layer, unit_id
 from window_lut_reference import window_blob
 from window_nvfp4_serving_support import install_moe_protocol
 
-from tessera import routed_fused, routed_fused_e2m1
+from tessera import regdirect_op, routed_class_dispatch, routed_fused, routed_fused_e2m1
 from tessera.errors import GrammarError
 from tessera.export_serving import routed_stack_resident_bytes
 from tessera.fused_frame import pack_fused
@@ -49,6 +50,9 @@ def checkpoint(kind):
 @pytest.fixture(autouse=True)
 def cpu(monkeypatch):
     install_moe_protocol(monkeypatch)
+    monkeypatch.setattr(moe_route, "_require_cuda_load", lambda *_: None)
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda *_: SimpleNamespace(multi_processor_count=1))
+    monkeypatch.setattr(regdirect_op.ResidentRegDirect, "_warm", lambda *_: None)
     monkeypatch.setattr(backend, "require_platform_backs", lambda *_: None)
     monkeypatch.setattr(backend, "probed_platform_token", lambda *_: "sm_121")
     monkeypatch.setattr(native_ops, "require_window_nvfp4_t2_device", lambda *_: None)
@@ -133,7 +137,15 @@ def test_rank_load_and_dispatch(kind, size):
             assert owner.gate.global_all.tolist() == [e + 1 for e in storage]
             assert float(owner.gs13) == pytest.approx(min(owned) + 1.)
         with pytest.MonkeyPatch.context() as patch:
-            patch.setattr(type(owner), "__call__", kernel)
+            if kind == FP8_T2:
+                def dispatch(rows, experts, scores, *args):
+                    resources = routed_class_dispatch.resolve_dispatch_resources(args[-3])
+                    assert resources.kernel.top_k == experts.shape[1]
+                    return kernel(owner, rows, experts, scores, apply_router_weight_on_input=args[-2],
+                                  swiglu_limit=args[-1])
+                patch.setattr(regdirect_op, "routed_regdirect_classes", dispatch)
+            else:
+                patch.setattr(type(owner), "__call__", kernel)
             def apply(routes):
                 return method.apply(layer, x, weights, routes, None, None)
 
