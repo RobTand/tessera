@@ -1089,6 +1089,7 @@ def fragment_a4_hashes() -> dict:
     for group, count in (("gate_up", 2), ("down", 1)):
         label = f"fragment-a4-{group}/"
         wire = repack_a4_stack([units[:count]], tables_per_expert=1)
+        result[label + "rdna_a4_seed_tiles"] = wire.seeds.size(1)
         result[label + "rdna_a4_resident_bytes"] = prepared_bytes(wire)
         result[label + "rdna_a4_priced_bytes"] = resident_bytes(
             rows, rates, projection_group=group, window_bits=wire.window_bits, tables_per_expert=1)

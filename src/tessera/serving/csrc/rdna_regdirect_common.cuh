@@ -1144,7 +1144,7 @@ inline at::Tensor aligned(const at::Tensor& t, uintptr_t bytes) {
     return reinterpret_cast<uintptr_t>(t.const_data_ptr()) % bytes ? t.clone() : t;
 }
 
-// Refuse fragment planes whose extents differ from the seed geometry [E, tiles, P, groups, tail...] before a
+// Refuse fragment planes whose extents differ from the seed geometry [E, seed_tiles, P, groups, tail...] before a
 // kernel reads them by raw pointer: the tiles of `rows`, the index planes of each expert, the table bank
 // [1 or E, 1 or P, 2**window] and a 1-D words plane that holds each group at rate 1 or more. The exact word
 // span is a content rule of check_rdna_indices. wire holds words, seeds, kperm, rate_offsets, expert_offsets
@@ -1155,11 +1155,12 @@ inline void require_fragment_extents(const std::vector<at::Tensor>& wire, size_t
                 "invalid RDNA wire or tables");
     const auto& seeds = wire[1];
     const auto& tables = wire[5];
-    const int64_t e = seeds.size(0), tiles = seeds.size(1), proj = seeds.size(2), groups = seeds.size(3);
+    const int64_t e = seeds.size(0), seed_tiles = seeds.size(1), proj = seeds.size(2), groups = seeds.size(3);
     TORCH_CHECK(rows > 0 && window >= 10 && window <= 14 && groups > 0 && e > 0, "invalid RDNA dimensions");
-    TORCH_CHECK(tiles == (rows - 1) / 64 + 1 && seeds.sizes().slice(4) == seed_tail &&
+    const int64_t tiles = (rows - 1) / 64 + 1;
+    TORCH_CHECK((seed_tiles == tiles || (seed_tail.size() == 1 && seed_tiles == 1)) && seeds.sizes().slice(4) == seed_tail &&
                 wire[2].numel() == e * groups && wire[3].numel() == e * (groups + 1) && wire[4].numel() == e + 1,
-                "invalid RDNA fragment metadata shape");
+                "invalid RDNA fragment metadata shape for seeds or indices");
     const int64_t min_words = e * tiles * proj * groups * words_per_slot_rate;
     TORCH_CHECK(wire[0].dim() == 1 && wire[0].numel() >= min_words, "RDNA words need a 1-D plane of at least ",
                 min_words, " entries, got ", wire[0].sizes());

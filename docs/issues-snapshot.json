@@ -1,6 +1,6 @@
 {
  "default_repo": "RobTand/tessera",
- "generated": "2026-12-11T00:40:02Z",
+ "generated": "2026-12-14T18:22:05Z",
  "repos": {
   "RobTand/prismaquant": {
    "1": {
@@ -4104,7 +4104,7 @@
     "title": "Capture chain: seal takes --priority, default -10 unchanged (#1918)"
    },
    "1921": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P1] Price and emit every quantizable vision/merger Linear in the Tessera family"
    },
    "1922": {
@@ -6368,7 +6368,7 @@
     "title": "Report actual priced coverage in Tessera campaigns"
    },
    "2430": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P1] Add serving-backed task measurement without HF fallback"
    },
    "2431": {
@@ -6524,7 +6524,7 @@
     "title": "[P2] Decide the routed-expert drift bound of the D42 research split capture"
    },
    "2466": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P3] Run the CUDA capture chain cases on a GPU host"
    },
    "2467": {
@@ -6916,7 +6916,7 @@
     "title": "[P1] Refresh the digest census and assign exact consumer contracts"
    },
    "2554": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P3] GPU validation of prismaquant#1347: PQ #1347 growth-aware read-ahead on sparky layer-7 row"
    },
    "2555": {
@@ -7076,7 +7076,7 @@
     "title": "Prepare sealed mixed LFM sanity inputs and native prerequisites"
    },
    "2590": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P3] Full-campaign GPU-bound check after pinned staging"
    },
    "2591": {
@@ -7100,11 +7100,11 @@
     "title": "[P2] Shared PACT profile contract before consumer migration"
    },
    "2596": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P3] GPU validation of prismaquant#2458: D50 served-task witness binding"
    },
    "2597": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P3] GPU validation of prismaquant#2579: attention H capture on GLM-5.3-Flash draw"
    },
    "2598": {
@@ -7140,7 +7140,7 @@
     "title": "[P3] Apply Rob cap decision for sealed record"
    },
    "2604": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P3] Sparky layer-7 row validation with counters and Netdata"
    },
    "2605": {
@@ -7228,7 +7228,7 @@
     "title": "[P2] Option B candidate layer configs record the CLI target_bits, not the candidate's solved target"
    },
    "2624": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P3] PACT replay worker survives a parent SIGKILL: no PR_SET_PDEATHSIG after setsid"
    },
    "2625": {
@@ -7352,7 +7352,7 @@
     "title": "[P1] Close strict, gap, and supplemental JSON contracts"
    },
    "2652": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P3] GPU validation of prismaquant#2400: GLM explicit-select route"
    },
    "2653": {
@@ -7376,7 +7376,7 @@
     "title": "[P2] vLLM CacheConfig._apply_block_size_default is not replace()-safe (MTP draft kv dtype)"
    },
    "2658": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P3] GPU validation of prismaquant#1243: bounded steady-state assertion with qualified interpreter"
    },
    "2659": {
@@ -7548,7 +7548,7 @@
     "title": "refactor: consolidate pipeline owners and adopt public Tessera APIs"
    },
    "2697": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Scope historical NVFP4 JSO export/render mismatch for retained artifacts"
    },
    "2698": {
@@ -19860,7 +19860,7 @@
     "title": "merge queue: merged #5463: #5460 Cut three back-edges of the activation_fair_pricing import cycle"
    },
    "5467": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P3] Reduce runtime of the slowest CPU test files"
    },
    "5468": {
@@ -20416,7 +20416,7 @@
     "title": "[P2] Document PACT v2 schedule builder (#5576) and served promotion (#5575) with live Qwen3-0.6B crossover & promotion proof"
    },
    "5592": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Full-model LFM2.5-8B-A1B MoE PACT v2 end-to-end GB10 validation"
    },
    "5593": {
@@ -22120,7 +22120,7 @@
     "title": "Make the Rust engines mandatory on every lane through one fail-closed resolver (3A-1)"
    },
    "5976": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "Ship platform wheels that contain the Rust engines (follow-up to 3A-1)"
    },
    "5977": {
@@ -22173,7 +22173,7 @@
    },
    "5988": {
     "state": "OPEN",
-    "title": "[P2] RDNA/Ampere served A/B verification split from #5602"
+    "title": "[P2] RDNA gfx1201 (celestia) served A/B verification split from #5602"
    },
    "5989": {
     "state": "CLOSED",
@@ -22372,7 +22372,7 @@
     "title": "Tighten routed class fit-arm and class_count evidence (#6014)"
    },
    "6031": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Prune low-value and redundant tests to accelerate CI"
    },
    "6032": {
@@ -22456,7 +22456,7 @@
     "title": "Keep Tessera host launcher free of quantization imports"
    },
    "6050": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P3] native_libraries pin metadata and when_unavailable in serve_fingerprint (item 3 of #6024)"
    },
    "6051": {
@@ -22940,7 +22940,7 @@
     "title": "Wire the census LOO-band guard and project the planner layer config (E4M3 first artifact)"
    },
    "6160": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "Harden select_visible_keys install guard to check POSITIONAL_OR_KEYWORD kinds"
    },
    "6161": {
@@ -22952,7 +22952,7 @@
     "title": "merge queue: merged #6156: [P2+] Qwen4 QSA indexer: skip the per-query key selection loop where it changes nothing (#6155)"
    },
    "6163": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "Capture caller CUDA stream / event in LayerMajor _Overlap.put for non-default stream safety"
    },
    "6164": {
@@ -23052,7 +23052,7 @@
     "title": "Serve an audited upgrade of the plan serving image, and verify cached units with their producer (#6184)"
    },
    "6186": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Split/compact 1.19 GB wire_catalog.json (F11) and avoid Stage 4 NFS teacher-window copies (F12)"
    },
    "6187": {
@@ -23092,23 +23092,23 @@
     "title": "merge queue: merged #6193: Prune catalog shards to the union of edition frontiers"
    },
    "6195": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Stage 2 placements: emit multi-transition blocked placements covering all reachable cross-family structural edges"
    },
    "6196": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P1] On-policy / self-sampled calibration & disjoint held-out eval traces for PACT campaigns"
    },
    "6197": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Platform-agnostic UMA-aware memory/cache tiering (Host Pinned RAM / 100G RDMA / NVMe spill + optional companion PLE)"
    },
    "6198": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Follow-up hardening for campaign_tier_store & companion_ple (zero-element PLE dtype check, event-gated close test)"
    },
    "6199": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Harden on_policy_traces manifest backend cross-check, shard hex validation, and Stage 4 dual-gate docs"
    },
    "62": {
@@ -23128,11 +23128,11 @@
     "title": "Add campaign TierStore, dynamic sysfs RDMA-NUMA, async prefetcher, and companion PLE manifest (#6197)"
    },
    "6202": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "Add campaign TierStore, dynamic sysfs RDMA-NUMA, async prefetcher, and companion PLE manifest (#6197)"
    },
    "6203": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P1] Tier 2 PACT continuous step_q256=16 water-filling, per-expert multi-class MoE bucketing, and affine intra-family Stage 2 latency model"
    },
    "6204": {
@@ -23164,40 +23164,396 @@
     "title": "dispatch_tessera_campaign merge refuses a plan that deliberately excludes rows: expect the declared coverage"
    },
    "6210": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "Implement Tier 2 PACT continuous step_q256=16 water-filling, MoE expert_classes DP, verified affine Stage 2 latency, and Forensic Audit P0-1..P0-5 fixes (#6203)"
+   },
+   "6211": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #6210: Implement Tier 2 PACT continuous step_q256=16 water-filling, MoE expert_classes DP, verified affine Stage 2 latency, and Forensic Audit P0-1..P0-5 fixes (#6203)"
+   },
+   "6212": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #6202: Add campaign TierStore, dynamic sysfs RDMA-NUMA, async prefetcher, and companion PLE manifest (#6197)"
+   },
+   "6213": {
+    "state": "CLOSED",
+    "title": "Pin Tessera producer and serving runtime to contract v88 (23b4a4c14490) and support tokenizer-compat/ on-policy traces (#5774)"
+   },
+   "6214": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #6213: Pin Tessera producer and serving runtime to contract v88 (23b4a4c14490) and support tokenizer-compat/ on-policy traces (#5774)"
+   },
+   "6215": {
+    "state": "CLOSED",
+    "title": "[P2] Batch concurrent HTTP sampling in on_policy_traces.py (currently 1 req, 17.5 tok/s, 19 W / 140 W on GB10)"
+   },
+   "6216": {
+    "state": "CLOSED",
+    "title": "Add bounded concurrent HTTP sampling to on_policy_traces (#6215)"
+   },
+   "6217": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #6216: Add bounded concurrent HTTP sampling to on_policy_traces (#6215)"
+   },
+   "6218": {
+    "state": "CLOSED",
+    "title": "[P1] Adaptive R-D interpolation and cross-release wire sharing (PR 1-3)"
+   },
+   "6219": {
+    "state": "CLOSED",
+    "title": "feat(pact): share physical weight wires across activation operators via weight_wire_key (#6218 PR 1)"
    },
    "622": {
     "state": "CLOSED",
     "title": "Merge expects the scope, or exactly the coverage the plan declares"
    },
+   "6220": {
+    "state": "CLOSED",
+    "title": "[P2] Stage 1 scored_wires: deduplicate partially overlapping legacy slice files per role instead of per whole-unit tuple"
+   },
+   "6221": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #6219: feat(pact): share physical weight wires across activation operators via weight_wire_key (#6218 PR 1)"
+   },
+   "6222": {
+    "state": "CLOSED",
+    "title": "feat(pact): adaptive frontier-driven acquisition, calibrated intervals, and Stage 1 early-stop (#6218 PR 2)"
+   },
+   "6223": {
+    "state": "CLOSED",
+    "title": "[P2] Adaptive acquisition hardening: bind pilot splits to topology layer_index, split log/additive lattices, and verify route/Fisher provenance"
+   },
+   "6224": {
+    "state": "CLOSED",
+    "title": "Add heterogeneous ROCm/CUDA wire-shard producer scaffolding for celestia (Refs #5774)"
+   },
+   "6225": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #6224: Add heterogeneous ROCm/CUDA wire-shard producer scaffolding for celestia (Refs #5774)"
+   },
+   "6226": {
+    "state": "CLOSED",
+    "title": "merge queue: checking #6222 on main (336148a)"
+   },
+   "6227": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #6222: feat(pact): adaptive frontier-driven acquisition, calibrated intervals, and Stage 1 early-stop (#6218 PR 2)"
+   },
+   "6228": {
+    "state": "CLOSED",
+    "title": "feat(pact): exact cross-release shared-support optimizer and PQ#6193 packaging reuse (#6218 PR 3)"
+   },
+   "6229": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #6228: feat(pact): exact cross-release shared-support optimizer and PQ#6193 packaging reuse (#6218 PR 3)"
+   },
    "623": {
     "state": "CLOSED",
     "title": "Union two merged Tessera census tables (r1024 A8/A16 + e2m1 A4) into one allocator/export table"
+   },
+   "6230": {
+    "state": "CLOSED",
+    "title": "[P1] Correct PACT adaptive mixed census, refined catalog replay and release pricing"
+   },
+   "6231": {
+    "state": "CLOSED",
+    "title": "[P0] Prevent native exports from mixing checkpoint layers, expert methods and incompatible tokenizer IDs"
+   },
+   "6232": {
+    "state": "CLOSED",
+    "title": "[P1] Require complete CI results and keep ownership of remote jobs through cleanup"
+   },
+   "6233": {
+    "state": "CLOSED",
+    "title": "[P0] Bind KL inputs and production cache reuse to the requested render"
+   },
+   "6234": {
+    "state": "CLOSED",
+    "title": "[P0] Preserve TP rank scales, grouped capture and producer identity in PACT campaigns"
+   },
+   "6235": {
+    "state": "CLOSED",
+    "title": "Bound allocator memory and separate PACT activation and phase evidence"
+   },
+   "6236": {
+    "state": "CLOSED",
+    "title": "Fix TP2 B2 scores, bounded Hessian capture and PACT wire provenance"
+   },
+   "6237": {
+    "state": "CLOSED",
+    "title": "[P1] Reject Boolean PACT timings and let the PACT v2 CLI show help without Tessera"
+   },
+   "6238": {
+    "state": "CLOSED",
+    "title": "Keep job ownership through cleanup and require complete CI and Flux results"
+   },
+   "6239": {
+    "state": "CLOSED",
+    "title": "Reject Boolean PACT timings and show v2 CLI help without Tessera"
    },
    "624": {
     "state": "CLOSED",
     "title": "A4 (Tessera E2M1_K2) input_global_scale: the census prices and exports G = 6/amax (legacy policy) while the route's headroom is 448*6/amax"
    },
+   "6240": {
+    "state": "CLOSED",
+    "title": "Verify KL inputs and production renders before cache reuse and G3 scoring"
+   },
+   "6241": {
+    "state": "CLOSED",
+    "title": "Fix PACT adaptive captures, routed pricing and exact release references"
+   },
+   "6242": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #6236: Fix TP2 B2 scores, bounded Hessian capture and PACT wire provenance"
+   },
+   "6243": {
+    "state": "CLOSED",
+    "title": "Bind export layers and tokenizer IDs to checkpoints and fix I/O and memory admission"
+   },
+   "6244": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #6239: Reject Boolean PACT timings and show v2 CLI help without Tessera"
+   },
+   "6245": {
+    "state": "CLOSED",
+    "title": "[P1] Tighten PACT adaptive acquisition bounds, Stage 1 early-stop R_ic(\u03bb), sharing-safe pruning & layer-grouped marginal costs"
+   },
+   "6246": {
+    "state": "CLOSED",
+    "title": "[P1] Calibrate PACT pilot uncertainty (split-conformal / ranking-only + support bounds) & fix anchored_shape endpoint variance"
+   },
+   "6247": {
+    "state": "OPEN",
+    "title": "[P1] Offline masked Arm B/C/D replay benchmark (LFM + Qwen4 v87/v88) & post-v88 served rate-menu cut"
+   },
+   "6248": {
+    "state": "CLOSED",
+    "title": "[P1] Preserve mixed cross-release sharing candidates in fused_tuple_pruner (MATH-2 \u00a73.2 Rank 3)"
+   },
+   "6249": {
+    "state": "CLOSED",
+    "title": "[P1] Fix Day-0 >500B source intake: DeepSeek V3/R1 total_size, layer-61 draft split & O(I+s) shard indexing (SCALE-1 Rank 1)"
+   },
    "625": {
     "state": "CLOSED",
     "title": "Union two merged Tessera census tables into one allocator/export table"
+   },
+   "6250": {
+    "state": "CLOSED",
+    "title": "[P1] Scale pact-solve-rs past 256 MiB IPC & 4,001-row skyline check limits for >500B models (SCALE-1 Rank 10)"
+   },
+   "6251": {
+    "state": "CLOSED",
+    "title": "Preserve mixed tuple candidates for shared releases"
+   },
+   "6252": {
+    "state": "CLOSED",
+    "title": "Replay masked PACT menus and compare pinned release sharing on LFM and Qwen4"
+   },
+   "6253": {
+    "state": "CLOSED",
+    "title": "Calibrate PACT pilot bands by layer and fit raw endpoint residuals"
+   },
+   "6254": {
+    "state": "CLOSED",
+    "title": "Verify Day-0 FP8 sizes and separate draft and modality layers in one shard scan"
+   },
+   "6255": {
+    "state": "CLOSED",
+    "title": "Intern PACT requests and index exact dominance checks in Rust and Python"
+   },
+   "6256": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #6240: Verify KL inputs and production renders before cache reuse and G3 scoring"
+   },
+   "6257": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #6252: Replay masked PACT menus and compare pinned release sharing on LFM and Qwen4"
+   },
+   "6258": {
+    "state": "CLOSED",
+    "title": "[P1] Deduplicate shared gate/up routed Hessian Grams & preflight width/disk bytes in pact_campaign_hessian (SCALE-1 Rank 6)"
+   },
+   "6259": {
+    "state": "CLOSED",
+    "title": "[P1] Reuse teacher 128x128 native FP8 block-scale decoder in pact_campaign_wire (SCALE-1 Rank 2)"
    },
    "626": {
     "state": "CLOSED",
     "title": "Export guard: routed per-expert static A4 scales must declare per_unit.v1 and ship unqualified"
    },
+   "6260": {
+    "state": "CLOSED",
+    "title": "[P1] Harden Stage 2 affine timing verification against noisy fits & index trace positions once (MATH-2 \u00a75.1, SCALE-1 Rank 9)"
+   },
+   "6261": {
+    "state": "CLOSED",
+    "title": "[P1] Add DeepSeek-V3/R1 (body + layer-61 draft) & Kimi-K2 PACT model profile declarations (SCALE-1 Rank 3)"
+   },
+   "6262": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #6235: Bound allocator memory and separate PACT activation and phase evidence"
+   },
+   "6263": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #6251: Preserve mixed tuple candidates for shared releases"
+   },
+   "6264": {
+    "state": "CLOSED",
+    "title": "Require Stage 2 affine equivalence under uncertainty and index trace positions"
+   },
+   "6265": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #6254: Verify Day-0 FP8 sizes and separate draft and modality layers in one shard scan"
+   },
+   "6266": {
+    "state": "CLOSED",
+    "title": "Use the teacher\u2019s native FP8 block decoder for PACT wire sources"
+   },
+   "6267": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #6255: Intern PACT requests and index exact dominance checks in Rust and Python"
+   },
+   "6268": {
+    "state": "CLOSED",
+    "title": "Add PACT profiles for DeepSeek-V3, DeepSeek-R1 and Kimi-K2"
+   },
+   "6269": {
+    "state": "CLOSED",
+    "title": "Share authenticated Hessian blocks and bound capture writes before staging"
+   },
    "627": {
     "state": "CLOSED",
     "title": "Refuse routed per-expert static A4 scales unless declared per_unit, and stamp them unqualified"
+   },
+   "6270": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #6253: Calibrate PACT pilot bands by layer and fit raw endpoint residuals"
+   },
+   "6271": {
+    "state": "CLOSED",
+    "title": "[P0] Launch UX: Clean-install pact_v2_cli --help without Tessera and portable pure-Python fallback when prebuilt Rust engines are absent (LAUNCH-1 P0.2 & P0.3)"
+   },
+   "6272": {
+    "state": "CLOSED",
+    "title": "[P1] >500B Scaling: Conditional 1-layer streaming admission fallback and chunked Fisher/Gold memory bounds (SCALE-1 #4 & #8)"
+   },
+   "6273": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #6264: Require Stage 2 affine equivalence under uncertainty and index trace positions"
+   },
+   "6274": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #6243: Bind export layers and tokenizer IDs to checkpoints and fix I/O and memory admission"
+   },
+   "6275": {
+    "state": "CLOSED",
+    "title": "Admit one Stage 1 layer under memory pressure and bound vocabulary buffers"
+   },
+   "6276": {
+    "state": "CLOSED",
+    "title": "[RFC-6] Shard Stage 1 by sequence group and preserve global Fisher draws"
+   },
+   "6277": {
+    "state": "CLOSED",
+    "title": "[RFC-2] Plan Stage 1 sweeps and verify numeric classes at the join"
+   },
+   "6278": {
+    "state": "CLOSED",
+    "title": "[RFC-3] Order LayerMajor CUDA writes and discard interrupted sweeps"
+   },
+   "6279": {
+    "state": "CLOSED",
+    "title": "[P0] Launch Packaging & Selector Readiness: Publisher-Compliant Card/License/Shipcard, PLE Host-RAM/Engram Accounting, Operator-Safe Tier Admission & Hub Selector (LAUNCH-1 P0.5, P0.6, P1.1-P1.4)"
    },
    "628": {
     "state": "CLOSED",
     "title": "reseal_campaign_identity: migrate does not check proof strata against the rows it rewrites"
    },
+   "6280": {
+    "state": "CLOSED",
+    "title": "[RFC-5] Publish fenced artifacts and stream indexed wire packs"
+   },
+   "6281": {
+    "state": "CLOSED",
+    "title": "Support clean installs for PACT help and Python catalog, I/O and allocation paths"
+   },
+   "6282": {
+    "state": "CLOSED",
+    "title": "[RFC-4] Reconcile pinned PACT campaign graphs through a scheduler-independent backend"
+   },
+   "6283": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #6241: Fix PACT adaptive captures, routed pricing and exact release references"
+   },
+   "6284": {
+    "state": "CLOSED",
+    "title": "[RFC-1] Separate PACT deployment, dispatch and rank storage in PlanView"
+   },
+   "6285": {
+    "state": "CLOSED",
+    "title": "[P0] Report & External Verify Integrity: Spec-Bound Flagship/Asset Verification (PQ1-01/P1.8), Sidecar embed_tokens/MTP Whole-Model Disk bpp (PQ1-15/MATH2-R1) & Report Audits"
+   },
+   "6286": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #6266: Use the teacher\u2019s native FP8 block decoder for PACT wire sources"
+   },
+   "6287": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #6268: Add PACT profiles for DeepSeek-V3, DeepSeek-R1 and Kimi-K2"
+   },
+   "6288": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #6269: Share authenticated Hessian blocks and bound capture writes before staging"
+   },
+   "6289": {
+    "state": "CLOSED",
+    "title": "Tighten PACT acquisition bounds and protect the flagship during release sharing"
+   },
    "629": {
     "state": "CLOSED",
     "title": "Derive reseal proof coverage from the rows being rewritten"
+   },
+   "6290": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #6281: Support clean installs for PACT help and Python catalog, I/O and allocation paths"
+   },
+   "6291": {
+    "state": "CLOSED",
+    "title": "Bind PACT model revisions to launch flags, Hub file identities and GPU operators"
+   },
+   "6292": {
+    "state": "CLOSED",
+    "title": "Bind PACT verification to the campaign spec and count sidecar bytes in Stage 3"
+   },
+   "6293": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #6275: Admit one Stage 1 layer under memory pressure and bound vocabulary buffers"
+   },
+   "6294": {
+    "state": "CLOSED",
+    "title": "[P2] Replay tier_grid and exact index.tiers roster in pact_checkpoint_catalog._verify_catalog_revisions"
+   },
+   "6295": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #6292: Bind PACT verification to the campaign spec and count sidecar bytes in Stage 3"
+   },
+   "6296": {
+    "state": "CLOSED",
+    "title": "RFC-7B: Plan sparse Stage 1 shards and verify numeric observations"
+   },
+   "6297": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #6289: Tighten PACT acquisition bounds and protect the flagship during release sharing"
+   },
+   "6298": {
+    "state": "CLOSED",
+    "title": "[RFC-7A] Run and resume pinned PACT campaigns through the Flux controller"
+   },
+   "6299": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #6291: Bind PACT model revisions to launch flags, Hub file identities and GPU operators"
    },
    "63": {
     "state": "CLOSED",
@@ -23207,37 +23563,389 @@
     "state": "CLOSED",
     "title": "Refuse a Tessera card whose served route trace disagrees with its price"
    },
+   "6300": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #6238: Keep job ownership through cleanup and require complete CI and Flux results"
+   },
+   "6301": {
+    "state": "CLOSED",
+    "title": "[P0] Close FABLE-8 Qwen4 public launch blockers: public serving image guard, catalog/package Hub publisher, selector preflight & card UX"
+   },
+   "6302": {
+    "state": "CLOSED",
+    "title": "[P1] FABLE-2 UMA/RDMA memory tiering, aligned staging buffers, Stage B RDMA spill, chunked FP8 decode & single-pass mapped weights"
+   },
+   "6303": {
+    "state": "CLOSED",
+    "title": "[P1] FABLE-4/FABLE-6 exact wins: Stage 1 stack scale cache (OPT-1B), Stage 4 Gold head-dtype single-pass hash (OPT-1D) & release-master tie-break (F6-01/F6-02)"
+   },
+   "6304": {
+    "state": "OPEN",
+    "title": "[P1] RFC-8: Sync staging/rfc-v3-primitives-dag with main & close FABLE-3 operational blockers before cutover"
+   },
+   "6305": {
+    "state": "CLOSED",
+    "title": "Verify and publish PACT checkpoint packages and fix the Hub launch path"
+   },
+   "6306": {
+    "state": "CLOSED",
+    "title": "RFC-8: Run one PACT row per Flux job and recover failed campaigns"
+   },
+   "6307": {
+    "state": "CLOSED",
+    "title": "[P2] Follow-up polish from PQ#6305 R1 review (select() library-level pin guard, frozen revision_shipcard view & ordered_io_windows dict cleanup)"
+   },
+   "6308": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #6305: Verify and publish PACT checkpoint packages and fix the Hub launch path"
+   },
+   "6309": {
+    "state": "CLOSED",
+    "title": "Resolve PACT release ties, reuse stack scales and stream Gold logits"
+   },
    "631": {
     "state": "CLOSED",
     "title": "Principle 14 serve-side leg on the compressed-tensors lane: no route telemetry to compare against"
+   },
+   "6310": {
+    "state": "CLOSED",
+    "title": "Memory tiers and I/O: close FABLE-2 T1-T12, S4, R1 and R12 (#6302)"
+   },
+   "6311": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #6309: Resolve PACT release ties, reuse stack scales and stream Gold logits"
+   },
+   "6312": {
+    "state": "OPEN",
+    "title": "[P2] Follow-ups from PQ#6310 (FABLE-2 tiering): T14 GB10 pinned-staging profile, T7 launcher PRISMAQUANT_SCRATCH_TIERS forwarding & 3 R1 P2 polish items"
+   },
+   "6313": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #6310: Memory tiers and I/O: close FABLE-2 T1-T12, S4, R1 and R12 (#6302)"
+   },
+   "6314": {
+    "state": "CLOSED",
+    "title": "[P2] FABLE-7 K-1..K-4: Ship serving_runtime_patches manifests in wheel, extend tools boundary scanner, derive check_dist.py from git & SHA-pin release.yml actions"
+   },
+   "6315": {
+    "state": "CLOSED",
+    "title": "RFC-9: Check PACT workers on each eligible host before submission and sync main"
+   },
+   "6316": {
+    "state": "CLOSED",
+    "title": "Ship patch-set manifests, derive the dist check, hold tools strings, pin release actions (#6314)"
+   },
+   "6317": {
+    "state": "CLOSED",
+    "title": "[P2] Follow-up from #6316: require boundary-allowlist check in Mergify, tighten package_tools_strings scanner, and sync docs/RELEASING.md"
+   },
+   "6318": {
+    "state": "CLOSED",
+    "title": "RFC v3 Primitives & Campaign DAG Refactor \u2014 Repository Cutover (RFC-1..9)"
+   },
+   "6319": {
+    "state": "CLOSED",
+    "title": "RFC v3 Primitives & Campaign DAG Refactor \u2014 Repository Cutover (RFC-1..9)"
    },
    "632": {
     "state": "CLOSED",
     "title": "Tessera rungs dropped at TP2 because max_world_size is 1"
    },
+   "6320": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #6319: RFC v3 Primitives & Campaign DAG Refactor \u2014 Repository Cutover (RFC-1..9)"
+   },
+   "6321": {
+    "state": "CLOSED",
+    "title": "One sealed loader for the five ctypes engines; Stage B tier forwarding; #6312 items 2, 3, 4, 5, 7"
+   },
+   "6322": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #6321: One sealed loader for the five ctypes engines; Stage B tier forwarding; #6312 items 2, 3, 4, 5, 7"
+   },
+   "6323": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #6316: Ship patch-set manifests, derive the dist check, hold tools strings, pin release actions (#6314)"
+   },
+   "6324": {
+    "state": "CLOSED",
+    "title": "Require the ci.yml pull request checks in the merge queue, make the tools scanner exact (#6317)"
+   },
+   "6325": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #6324: Require the ci.yml pull request checks in the merge queue, make the tools scanner exact (#6317)"
+   },
+   "6326": {
+    "state": "CLOSED",
+    "title": "Stage 1 staging buffers, native spill settings, loader slots and scratch mount ID (#6312)"
+   },
+   "6327": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #6326: Stage 1 staging buffers, native spill settings, loader slots and scratch mount ID (#6312)"
+   },
+   "6328": {
+    "state": "CLOSED",
+    "title": "Pin Tessera producer to 8c6fa26cd7fe (contract v88 unchanged)"
+   },
+   "6329": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #6328: Pin Tessera producer to 8c6fa26cd7fe (contract v88 unchanged)"
+   },
    "633": {
     "state": "CLOSED",
     "title": "Repin Tessera to 4c384e60 (contract v29) so Tessera rungs survive TP2"
+   },
+   "6330": {
+    "state": "CLOSED",
+    "title": "[P1] Add wire-embedding stage and optional embedding_wire adoption in PACT export-arm"
+   },
+   "6331": {
+    "state": "CLOSED",
+    "title": "Add wire-embedding stage and optional embedding_wire adoption in PACT export-arm"
+   },
+   "6332": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #6331: Add wire-embedding stage and optional embedding_wire adoption in PACT export-arm"
+   },
+   "6333": {
+    "state": "CLOSED",
+    "title": "Refuse a zero-element non-BF16 PLE tensor and gate the close test on events"
+   },
+   "6334": {
+    "state": "CLOSED",
+    "title": "Bind adaptive PACT acquisition to fit captures and reuse Stage 1 wire slices"
+   },
+   "6335": {
+    "state": "OPEN",
+    "title": "[P1] PACT v2: price and emit Qwen4 vision/merger Linears (vision vs no-vision tiers)"
+   },
+   "6336": {
+    "state": "OPEN",
+    "title": "[P2] Served A/B verification for Ampere (sm_86) and Strix Halo (gfx1151)"
+   },
+   "6337": {
+    "state": "CLOSED",
+    "title": "[P2] Add Single-Spark eugr/spark-vllm-docker Qwen4-35B-A3B Tessera serving recipes (Mode A mod + Mode B turnkey, Vision + No-Vision)"
+   },
+   "6338": {
+    "state": "CLOSED",
+    "title": "Resolve the fused-group lane hook once and shrink gate budgets from record evidence (#3200)"
+   },
+   "6339": {
+    "state": "CLOSED",
+    "title": "Ship platform wheels that carry the Rust engines (#5976)"
    },
    "634": {
     "state": "CLOSED",
     "title": "Three GB10 tests fail because of test order or live host state, not code"
    },
+   "6340": {
+    "state": "CLOSED",
+    "title": "Pin native library ABI and digests (#6050); record #2697; CPU evidence prep for #3352"
+   },
+   "6341": {
+    "state": "CLOSED",
+    "title": "Stat distinct render paths together on the IO engine (#1247 CPU slice)"
+   },
+   "6342": {
+    "state": "CLOSED",
+    "title": "Add Qwen4-35B-A3B Tessera recipes for eugr/spark-vllm-docker (#6337)"
+   },
+   "6343": {
+    "state": "CLOSED",
+    "title": "Harden the catalog pin guard, the key-selection guard and the on-policy manifest checks"
+   },
+   "6344": {
+    "state": "CLOSED",
+    "title": "Cover directed Stage 2 family transitions before measurement (#6195)"
+   },
+   "6345": {
+    "state": "CLOSED",
+    "title": "Validate the packaged serving contract one time for each process in PACT target checks (#5467)"
+   },
+   "6346": {
+    "state": "CLOSED",
+    "title": "Remove the _io_counters and _json writer copies; residual census (#3061)"
+   },
+   "6347": {
+    "state": "CLOSED",
+    "title": "Merge 27 small test modules into their owner files (Refs #6031)"
+   },
+   "6348": {
+    "state": "CLOSED",
+    "title": "Stage 1 wave progress lines and Qwen4 TP2 preparation with producer-stated TP axes (#6171, #5779)"
+   },
+   "6349": {
+    "state": "CLOSED",
+    "title": "Gold window .. folding, malformed teacher index refusal, lstat tokenizer pin (#6186, #6199)"
+   },
    "635": {
     "state": "CLOSED",
     "title": "Reseal proof: encoder-only arms from another PQ tree, and the prefix helper from the driver"
+   },
+   "6350": {
+    "state": "CLOSED",
+    "title": "[P2] Fail fast in pact_campaign jobs when Stage 2 fit and gate decode windows share identical token prefixes"
+   },
+   "6351": {
+    "state": "CLOSED",
+    "title": "[P1] pact_expert_classes._routed_rates passes native_library ('e4m3mma') instead of window family ('e4m3') to fused_routed_unit_shape_refusal"
+   },
+   "6352": {
+    "state": "CLOSED",
+    "title": "[P2] pact_continuous_surface.water_fill HiGHS MILP exceeds 7200s walltime on Qwen4-35B a16 continuous_proposals"
+   },
+   "6353": {
+    "state": "CLOSED",
+    "title": "[P1] Chunked Stage 0 & Stage 1 expert streaming for >500B MoE models on 128 GB hosts"
+   },
+   "6354": {
+    "state": "CLOSED",
+    "title": "[P2] Post-PTQ QAD stage: distill continuous retained params & scales on frozen Tessera wires"
+   },
+   "6355": {
+    "state": "CLOSED",
+    "title": "[P1] PACT Joint MTP Optimization: model acceptance rate vs memory/latency tradeoff and select one optimal MTP per VRAM tier"
+   },
+   "6356": {
+    "state": "CLOSED",
+    "title": "Distill retained parameters after PTQ on frozen Tessera wires"
+   },
+   "6357": {
+    "state": "CLOSED",
+    "title": "Bound Stage 0 Grams and Stage 1 expert reads and renders on large MoE models"
+   },
+   "6358": {
+    "state": "CLOSED",
+    "title": "Fix PACT routed FP8 rates and bound continuous allocation"
+   },
+   "6359": {
+    "state": "CLOSED",
+    "title": "Select one measured MTP draft per PACT resident budget"
    },
    "636": {
     "state": "CLOSED",
     "title": "Reseal proof: encoder-only arms from another PQ tree, prefix helper from the driver, fused-stage engagement gate"
    },
+   "6360": {
+    "state": "CLOSED",
+    "title": "[P2] pact_campaign report re-parses receipt/schedule and re-runs _bind_problem sequentially per case (2.5h single-threaded on 30-case Qwen4-35B)"
+   },
+   "6361": {
+    "state": "CLOSED",
+    "title": "Refuse overlapping Stage 2 token windows before job generation"
+   },
+   "6362": {
+    "state": "CLOSED",
+    "title": "Share verified Stage 3 bindings across ordered campaign replays"
+   },
+   "6363": {
+    "state": "OPEN",
+    "title": "[P1] Stage 1 B2: nonlinear SwiGLU finite-delta scoring for gate_proj and per-row wire-health gate in scored_wires"
+   },
+   "6364": {
+    "state": "CLOSED",
+    "title": "[P2] Balance multi-host wire-shard placement by platform capacity and discrete 16 GiB VRAM fit"
+   },
+   "6365": {
+    "state": "CLOSED",
+    "title": "Balance wire shards by producer capacity and device memory"
+   },
+   "6366": {
+    "state": "CLOSED",
+    "title": "[P1] Dynamic sensitivity-defined embed_tokens optimization in PACT"
+   },
+   "6367": {
+    "state": "CLOSED",
+    "title": "Select embed_tokens precision by PACT sensitivity at each memory budget"
+   },
+   "6368": {
+    "state": "CLOSED",
+    "title": "[P1] Authenticate reused Stage 0 route_capture on capture-invariant plan and topology fields"
+   },
+   "6369": {
+    "state": "CLOSED",
+    "title": "Authenticate Stage 0 route reuse across campaign plans"
+   },
    "637": {
     "state": "CLOSED",
     "title": "Campaign plan publishes rows without data_manifest, so partial releases read cold"
    },
+   "6370": {
+    "state": "CLOSED",
+    "title": "[P1] Release prismaquant 1.0.0 and pin tessera-quant 1.89.0 (contract v89, d5fab08085aa)"
+   },
+   "6371": {
+    "state": "CLOSED",
+    "title": "Pin v89 fleet Rust engines at dc9a06ece"
+   },
+   "6372": {
+    "state": "CLOSED",
+    "title": "[P1] Account for and verify Tessera v89 shared WINDOW tables in PACT campaigns"
+   },
+   "6373": {
+    "state": "CLOSED",
+    "title": "Prepare PrismaQuant 1.0.0 with Tessera 1.89.0 and contract v89"
+   },
+   "6374": {
+    "state": "CLOSED",
+    "title": "[P1] Verify and price Tessera 1.89 shared alphabets across PACT and QAD"
+   },
+   "6375": {
+    "state": "CLOSED",
+    "title": "Release PrismaQuant 1.0.0 (Tessera 1.89.0 / contract v89 + Issue-Zero staging cutover)"
+   },
+   "6376": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #6375: Release PrismaQuant 1.0.0 (Tessera 1.89.0 / contract v89 + Issue-Zero staging cutover)"
+   },
+   "6377": {
+    "state": "OPEN",
+    "title": "[P0] Config-driven MXFP4 + block-FP8 source decoding/accounting, sibling Gram dedup (#6258), and discrete-VRAM MoE batch cap"
+   },
+   "6378": {
+    "state": "OPEN",
+    "title": "[P0] Generalize file-backed scaled row tables (0% Engram quantization) and lift TP1-only catalog packaging gate"
+   },
+   "6379": {
+    "state": "OPEN",
+    "title": "[P1] DeepSeek-V4.1-Flash-1214 Day-0 PACT & calibration readiness (config-driven)"
+   },
    "638": {
     "state": "CLOSED",
     "title": "Attach every campaign row's data manifest at plan, not only at submit"
+   },
+   "6380": {
+    "state": "OPEN",
+    "title": "[P1] Format-agnostic scaling & OOM prevention: #6258 sibling Gram dedup, discrete-VRAM MoE batch cap, and Wire v2 minor-9 direct SHA-256 verification"
+   },
+   "6381": {
+    "state": "CLOSED",
+    "title": "A4 \u00b7 Use profile-selected prompt encoding for on-policy calibration"
+   },
+   "6382": {
+    "state": "CLOSED",
+    "title": "Share verified sibling Grams and limit MoE wire batches by discrete VRAM"
+   },
+   "6383": {
+    "state": "CLOSED",
+    "title": "A1: Declare DeepSeek V4.1 profile and PACT checkpoint capabilities"
+   },
+   "6384": {
+    "state": "CLOSED",
+    "title": "Preserve native file-backed tables and verify TP and EP catalog fits"
+   },
+   "6385": {
+    "state": "CLOSED",
+    "title": "[P1] Verify Wire v2 minor-9 members against producer SHA-256 pins"
+   },
+   "6386": {
+    "state": "CLOSED",
+    "title": "B1 \u2014 Decode MXFP4 and block FP8 from checkpoint headers and config"
+   },
+   "6387": {
+    "state": "CLOSED",
+    "title": "A2 \u00b7 Add DeepSeek V4.1 text prefill, grouped SwiGLU routing and reference identity"
    },
    "639": {
     "state": "CLOSED",
@@ -24890,7 +25598,7 @@
     "title": "Derive packed T4 FP4 arithmetic bound from float32 precision"
    },
    "1009": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Legal 16-column acquisition cannot use the fixed 32-column Hessian-aware LDL block"
    },
    "101": {
@@ -25666,7 +26374,7 @@
     "title": "[P2] Decide land site for four prefill costs"
    },
    "1184": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Keep single receipt owner; refuse empty traces, unbound intake, and silent conflict drops"
    },
    "1185": {
@@ -25686,7 +26394,7 @@
     "title": "[P2] Measure NoPE MLA mask skip and cat skip at TP2"
    },
    "1189": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P3] GPU validation of tessera#782: auto T* at 512, 640, 768, 1024"
    },
    "119": {
@@ -25710,7 +26418,7 @@
     "title": "[P2] Audit: name the owner and fix status of each clause (trace evidence, intake binding, conflict drops)"
    },
    "1194": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Verify retained trace bytes and allow sharing between serves"
    },
    "1195": {
@@ -25762,7 +26470,7 @@
     "title": "[P2] Served TP2 shared-add fold arm at 4c0fd6ac (measurement)"
    },
    "1205": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P3] GPU validation of tessera#1142: R1152 fused census on stub B"
    },
    "1206": {
@@ -25854,7 +26562,7 @@
     "title": "[P1] Choose an approved path for the blocked BF16 TP2 serve"
    },
    "1226": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P1] Connect DFlash admission to verified, internally consistent graph receipts"
    },
    "1227": {
@@ -26318,11 +27026,11 @@
     "title": "serving: routed_moe cells carry dense status with screen-grade evidence"
    },
    "1330": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P3] Implement fused T16 high-rate routed execution without exceeding native layout limits"
    },
    "1331": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P3] Complete current-arithmetic T16 dense prefill and terminal-rate handling"
    },
    "1332": {
@@ -27818,7 +28526,7 @@
     "title": "[P2] test_glm53_prefill bitwise rebound-vs-stock check failed by 8.9e-16 under an xdist CPU population"
    },
    "1669": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P3] Validate submit modes and reconcile GPU approval semantics in the Flux GPU wrappers"
    },
    "167": {
@@ -28326,7 +29034,7 @@
     "title": "merge queue: merged #1781: #1780 Reuse Gaussian samples in the plan-cache test"
    },
    "1783": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Cut CPU time in the byte audit and serving export tests"
    },
    "1784": {
@@ -28998,7 +29706,7 @@
     "title": "[P1] Serving load does not verify manifest native_library against Ampere e4m3 vs e4m3mma table size"
    },
    "1934": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Investigate cached vs uncached BF16 logit discrepancy (0.0714 KL) on LFM2.5-8B-A1B in Transformers 5.17.0"
    },
    "1935": {
@@ -29758,7 +30466,7 @@
     "title": "[P2] Share immutable refusal/manifest setup in test_cached_producer and test_encoder_identity"
    },
    "2104": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Balance test_audit_byte_baseline shards by unpinning roundtrip_source and parametrizing projection rows"
    },
    "2105": {
@@ -30142,7 +30850,7 @@
     "title": "merge queue: merged #2183, #2179: Uncap W4A8 grid.x to one block per tile within the HIP work-item limit (#2056) (+1 more)"
    },
    "2191": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P3] Refresh lane-specific node_seconds in tools/ci/gate_refresh.py"
    },
    "2192": {
@@ -30398,7 +31106,7 @@
     "title": "[P0] Implement opt-in quantized embedding gather without permanent dequantized vocab copy (Refs #1337)"
    },
    "2249": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P3] graph_impact_tessera.py --write-baseline refuses on master: five tests exceed the tests reach budget"
    },
    "225": {
@@ -30638,7 +31346,7 @@
     "title": "merge queue: merged #2300: #2265 Guard cuda::maximum vs cub::Max by CUB_VERSION in two_term_fp8_quant.cuh"
    },
    "2302": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] sp_collective_decline rejects disabled CustomAllreduce (ca_comm.disabled=True) on standard TP2 GLM-5.3 serves"
    },
    "2303": {
@@ -31390,7 +32098,7 @@
     "title": "merge queue: merged #2466: rdna: Fuse Wave32 MoE route_pack kernel across gfx1151 and gfx1201 (-550 launches/step, -13.9% B=1 latency)"
    },
    "2472": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Accelerate Tessera quantize/encode throughput on GB10/Blackwell with bit-exact wire parity"
    },
    "2473": {
@@ -31738,11 +32446,11 @@
     "title": "Fix writer-reader wire agreement: written completion depth, aligned terminal cuts, exact reach ratios"
    },
    "2550": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Measure route_worklist single-CTA scaling on GLM-sized high-route chunked prefill (65k-131k routes)"
    },
    "2551": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P3] Add zero-route (tokens=0 / top_k=0) CUDA test coverage for route_worklist in tests/test_route_worklist.py"
    },
    "2552": {
@@ -31862,7 +32570,7 @@
     "title": "Add pure-stdlib metal_pull Hugging Face revision transport (Refs #2567)"
    },
    "2579": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Register-direct T2 refuses every fractional rung; the kernel already serves k-step two-rate profiles"
    },
    "258": {
@@ -31898,7 +32606,7 @@
     "title": "[P2] Measure the 128-row superblock on dense E4M3 launches: two-term B 33..64 decodes each weight tile twice"
    },
    "2587": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P3] FusedRoutedWindowMoE keeps unread [classes, 2] counters on mixed-class adapters"
    },
    "2588": {
@@ -31982,7 +32690,7 @@
     "title": "[P3] test_export_serving_glm_head runs in ~285 s solo and times out at 300 s Bazel moderate limit under load"
    },
    "2605": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Byte-control targets now run 8-22x their recorded gate durations after #2506"
    },
    "2606": {
@@ -32022,7 +32730,7 @@
     "title": "Optimize RDNA route_topk once-per-token scoring for E=256 Qwen4 routing + roofline harness"
    },
    "2614": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] RDNA4 gfx1201 E4M3 high-rate (R5/R6/R8) K-loop prefetch wins 4.2-7.5% but increases VGPR count on R3/R4"
    },
    "2615": {
@@ -32062,11 +32770,11 @@
     "title": "[P3] vocab_swap writes trellis_input_global_scale as scalar () instead of (1,) like export_serving"
    },
    "2623": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] RDNA dense and routed kernels trust host-checked index planes; a storage handle can still rewrite an owner's planes"
    },
    "2624": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P3] Flux pq-cpu312 CPU route: 5 Triton-interpreter tests fail on master, and jsonschema is missing"
    },
    "2625": {
@@ -32078,7 +32786,7 @@
     "title": "merge queue: checking #2597 + #2582 + #2601 + #2594 together on master (47e1091)"
    },
    "2627": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] regdirect_routed first JIT build doubles (185.6 s -> 355.4 s, x86) for cap-8 kernels that serving refuses"
    },
    "2628": {
@@ -32142,7 +32850,7 @@
     "title": "Resolve __version__ lazily in standalone serving_parts by-path loader (Fixes #2512)"
    },
    "2641": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P3] activation_checkpoint sets scale_refit=0 for CUDA loader tests in test_window_{fp8,nvfp4}_serving_t2"
    },
    "2642": {
@@ -32174,7 +32882,7 @@
     "title": "[P2] Investigate MLX >50 MB large-buffer launch floor on M5 Pro Metal kernels (Refs #2567)"
    },
    "2649": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] In-hold AC A/B of LFM2.5 E4M3/E2M1 routed T=1 schedules (GATE_UP_ROWS 16 vs 32) on M5 Pro (Refs #2567)"
    },
    "265": {
@@ -32226,7 +32934,7 @@
     "title": "Make the kernel lane's GEMV/GEMM wrappers refuse or serve exactly what they accept"
    },
    "2660": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Optimize Qwen4-35B-A3B sm_121/sm_120 serving kernel latency (routed T=2 and untied lm_head, B=1..32)"
    },
    "2661": {
@@ -32274,7 +32982,7 @@
     "title": "Tune M5 Pro Metal 4 dense P1_M_MIN and E4M3 routed gate/up schedule (Refs #2567, #2647, #2648, #2649)"
    },
    "2671": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P1] dense_k_split_makespan (fixup=True) prices S=1 at 64 rows while _dense_roles launches BM_WIDE=128"
    },
    "2672": {
@@ -32334,7 +33042,7 @@
     "title": "merge queue: merged #2683: #2255 Load tessera-wire-rs by default, declared in runtime contract v84"
    },
    "2685": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P3] Cached intake takes the Hessian reference lock and re-stats its files once per unit"
    },
    "2686": {
@@ -32342,7 +33050,7 @@
     "title": "[P2] Cached export writes a private copy of every source shard into args.out (71 GB per Qwen4 arm, NFS on the Sparks)"
    },
    "2687": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P3] A historical producer refuses a direct-path (absolute) cached unit file"
    },
    "2688": {
@@ -32602,7 +33310,7 @@
     "title": "merge queue: merged #2739: [P0] Resolve the Qwen4ExpMTP draft's shifted layers to their checkpoint ignore names"
    },
    "2745": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] graph_impact fanout net count breaks Mergify batching when a new-test PR combines with a zero-net import-swap PR"
    },
    "2746": {
@@ -32610,11 +33318,11 @@
     "title": "merge queue: merged #2736: Serve more than one expert class on the CUDA routed E2M1 lane"
    },
    "2747": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P1] Support Tessera-quantized Qwen4ExpMTP (mtp.experts -1.3 GB) and shared Tessera lm_head (-0.7 GB)"
    },
    "2748": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P1] Qwen4 untied embed_tokens (1.017 GB BF16) VRAM reduction: EmbeddingShard quantization + discrete-GPU pinned-host gather"
    },
    "2749": {
@@ -32642,7 +33350,7 @@
     "title": "Share the target lm_head and embed_tokens with the Qwen4ExpMTP draft (#2747 PR 1)"
    },
    "2754": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] native_extensions.when_unavailable cannot say the routed fused libraries' dense identity keeps Triton"
    },
    "2755": {
@@ -32670,7 +33378,7 @@
     "title": "[P2] PR #272's body is a PrismaQuant PR body; the tessera diff's attestation is only in the commit messages"
    },
    "2760": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Bind priced dense native_library and lane into dense manifest records and refuse load-time mismatch"
    },
    "2761": {
@@ -32874,7 +33582,7 @@
     "title": "Build the HIP window GEMV from a copy in its build directory (Fixes #2796)"
    },
    "2806": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Prune low-value and redundant tests to accelerate CI"
    },
    "2807": {
@@ -32898,7 +33606,7 @@
     "title": "Prove the merged embedding_gather from its wire, and test the kept embedding gates (#2766)"
    },
    "2811": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P3] Routed-stack merge equivalence and tied_vocab with --cached-expert-units (follow-up from #2766)"
    },
    "2812": {
@@ -33130,7 +33838,7 @@
     "title": "merge queue: checking #2833 on master (edbcdfc), stacked on #2853 and #2849"
    },
    "2864": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] test_joined_expert...[5] times out at 535.5 s under BuildBuddy contention and dequeues merge batches"
    },
    "2865": {
@@ -33162,7 +33870,7 @@
     "title": "fix(encode): overflow-safe CHANNEL rms, S6b zero-group byte baseline, and D2 nibble doc (#2856, #2857, #2847)"
    },
    "2871": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P3] A nonzero CHANNEL row whose fp32 squares underflow gets rms 0 and lands on the 2^-14 floor with no error"
    },
    "2872": {
@@ -33190,7 +33898,7 @@
     "title": "Keep the dense GEMV to M = 8 on units at least 2048 rows and cols"
    },
    "2878": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P1] TCQ body has no non-finite cost refusal; CUDA J=1 kernel reads past the anchor table on NaN"
    },
    "2879": {
@@ -33202,7 +33910,7 @@
     "title": "[P2] Valid zero-KL controls produce an undefined infinite ratio and nonstandard JSON receipts"
    },
    "2880": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "Refuse a non-finite TCQ path cost; keep the J=1 CUDA traceback in its table (#2878)"
    },
    "2881": {
@@ -33298,7 +34006,7 @@
     "title": "merge queue: merged #2893: refactor: delete unused require_population and inline is_controller"
    },
    "2901": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] tessera-graph-rs refuses an unmatched relative importer name by panic, which a backtrace can clip"
    },
    "2902": {
@@ -33310,15 +34018,15 @@
     "title": "merge queue: merged #2899: Bazel evidence: resolve relative import_module constants, reuse the scanner"
    },
    "2904": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P1] Support TESSERA_LOAD_BUILT retained loader for tessera_multi_term_nvfp4 (nvfp4_quant.py)"
    },
    "2905": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P1] Accept embed_tokens in --cached-units and support blob-path cached-unit manifests"
    },
    "2906": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P1] FusedRoutedE2M1MoE.from_bundles calls validate_gate_up_schedule without E2M1 arity=2 (crashes on q256 < 256)"
    },
    "2907": {
@@ -33330,7 +34038,7 @@
     "title": "merge queue: merged #2907: Contract v87: publish Qwen4 GB10 serving and construction receipts"
    },
    "2909": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P1] Output-channel Fisher (hout_diag) row weighting through scale_channel and window_viterbi (extending encode.py row_weight)"
    },
    "291": {
@@ -33338,23 +34046,23 @@
     "title": "[P1] Finalize each worker source identity before xdist sends workerfinished"
    },
    "2910": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Streaming routing-weighted per-expert MoE Hessians (eps + router_weight) \u2014 2-layer A/B gate"
    },
    "2911": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Blackwell (sm_120/sm_121) & RDNA4 decode kernel ncu roofline audit + strict FP32 epilogue scale folding"
    },
    "2912": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] TP-agnostic tile-boundary wire sharding (Tensor.narrow layout for TP=1/2/4/8)"
    },
    "2913": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Pinned-host mapping fails closed on the gfx1201 serve image: hipHostGetDevicePointer is RTLD_LOCAL"
    },
    "2914": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] encoder_fixture_id has no hout_diag fixture, so weighted-encode arithmetic is invisible to the behaviour identity"
    },
    "2915": {
@@ -33366,11 +34074,11 @@
     "title": "[P2] Encoder bytes on gfx1201 differ from the pinned encoder-identity digests (test_slice_unit)"
    },
    "2917": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Harden moe_hessian_streaming replay digest, per-unit byte parity, and KL-proxy scale provenance"
    },
    "2918": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Row-cut start state: per-column halo read vs stored tile-boundary states (#2912)"
    },
    "2919": {
@@ -33382,7 +34090,7 @@
     "title": "[P1] Preserve helper aliases when a canonical module has the same import name"
    },
    "2920": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Follow-up hardening for tp_byte_slices & tp_assemble (strict int bounds, TCQ completion_limit parity, torch-free rotation refusal)"
    },
    "2921": {
@@ -33430,7 +34138,7 @@
     "title": "merge queue: merged #2927: Add RDNA4/Blackwell decode roofline cold-cache benchmark and FP32 epilogue audit (#2911)"
    },
    "2931": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P1] Dense BF16 export gate admits q256 3585..4096, which the L14 dense loader refuses"
    },
    "2932": {
@@ -33442,7 +34150,7 @@
     "title": "[P0] Bind parent/blob generation digest across TierStore spans and gate Tier 2 staging-buffer capacity"
    },
    "2934": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Wire v2: deduplicate shared 2^14 ALPHABET window tables on disk in exported safetensors checkpoints (-0.52 to -1.03 GB download/load I/O)"
    },
    "2935": {
@@ -33462,7 +34170,7 @@
     "title": "Row-weighted hout_diag quantization, --hout-diags CLI & validated dense row slices"
    },
    "2939": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P1] Routed mixed-unit export check tests TP 1 and 2, not the requested fit, and accepts non-adjacent STORED rates"
    },
    "294": {
@@ -33470,11 +34178,11 @@
     "title": "[P1] Require a real producer and established attempt binding before adopting resumed exit status"
    },
    "2940": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Routed E4M3 export admission is not operator-specific; the T1 full band R256..R2048 has no served cell"
    },
    "2941": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P3] Dense module launch refuses mixed-rung sibling roles instead of grouping them"
    },
    "2942": {
@@ -33502,32 +34210,232 @@
     "title": "merge queue: merged #2946: Tighten hout_diag_ab shard digests, encode_dense_role slice bounds, and committed-mode checks"
    },
    "2948": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Diagonal-H column score beat post-LDL importance placement by 12% KL on a Qwen3-0.6B screen"
    },
    "2949": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "Tier 2 multi-class E2M1x2 arity=2, export/loader parity, operator isolation, and dense role grouping (#2906, #2931, #2939, #2940, #2941)"
    },
    "295": {
     "state": "CLOSED",
     "title": "[P1] Refuse explicit convolutional codes the artifact reader cannot recover at write time"
    },
+   "2950": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #2949: Tier 2 multi-class E2M1x2 arity=2, export/loader parity, operator isolation, and dense role grouping (#2906, #2931, #2939, #2940, #2941)"
+   },
+   "2951": {
+    "state": "CLOSED",
+    "title": "[P3] Update stale CUDA-only synthetic MoE test fixtures after #2949 P0-1 expert identity check"
+   },
+   "2952": {
+    "state": "CLOSED",
+    "title": "[P2] Add an FP64-cutoff witness to encoder_identity.py for column_importance_tensor squaring precision"
+   },
+   "2953": {
+    "state": "CLOSED",
+    "title": "Publish Qwen4 GB10 full-band serving and construction receipts in contract v88 (#2940)"
+   },
+   "2954": {
+    "state": "CLOSED",
+    "title": "Promote 2D Kronecker-Fisher column importance score for fractional rate placement (#2948)"
+   },
+   "2955": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #2954: Promote 2D Kronecker-Fisher column importance score for fractional rate placement (#2948)"
+   },
+   "2956": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #2953: Publish Qwen4 GB10 full-band serving and construction receipts in contract v88 (#2940)"
+   },
+   "2957": {
+    "state": "CLOSED",
+    "title": "[P1] Window Viterbi 15-30x slowdown on large-vocab lm_head at low rates (a1 R=1 / a2 R=1,2 Triton fallback + 4 GiB chunk=2)"
+   },
+   "2958": {
+    "state": "CLOSED",
+    "title": "[P1] Authenticate top-level --cached-units manifest before executing v3 bound historical producer packages"
+   },
+   "2959": {
+    "state": "CLOSED",
+    "title": "Adopt untied embed_tokens in --cached-units with direct blob-path manifests and overlapped reads (Closes #2905)"
+   },
    "296": {
     "state": "CLOSED",
     "title": "[P1] Refuse completion-carrying TCQ units before packing the span-2 kernel lane"
+   },
+   "2960": {
+    "state": "CLOSED",
+    "title": "[P2] LUT swap costs sum in each device's torch order, so a LUT table can differ by box"
+   },
+   "2961": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #2959: Adopt untied embed_tokens in --cached-units with direct blob-path manifests and overlapped reads (Closes #2905)"
+   },
+   "2962": {
+    "state": "OPEN",
+    "title": "[DRAFT] Native low-rate Window Viterbi CUDA kernels, live chunk budget, and width-free plan cache (Refs #2957)"
+   },
+   "2963": {
+    "state": "OPEN",
+    "title": "[P2] One gfx1201 run stalled in hipGraphLaunch replaying the reference TCQ graph under four xdist workers"
+   },
+   "2964": {
+    "state": "OPEN",
+    "title": "[P2+] A whole lm_head encode holds 15.8 GB on the device before its first Viterbi call, so it cannot run on a 16 GB board"
+   },
+   "2965": {
+    "state": "CLOSED",
+    "title": "[P0] encode._TCQPlan captures and replays the TCQ graph on the current device, not the plan's device"
+   },
+   "2966": {
+    "state": "CLOSED",
+    "title": "Enable bit-exact HIP C++ & Triton producer encoder on gfx1201 (Refs #481)"
+   },
+   "2967": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #2966: Enable bit-exact HIP C++ & Triton producer encoder on gfx1201 (Refs #481)"
+   },
+   "2968": {
+    "state": "CLOSED",
+    "title": "[P2] Give the native operator qualification wire its planned dense unit name"
+   },
+   "2969": {
+    "state": "CLOSED",
+    "title": "Reject invalid fused error bounds and narrow the checkpoint xfail"
    },
    "297": {
     "state": "CLOSED",
     "title": "Window GEMV plan sharing accepts incompatible rate layouts and can overrun packed words"
    },
+   "2970": {
+    "state": "CLOSED",
+    "title": "Fix TCQ traceback and stream safety, export verification and encoder numerics"
+   },
+   "2971": {
+    "state": "CLOSED",
+    "title": "Reuse one Cholesky factor for LDL block selection and validate activation metrics"
+   },
+   "2972": {
+    "state": "CLOSED",
+    "title": "Reuse one Cholesky factor for LDL block selection and validate activation metrics"
+   },
+   "2973": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #2969: Reject invalid fused error bounds and narrow the checkpoint xfail"
+   },
+   "2974": {
+    "state": "CLOSED",
+    "title": "Bind cached weights and wire identities to their inputs and protect checkpoint exports"
+   },
+   "2975": {
+    "state": "CLOSED",
+    "title": "[P0] Prevent WINDOW weight corruption and reject invalid grouped A4 routes before launch"
+   },
+   "2976": {
+    "state": "CLOSED",
+    "title": "[P0] Prevent cached layer substitution and loss of weights during checkpoint export"
+   },
+   "2977": {
+    "state": "CLOSED",
+    "title": "Bind cached weights and wire identities to their inputs and protect checkpoint exports"
+   },
+   "2978": {
+    "state": "CLOSED",
+    "title": "[P0] Bind serving weights to source units and protect expert slots through the last read"
+   },
+   "2979": {
+    "state": "CLOSED",
+    "title": "Fix TCQ traceback and stream safety, export verification and encoder numerics"
+   },
    "298": {
     "state": "CLOSED",
     "title": "Explicit toolkit selection after torch import does not update the compiler the native loaders use"
    },
+   "2980": {
+    "state": "CLOSED",
+    "title": "Protect WINDOW weights, validate grouped A4 routes and select kernels by device"
+   },
+   "2981": {
+    "state": "CLOSED",
+    "title": "Fix RDNA routing, Metal parity and incomplete serving and CI evidence"
+   },
+   "2982": {
+    "state": "CLOSED",
+    "title": "[P1] Fix T-3B Blackwell/CUDA serving kernel reductions, launch grids, 64-bit K indexing & FP8 epilogue overflow"
+   },
+   "2983": {
+    "state": "CLOSED",
+    "title": "Bind serving weights to source units and protect expert reads and load witnesses"
+   },
+   "2984": {
+    "state": "CLOSED",
+    "title": "[P1] Checkout merge commit M before pip install and gate selection in gate.yml / remote_gate.py (T4-17)"
+   },
+   "2985": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #2977: Bind cached weights and wire identities to their inputs and protect checkpoint exports"
+   },
+   "2986": {
+    "state": "OPEN",
+    "title": "Fix CUDA serving reductions, launch limits and finite-range errors"
+   },
+   "2987": {
+    "state": "CLOSED",
+    "title": "merge queue: checking #2972 on master (b313a8f)"
+   },
+   "2988": {
+    "state": "CLOSED",
+    "title": "Use the merge commit before installing gate dependencies and selecting tests"
+   },
+   "2989": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #2972: Reuse one Cholesky factor for LDL block selection and validate activation metrics"
+   },
    "299": {
     "state": "CLOSED",
     "title": "[P1] Refuse missing schedule evidence before exempting a screen arm from matched-pair proofs"
+   },
+   "2990": {
+    "state": "CLOSED",
+    "title": "merge queue: checking #2980 on master (aa2e876)"
+   },
+   "2991": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #2980: Protect WINDOW weights, validate grouped A4 routes and select kernels by device"
+   },
+   "2992": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #2983: Bind serving weights to source units and protect expert reads and load witnesses"
+   },
+   "2993": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #2988: Use the merge commit before installing gate dependencies and selecting tests"
+   },
+   "2994": {
+    "state": "CLOSED",
+    "title": "Load the BF16 window decoder for the tensor device"
+   },
+   "2995": {
+    "state": "CLOSED",
+    "title": "Route bf16_route _materialised_path and holder_decode through load_for_device"
+   },
+   "2996": {
+    "state": "CLOSED",
+    "title": "Load the BF16 window decoder for the tensor device"
+   },
+   "2997": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #2996: Load the BF16 window decoder for the tensor device"
+   },
+   "2998": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #2981: Fix RDNA routing, Metal parity and incomplete serving and CI evidence"
+   },
+   "2999": {
+    "state": "CLOSED",
+    "title": "[P1] FABLE-7 T-1/T-2/T-3: Shrink test_export_serving joined fixture (12x speedup, -165s fallback tail), prune dead slow keys & harden boundary shrink check"
    },
    "3": {
     "state": "CLOSED",
@@ -33541,41 +34449,441 @@
     "state": "CLOSED",
     "title": "[P1] Bind legacy shard assembly to the source checkpoint and fulfilled plan"
    },
+   "3000": {
+    "state": "CLOSED",
+    "title": "[P1] FABLE-7 R-1: Wire all 61 Tessera Rust #[test] cases and Rust parity engines into Bazel CI via rules_rust"
+   },
+   "3001": {
+    "state": "CLOSED",
+    "title": "[P1] FABLE-5/FABLE-8 Python serving & encode wins: native route_worklist (-640 launches/tok), eager host-path opts, 4.07 GB lm_head RAM shrink & Qwen4 stock-vLLM guard"
+   },
+   "3002": {
+    "state": "CLOSED",
+    "title": "[P1] FABLE-1 OPT-2: Move RDNA window lane route plan to device on gfx1201/gfx1151 (eliminate .cpu() sync & host loops, enable HIP graph capture)"
+   },
+   "3003": {
+    "state": "CLOSED",
+    "title": "Align the serving census, use native MoE worklists and check Qwen4 at load"
+   },
+   "3004": {
+    "state": "CLOSED",
+    "title": "Shrink the joined export control and fail the boundary allowlist check closed"
+   },
+   "3005": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #3004: Shrink the joined export control and fail the boundary allowlist check closed"
+   },
+   "3006": {
+    "state": "CLOSED",
+    "title": "[P2] T-2 follow-up: size Bazel test timeout from measured node/component duration (build_files.py + tessera-graph-rs), then prune 2 dead slow keys & refuse unmatched slow keys"
+   },
+   "3007": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #3003: Align the serving census, use native MoE worklists and check Qwen4 at load"
+   },
+   "3008": {
+    "state": "CLOSED",
+    "title": "Plan RDNA window routes on the device and prepare the expert table once"
+   },
+   "3009": {
+    "state": "OPEN",
+    "title": "[P2] RDNA route plan: an eager plan of more than 16 routes reads the largest expert count on the host"
+   },
    "301": {
     "state": "CLOSED",
     "title": "[P1] Keep one plan snapshot from export planning through publication"
+   },
+   "3010": {
+    "state": "OPEN",
+    "title": "[P2] gfx1201 ROCm 7.1: a long routed launch is about 260 us slower without a pinned host-to-device copy before it"
+   },
+   "3011": {
+    "state": "CLOSED",
+    "title": "[P2] rdna_window: resident_bytes does not price the expert descriptor table of a routed stack"
+   },
+   "3012": {
+    "state": "CLOSED",
+    "title": "[P3] rdna_window: sum_kernel duplicates sum_routes_kernel in the same binary"
+   },
+   "3013": {
+    "state": "CLOSED",
+    "title": "Run the 61 Rust tests and the Rust parity engines in the Bazel gate"
+   },
+   "3014": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #3008: Plan RDNA window routes on the device and prepare the expert table once"
+   },
+   "3015": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #3013: Run the 61 Rust tests and the Rust parity engines in the Bazel gate"
+   },
+   "3016": {
+    "state": "CLOSED",
+    "title": "Hold measured node times in the Bazel timeout and refuse stale slow keys"
+   },
+   "3017": {
+    "state": "CLOSED",
+    "title": "[P2] Loaded gate run: three more targets have a timeout class below 3 x their slowest node, and no PR can clear seven budget warnings"
+   },
+   "3018": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #3016: Hold measured node times in the Bazel timeout and refuse stale slow keys"
+   },
+   "3019": {
+    "state": "CLOSED",
+    "title": "[P2] bazel_gate.budget_warnings reads orphan shard directories: after a shard-count change the gate reports warnings of old runs"
    },
    "302": {
     "state": "CLOSED",
     "title": "[P1] Invalidate or freeze the Hessian source behind its cached capture seal"
    },
+   "3020": {
+    "state": "CLOSED",
+    "title": "Read budget warnings only from the files that the build events name"
+   },
+   "3021": {
+    "state": "CLOSED",
+    "title": "[P2] RDNA gather & common-header cleanup: eliminate O(G) per-item permutation scan & 3 host reads (OPT-A), dense shared-table alias (N1), and dedup RDNA lanes + A4 extent check (OPT-B/N2)"
+   },
+   "3022": {
+    "state": "CLOSED",
+    "title": "[P3] Metal 4 hardening: reject E2M1 scale_lut byte > 126 (matching RDNA A4) and enforce MLX version floor (>0.31.0)"
+   },
+   "3023": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #3020: Read budget warnings only from the files that the build events name"
+   },
+   "3024": {
+    "state": "CLOSED",
+    "title": "[P3] check_rdna_regdirect_a4.py is red with the celestia host hipcc (clang 21.1.8): three dense GateQuant kernels hold 10 waves against 12"
+   },
+   "3025": {
+    "state": "CLOSED",
+    "title": "Check RDNA gather index planes once, keep dense window planes and give the shared lane blocks one home"
+   },
+   "3026": {
+    "state": "CLOSED",
+    "title": "Metal: refuse an E2M1 scale_lut byte above 0x7E and an MLX below 0.32.0"
+   },
+   "3027": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #3026: Metal: refuse an E2M1 scale_lut byte above 0x7E and an MLX below 0.32.0"
+   },
+   "3028": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #3025: Check RDNA gather index planes once, keep dense window planes and give the shared lane blocks one home"
+   },
+   "3029": {
+    "state": "CLOSED",
+    "title": "[P3] test_serving_jit_build_dir: three CUDA-lane cases fail on a ROCm torch"
+   },
    "303": {
     "state": "CLOSED",
     "title": "[P1] Dense TP loading mistakes an undersized wire for a replicated layer when global shape is ignored"
+   },
+   "3030": {
+    "state": "CLOSED",
+    "title": "Price the expert descriptor table of a routed RDNA window stack"
+   },
+   "3031": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #3030: Price the expert descriptor table of a routed RDNA window stack"
+   },
+   "3032": {
+    "state": "CLOSED",
+    "title": "[P2] Bazel timeout class does not see a fixture component or a shard's start cost: five moderate targets ran a loaded shard above a third of 300 s"
+   },
+   "3033": {
+    "state": "CLOSED",
+    "title": "Recalibrate the gate's timing and budget tables to the loaded self-hosted pool"
+   },
+   "3034": {
+    "state": "CLOSED",
+    "title": "merge queue: checking #3033 on master (b84aa24)"
+   },
+   "3035": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #3033: Recalibrate the gate's timing and budget tables to the loaded self-hosted pool"
+   },
+   "3036": {
+    "state": "CLOSED",
+    "title": "[P2] Remove one-time RECALIBRATION exception from tools/ci/gate_policy.py after #3033"
+   },
+   "3037": {
+    "state": "CLOSED",
+    "title": "Remove the one-time recalibration exception from the budget policy"
+   },
+   "3038": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #3037: Remove the one-time recalibration exception from the budget policy"
+   },
+   "3039": {
+    "state": "CLOSED",
+    "title": "Serving test hygiene: ROCm torch in the JIT build-directory fixture, zero-route worklist coverage"
    },
    "304": {
     "state": "CLOSED",
     "title": "[P2] can_shard reports rotated artifacts as cuttable although slice_unit always refuses them"
    },
+   "3040": {
+    "state": "CLOSED",
+    "title": "Bind _TCQPlan capture and replay to the plan device (Refs #2965)"
+   },
+   "3041": {
+    "state": "CLOSED",
+    "title": "Refuse an unmatched relative importer name as an error in tessera-graph-rs"
+   },
+   "3042": {
+    "state": "CLOSED",
+    "title": "Verify DFlash graph admission against consistent v2 receipts"
+   },
+   "3043": {
+    "state": "CLOSED",
+    "title": "[P3] tessera-graph-rs names an arbitrary one of several failing files; Python names the first"
+   },
+   "3044": {
+    "state": "CLOSED",
+    "title": "Load a retained tessera_multi_term_nvfp4 library under TESSERA_LOAD_BUILT"
+   },
+   "3045": {
+    "state": "CLOSED",
+    "title": "Add FP64-cutoff compatibility witness to encoder_identity (Refs #2952)"
+   },
+   "3046": {
+    "state": "CLOSED",
+    "title": "Sum the window token routes with the shared sum_routes kernel"
+   },
+   "3047": {
+    "state": "CLOSED",
+    "title": "Refuse an unattested hipcc in the RDNA ISA audits before they compile"
+   },
+   "3048": {
+    "state": "CLOSED",
+    "title": "Count only the tests that remain in the net fanout total"
+   },
+   "3049": {
+    "state": "CLOSED",
+    "title": "Resolve pinned host pointers from locally loaded HIP and CUDA runtimes"
+   },
    "305": {
     "state": "CLOSED",
     "title": "[P1] Standalone stock export still leaves fused activation scales for vLLM's clipping-side max reduction"
+   },
+   "3050": {
+    "state": "CLOSED",
+    "title": "Refuse negative window start states and lock row-cut halo decision (Refs #2918, Refs #2878)"
+   },
+   "3051": {
+    "state": "CLOSED",
+    "title": "Authenticate the cache manifest before loading historical producers"
+   },
+   "3052": {
+    "state": "CLOSED",
+    "title": "Refuse unnamed submit modes and give the Flux GPU launcher one approved limit policy"
+   },
+   "3053": {
+    "state": "CLOSED",
+    "title": "[P2] bazel-wave2 bbrun.py --cloud leaves Tessera test actions on the dl380g10 self-hosted pool"
+   },
+   "3054": {
+    "state": "CLOSED",
+    "title": "[P2] window_viterbi._WindowPlan.capture() has the two failure paths that Codex R1 found in _TCQPlan.capture()"
+   },
+   "3055": {
+    "state": "CLOSED",
+    "title": "Remove the k-step rung text from the register-direct allowability prose"
+   },
+   "3056": {
+    "state": "CLOSED",
+    "title": "Declare unversioned RDNA index-plane writes out of contract"
+   },
+   "3057": {
+    "state": "CLOSED",
+    "title": "Harden the expert cache ID check, NumaSlab placement and the RDMA transport byte count"
+   },
+   "3058": {
+    "state": "CLOSED",
+    "title": "Harden moe_hessian_streaming replay digest, per-unit byte parity, and KL-proxy provenance (Refs #2917)"
+   },
+   "3059": {
+    "state": "CLOSED",
+    "title": "Bazel timeout class from the whole file time; first-error order in tessera-graph-rs"
    },
    "306": {
     "state": "CLOSED",
     "title": "Declare the xdist-only pytest_testnodedown hook optional so the pure CI job collects again (#290)"
    },
+   "3060": {
+    "state": "CLOSED",
+    "title": "Separate payload digest from encoder_fixture_id and ungate CPU baseline in test_slice_unit (Refs #2916)"
+   },
+   "3061": {
+    "state": "CLOSED",
+    "title": "Reuse equal CPU trellis solves in four export test files"
+   },
+   "3062": {
+    "state": "CLOSED",
+    "title": "Add zero-move hout_diag compatibility witnesses to encoder_identity (Refs #2914)"
+   },
+   "3063": {
+    "state": "CLOSED",
+    "title": "Add the Qwen4 TP1 graph-arm driver and launch-manifest producer (#702 Phase 1, CPU)"
+   },
+   "3064": {
+    "state": "CLOSED",
+    "title": "Delete the dense module launch flag and sequence-parallel mHC"
+   },
+   "3065": {
+    "state": "CLOSED",
+    "title": "Support 16-col Hessian LDL acquisition and prevent CHANNEL square underflow (Refs #1009, Refs #2871)"
+   },
+   "3066": {
+    "state": "CLOSED",
+    "title": "Define _lut_cost in deterministic sum_plan reduction order across devices (Refs #2960)"
+   },
+   "3067": {
+    "state": "CLOSED",
+    "title": "Narrow WINDOW anchors to int32, elide eager codes, and chunk epilogue decode (Refs #2964)"
+   },
+   "3068": {
+    "state": "CLOSED",
+    "title": "Validate TP span inputs and preserve full-rate TCQ shard fields"
+   },
+   "3069": {
+    "state": "CLOSED",
+    "title": "Cover cached routed exports with quantized embeddings"
+   },
    "307": {
     "state": "CLOSED",
     "title": "Require supplied channel diagonals to be the FP16 words the wire stores (#286)"
+   },
+   "3070": {
+    "state": "CLOSED",
+    "title": "Name the Cloud bbrun client and delete dead root-Docker entries"
+   },
+   "3071": {
+    "state": "CLOSED",
+    "title": "Verify retained rank traces and scope fallback refusal to the lane decoder"
+   },
+   "3072": {
+    "state": "CLOSED",
+    "title": "[P2] Whole-file timeout bound refuses test_audit_byte_baseline's loaded time: its row can only hold a time below the pool's"
+   },
+   "3073": {
+    "state": "CLOSED",
+    "title": "Harden _WindowPlan.capture stream restore, warm-up join, eviction, and record_stream (Refs #3054)"
+   },
+   "3074": {
+    "state": "CLOSED",
+    "title": "Refresh 14 torch gate timings from Cloud and loaded receipts (#2605, #2191, #3032)"
+   },
+   "3075": {
+    "state": "CLOSED",
+    "title": "Qualify-wire unit name, CUDA T2 refit default, and compact v2 teacher logits in served KL"
+   },
+   "3076": {
+    "state": "CLOSED",
+    "title": "[P3] Stat Hessian reference files outside the owner lock"
+   },
+   "3077": {
+    "state": "CLOSED",
+    "title": "[P3] ReferenceHessianCollection can close its document descriptor under a concurrent check"
+   },
+   "3078": {
+    "state": "CLOSED",
+    "title": "Delete the unread routed class counters and their 8-byte-per-class price"
+   },
+   "3079": {
+    "state": "CLOSED",
+    "title": "Bind dense CUDA loads to the native library priced at export"
    },
    "308": {
     "state": "CLOSED",
     "title": "Make the promotion legs a property of the promotion, not of its factory"
    },
+   "3080": {
+    "state": "CLOSED",
+    "title": "Bound a split file's timeout by its measured worst shard (#3072)"
+   },
+   "3081": {
+    "state": "CLOSED",
+    "title": "Check a producer-stated dense tp_axis at export for --fit-tp-size above 1"
+   },
+   "3082": {
+    "state": "CLOSED",
+    "title": "Rebase #2962 low-rate Window Viterbi onto staging and fix cols=448 shared-budget shrink (Refs #2957)"
+   },
+   "3083": {
+    "state": "CLOSED",
+    "title": "[P0] Captured TCQ plans are freed with no drain or stream record after cross-stream replay"
+   },
+   "3084": {
+    "state": "CLOSED",
+    "title": "Share the close-safe reader gate with ReferenceHessianCollection; parse the packaged construction block once per file state"
+   },
+   "3085": {
+    "state": "CLOSED",
+    "title": "Harden _TCQPlan cross-stream fence, buffer record_stream, and eviction drain (Refs #3083)"
+   },
+   "3086": {
+    "state": "CLOSED",
+    "title": "Keep each WINDOW table once per checkpoint at schema minor 9 (#2934)"
+   },
+   "3087": {
+    "state": "CLOSED",
+    "title": "[P2] Wire v2 (minor 9): extend shared ALPHABET deduplication to all served dense & embedding BodyKind.WINDOW modules"
+   },
+   "3088": {
+    "state": "CLOSED",
+    "title": "[P1] Raise regdirect_routed KS_MAX=256 and add multi_term_nvfp4 quantize_vec8<7168> (v89)"
+   },
+   "3089": {
+    "state": "CLOSED",
+    "title": "[P1] Remove moe_hessian_streaming 1 GiB / K=5461 hard failure for K=7168+ MoE models"
+   },
    "309": {
     "state": "CLOSED",
     "title": "[P2] pure CI job red on master: six test bodies in torch-free modules reach torch"
+   },
+   "3090": {
+    "state": "CLOSED",
+    "title": "[DRAFT] Raise regdirect KS_MAX=256 and add multi_term_nvfp4 K=7168 quantize dispatch (#3088)"
+   },
+   "3091": {
+    "state": "CLOSED",
+    "title": "Add bounded-memory tiled Gram streaming to moe_hessian_streaming for K=7168+ MoE models (Refs #3089)"
+   },
+   "3092": {
+    "state": "CLOSED",
+    "title": "[P2] v89 Blackwell speedups: single-pass E2M1 T2 quantizer (FABLE-1 #1), empty 16-row skip (FABLE-1 #4), and .cu TESSERA_DENSE_MODULE_LAUNCH removal"
+   },
+   "3093": {
+    "state": "CLOSED",
+    "title": "[P2] Pre-1.89.0 public surface cleanup: purge obsolete TESSERA_* research/GLM53 env flags and verify zero-env-var serving"
+   },
+   "3094": {
+    "state": "CLOSED",
+    "title": "[P1] Pre-1.89.0 format freeze: make Wire v2 (minor 9) shared ALPHABET default ON (remove --dedup-window-tables toggle) and stamp tp_axis unconditionally"
+   },
+   "3095": {
+    "state": "CLOSED",
+    "title": "Share WINDOW alphabets across dense and vocabulary wires"
+   },
+   "3096": {
+    "state": "CLOSED",
+    "title": "[DRAFT] v89 Blackwell speedups: single-pass E2M1 T2 quantizer, 64-route empty-block skip, and .cu dense module launch purge (#3092)"
+   },
+   "3097": {
+    "state": "OPEN",
+    "title": "[P2] Bazel drops module-skip evidence with pytest-xdist"
+   },
+   "3098": {
+    "state": "CLOSED",
+    "title": "Remove obsolete GLM-5.3 serving flags"
+   },
+   "3099": {
+    "state": "CLOSED",
+    "title": "Use Wire v2 for serving exports and record TP axes at every TP size"
    },
    "31": {
     "state": "CLOSED",
@@ -33585,13 +34893,129 @@
     "state": "CLOSED",
     "title": "Skip, not fail, the six torch-reaching bodies the torch-free collector admits"
    },
+   "3100": {
+    "state": "CLOSED",
+    "title": "[P1] ActivationSource passes raw unregularized H into CHANNEL scale refit, causing rank-deficient scale explosion (>1,000x row norm)"
+   },
+   "3101": {
+    "state": "CLOSED",
+    "title": "Regularize ActivationSource refit Hessian and bound CHANNEL scale refit to Euclidean trust region (Refs #3100)"
+   },
+   "3102": {
+    "state": "CLOSED",
+    "title": "[P0] Unfloored row_weight (1.175e-38 clamp) in shared-state Viterbi sacrifices low-hout rows as bridge states, destroying 52.8% of lm_head vocab, 201 dead-zone SiLU gate/up units, and 38 linear_attn units"
+   },
+   "3103": {
+    "state": "CLOSED",
+    "title": "Bound row_weight dynamic range in trellis encoding and minimize final-pass B<=0 CHANNEL scales (Refs #3102)"
+   },
+   "3104": {
+    "state": "OPEN",
+    "title": "[P2] scale_channel.py GPU FP32 reductions cause 1-ULP cross-ISA CHANNEL scale diffs between CUDA (sm_121) and ROCm (gfx1201)"
+   },
+   "3105": {
+    "state": "CLOSED",
+    "title": "Make LUT tripwire tests repeatable on ROCm and record gfx1201 and GB10 parity"
+   },
+   "3106": {
+    "state": "CLOSED",
+    "title": "Fix TCQ encoder numerics and verify final decoded weights on staging"
+   },
+   "3107": {
+    "state": "OPEN",
+    "title": "[P2] Inner-loop FP64 K64 MMA accumulation regresses GB10 (sm_121) NVFP4/WINDOW serving 2.2x-8.5x on 1:64 FP64 pipe"
+   },
+   "3108": {
+    "state": "CLOSED",
+    "title": "Qualify Blackwell CUDA serving stack (#2982, #3088, #3092) on GB10 with zero hot-path FP64"
+   },
+   "3109": {
+    "state": "CLOSED",
+    "title": "[P1] Release tessera-quant 1.89.0 (contract v89) and cut over staging/issue-zero-20261213 to master"
+   },
    "311": {
     "state": "CLOSED",
     "title": "Decide the two parked policy items: keep tessera_gemm's strided-x copy (documented), no sidecar rotation field"
    },
+   "3110": {
+    "state": "CLOSED",
+    "title": "Bump tessera-quant package version to 1.89.0 for v89 image build (Refs #3109)"
+   },
+   "3111": {
+    "state": "CLOSED",
+    "title": "Publish Qwen4 GB10 full-band serving and construction receipts in contract v89 (Refs #3109)"
+   },
+   "3112": {
+    "state": "CLOSED",
+    "title": "Release tessera-quant 1.89.0 (contract v89) \u2014 atomic staging/issue-zero-20261213 cutover (#3109)"
+   },
+   "3113": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #3112: Release tessera-quant 1.89.0 (contract v89) \u2014 atomic staging/issue-zero-20261213 cutover (#3109)"
+   },
+   "3114": {
+    "state": "OPEN",
+    "title": "[P1] RDNA4 (gfx1201) wire-shard fails in window_viterbi.cu: hipFuncSetAttribute(MaxDynamicSharedMemorySize=65536) invalid argument"
+   },
+   "3115": {
+    "state": "OPEN",
+    "title": "[P2] nvcc 13.5.79 spills in the offline sm_121 R14 BC4 unweighted window kernel"
+   },
+   "3116": {
+    "state": "OPEN",
+    "title": "Fit native window Viterbi launches to the compiled LDS budget on RDNA4"
+   },
+   "3117": {
+    "state": "CLOSED",
+    "title": "C4 G4 \u2014 Gather raw table rows from bandwidth-ordered storage tiers on unified memory"
+   },
+   "3118": {
+    "state": "CLOSED",
+    "title": "C3 G3 \u2014 Load, dispatch and price rank-local MoE experts with vLLM expert parallelism"
+   },
+   "3119": {
+    "state": "OPEN",
+    "title": "[P1] tessera 1.90.0 Wave 1: schema_minor 10, scale_grid/scale_group_k, identity-v1 R=1024, per-class table_plan dedup & H10 half pricing"
+   },
    "312": {
     "state": "CLOSED",
     "title": "ts-285: BF16 R=11 is the 73 GB build_forest cell; refuse a forest no wire can carry"
+   },
+   "3120": {
+    "state": "CLOSED",
+    "title": "C1 G1 \u2014 Delegate ignored layers through vLLM source quantization overrides"
+   },
+   "3121": {
+    "state": "CLOSED",
+    "title": "Wave 1 D1 \u2014 Add minor 10 E2M1 scale grids and lossless identity-v1 repacking"
+   },
+   "3122": {
+    "state": "CLOSED",
+    "title": "W1.4b D2 \u2014 Share routed tables by expert class and price H10 scale widths"
+   },
+   "3123": {
+    "state": "OPEN",
+    "title": "[P1] Remove redundant tile seeds from RDNA A4Fragment (-0.25 bpp) with [word][quartet] 64 B layout (W2.4a)"
+   },
+   "3124": {
+    "state": "OPEN",
+    "title": "[P1] Remove redundant wave and tile seeds from RDNA RDNAFragmentWire (-1.00 bpp) for E4M3 and BF16 (W2.4a-ext)"
+   },
+   "3125": {
+    "state": "CLOSED",
+    "title": "C2b \u00b7 Bind activation operators to a closed set of serving platforms"
+   },
+   "3126": {
+    "state": "CLOSED",
+    "title": "C2a G2 \u2014 Read stock MXFP4 and block FP8 with checkpoint descriptors"
+   },
+   "3127": {
+    "state": "OPEN",
+    "title": "W2.4a \u2014 Remove redundant tile seeds from RDNA A4Fragment (-0.25 bpp) with [word][quartet] 64 B layout"
+   },
+   "3128": {
+    "state": "OPEN",
+    "title": "[P2] Bind the served-KL audit to the runtime platform for mixed activation maps"
    },
    "313": {
     "state": "CLOSED",
@@ -36398,7 +37822,7 @@
     "title": "[P2+] Complete authenticated producer-wrapper caller migration and smoke proof"
    },
    "945": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Run the cross-device output refusal of both token_sum bindings on a two-GPU host (#859 follow-up)"
    },
    "946": {

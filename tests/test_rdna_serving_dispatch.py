@@ -409,6 +409,22 @@ def test_packed_moe_bundles_round_trip_to_resident_rdna_with_mixed_rates_and_ini
             assert torch.equal(owner.w2.scales, direct.w2.scales)
 
 
+def test_empty_a4_dense_checks_seed_and_scale_tiles():
+    from tessera.errors import GrammarError
+    from tessera.rdna_regdirect_a4 import repack_a4_unit
+    from tessera.serving import rdna_a4_dispatch as rd
+
+    wire = repack_a4_unit(_make_lut_unit(130, 64))
+    x = torch.empty(0, 64, dtype=torch.bfloat16)
+    planes = [[t] for t in wire.planes()]
+    assert rd._rdna_dense_e2m1(x, *planes, [130], [12], 1.).shape == (0, 130)
+    for at, name in ((1, "seeds"), (6, "scale_plane")):
+        bad = planes.copy()
+        bad[at] = [planes[at][0][:, :1].repeat(1, 2, 1, 1, 1)]
+        with pytest.raises(GrammarError, match=name):
+            rd._rdna_dense_e2m1(x, *bad, [130], [12], 1.)
+
+
 def test_rdna_custom_ops_fake_kernels_preserve_output_shapes_and_dtypes():
     from torch._subclasses.fake_tensor import FakeTensorMode
     from tessera.serving import rdna_dispatch as rd
