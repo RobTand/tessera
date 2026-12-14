@@ -561,6 +561,45 @@ def test_shared_alphabet_rows_save_the_table_and_serve_the_same_weights_at_every
                            for tp in module.SHARED_ALPHABET_WORLDS}, case.label
 
 
+def test_minor10_identity_shared_spans_and_k16_slots():
+    """Charge each K32 nibble once and check each K16 slot against its source word."""
+    from tessera.compact_prep import prepare_window_lut_compact
+    from tessera.container import parse
+    from tessera.footprint import account_terminal
+    from tessera.shared_alphabet import strip_shared_alphabet
+    from tessera.tp_assemble import assemble_rank_unit_from_spans
+    from tessera.tp_byte_slices import plan_tp_byte_slices
+    from tessera.unit_artifact import build_unit_artifact
+    from tessera.unit_codec import parse_compact_wire
+
+    packed = torch.arange(512).to(torch.uint8).view(8, 64)
+    scales = (torch.arange(32) % 12 + 116).to(torch.uint8).view(8, 4)
+    blob = export_module.repack_mxfp4(packed, scales)
+    shared, key, table = strip_shared_alphabet(blob)
+    art = parse(shared)
+    price = account_terminal(art.manifest, art.terminal, art.side_bytes, len(art.plane_region))
+    assert price.recomputed_bytes == packed.numel() + scales.numel() // 2
+    assert price.wire_bpp * 8 * 128 == 8 * len(shared)
+    assert len(blob) - parse(blob).side_bytes == price.recomputed_bytes + len(table)
+    wire = parse_compact_wire(shared, device="cpu", shared_tables={key: table})
+    compact = prepare_window_lut_compact(wire, device="cpu")
+    pairs = compact.scale_plane.view(8, 4).T
+    slots = torch.stack((pairs >> 4, pairs & 15), 1).flatten(0, 1)
+    decoded = compact.scale_lut[slots.long()].view(torch.float8_e4m3fn).float() * compact.global_scale
+    assert torch.equal(decoded, torch.exp2(scales.float() - 127).repeat_interleave(2, 1))
+    for axis, dim in (("row", 0), ("column", 1)):
+        for rank in range(2):
+            cut = dict(axis=axis, tp_size=2, tp_rank=rank)
+            spans = plan_tp_byte_slices(shared, **cut)
+            assert all(s.plane != "alphabet" for s in spans)
+            fetched = {s: shared[s.offset_bytes:s.offset_bytes + s.length_bytes] for s in spans}
+            part = assemble_rank_unit_from_spans(shared, fetched, shared_tables={key: table}, **cut)
+            _, _, shard = build_unit_artifact(part.unit, "rank", part.grid, 2048, fixture_id=None)
+            got, words = export_module.unpack_mxfp4(shard)
+            assert torch.equal(got, packed.chunk(2, dim)[rank])
+            assert torch.equal(words, scales.chunk(2, dim)[rank])
+
+
 def _pack_scales_at(real, rule: str):
     """``real`` (``encode._pack_scales``) recompiled from its own text with the rule rewritten."""
     source = inspect.getsource(real)

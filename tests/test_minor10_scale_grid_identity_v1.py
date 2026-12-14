@@ -60,6 +60,7 @@ def test_all_identity_transitions_and_shaped_negative_control():
     assert torch.equal(table[states[0]], codes)
     recipe = wire_recipes.identity_v1_recipe()
     assert (recipe["q256"], recipe["body_recipe"], recipe["scale_group_k"]) == (1024, "identity-v1", 32)
+    assert recipe["scale_grid"] == "po2"
     assert recipe["table_sha256"] == hashlib.sha256(bytes(range(256)) * 64).hexdigest()
 
 
@@ -79,7 +80,11 @@ def test_all_packed_bytes_at_every_e8m0_word():
 def test_1214_slice_and_old_reader(monkeypatch):
     packed, scales = _source()
     blob = export.repack_mxfp4(packed.view(torch.int8), scales)
-    assert blob == export.repack_mxfp4(packed, scales)
+    assert blob == export.repack_mxfp4(packed, scales.view(torch.float8_e8m0fnu))
+    for raw, words in ((packed[:7], scales[:7]), (packed, scales[:, :1]), (packed.float(), scales),
+                       (packed, scales.float()), (packed[:, :-1], scales)):
+        with pytest.raises(GrammarError):
+            export.repack_mxfp4(raw, words)
     parsed = parse_unit_artifact(blob)
     m = parsed.manifest
     assert (m.schema_minor, m.body_recipe, m.scale_grid, m.max_span) == (10, "identity-v1", "po2", 11)
@@ -89,8 +94,11 @@ def test_1214_slice_and_old_reader(monkeypatch):
     assert torch.equal(pairs, parsed.unit.body_bits)
     assert torch.equal(decode.unit_half_scales(parsed.unit), torch.exp2(scales.float().flatten() - 127))
     assert m.encode() == Manifest.decode(m.encode(), 10).encode()
-    with pytest.raises(TesseraError):
-        Manifest.decode(m.encode() + b"\0", 10)
+    suffix = b"\0\x03po2\x0b\x0bidentity-v1"
+    assert m.encode().endswith(suffix)
+    for bad in (m.encode() + b"\0", m.encode()[:-1], m.encode()[:-len(suffix)] + b"\x02" + suffix[1:]):
+        with pytest.raises(TesseraError):
+            Manifest.decode(bad, 10)
     stripped, key, table = strip_shared_alphabet(blob)
     assert container.parse_head(stripped).schema_minor == 10
     assert hydrate_shared_alphabet(stripped, {key: table}, window_table_bytes) == blob
@@ -139,6 +147,8 @@ def test_span_refusal_padding_and_false_claims():
     m = parsed.manifest
     assert m.scale_plane.table == bytes(range(8, 121, 8))
     assert m.max_span == 14 and not m.folded_e4m3
+    with pytest.raises(ManifestError, match="max_span"):
+        replace(m, max_span=15)
     with pytest.raises(ManifestError, match="po2"):
         replace(m, scale_plane=ScalePlane.lut(bytes([8, 9]), 1))
     with pytest.raises(ManifestError):
@@ -148,6 +158,9 @@ def test_span_refusal_padding_and_false_claims():
     cut = slice_unit(parsed, rows=(0, 2))
     shard, _, _ = serialize_unit(cut, "cut", PAIR, 2048, stamp=lambda: None)
     assert shard.max_span == 0 and shard.scale_plane.table == m.scale_plane.table
+    cut = slice_unit(parsed, rows=(14, 16))
+    _, _, padded = serialize_unit(cut, "cut", PAIR, 2048, stamp=lambda: None, alignment_bytes=64)
+    assert container.parse(padded).manifest.max_span == 1
     parsed.unit.window_codes[0] = 1
     with pytest.raises(TesseraError, match="identity-v1"):
         serialize_unit(parsed.unit, "bad", PAIR, 2048, stamp=lambda: None)
@@ -164,7 +177,12 @@ def test_shaped_refit_cut_and_kernel_slots(k, scale_grid):
     m = parsed.manifest
     assert (m.geometry.group_weights, m.geometry.half_weights) == (max(32, k), k)
     assert (m.schema_minor, m.scale_grid, m.body_recipe) == (10, scale_grid, "shaped-l14")
+    with pytest.raises(GrammarError):
+        export.unpack_mxfp4(blob)
     if scale_grid == "po2":
+        with pytest.raises(GrammarError, match="encoder_profile_id"):
+            parse_unit_artifact(container.serialize(replace(m, scale_grid="ue4m3"),
+                                                    container.parse(blob).plane_region))
         assert not any(b % 8 for b in m.scale_plane.table)
     indices = parsed.unit.scale_refine.long().view(4, -1)
     exponents = parsed.unit.scale_lut[indices] >> 3
