@@ -3385,8 +3385,9 @@ _SCOPED_EXECUTION_RECEIPTS = _HISTORICAL_EXECUTION_RECEIPTS + tuple({
     (83, "8bcb14650818f5daccea56b97d8d25193f1d7ecd2d4acbd3b79fb9be39ae5799"),
     (87, "a9f987fdbd3e4493973ca4715eeb707620ef7d4fb3c8c391a0a9b7d730fbb70d"),
     (88, "bb9a79c4709c1d2aed234b486b17175bac662764ac40e210b53794b63532259d"),
+    (89, "008bfe7b637722ea22255f2149c19755faee6a14bac58c1e2f9f9d9c1db8e61e"),
 ) for arm, family, operator, structure, regimes, rungs, symbol, decoder in (
-    _QWEN4_TP1_V83_LAUNCHES + (_QWEN4_TP1_V88_EXTRA_LAUNCHES if version == 88 else ())
+    _QWEN4_TP1_V83_LAUNCHES + (_QWEN4_TP1_V88_EXTRA_LAUNCHES if version >= 88 else ())
 ))
 
 

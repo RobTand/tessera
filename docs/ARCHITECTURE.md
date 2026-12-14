@@ -14159,7 +14159,7 @@ Decoder `--layers` limits apply independently of the head selection.
 An omitted head or a plan entry of `"BF16"` or `"PASSTHROUGH"` keeps the source weight.
 A T16 stock twin writes the decoded BF16 weight under the source key.
 The exporter refuses T8 and T4 stock twins for heads before encoding because IMG-N lacks stock quantization attestation.
-Issue #2448 tests producer admission, export, part validation, and merge on CPU. Live Qwen4 head qualification on GB10 is pending.
+Issue #2448 tests producer admission, export, part validation, and merge on CPU. The v89 census below records live Qwen4 head routes on GB10.
 
 ## Direct weight consumers
 
@@ -14276,10 +14276,35 @@ Contract v88 adds full-band `TESSERA_E4M3_K1` `T=1` (`fp8_per_token_dynamic`) de
 Each of the four arms also served its untied `ParallelLMHead` at M1 and M4 with zero change in CUDA allocation after the forward pass.
 These cells carry `route_only` evidence. [Census scope](measurements/census/qwen4-35b-a3b-v88/scope.json)
 
-The active body and MTP draft construction entries both name image `bb9a79c4`.
+Contract v89 supersedes the v88 body and MTP draft construction entries for image `bb9a79c4`.
 The construction censuses record which modules receive the quantization config.
 [Body receipt](measurements/construction/qwen4-35b-a3b-bb9a79c4.json) and [draft receipt](measurements/construction/qwen4-35b-a3b-mtp-bb9a79c4.json).
-`tests/test_qwen4_v88_replay.py` replays all four ladders, mixed-rung fused dispatches, live `ParallelLMHead` serves, and active construction receipts against `runtime_contract.json`.
+`tests/test_qwen4_v88_replay.py` replays all four ladders, mixed-rung fused dispatches, live `ParallelLMHead` serves, and archived v88 construction receipts.
+
+Contract v89 adds 16 Qwen4-35B-A3B cells for exact image `008bfe7b` on `sm_121`.
+The image contains `tessera-quant==1.89.0` from commit `46de4f36c438`.
+The contract retains all v88 cells.
+Each arm ran at TP1 with resident weights, eager execution and expert parallelism off.
+Each row lists uniform rungs and module counts per phase.
+The counts include two mixed-rung dense modules and one mixed-rung expert stack.
+
+| Arm | Dense q256 | Routed q256 | Dense / routed modules |
+| --- | --- | --- | --- |
+| BF16 | 256 to 3584 by 128 | 256 to 2048 by 128 | 29 / 16 |
+| E4M3 T1 (`fp8_per_token_dynamic`) | 256 to 2048 by 128, plus 1088 | 256 to 2048 by 128 | 18 / 16 |
+| E4M3 T2 | 256 to 2048 by 128, plus 1088 | 512, 768, 1024, 1280 | 18 / 5 |
+| E2M1 T2 | 128 to 1024 by 64 | 128 to 1024 by 64 | 17 / 16 |
+
+The exporter writes Wire v2 (minor 9) by default and stores each distinct alphabet once in `tessera_shared_alphabets.safetensors`.
+It validates Qwen4 `tp_axis` and binds `native_library` for fused dense CUDA modules.
+The [scope](measurements/census/qwen4-35b-a3b-v89/scope.json) records the sidecar and manifest digests for each export.
+Each untied `ParallelLMHead` served M1 and M4. Its CUDA allocation matched the manifest and stayed constant after both forwards.
+
+The active [body](measurements/construction/qwen4-35b-a3b-008bfe7b.json) and [MTP draft](measurements/construction/qwen4-35b-a3b-mtp-008bfe7b.json) construction receipts identify image `008bfe7b`.
+`tests/test_qwen4_v89_replay.py` checks those entries, all four ladders, mixed-rung fused launches and the four head serves.
+The image includes the [Blackwell FP32 CUDA kernel changes](measurements/2026-12-13-v89-blackwell-cuda-stack-qualification.md).
+These cells record `route_only` evidence. The separate E2M1 PDL CUDA graph smoke adds no compiled cells.
+The censuses did not measure served KL against a BF16 teacher.
 
 The serving image initializes the standard CUDA GDN attention output with `torch.zeros` before the core call (#2503).
 The output buffer starts at zero for warmup and padding rows.

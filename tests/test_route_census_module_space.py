@@ -548,13 +548,10 @@ def test_experimental_launches_require_their_own_runtime_and_rung_receipt():
     for row in qwen_rows:
         folder = qwen / f"row-{row['row']}"
         pairs.append((folder / "census.json", folder / "config.json"))
-    for version, arms in (
-        (83, ("bf16-ladder", "e4m3-t2-ladder", "e2m1-t2-ladder")),
-        (87, ("bf16-ladder", "e4m3-t2-ladder", "e2m1-t2-ladder")),
-        (88, ("bf16-ladder", "e4m3-t1-ladder", "e4m3-t2-ladder", "e2m1-t2-ladder")),
-    ):
-        for arm in arms:
-            folder = root / f"docs/measurements/census/qwen4-35b-a3b-v{version}" / arm
+    for version in (83, 87, 88, 89):
+        packet = root / f"docs/measurements/census/qwen4-35b-a3b-v{version}"
+        for row in json.loads((packet / "scope.json").read_bytes())["ladder_arms"]:
+            folder = packet / row["arm"]
             pairs.append((folder / "census.json", folder / "config.json"))
     for receipt_path, config_path in pairs:
         receipt = json.loads(receipt_path.read_text())

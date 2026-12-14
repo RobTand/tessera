@@ -91,22 +91,29 @@ TEST_INPUTS = {
         ],
         reason = "The scope names the v88 ladder, ParallelLMHead, and construction receipt files at run time.",
     ),
+    "//tests:test_qwen4_v89_replay": struct(
+        data = [
+            "//:files/docs/measurements/census/qwen4-35b-a3b-v89",
+            "//:docs/measurements/construction/qwen4-35b-a3b-008bfe7b.json",
+            "//:docs/measurements/construction/qwen4-35b-a3b-mtp-008bfe7b.json",
+        ],
+        reason = "The scope names the v89 ladder, ParallelLMHead, and construction receipt files at run time.",
+    ),
     "//tests:test_route_census_module_space": struct(
         data = [
             "%s/row-%d/%s" % (_QWEN4_V81_ROOT, row, file)
             for row in range(1, 8)
             for file in ("census.json", "config.json")
         ] + [
-            "//:docs/measurements/census/qwen4-35b-a3b-v%d/%s/%s" % (version, arm, file)
-            for version in (83, 87)
-            for arm in _QWEN4_LADDER_ARMS
-            for file in ("census.json", "config.json")
+            "//:docs/measurements/census/qwen4-35b-a3b-v%d/scope.json" % version
+            for version in (83, 87, 88, 89)
         ] + [
-            "//:docs/measurements/census/qwen4-35b-a3b-v88/%s/%s" % (arm, file)
-            for arm in _QWEN4_LADDER_ARMS + ["e4m3-t1-ladder"]
+            "//:docs/measurements/census/qwen4-35b-a3b-v%d/%s/%s" % (version, arm, file)
+            for version in (83, 87, 88, 89)
+            for arm in _QWEN4_LADDER_ARMS + (["e4m3-t1-ladder"] if version >= 88 else [])
             for file in ("census.json", "config.json")
         ],
-        reason = "The test reads census and config paths from the Qwen4 v81 scope rows and v83, v87, and v88 multi-rung ladder arms.",
+        reason = "Each Qwen4 scope names the rows or ladder arms whose census and config the test reads.",
     ),
     "//tests:test_projection": struct(
         data = ["//tests:data/legacy/bf16-1024-window-channel-256c.tessera"],
