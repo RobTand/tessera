@@ -97,6 +97,30 @@ ts_py_library(
 )
 
 ts_py_library(
+    name = "build_platform_wheel",
+    srcs = [
+        "build_platform_wheel.py",
+    ],
+    deps = [
+        ":__init__",
+        ":build_rust_engines",
+    ],
+)
+
+ts_py_library(
+    name = "build_rust_engines",
+    srcs = [
+        "build_rust_engines.py",
+    ],
+    deps = [
+        "//src/tessera:__init__",
+        "//src/tessera:_alphabet_rs",
+        "//src/tessera:_rust_library",
+        "//src/tessera:native_wire",
+    ],
+)
+
+ts_py_library(
     name = "check_wheel",
     srcs = [
         "check_wheel.py",
@@ -109,9 +133,14 @@ ts_py_library(
     ],
     deps = [
         "//src/tessera:__init__",
+        "//src/tessera:_alphabet_rs",
+        "//src/tessera:native_wire",
+        "//src/tessera:scale_codec",
         "//src/tessera:serving/__init__",
         "//src/tessera:serving/contract",
         "//src/tessera:serving/ext",
+        ":__init__",
+        ":build_platform_wheel",
     ],
 )
 

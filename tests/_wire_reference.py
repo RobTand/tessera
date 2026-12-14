@@ -1,10 +1,57 @@
-"""Bit-by-bit reference oracles for the BODY plane and the window replay, test-only.
+"""Independent wire oracles for tests. Keep the S6b census free of tensor imports."""
 
-Written from the wire grammar alone, one bit and one position at a time, and
-imported by no production module.  They judge both the native engines and the
-production Python paths, so either can change -- or the Python one be
-deleted -- with an independent reference left behind.
-"""
+from contextlib import contextmanager
+from unittest.mock import patch
+
+
+def reference_scale_ordinals(clip, scale_codec):
+    return bytes(scale_codec._ORDINALS[scale_codec.classify_group(base, refinement, clip)]
+                 for base in range(256) for refinement in range(256))
+
+
+def column_to_bits(column, rate, span):
+    import numpy as np
+
+    fields = column.astype(np.int64).reshape(-1, span)
+    chunks = [(fields[:, i, None] >> np.arange(width - 1, -1, -1)) & 1
+              for i, width in enumerate(widths(rate, span))]
+    return np.concatenate(chunks, axis=1).astype(np.uint8).ravel()
+
+
+def reference_pack_body(body, rates, span):
+    import numpy as np
+
+    values = body.detach().resolve_neg().cpu().numpy()
+    chunks = [column_to_bits(values[:, j], rate, span) for j, rate in enumerate(rates)]
+    return np.packbits(np.concatenate(chunks), bitorder="big").tobytes() if chunks else b""
+
+
+def reference_unpack_body(packed, rates, first, span, rows):
+    import numpy as np
+
+    values = unpack(packed.tobytes(), rates.tolist(), rows, span)
+    return np.asarray(values, dtype=np.uint8).reshape(rows, len(rates))
+
+
+def reference_window_codes(body, rates, window_bits, start, table):
+    import torch
+
+    shift = torch.tensor(rates)
+    state = torch.zeros_like(shift) if start is None else start.long()
+    codes = torch.empty_like(body, dtype=table.dtype)
+    for row, labels in enumerate(body):
+        state = ((state << shift) | labels) & ((1 << window_bits) - 1)
+        codes[row] = table[state]
+    return codes
+
+
+@contextmanager
+def reference_engines():
+    from tessera import native_wire
+
+    with patch.multiple(native_wire, pack_body=reference_pack_body, unpack_body=reference_unpack_body,
+                        window_codes=reference_window_codes):
+        yield
 
 
 def widths(rate: int, span: int) -> "list[int]":

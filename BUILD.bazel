@@ -46,6 +46,11 @@ filegroup(
 )
 
 filegroup(
+    name = "files/rust/crates/tessera-alphabet-rs",
+    srcs = glob(["rust/crates/tessera-alphabet-rs/**"], exclude = ["**/BUILD.bazel", "bazel-*/**", "*bazel-remote-grpc.log", "*execution_log.binpb.zst", ".pytest_cache/**", "**/__pycache__/**", "**/*.pyc"]),
+)
+
+filegroup(
     name = "files/rust/crates/tessera-wire-rs",
     srcs = glob(["rust/crates/tessera-wire-rs/**"], exclude = ["**/BUILD.bazel", "bazel-*/**", "*bazel-remote-grpc.log", "*execution_log.binpb.zst", ".pytest_cache/**", "**/__pycache__/**", "**/*.pyc"]),
 )

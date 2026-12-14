@@ -137,7 +137,7 @@ def _refuse_packed_slack(packed: np.ndarray, used: int, what: str) -> None:
     needs the plane expanded to one byte per bit to look at a handful of
     them; this spelling does not, which is what lets ``unpack_body`` reach its
     CUDA fast path without a host expansion and ``unpack_uniform`` turn packed
-    fields into values without one.  ``tests/test_wire_slack.py`` holds the
+    fields into values without one.  ``tests/test_wire_packed_uniform.py`` holds the
     two spellings to each other on both sides of the boundary.
     """
     used_bytes, rem = divmod(used, 8)
@@ -241,19 +241,6 @@ def unpack_uniform(data: bytes, count: int, width: int, device=None) -> torch.Te
     return torch.from_numpy(values).to(target)
 
 
-def _column_to_bits(column: np.ndarray, rate: int, span: int) -> np.ndarray:
-    """One column's positions -> its bit stream, super-symbol by super-symbol."""
-    if span == 1:
-        return _to_bits(column, rate)
-    widths = field_widths(rate, span)
-    fields = column.reshape(-1, span)
-    return np.concatenate(
-        [_to_bits(fields[:, i], widths[i]).reshape(fields.shape[0], widths[i])
-         for i in range(span)],
-        axis=1,
-    ).ravel()
-
-
 def _column_cursors(rates, rows: int, span: int) -> "tuple[np.ndarray, np.ndarray]":
     """``(rate_row, first)``: each BODY column's rate and the bit its stream
     starts at.  A column holds ``(span * rate + span - 1) * (rows / span)``
@@ -263,46 +250,23 @@ def _column_cursors(rates, rows: int, span: int) -> "tuple[np.ndarray, np.ndarra
     return rate_row, np.cumsum(size) - size
 
 
-def _columns_from_packed(packed: np.ndarray, rate_row, first, span: int, out: np.ndarray) -> None:
-    """Every BODY column's fields into ``out`` (``cols x rows``), all columns
-    of one rate at once.
-
-    A column is ``rows / span`` super-symbols of ``field_widths`` bits from
-    its own cursor, and eight super-symbols fill ``per`` whole bytes.  Read
-    from the byte its cursor falls in, shifted by the cursor's bit, a column
-    is a ``(blocks, per)`` byte matrix in which each of a block's ``8 * span``
-    fields sits at one fixed bit offset: a vector shift per field position,
-    not a pass per column over one byte per bit.  The bytes past a column's
-    last field decode to rows that are cut off.  A zero-rate column stores
-    nothing, keeps its zeros and does not move the cursor.
-    """
-    rows = out.shape[1]
-    blocks = -(-(rows // span) // 8)
-    groups = [(rate, field_widths(rate, span)) for rate in np.unique(rate_row[rate_row != 0]).tolist()]
-    padded = np.concatenate((packed, np.zeros(blocks * max((sum(w) for _, w in groups), default=0) + 1, np.uint8)))
-    for rate, widths in groups:
-        columns = np.flatnonzero(rate_row == rate)
-        per, start = sum(widths), first[columns]
-        if not (start & 7).any() and (np.diff(start) == 8 * blocks * per).all():
-            # Byte-aligned columns spaced exactly ``blocks * per`` bytes apart:
-            # the group reads in place as one contiguous slab of the plane.
-            block = padded[start[0] >> 3:][:columns.size * blocks * per]
-        else:
-            pairs = (padded[:-1].astype(np.uint16) << 8) | padded[1:]
-            index = (start >> 3)[:, None] + np.arange(blocks * per)
-            block = (pairs[index] >> (8 - (start & 7))[:, None]).astype(np.uint8)
-        block = block.reshape(-1, per)
-        fields = np.empty((block.shape[0], 8 * span), out.dtype)
-        bit = 0
-        for slot in range(8 * span):
-            width = widths[slot % span]
-            end = -(-(bit + width) // 8)
-            word = block[:, bit >> 3].astype(np.int64)
-            for byte in range((bit >> 3) + 1, end):
-                word = (word << 8) | block[:, byte]
-            fields[:, slot] = (word >> (8 * end - bit - width)) & ((1 << width) - 1)
-            bit += width
-        out[columns] = fields.reshape(columns.size, -1)[:, :rows]
+def _unpack_wide_body(packed, rates, rows, span, widest):
+    """ABI 3 returns bytes. Wider fields, including BF16 window symbols, need int32."""
+    assert widest > 8
+    bits = np.unpackbits(packed, bitorder="big")
+    out = np.zeros((rows, len(rates)), dtype=np.int32)
+    offset = 0
+    for j, rate in enumerate(rates):
+        if rate:
+            widths = field_widths(int(rate), span)
+            end = offset + sum(widths) * (rows // span)
+            fields = bits[offset:end].reshape(rows // span, sum(widths))
+            start = 0
+            for i, width in enumerate(widths):
+                out[i::span, j] = _from_bits(fields[:, start:start + width], width)
+                start += width
+            offset = end
+    return out
 
 
 def pack_body(
@@ -319,7 +283,37 @@ def pack_body(
         raise GrammarError(f"{len(rates)} rates for {cols} columns")
     require_body_super_symbols(rows, span)
     require_span_rates(rates, span)
-    if rows * cols > 0 and body_bits.is_cuda and len(set(rates)) == 1:
+    if body_bits.is_cuda:
+        return _pack_body_cuda(body_bits, rates, span)
+    rates = tuple(map(int, rates))
+    if min(rates, default=0) < 0:
+        raise GrammarError(f"negative field width: {min(rates)}")
+    if not rows * cols:
+        return b""
+    if max(rates) + (span > 1) > 32:
+        raise GrammarError("BODY field width exceeds 32 bits")
+    values = body_bits.detach()
+    if values.dtype not in (torch.uint8, torch.int64):
+        values = values.long()
+    packed = native_wire.pack_body(values, rates, int(span))
+    if packed is not None:
+        return packed
+    # Rust reports Range without a position. Read the columns only on error.
+    for j, rate in enumerate(rates):
+        column = values[:, j]
+        for i, width in enumerate(field_widths(rate, span)):
+            fields = column[i::span]
+            if int(fields.min()) < 0 or int(fields.max()) >= 1 << width:
+                raise GrammarError(
+                    f"value out of range for a {width}-bit field in column {j}: "
+                    f"[{int(column.min())}, {int(column.max())}]"
+                )
+    raise native_wire.WireEngineError("tessera-wire-rs declined valid BODY fields")
+
+
+def _pack_body_cuda(body_bits, rates, span):
+    rows, cols = body_bits.shape
+    if rows * cols and len(set(rates)) == 1:
         r0 = int(rates[0])
         if r0 < 0:
             raise GrammarError(f"negative field width: {r0}")
@@ -333,25 +327,6 @@ def pack_body(
                 packed_cuda = pack_body_uniform_cuda(body_bits, r0, span)
                 if packed_cuda is not None:
                     return packed_cuda
-    # One expression over the plane, on the device the plane lives on, not
-    # one ``_column_to_bits`` per column on the host.  The per-column loop
-    # cost the encode thread ~0.8 s per eight-unit census batch after the
-    # last Viterbi chunk with the device idle behind it, and a whole-plane
-    # numpy cube cost more (1.1 s: the same bytes through ten host passes
-    # instead of two thousand cached ones -- measured 2026-09-11, both on
-    # the pqteld recorder and the main-thread sampler).  ``_column_to_bits``
-    # stays as the definition and the test holds this to it bit for bit:
-    # per column, per position, the position's field width most
-    # significant first, so a (cols, rows, max width) bit cube read in C
-    # order through a mask that keeps the low ``width`` bits of every
-    # position is that stream, column-major, in the same order; the only
-    # host copy is the packed bytes.  The cube, the stream and the packing
-    # are one byte per bit (the stream was four, with a second four-byte
-    # product); a plane whose every position has one width needs no mask,
-    # and its width is one number, not a ``(rows, cols)`` table uploaded.
-    native = native_wire.pack_body(body_bits, rates, span)
-    if native is not None:
-        return native
     table = _field_table(rates, span)  # (cols, span) numpy
     values = body_bits.detach()
     if values.dtype != torch.int64:
@@ -514,23 +489,12 @@ def unpack_body(
     require_body_super_symbols(rows, span)
     require_span_rates(rates, span)
     total = _body_bits_total(rates, rows, span)
-    # The size and canonical-slack refusals read the PACKED plane, for both
-    # paths: the CUDA kernel takes these bytes directly and expands them on
-    # the device, so expanding them on the host first (``np.unpackbits`` made
-    # one byte per bit of the largest plane, then threw it away) was a second
-    # full pass over every routed expert container for a check the packed
-    # bytes already answer.
+    # Check size and slack on packed bytes before either decoder reads them.
     packed = np.frombuffer(data, dtype=np.uint8)
     if packed.size * 8 < total:
         raise GrammarError(f"BODY needs {total} bits, the plane holds {packed.size * 8}")
     _refuse_packed_slack(packed, total, "BODY")
-    # uint8, not int64: a plane position carries at most 3 bits, and the replay
-    # is a bandwidth-bound elementwise chain over the BODY plane.  Eight bytes
-    # per three bits made every pass in the decoder read 8x what it needed.
-    # Callers that *index* with the result must widen it first -- a uint8 index
-    # tensor is a boolean mask in torch, which fails loudly here and would not
-    # elsewhere.  A stored-label position carries ``rate + 1`` bits, which still
-    # fits a byte at every serialisable grid's cap (7 + 1).
+    # Every serializable position fits one byte, including its label bit.
     exact_rates = (
         type(span) is int
         and (type(rates) is tuple or type(rates) is list)
@@ -565,17 +529,16 @@ def unpack_body(
                 raise
         else:
             return unpack_body_cuda(data, rates, rows, target, span)
-    # A zero-rate column decodes to zero.  At R=3, c = 3 - R = 0, so a
-    # full-rate COMPLETION plane is *entirely* zero-width -- the commonest
-    # case, not an edge case.
-    rate_row, first = _column_cursors(rates, rows, span)
     narrow = widest <= 8
-    native = native_wire.unpack_body(packed, rate_row, first, span, rows) if narrow else None
-    if native is not None:
-        return torch.from_numpy(native).to(device or "cpu")
-    out = np.zeros((len(rates), rows), dtype=np.uint8 if narrow else np.int32)
-    _columns_from_packed(packed, rate_row, first, span, out)
-    return torch.from_numpy(out.T.copy()).to(device or "cpu")
+    if not narrow:
+        return torch.from_numpy(_unpack_wide_body(packed, rates, rows, span, widest)).to(target)
+    if not rows * len(rates):
+        return torch.empty((rows, len(rates)), dtype=torch.uint8, device=target)
+    rate_row, first = _column_cursors(rates, rows, span)
+    native = native_wire.unpack_body(packed, rate_row, first, int(span), rows)
+    if native is None:
+        raise native_wire.WireEngineError("tessera-wire-rs declined a narrow BODY plane")
+    return torch.from_numpy(native).to(target)
 
 
 def _level_columns(widths: np.ndarray, level: int) -> np.ndarray:

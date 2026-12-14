@@ -1,13 +1,4 @@
-"""``tessera.native_wire``: fail-closed configuration, and parity with the Python reference.
-
-Every test here runs whether or not an engine is loaded.  The configuration
-tests need no library and clear this machine's pin.  The parity tests compare
-the engine the environment (or this machine's pin) selects against the Python
-reference and count what the engine served: with no library that count
-is 0, and with one it equals every case in the engine's domain, so a library
-that quietly stopped serving would fail here rather than compare Python with
-Python.
-"""
+"""The wire library fails closed and matches the independent S6b census."""
 
 import _ctypes
 import contextlib
@@ -16,6 +7,7 @@ import errno
 import fcntl
 import fnmatch
 import hashlib
+import json
 import os
 import platform
 import sys
@@ -24,14 +16,18 @@ from pathlib import Path
 
 import pytest
 
-from _wire_rs_fixtures import calls, enabled, served  # noqa: F401
+from _wire_reference import reference_scale_ordinals
+from _wire_rs_fixtures import calls, served  # noqa: F401
 from tessera import native_wire, scale_codec
+from tessera.errors import ScaleCodecError
 
 _F_GET_SEALS = 1034  # linux/fcntl.h; CPython builds can lack the name
 _PIN = "0" * 64
-#: A real build to load, when this host has one: this machine's pin.
+#: Load the Bazel build or the pinned fleet build after a failed load.
 _REAL = next(((p, pin) for m, (p, pin) in native_wire.PINNED.items()
               if m == platform.machine() and os.path.exists(p)), None)
+if "TESSERA_WIRE_RS_BUILT" in os.environ:
+    _REAL = os.environ["TESSERA_WIRE_RS_BUILT"], os.environ["TESSERA_WIRE_RS_BUILT_SHA256"]
 
 
 def _kept_since(kept):
@@ -42,14 +38,17 @@ UNLOADED: "list[int]" = []
 
 
 @pytest.fixture
-def fresh(monkeypatch):
+def fresh(monkeypatch, tmp_path):
     """A process that has made no wire call yet, with no engine configured or registered."""
     monkeypatch.setattr(native_wire, "PINNED", {})
     monkeypatch.setattr(native_wire, "_dlclose", UNLOADED.append, raising=False)
     monkeypatch.setattr(native_wire, "_SEEN", None)
     monkeypatch.setattr(native_wire, "_LOADED", {})
     monkeypatch.setattr(native_wire, "_CACHE", None)
-    monkeypatch.delenv("TESSERA_WIRE_ENGINE", raising=False)
+    for key in ("TESSERA_WIRE_ENGINE", "TESSERA_WIRE_RS", "TESSERA_WIRE_RS_BUILT",
+                "TESSERA_WIRE_RS_SHA256", "TESSERA_WIRE_RS_BUILT_SHA256"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setattr(native_wire, "__file__", str(tmp_path / "src/tessera/native_wire.py"))
 
     def configure(mode=None, lib=None, pin=None):
         """Select ``mode``, and pin ``(lib, pin)`` for this machine (no pin when ``lib`` is None)."""
@@ -78,6 +77,8 @@ _INELIGIBLE = (
     "mode, lib, pin, message",
     [
         ("fast", None, None, "is not one of"),
+        ("python", None, None, "is not one of"),
+        ("auto", None, None, "is not one of"),
         ("", None, None, "is not one of"),
         ("rust", None, None, "no pinned library is present"),
         ("rust", "/nonexistent/lib.so", _PIN, "no pinned library is present"),
@@ -102,17 +103,23 @@ def test_bad_configuration_raises_before_eligibility(fresh, call, mode, lib, pin
         call()
 
 
-def test_unset_and_python_mode_serve_nothing(fresh):
-    assert native_wire.engine() is None
-    assert native_wire.scale_classes(0) is None
-    fresh("python", "/nonexistent/lib.so", _PIN)
-    native_wire._SEEN = None
-    assert native_wire.engine() is None
+def test_missing_engine_names_machine_and_recovery(fresh):
+    with pytest.raises(native_wire.WireEngineError) as error:
+        scale_codec.legal_set_digest(0)
+    for text in (platform.machine(), "python tools/build_rust_engines.py", "platform wheel",
+                 "TESSERA_WIRE_RS", "TESSERA_WIRE_RS_SHA256"):
+        assert text in str(error.value)
 
 
-def test_configuration_change_between_calls_fails_closed(fresh):
-    assert native_wire.engine() is None
-    fresh("python")
+@pytest.mark.parametrize("key", ["TESSERA_WIRE_ENGINE", "TESSERA_WIRE_RS", "TESSERA_WIRE_RS_SHA256",
+                                 "TESSERA_WIRE_RS_BUILT", "TESSERA_WIRE_RS_BUILT_SHA256"])
+def test_configuration_change_between_calls_fails_closed(fresh, key, tmp_path, monkeypatch):
+    lib = tmp_path / "lib.so"
+    lib.write_bytes(b"pinned bytes")
+    monkeypatch.setattr(native_wire.ctypes, "CDLL", lambda path: _library())
+    fresh(None, str(lib), _pin_of(lib))
+    native_wire.engine()
+    monkeypatch.setenv(key, "rust")
     with pytest.raises(native_wire.WireEngineError, match="changed after the first wire call"):
         native_wire.scale_classes(0)
 
@@ -560,14 +567,15 @@ def test_an_engine_defect_status_raises(fresh, tmp_path, monkeypatch, status):
         scale_codec.legal_set_digest(0)
 
 
-def test_a_declined_census_runs_the_reference(fresh, tmp_path, monkeypatch):
+def test_a_declined_census_fails_closed(fresh, tmp_path, monkeypatch):
     lib = tmp_path / "lib.so"
     lib.write_bytes(b"pinned bytes")
     stub = _library(twr_scale_classes=4)
     monkeypatch.setattr(native_wire.ctypes, "CDLL", lambda path: stub)
     fresh("rust", str(lib), _pin_of(lib))
     assert native_wire.engine() is stub
-    assert native_wire.scale_classes(0) is None
+    with pytest.raises(native_wire.WireEngineError, match="declined"):
+        scale_codec.legal_set_digest(0)
 
 
 def test_the_first_load_runs_under_the_lock(fresh, tmp_path, monkeypatch):
@@ -585,7 +593,7 @@ def test_the_first_load_runs_under_the_lock(fresh, tmp_path, monkeypatch):
     assert held == [True]
 
 
-@pytest.mark.parametrize("mode", [None, "auto", "rust"])
+@pytest.mark.parametrize("mode", [None, "rust"])
 def test_the_pinned_library_of_this_machine_loads(fresh, tmp_path, monkeypatch, mode):
     lib = tmp_path / "lib.so"
     lib.write_bytes(b"pinned bytes")
@@ -595,21 +603,16 @@ def test_the_pinned_library_of_this_machine_loads(fresh, tmp_path, monkeypatch, 
     assert native_wire.engine() is stub
 
 
-def test_a_pinned_library_that_is_absent_is_python_or_a_raise(fresh, tmp_path):
-    fresh(None, str(tmp_path / "absent.so"), "0" * 64)
-    assert native_wire.engine() is None
-    native_wire._SEEN = None
-    fresh("rust", str(tmp_path / "absent.so"), "0" * 64)
-    with pytest.raises(native_wire.WireEngineError, match="no pinned library is present"):
+@pytest.mark.parametrize("prefix", ["TESSERA_WIRE_RS", "TESSERA_WIRE_RS_BUILT"])
+@pytest.mark.parametrize("path,pin", [(None, _PIN), ("/lib.so", None), ("lib.so", _PIN),
+                                      ("/lib.so", "A" * 64), ("", ""), ("/./lib.so", _PIN)])
+def test_bad_override_fails_before_fleet(fresh, monkeypatch, prefix, path, pin):
+    if path is not None:
+        monkeypatch.setenv(prefix, path)
+    if pin is not None:
+        monkeypatch.setenv(prefix + "_SHA256", pin)
+    with pytest.raises(native_wire.WireEngineError, match=prefix):
         native_wire.engine()
-
-
-def test_python_mode_never_loads_the_pinned_library(fresh, tmp_path, monkeypatch):
-    lib = tmp_path / "lib.so"
-    lib.write_bytes(b"pinned bytes")
-    monkeypatch.setattr(native_wire.ctypes, "CDLL", lambda path: pytest.fail("python mode loaded a library"))
-    fresh("python", str(lib), _pin_of(lib))
-    assert native_wire.engine() is None
 
 
 def test_a_pinned_library_with_the_wrong_bytes_is_refused(fresh, tmp_path):
@@ -620,20 +623,89 @@ def test_a_pinned_library_with_the_wrong_bytes_is_refused(fresh, tmp_path):
         native_wire.engine()
 
 
-def test_no_variable_can_select_a_library_outside_the_pin(fresh, tmp_path, monkeypatch):
-    """Only this machine's pinned build loads, so nothing outside the contract can be
-    mapped under its memfd name: the old path and digest variables select nothing."""
-    other = tmp_path / "other.so"
-    other.write_bytes(b"an override build")
-    monkeypatch.setenv("TESSERA_WIRE_RS_LIB", str(other))
-    monkeypatch.setenv("TESSERA_WIRE_RS_SHA256", _pin_of(other))
-    monkeypatch.setattr(native_wire.ctypes, "CDLL", lambda path: pytest.fail("loaded a non-pinned build"))
-    fresh("auto")
-    assert native_wire.engine() is None
-    native_wire._SEEN = None
-    fresh("rust")
-    with pytest.raises(native_wire.WireEngineError, match="no pinned library is present"):
+def test_paired_paths_take_precedence_and_check_bytes(fresh, tmp_path, monkeypatch):
+    monkeypatch.setattr(native_wire.ctypes, "CDLL", lambda path: _library())
+    for prefix in ("TESSERA_WIRE_RS_BUILT", "TESSERA_WIRE_RS"):
+        lib = tmp_path / prefix
+        lib.write_bytes(prefix.encode())
+        monkeypatch.setenv(prefix, str(lib))
+        monkeypatch.setenv(prefix + "_SHA256", _pin_of(lib))
+        native_wire._SEEN = None
         native_wire.engine()
+        assert os.pread(native_wire._sealed_fds()[-1], 100, 0) == prefix.encode()
+    native_wire._SEEN = None
+    monkeypatch.setenv("TESSERA_WIRE_RS_SHA256", _PIN)
+    with pytest.raises(native_wire.WireEngineError, match="not the pinned"):
+        native_wire.engine()
+
+
+@pytest.mark.parametrize("damage", ["missing", "schema", "os", "arch", "crate", "source_sha256",
+                                    "abi_version", "sha256", "filename", "symlink"])
+def test_bad_bundle_never_uses_fleet(fresh, monkeypatch, tmp_path, damage):
+    bundle = tmp_path / "src/tessera/_rust_engines"
+    bundle.mkdir(parents=True)
+    lib = tmp_path / "lib.so"
+    lib.write_bytes(b"fleet")
+    fresh(None, str(lib), _pin_of(lib))
+    entry = dict(filename="wire.so", source_sha256=native_wire.SOURCE_SHA256,
+                 abi_version=native_wire.ABI_VERSION, sha256=_pin_of(lib))
+    doc = dict(schema="tessera.rust_engines.v1", arch=platform.machine(), os=sys.platform,
+               crates={"tessera-wire-rs": entry})
+    if damage == "crate":
+        doc["crates"].clear()
+    elif damage in doc:
+        doc[damage] = "wrong"
+    elif damage in entry:
+        entry[damage] = "../lib.so" if damage == "filename" else "wrong"
+    if damage != "missing":
+        (bundle / "engines.json").write_text(json.dumps(doc))
+    if damage == "symlink":
+        (bundle / "wire.so").symlink_to(lib)
+    else:
+        (bundle / "wire.so").write_bytes(lib.read_bytes())
+    monkeypatch.setattr(native_wire.ctypes, "CDLL", lambda path: _library())
+    with pytest.raises(native_wire.WireEngineError):
+        native_wire.engine()
+
+
+def test_local_manifest_precedes_fleet_only_for_current_sources(fresh, monkeypatch, tmp_path):
+    target = tmp_path / "rust/target"
+    target.mkdir(parents=True)
+    fleet, local = tmp_path / "fleet.so", target / "local.so"
+    fleet.write_bytes(b"fleet")
+    local.write_bytes(b"local")
+    monkeypatch.setattr(native_wire.ctypes, "CDLL", lambda path: _library())
+    for source, expected in ((native_wire.SOURCE_SHA256, b"local"), (_PIN, b"fleet")):
+        fresh(None, str(fleet), _pin_of(fleet))
+        entry = dict(path=str(local), source_sha256=source, abi_version=native_wire.ABI_VERSION,
+                     sha256=_pin_of(local))
+        (target / "engines.json").write_text(json.dumps(dict(
+            schema="tessera.rust_engines.v1", arch=platform.machine(), os=sys.platform,
+            crates={"tessera-wire-rs": entry})))
+        native_wire.engine()
+        assert os.pread(native_wire._sealed_fds()[-1], 100, 0) == expected
+
+
+def test_darwin_maps_a_private_verified_copy_and_cleans_up_failure(fresh, tmp_path, monkeypatch):
+    source = tmp_path / "wire.dylib"
+    source.write_bytes(b"verified")
+    seen = []
+    def mapped(path):
+        copy = Path(path)
+        seen.append(copy)
+        assert copy.suffix == ".dylib" and copy != source and copy.read_bytes() == b"verified"
+        assert copy.stat().st_mode & 0o777 == 0o600
+        assert copy.parent.stat().st_mode & 0o777 == 0o700
+        return _library(twr_abi_version=1) if len(seen) == 1 else _library()
+
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr(native_wire, "_memfd_create", None)
+    monkeypatch.setattr(ctypes, "CDLL", mapped)
+    with pytest.raises(native_wire.WireEngineError, match="speaks ABI"):
+        native_wire.load(str(source), _pin_of(source))
+    assert not seen[0].parent.exists()
+    lib = native_wire.load(str(source), _pin_of(source))
+    assert lib.twr_abi_version() == native_wire.ABI_VERSION and seen[1].exists()
 
 
 def test_a_decided_engine_is_returned_without_the_lock_or_the_path(fresh, tmp_path, monkeypatch):
@@ -681,18 +753,10 @@ def test_the_published_glob_matches_the_mapping_a_load_makes(fresh, libm, monkey
 # -- parity: the engine the environment selects against the reference --------
 
 
-def _reference_ordinals(clip):
-    return bytes(
-        scale_codec._ORDINALS[scale_codec.classify_group(base, refinement, clip)]
-        for base in range(256)
-        for refinement in range(256)
-    )
-
-
 @pytest.mark.parametrize("clip", [-300, -9, 0, 1, 300])
-def test_scale_census_matches_the_reference(enabled, served, clip):
-    reference = _reference_ordinals(clip)
-    assert native_wire.scale_classes(clip) == (reference if enabled else None)
+def test_scale_census_matches_the_reference(served, clip):
+    reference = reference_scale_ordinals(clip, scale_codec)
+    assert native_wire.scale_classes(clip) == reference
     assert scale_codec.legal_set_digest(clip) == hashlib.sha256(reference).hexdigest()
     census = {}
     for ordinal in reference:
@@ -703,11 +767,12 @@ def test_scale_census_matches_the_reference(enabled, served, clip):
     assert served == calls(twr_scale_classes=3)
 
 
-def test_scale_census_out_of_domain_falls_back_to_the_reference(enabled, served):
-    for clip in (1 << 31, -(1 << 31) - 1, True, 0.5, 10**4300, float("nan"), float("inf"), -0.0):
-        assert native_wire.scale_classes(clip) is None
+def test_scale_census_serves_all_integers_and_refuses_other_types(served):
+    with pytest.raises(ScaleCodecError, match="clip exponent must be an exact integer"):
+        scale_codec.classification_census(True)
+    for clip in (1 << 31, -(1 << 31) - 1, 10**4300, -(10**4300)):
+        assert scale_codec.classification_census(clip) == {"illegal": 65536}
+    assert served == calls(twr_scale_classes=4)
     for clip in (0.5, float("nan"), float("-inf"), -0.0):
-        with pytest.raises(TypeError, match="clip exponent must be an exact integer"):
+        with pytest.raises(ScaleCodecError, match="clip exponent must be an exact integer"):
             scale_codec.classification_census(clip)
-    assert scale_codec.legal_set_digest(True) == scale_codec.legal_set_digest(1)
-    assert served == calls(twr_scale_classes=1)

@@ -126,3 +126,8 @@ rust_bins(
         ":tessera_wire_rs": "tessera-wire-rs",
     },
 )
+
+rust_bins(
+    name = "wire_rust_bin",
+    crates = {":tessera_wire_rs": "tessera-wire-rs"},
+)

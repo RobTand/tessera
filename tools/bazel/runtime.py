@@ -11,6 +11,7 @@ import venv
 GATE_ENVIRONMENT = {
     'CUDA_VISIBLE_DEVICES': '',
     'OMP_NUM_THREADS': '1',
+    'RAYON_NUM_THREADS': '1',
     'MKL_NUM_THREADS': '1',
     'OPENBLAS_NUM_THREADS': '1',
     'GIT_AUTHOR_NAME': 'Tessera CI',
@@ -87,26 +88,28 @@ def gate_environment(environ, root, scratch):
 # //tools/bazel:rust_bins (tools/bazel/rust.bzl): each engine's runfiles path and SHA-256.
 RUST_BINS = '_main/tools/bazel/rust_bins.json'
 # The variable that names each engine; its pin is that name with _SHA256.
-# native_wire loads only its PINNED build and has no variable for another, so
-# tests/_wire_rs_fixtures.py loads the build named here.
 RUST_VARIABLES = {'tessera-alphabet-rs': 'TESSERA_ALPHABET_RS', 'tessera-graph-rs': 'TESSERA_GRAPH_RS',
                   'tessera-srcdeps-rs': 'TESSERA_SRCDEPS_RS', 'tessera-wire-rs': 'TESSERA_WIRE_RS_BUILT'}
 
 
 def rust_engines(environ):
-    """The variables of the engines TS_BAZEL_RUST names (tools/bazel/test_inputs.bzl), from this test's runfiles.
+    """Load the wire pins from runfiles and the other engines named in TS_BAZEL_RUST.
 
     Local runfiles are symlinks into Bazel's output base, and every loader
     refuses a link, so each path resolves to its real file. A named engine
     that the manifest does not hold raises.
     """
     names = environ.get('TS_BAZEL_RUST', '').split()
-    if not names:
+    if not names and 'TEST_SRCDIR' not in environ:
         return {}
     runfiles = Path(environ['TEST_SRCDIR'])
-    built = json.loads((runfiles / RUST_BINS).read_text())
+    built = json.loads((runfiles / RUST_BINS).read_text()) if names else {}
+    wire = runfiles / '_main/tools/bazel/wire_rust_bin.json'
+    if wire.is_file():
+        built.update(json.loads(wire.read_text()))
+        names.append('tessera-wire-rs')
     variables = {}
-    for name in names:
+    for name in set(names):
         variables[RUST_VARIABLES[name]] = os.path.realpath(runfiles / built[name]['path'])
         variables[RUST_VARIABLES[name] + '_SHA256'] = built[name]['sha256']
     return variables

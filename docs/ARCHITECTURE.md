@@ -883,27 +883,22 @@ It is not numerical, native or serving qualification; those `*_qualification_inh
 Derived (inherited) timing, and tables without v3 scoped semantics, publish `menu_admitted` false.
 Held, failed, unsupported and pending results keep their refusal status and carry no `menu_admitted` key.
 
-## Default-on Rust wire engine (tessera-wire-rs, #2255)
+## Required Rust wire engine (tessera-wire-rs, #2255)
 
-`rust/crates/tessera-wire-rs` is a standalone crate (empty `[workspace]`, committed `Cargo.lock`). Its one dependency
-is `rayon`. It builds a cdylib with a C ABI (ABI 3). `tessera.native_wire` loads it with `ctypes` and holds the numpy/torch
-bridges, which import numpy and torch only when called, so importing the loader stays free of both. The Python modules stay the fallback and the differential
-oracle (`tests/test_wire_rs_parity.py`, `tests/test_wire_rs_engines.py`). No wire byte, plane layout or digest
-changes. Only `ffi.rs` may use `unsafe`; the crate denies it, and every engine module forbids it.
+The CPU uses `tessera-wire-rs` ABI 3 for the S6b census, BODY packing, and byte-sized BODY unpacking and window replay.
+The independent Python implementations live in `tests/_wire_reference.py`.
+The CUDA kernels and the public `decode.replay_window` state calculation remain available.
+The wire bytes, plane layout and legal set digest stay the same.
 
-**Loaded by default, declared in the contract.** `wire`, `decode` and `scale_codec` call the engine directly; there
-is no opt-in call. The library is this machine's entry in `native_wire.PINNED`, and only that: a read-only build under `/mnt/shared/rust-bins/<machine>/` and its SHA-256, recorded with the digest of the crate
-source it was built from (`SOURCE_SHA256`; `tests/test_wire_rs_pins.py` recomputes it, so a crate edit without a
-rebuild and a new pin fails). No variable names another build, so nothing outside the contract can be mapped under
-its name. When that file is absent, `auto` runs Python. `tessera.serving` reaches these ops
-(`serving/scheme.py` parses members, `serving/sharding.py` serializes shards), so a serving process can map the
-library, and runtime contract v84 publishes it in `native_libraries`: name, a glob matched against the mapping's
-basename in `/proc/self/maps` (`memfd:tessera-wire-rs.so (deleted)`: the loader maps a sealed memfd, named with a
-`.so` suffix so a reader that keeps only shared-object mappings keeps it), the loader module, the ABI and each
-machine's SHA-256, built from the loader's own constants. A consumer that attests native residency must read this
-block before it pins v84. The native-load scanner names a `/proc/self/fd/<fd>` load by the `memfd_create` that made
-that descriptor, traced in the same function or through one call. It skips `CDLL(None)` and `ctypes.CDLL` calls with a proven `os.RTLD_NOLOAD` mode.
-Only `os.RTLD_LAZY`, `os.RTLD_LOCAL` and `ctypes.RTLD_LOCAL` can accompany that flag in a bitwise OR.
+The standalone crate has a locked Rayon dependency. Only `ffi.rs` can use unsafe Rust.
+The Python bridge imports NumPy and Torch only for tensor operations.
+`tests/test_wire_rs_pins.py` checks the source digest against the inputs of the published fleet builds.
+
+**Serving scope.** The frozen v89 registry identifies Linux fleet builds by their SHA-256 and the
+`memfd:tessera-wire-rs.so*` mapping. It still describes a Python substitute when the library is absent.
+This build raises `WireEngineError` instead. The v89 pins do not attest to a different build selected
+by an override, checkout or platform wheel. The native load scan checks the macOS load separately
+under its Darwin guard. The Linux scanner traces a descriptor back to its `memfd_create` call.
 
 **Routed library rows, contract v85 (#1239, #2754).** `when_unavailable` has one key per residency.
 `refused` means this row's lane has no substitute for the structure that `lane.decoder` serves.
@@ -923,10 +918,13 @@ The engine serves four ops:
   took 1.08-1.51 s in Python and 3.6-3.7 ms native, and `legal_set_digest` 1.04-1.17 s and 0.44-0.54 ms.
 - BODY unpack and pack: the CPU expansion and packing of the BODY plane in `wire.unpack_body` and
   `wire.pack_body`. Python still computes every column's cursor (`wire._column_cursors`) and runs the size, slack and
-  bool-rate refusals before the engine is called. A value that does not fit its field, or a zero rate at `span > 1`
-  (#2679), declines to the reference.
-- window replay: `decode._replay_window_codes`, the window replay and table gather of `read_unit_artifact` and
-  `reconstruct_unit` on CPU. A rate outside `1..=L` declines to the reference.
+  bool-rate refusals before the engine is called. A packing range error identifies the column and its values.
+  ABI 3 packs fields up to 32 bits and unpacks to bytes. Wider fields, including BF16 window symbols,
+  use the separate int32 reader.
+- window replay in `decode._replay_window_codes`. The CPU accepts window widths from 1 to 24 bits.
+  Each rate must fit the window. If any rate exceeds eight bits, Torch replays the full symbols and shard start state.
+  Otherwise the CPU checks that each symbol is an integer in 0..255 before it passes bytes to Rust.
+  Both paths reject a table or start vector with the wrong shape.
 
 These run on the crate's own Rayon pool (`pool.rs`), never Rayon's global one. Its size is `RAYON_NUM_THREADS` when
 that is a positive count, else the CPUs the process may run on (`available_parallelism`: the affinity mask and any
@@ -951,33 +949,40 @@ native beat the best Python on the CI executor (`docs/measurements/2026-12-03-te
   against 3.1-4.9 ms for the per-column sum and 1.02-1.04 ms for the native sum this branch measured and removed. The
   layout uses it.
 
-**Selection.** `TESSERA_WIRE_ENGINE` is `auto` (default), `python` or `rust`; it is the only variable. Each engine call
-reads it before it examines any input. A configuration fault raises `native_wire.WireEngineError`: an unknown mode,
-`rust` with no pinned library present, a pin that is not 64 lowercase hex digits, a pinned path that is not a
-normalized absolute path (relative, a leading `//`, an empty, `.` or `..` component), a symlink at any component, a
-non-regular file, a digest mismatch, bytes that do not load, a wrong ABI, a missing symbol, or a configuration that
-changed after the first call in the process. The loader opens the path one component at a time with `O_NOFOLLOW`,
-reads the file once through that descriptor, hashes it, and `dlopen`s a copy of the verified bytes from a `memfd`
-sealed with `F_SEAL_SEAL`, `F_SEAL_SHRINK`, `F_SEAL_GROW` and `F_SEAL_WRITE`. The process keeps that `memfd` open, so
-glibc cannot match a later `dlopen` of a reused `/proc/self/fd/N` name to it. A lock serializes the first load and
-is never held across an engine call; once decided, `engine()` returns the cached library without the lock or the
-path, and a forked child re-makes the lock (`os.register_at_fork`). `WireEngineError` is not a
-`TesseraError`, so a loader that catches domain refusals cannot absorb it.
+**Selection.** Leave `TESSERA_WIRE_ENGINE` unset or set it to `rust`.
+The first call locks the configuration. A later change to any of the five wire variables raises `WireEngineError`.
+A forked child gets a new lock. The loader selects the first applicable source in this order.
 
-**Parity contract.** For an input outside the engine's exact domain (a clip exponent that is not an exact `int` in
-`int32`; a tensor off the CPU or of another dtype; a rate that is not an exact `int`), the bridge returns `None` and
-the Python reference runs and raises with its own message. The engine itself returns DECLINED for a value it cannot
-reproduce exactly, with the same effect. Every other status but OK (bad argument, caught panic) raises
-`WireEngineError`. The bridge marshals its own snapshot of every argument: rates only from a `tuple` or `list` of
-exact `int`s, bounded before any narrowing; window tables and start states only in the 1-D shapes the reference reads
-the same way; and every array C-contiguous and aligned, copied when it is not. It allocates every output itself. The
-engine proves each output disjoint from every input, from the raw addresses, before it makes any slice. The `extern "C"` function runs inside `catch_unwind`. Before it
-writes, it checks that the pointer is not null and is aligned, and that the extent is at most `isize::MAX` bytes and
-does not wrap the address space. All of this arithmetic is checked, not saturating. The parity tests run in every pytest session. They count what the engine served: 0 when no
-library is set, and every in-domain call when one is. In the Bazel gate, `tests/_wire_rs_fixtures.py` loads the library
-that the gate builds from this crate with `native_wire.load`, as the engine of the test process, so a missing library
-raises and the count is not 0 ([Rust crates](bazel.md#rust-crates)). No serve loads that test build, and `PINNED` in
-the package does not change.
+1. Set `TESSERA_WIRE_RS` and `TESSERA_WIRE_RS_SHA256` together to select a library.
+   Bazel supplies `TESSERA_WIRE_RS_BUILT` and `TESSERA_WIRE_RS_BUILT_SHA256` through the runfiles of `native_wire`.
+   Both pairs must be complete and valid when set. The explicit override takes precedence.
+2. A platform wheel contains `tessera/_rust_engines/engines.json`. A damaged bundle stops the load.
+   The loader checks schema `tessera.rust_engines.v1`, OS, architecture, crate, source digest, ABI, filename and pin.
+3. A checkout can use `rust/target/engines.json`. A stale source digest excludes that local build.
+4. The fleet can use the published `native_wire.PINNED` file for the current machine.
+   If no source applies, the first operation that needs the library fails.
+
+Paths must be absolute and normalized. The loader opens each component with `O_NOFOLLOW`.
+It reads the regular file once and checks the bytes against a 64-digit lowercase SHA-256 pin.
+Linux loads a sealed memfd and keeps the descriptor for the lifetime of the mapping.
+macOS loads the verified bytes from a private 0600 dylib in a 0700 directory.
+A failed load removes the copy immediately. Process exit removes successful copies.
+Both loaders check the ABI and all symbols.
+
+**Distribution.** Run `python tools/build_rust_engines.py` to build both cdylibs with `cargo build --release --locked`.
+The manifest records each library digest and a digest over the ordered crate paths, lengths and bytes.
+Run `python -m build` to make the pure wheel and sdist. Neither contains a library.
+Check that pair with `python tools/check_wheel.py dist/*.whl dist/*.tar.gz`.
+Run `python tools/build_platform_wheel.py dist/*.whl rust/target/engines.json platform-dist` on the target system.
+The tool checks ELF machine IDs and the PEP 600 dependency list on Linux x86_64 and aarch64.
+On macOS arm64 it permits only system Mach-O dependencies. It writes the platform tag and hashes all members in RECORD.
+Run `python tools/check_wheel.py --platform-wheel platform-dist/*.whl` with CPython 3.12 or later.
+The check installs the wheel in isolation, clears the environment and fleet pins, runs the census and loads both libraries.
+
+**Parity.** The bridge checks integer bounds before narrowing and passes contiguous, aligned arrays.
+The engine checks address ranges, alignment and output disjointness before it constructs slices.
+It catches panics at the ABI boundary. A declined operation never retries in Python.
+Parity tests count successful C calls by symbol and compare results against independent oracles.
 
 ## Standalone Rust alphabet engine (tessera-alphabet-rs, #2238)
 
@@ -996,11 +1001,13 @@ dependency points down. `tessera.serving` reaches `alphabet` and the whole produ
 loader. A serving process therefore never maps the library, and `runtime_contract.json` does not change
 (`tests/test_serving_native_extensions.py` checks this). A producer, a benchmark or a test opts in explicitly:
 `_alphabet_rs.enable()` installs the engine process-wide, `use_alphabet_rs()` scopes it to a `with` body through
-`use_alphabet_engine`, and `load()` returns it without installing it. The library is named by `TESSERA_ALPHABET_RS`, and its SHA-256 by
-`TESSERA_ALPHABET_RS_SHA256`. Both can also be passed as arguments.
+`use_alphabet_engine`, and `load()` returns it without installing it.
+Explicit arguments take precedence over `TESSERA_ALPHABET_RS` and `TESSERA_ALPHABET_RS_SHA256`.
+With no arguments, either variable requires a complete, valid pair. Only when both variables are absent
+does the loader check the platform wheel, then the current checkout.
 
-**Load contract (fail closed, by field).** The path and the pin are both required, and they are validated before
-any file is opened:
+**Load contract.** The loader validates the selected path and pin before it opens the library.
+
 - the pin must be 64 lowercase hex digits;
 - both must be `str`;
 - the path must be absolute, with no leading `//`, no surrounding whitespace and no NUL byte;
@@ -1010,7 +1017,7 @@ The loader opens every directory of the path with `O_DIRECTORY | O_NOFOLLOW`, an
 `O_NOFOLLOW | O_NONBLOCK`. A symlink anywhere on the path is refused, and so is a FIFO at the leaf. The leaf must be
 a regular file (`S_ISREG`). Each descriptor is closed by its own `finally`, so an exception at any point,
 `KeyboardInterrupt` included, leaves none open. The loader reads and hashes the leaf once from that descriptor, and
-the digest must equal the pin. It writes those bytes to a `memfd` and seals it (`F_SEAL_SEAL`, `F_SEAL_SHRINK`,
+the digest must equal the pin. macOS uses the private copy described above. Linux writes the bytes to a `memfd` and seals it (`F_SEAL_SEAL`, `F_SEAL_SHRINK`,
 `F_SEAL_GROW`, `F_SEAL_WRITE`), then `dlopen`s `/proc/self/fd/<memfd>`. No file is written, so a `noexec` temp
 directory does not matter, and after the seal the checked bytes cannot be changed. The memfd is closed on any
 exception before the load returns. Otherwise the engine keeps it, in a cache that holds one engine per digest and
@@ -1065,8 +1072,7 @@ library fails the file there ([Rust crates](bazel.md#rust-crates)). In other run
 Crate mutants (plain sum, left bisect, last-minimum ties, last-maximum axis, big-endian digest) fail the file.
 `pow(x, 2.0)` against `x * x`, and stable `<` against `total_cmp` sorting, show no difference on these inputs. The
 Python reference makes these choices, so the engine keeps them. Measured before and after:
-`docs/measurements/2026-12-02-tessera-alphabet-rs-benchmark.md`. Open items: nothing ships the cdylib yet. To make
-the engine available, a build or packaging step must provide the library and its pin, and a producer must opt in.
+`docs/measurements/2026-12-02-tessera-alphabet-rs-benchmark.md`. The platform wheel carries the cdylib. A producer must still opt in.
 
 ## Experimental multi-term NVFP4 projection
 
@@ -5788,23 +5794,15 @@ correctness only; no native throughput/residency measurement is claimed.
 Device BODY unpacking (2026-09-07, base `a29dbec6`) retains the shared
 `wire.unpack_body` length/padding checks. CUDA destinations reconstruct
 byte-sized fields directly from packed words through `kernel_wire` when the
-optional Triton dependency is installed; CPU, wider-field and Triton-free
-requests retain the NumPy path. `kernel_bits` owns the existing
+optional Triton dependency is installed. Without Triton, Rust decodes these
+fields on the CPU before the device transfer. Only wider fields use NumPy.
+`kernel_bits` owns the existing
 MSB-first packed-word readers shared with `kernel_window`. This changes reader
 execution and source identity, without changing wire bytes or serving gates.
 
-Host BODY decode by rate group (2026-12-07, tessera#2661). The CPU path of
-`wire.unpack_body` does not expand the packed plane to one byte per bit, and
-it does not decode one column per Python step. `wire._columns_from_packed`
-decodes all columns of one rate together. When every column in a rate group
-starts on a byte at a constant stride of `blocks * per` bytes, the group reads
-in place as one contiguous slab of the plane; otherwise one
-gather realigns each column's bytes to its bit cursor. One vector shift then
-reads each of the `8 * span` fields of an 8-super-symbol block at its fixed
-bit offset. A zero-rate column keeps its zeros and does not move the cursor,
-and a `bool` rate is refused with `TypeError`, as before (the span > 1
-zero-rate disagreement with `pack_body` is tessera#2663). The size and slack
-refusals and the CUDA branch do not change. `decode.dequantize` gathers each
+Host BODY decode (tessera#2661). Rust reads the packed plane directly when each field fits in one byte.
+A zero-rate column stores no bits at span one. Both ends reject it at larger spans.
+The size and slack checks run before dispatch. `decode.dequantize` gathers each
 tuple component into its own rows, and the window replay gathers codes in the
 code dtype. `read_unit_artifact` reconstructs through the framed path
 (`decode._reconstruct_framed_unit`): the metadata reader refuses the window

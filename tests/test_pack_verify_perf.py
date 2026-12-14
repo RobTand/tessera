@@ -30,6 +30,7 @@ import numpy as np
 import pytest
 import torch
 
+from _wire_reference import reference_pack_body
 from tessera import decode, kernel_wire, lane_planes, linear_encoding, unit_codec, wire
 from tessera._encode_tables import EncodedUnit
 from tessera.alphabet import AnchorForest, BF16_GRID, E2M1_GRID, E4M3_GRID, tuple_grid
@@ -39,13 +40,6 @@ from tessera.trellis import ConvCode
 
 cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
 K2 = tuple_grid(E2M1_GRID, 2)
-
-
-def _cpu_pack_body_reference(values: torch.Tensor, rates: tuple[int, ...], span: int) -> bytes:
-    arr = values.detach().resolve_neg().cpu().numpy()
-    chunks = [wire._column_to_bits(arr[:, j], rates[j], span) for j in range(len(rates))]
-    bits = np.concatenate(chunks) if chunks else np.zeros(0, dtype=np.uint8)
-    return np.packbits(bits, bitorder="big").tobytes()
 
 
 def _random_body(rows: int, rates: tuple[int, ...], span: int, seed: int, dtype=torch.int64) -> torch.Tensor:
@@ -73,7 +67,7 @@ def _random_body(rows: int, rates: tuple[int, ...], span: int, seed: int, dtype=
 def test_cuda_uniform_pack_body_matches_cpu_bit_for_bit(rate, span, rows, cols, dtype):
     rates = (rate,) * cols
     body = _random_body(rows, rates, span, seed=rate * 100 + span * 10 + cols, dtype=dtype)
-    want = _cpu_pack_body_reference(body, rates, span)
+    want = reference_pack_body(body, rates, span)
     got = wire.pack_body(body.cuda(), rates, span)
     assert got == want
     unpacked = wire.unpack_body(got, rates, rows, device="cuda", span=span)
@@ -86,7 +80,7 @@ def test_cuda_uniform_pack_body_handles_negated_view():
     body = _random_body(16, rates, 2, seed=71, dtype=torch.int64)
     neg_view = torch._neg_view(-body.cuda())
     assert neg_view.is_neg()
-    want = _cpu_pack_body_reference(body, rates, 2)
+    want = reference_pack_body(body, rates, 2)
     assert wire.pack_body(neg_view, rates, 2) == want
 
 
@@ -100,7 +94,7 @@ def test_cuda_uniform_pack_body_skips_bit_cube_on_span2(monkeypatch):
     monkeypatch.setattr(wire, "_bit_cube", forbidden)
     rates = (7,) * 64
     body = _random_body(32, rates, 2, seed=77, dtype=torch.uint8)
-    want = _cpu_pack_body_reference(body, rates, 2)
+    want = reference_pack_body(body, rates, 2)
     got = wire.pack_body(body.cuda(), rates, 2)
     assert got == want
 
@@ -119,7 +113,7 @@ def test_cuda_uniform_pack_body_triton_absent_fallback(monkeypatch):
     monkeypatch.setattr(builtins, "__import__", no_triton_import)
     rates = (7,) * 16
     body = _random_body(16, rates, 2, seed=79, dtype=torch.uint8)
-    want = _cpu_pack_body_reference(body, rates, 2)
+    want = reference_pack_body(body, rates, 2)
     assert wire.pack_body(body.cuda(), rates, 2) == want
     assert intercepted
 
