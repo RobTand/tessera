@@ -46,7 +46,6 @@ from .kernel_roster import require_gemv_window_bits
 from .tensor_storage import require_disjoint, require_physical, views_overlap, word_scratch
 from .manifest import (
     BodyKind, E2M1X2_SERVED_WINDOW_BITS, E2M1X2_SUBCAP_WINDOW_BITS, RotationState, ScalePlaneKind,
-    scale_group_weights,
 )
 from .planes import NORMATIVE_ELEMENT_BITS, PlaneKind
 from .shard_geometry import require_compact_cut
@@ -174,15 +173,9 @@ def _nibble_at(packed: torch.Tensor, index: torch.Tensor) -> torch.Tensor:
     return ((byte >> shift.to(byte.dtype)) & 0x0F).to(torch.int64)
 
 
-def expand_scale_indices(indices: torch.Tensor, scale_group_k: int, *, dim: int = -1) -> torch.Tensor:
-    """Repeat each scale index in the K16 slots of the existing kernel."""
-    scale_group_weights(scale_group_k)
-    return indices if scale_group_k == 16 else indices.repeat_interleave(scale_group_k // 16, dim=dim)
-
-
 def _compact_scale_nibbles(metadata: ParsedMetadata, *, r0: int, r1: int,
                            c0: int, c1: int, device,
-                           scratch: "dict | None" = None, expand=True) -> torch.Tensor:
+                           scratch: "dict | None" = None) -> torch.Tensor:
     """The LUT refinement plane as ``pack_scale_nibbles`` writes it, gathered
     from the packed 4-bit words over the rank-local rectangle.
 
@@ -203,10 +196,7 @@ def _compact_scale_nibbles(metadata: ParsedMetadata, *, r0: int, r1: int,
     base = (r0 + 2 * t) * groups_parent + (c0 // half + g)
     even = _nibble_at(packed, base)
     odd = _nibble_at(packed, base + groups_parent)
-    pairs = ((even << 4) | odd).to(torch.uint8).t().contiguous()
-    if expand and metadata.manifest.scale_grid is not None:
-        pairs = expand_scale_indices(pairs, half, dim=0)
-    return pairs.reshape(-1)
+    return ((even << 4) | odd).to(torch.uint8).t().contiguous().view(-1)
 
 
 def _window_codes(metadata: ParsedMetadata) -> torch.Tensor:
@@ -767,10 +757,10 @@ class WindowLutUnit:
 def prepare_window_lut_compact(wire: CompactWire, *, rows=None, cols=None,
                                device="cuda",
                                scratch: "dict | None" = None,
-                               tail: int = TILE_ROWS, preserve_groups=False) -> WindowLutUnit:
+                               tail: int = TILE_ROWS) -> WindowLutUnit:
     """A LUT-plane window unit (E2M1x2) -> :class:`WindowLutUnit`.
 
-    With ``preserve_groups``, keep each H6 scale index once for RDNA.
+    Keep one scale index per weight group on both CUDA and RDNA.
     The cut is validated by :func:`require_compact_cut` (weight rows, whole
     tuples).  Refused by name: a body other than WINDOW, a plane other than
     LUT, a grid other than the E2M1 pair grid, a post-decode transform, and
@@ -816,13 +806,13 @@ def prepare_window_lut_compact(wire: CompactWire, *, rows=None, cols=None,
     rep = _repack_window_compact(metadata, (r0, r1), (c0, c1), device, scratch, tail=tail)
     state = _window_cut_state(metadata, r0, c0, c1, device, scratch).to(torch.int32)
     plane = _compact_scale_nibbles(metadata, r0=r0, r1=r1, c0=c0, c1=c1,
-                                   device=device, scratch=scratch, expand=not preserve_groups)
+                                   device=device, scratch=scratch)
     return WindowLutUnit(
         rep=rep, codes=codes, scale_plane=plane,
         scale_lut=lp.lut_scale_bytes(metadata.scale_lut, device),
         global_scale=float(metadata.manifest.scale_plane.global_scale),
         window_bits=int(metadata.manifest.window_bits), rows=r1 - r0, cols=c1 - c0,
-        arity=int(grid.arity), half=16 if metadata.manifest.scale_grid and not preserve_groups else half,
+        arity=int(grid.arity), half=half,
         initial_state=state, row_offset=r0)
 
 
@@ -855,7 +845,7 @@ def prepare_a4_wire_compact(wire: CompactWire, *, device="cuda"):
         diagonals=md.has_diagonals, rotation=md.rotation)
     require_compact_cut(wire)
     rows, cols = md.rows, md.columns
-    if rows % 4 or cols % 16 or (md.manifest.scale_grid is None and md.manifest.geometry.half_weights != 16):
+    if rows % 4 or cols % 16 or md.manifest.geometry.half_weights != 16:
         raise GrammarError("packed A4 geometry requires whole four-row pairs and sixteen-column scale groups")
     rates = tuple(int(r) for r in md.rates)
     device = torch.device(device)

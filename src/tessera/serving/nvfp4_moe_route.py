@@ -135,9 +135,8 @@ class _ExpertIntake:
         shard = plan.role(name)
         rows = (shard.lo, shard.hi) if plan.axis == "row" else None
         cols = (shard.lo, shard.hi) if plan.axis == "column" else None
-        options = {"preserve_groups": True} if on_rdna else {}
         unit = prepare_window_lut_compact(member, rows=rows, cols=cols, device=device, scratch=self._scratch,
-                                          tail=e2m1_tail(on_rdna), **options)
+                                          tail=e2m1_tail(on_rdna))
         if axes is None:
             return name, unit
         # Scratch-backed temporary words are copied into their one resident

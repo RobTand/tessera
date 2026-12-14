@@ -10,6 +10,7 @@ from operator import index
 from struct import pack, unpack
 
 from .errors import GrammarError
+from .e2m1_scale_groups import E2M1_SCALE_GROUPS, scale_group_reason
 from .table_plan import physical_table_counts as _physical_table_counts
 
 
@@ -48,15 +49,15 @@ def _groups(rates):
 
 def scale_groups(cols, half):
     half = _integer(half, "half")
-    if half not in (16, 32, 64) or cols % half:
-        raise GrammarError(f"half must be 16, 32 or 64 and divide {cols} columns, got {half}")
+    if reason := scale_group_reason(cols, half):
+        raise GrammarError(reason)
     return cols // half
 
 
 def scale_shift(groups, plane):
     sg = plane.shape[3] if getattr(plane, "ndim", None) == 5 else 0
-    if not sg or groups % sg or groups // sg not in (1, 2, 4):
-        raise GrammarError(f"scale_plane needs G, G/2 or G/4 whole scale groups for G={groups}, got {sg}")
+    if not sg or groups % sg or 16 * (groups // sg) not in E2M1_SCALE_GROUPS:
+        raise GrammarError(f"scale_plane needs whole groups of {E2M1_SCALE_GROUPS} for G={groups}, got {sg}")
     return (groups // sg).bit_length() - 1
 
 

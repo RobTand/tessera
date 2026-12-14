@@ -109,6 +109,7 @@ else:
 from .source_descriptor import BODY_LAYER, LAYOUTS, classify_scale_companion
 from .checkpoint_files import tensor_header, wire_input_scale_key
 from .window_layout import DENSE_WINDOW_RATE_MAX as NATIVE_DENSE_WINDOW_RATE_MAX
+from .e2m1_scale_groups import scale_group_reason
 
 SCHEMA = "tessera.serving-part.v1"
 
@@ -374,11 +375,11 @@ def dense_resident_bytes_resident_mode(family: str, rows: int, cols: int,
         for role in native_roles:
             count, width = int(role["rows"]), int(role["cols"])
             rates = tuple(int(rate) for rate in role["rates"])
-            arity, half = int(role["arity"]), int(role["half"])
+            arity, half = int(role["arity"]), role["half"]
             bits = _require_native_window_bits(role["window_bits"], "invalid native E2M1 WINDOW role layout")
             tile = int(role["tile_rows"])
-            reason = e2m1_shape_reason(count, width)
-            if (reason is not None or arity != 2 or half != 16 or width != cols
+            reason = e2m1_shape_reason(count, width) or scale_group_reason(width, half)
+            if (reason is not None or arity != 2 or width != cols
                     or len(rates) != width or tile != 512
                     or any(rate < 1 or rate > FUSED_RATE_MAX for rate in rates)
                     or max(rates) - min(rates) > 1):

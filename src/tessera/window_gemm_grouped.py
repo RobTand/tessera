@@ -73,6 +73,7 @@ import triton.language as tl
 from .errors import GrammarError
 from .kernel_buffers import require_kernel_buffers
 from .kernel_window_gemv import WindowGemvUnit
+from .e2m1_scale_groups import scale_group_reason
 from .window_geometry import TILE_ROWS, require_block_sizes, require_window_geometry
 from .window_gemm import (
     _decode_e4m3_bytes,
@@ -489,8 +490,8 @@ def prepare_grouped_window_gemm_from_soa(
     plane("native_all", native_all, u8, (experts, 256) if family == "e4m3" else None)
     plane("scale_all", scale_all, (torch.float32,), None if e2m1 else (experts, rows))
     if e2m1:
-        if type(half) is not int or half not in (16, 32, 64) or cols % half:
-            raise GrammarError("half must be 16, 32 or 64 and divide cols")
+        if reason := scale_group_reason(cols, half):
+            raise GrammarError(reason)
         plane("scale_plane_all", scale_plane_all, u8, (experts, rows * (cols // half) // 2))
         plane("scale_lut_all", scale_lut_all, u8, (experts, 16))
         plane("global_all", global_all, (torch.float32,), (experts,))

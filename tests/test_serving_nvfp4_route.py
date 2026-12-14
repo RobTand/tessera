@@ -198,10 +198,11 @@ def test_compile_dense_meta(monkeypatch, two_term):
     layer = _Layer()
     method.create_weights(layer, 1024, [256], 1024, 256, torch.bfloat16)
     t = torch.empty(1, device="meta")
-    role = dict(cols=1024, words=t, codes=t, init=t.expand(1, 1024), has_init=t, plane=t, lut=t,
+    role = dict(cols=1024, words=t, codes=t, init=t.expand(1, 1024), has_init=t, lut=t,
                 runs=t, desc=t, tile_words=1, slot_words=1)
-    layer.tessera_a4_roles = [DenseE2M1RoleT2(**role, rows=n, weight_global=t) if two_term
-                              else DenseE2M1Role(**role, rows=n, gs=t, ratio=t) for n in (64, 192)]
+    cls, scales = (DenseE2M1RoleT2, dict(weight_global=t)) if two_term else (DenseE2M1Role, dict(gs=t, ratio=t))
+    layer.tessera_a4_roles = [cls(**role, **scales, rows=n, plane=t.new_empty((1, n * 32), dtype=torch.uint8))
+                              for n in (64, 192)]
     layer.tessera_decoder = "test"
     run = torch.compile(method.apply, backend=backend, dynamic=True, fullgraph=True)
     for m in (3, 7):
@@ -434,13 +435,14 @@ def test_each_dense_role_launches_at_the_modelled_k_split(monkeypatch, two_term)
     cols, rows = 2048, [512, 2048]          # shared gate rows, then a role of 8 blocks
     words = [torch.zeros(1, dtype=torch.int32) for _ in rows]
     init = [torch.zeros(1, cols, dtype=torch.int32) for _ in rows]
+    planes = [torch.zeros(1, n * cols // 32, dtype=torch.uint8) for n in rows]
     tile_words = [16 * 7 * cols] * len(rows)  # q896: rate 7 in every column
     # Static T1 superblocks hold 64 rows of x, two-term ones 32, so T1 still splits a
     # 2-block role at M = 512.
     for m, want in ((1, [(512, 16), (2048, 6)]), (512, [(512, 1 if two_term else 2), (2048, 1)])):
         seen.clear()
         route._project(torch.zeros(m, cols, dtype=torch.bfloat16), None if two_term else torch.tensor(1.0),
-                       rows, tile_words, [1, 1], words, words, init, words, words, words,
+                       rows, tile_words, [1, 1], words, words, init, words, planes, words,
                        [torch.ones(1)] * len(rows), words, words)
         assert seen == want, (m, seen)
 
@@ -452,3 +454,30 @@ def test_project_checks_borrowed_inputs_before_empty_return(field):
     with pytest.raises(fe.GrammarError, match=field + ".*negative view"):
         route._project(x._neg_view() if field == "x" else x,
                        gs._neg_view() if field == "gs" else gs, *([[]] * 12))
+
+
+@pytest.mark.parametrize("rdna", [False, True])
+def test_native_weight_scale_groups(monkeypatch, rdna):
+    from types import SimpleNamespace as NS
+    from tessera import unit_codec
+    from tessera.serving import scheme
+
+    member = NS(blob=b"", rows=256, name="weight")
+    monkeypatch.setattr(scheme, "_declared_members", lambda *a: [member])
+    geometry = NS(rows=256, columns=512)
+    meta = NS(grid=NS(name="E2M1x2", arity=2), body=NS(name="WINDOW"),
+              manifest=NS(geometry=geometry, scale_plane=NS(kind=NS(name="LUT")), span=1,
+                          branch=NS(root_q256=1792, unit_id="weight"), window_bits=14))
+    unit = NS(metadata=meta)
+    monkeypatch.setattr(unit_codec, "parse_compact_wire", lambda *a, **kw: unit)
+
+    def parse(half, cols=512):
+        geometry.half_weights, geometry.columns = half, cols
+        declared = _scheme(columns=cols, role_q256=[896])
+        return scheme._parse_container(b"", declared, "layer", compact=True, rdna=rdna)
+
+    for half in (16, 32, 64, 128, 256):
+        assert parse(half) == [("weight", unit)]
+    for half, cols in ((0, 512), (8, 512), (48, 768), (512, 512), (128, 320), (256, 384)):
+        with pytest.raises(ValueError, match="half"):
+            parse(half, cols)

@@ -1083,7 +1083,7 @@ def fragment_a4_hashes(half=16) -> dict:
                                    pack_scale_nibbles(u.scale_refine, rows, cols, u.half), lut_scale_bytes(u.scale_lut, "cpu"),
                                    u.scale_global, u.window_bits, rows, cols, grid.arity, u.half, None, 0))
         if half != 16:
-            compact = prepare_window_lut_compact(parse_compact_wire(blob, "cpu"), device="cpu", preserve_groups=True)
+            compact = prepare_window_lut_compact(parse_compact_wire(blob, "cpu"), device="cpu")
             if compact.half != half or not torch.equal(compact.scale_plane, units[-1].scale_plane):
                 raise AssertionError("RDNA compact intake changed the scale groups")
             units[-1] = compact

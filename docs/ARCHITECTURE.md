@@ -1499,11 +1499,11 @@ schedule. A stable sort moves complete groups. All 16 columns retain their
 original positions within the group.
 
 H6 stores the weight scale indices in original column order. Each stack has one
-`half` of 16, 32 or 64 columns. Rank cuts must preserve whole scale groups.
+`half` of 16, 32, 64, 128 or 256 columns. Rank cuts must preserve whole scale groups.
 For `G = cols / 16` and `SG = cols / half`, the byte plane is `[E,T,P,SG,32]`.
 The high nibble selects the even row. The low nibble selects the odd row.
 Preparation keeps the compact groups and pads the last row tile.
-The ratio `G / SG` must be exactly 1, 2 or 4. Its base-two logarithm is `scale_shift`.
+The ratio `G / SG` must be 1, 2, 4, 8 or 16. Its base-two logarithm gives `scale_shift` from 0 through 4.
 Projection and gather read `kperm[slot] >> scale_shift`, even when the rate sort separates adjacent groups.
 
 A 64-row tile holds 32 pairs. At rate R, each column has exactly R dwords
@@ -7198,7 +7198,7 @@ Each LUT index covers `half` columns. A paired projection holds
 Even rows pair the nibbles without padding, including an odd number of groups per row.
 RDNA rounds rows up to full 64-row tiles and keeps seeds per 16 columns.
 The tied vocabulary passes the manifest width to the price of each rank.
-Wider scale prices model storage only. The current native kernels still require K=16.
+CUDA Blackwell and RDNA register-direct readers use the native weight groups. Activation groups stay at K=16.
 
 The inverse map costs 4 bytes per expert. A stack retains no class counters (tessera#2587).
 Raw runs, permutations, offsets and grid planes belong to preparation and have no retained native owner.
@@ -10569,9 +10569,25 @@ Select `scale_grid="ue4m3"` or `"po2"` and `scale_group_k` in `encode_linear`.
 For minor 10 (tessera#3119), `scale_group_k` accepts 16, 32, 64, 128 or 256.
 The geometry is `(group_weights, half_weights) = (max(32, K), K)`.
 Each row uses one index nibble per K columns. Column cuts must align to K.
-Rows and row offsets must cover whole pairs. The compact reader can keep the
-original indices or repeat each index in K/16 kernel slots. The wire keeps
-the original index count.
+Rows and row offsets must cover whole pairs. `prepare_window_lut_compact` keeps the
+original width and index count on CUDA and RDNA (H5). The wire keeps the original
+index count. The separate packed A4 and legacy RDNA WINDOW readers require K16.
+
+**Blackwell weight scales (H3 and H4).** The fused E2M1 dense, routed and vocabulary
+readers accept weight groups of 16, 32, 64, 128 or 256 columns.
+Each projection must contain whole groups. Gate and up share one width.
+Down can use a different width. The Python launchers pass `scale_shift = log2(half / 16)`.
+Each activation term retains a separate scale for every 16 columns.
+
+The K16 launch uses `COARSE_SCALE=false`. The other widths use `COARSE_SCALE=true`.
+Each 64-column chunk loads two K32 indices or one K64, K128 or K256 index per row.
+The decoder fills all four K16 instruction slots from those indices.
+K128 and K256 use the same index across two and four chunks, respectively.
+
+Before launch, projection and gather require exactly `(rows / 2) * (cols / half)` bytes per expert.
+Projection also requires 16-byte alignment and a multiple of 16 bytes.
+Dense and tied vocabulary operators recover the group width from the exact plane shape.
+The gather reads the index for the original column. No reader expands the resident plane.
 
 **Reuse of the initial LUT (tessera#3119).** Call
 `export.prepare_initial_lut_scales(weights, grid=..., ...)` once for a batch.

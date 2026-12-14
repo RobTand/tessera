@@ -561,8 +561,8 @@ def test_shared_alphabet_rows_save_the_table_and_serve_the_same_weights_at_every
                            for tp in module.SHARED_ALPHABET_WORLDS}, case.label
 
 
-def test_minor10_identity_shared_spans_and_k16_slots():
-    """Charge each K32 nibble once and check each K16 slot against its source word."""
+def test_minor10_identity_shared_spans_and_native_scales():
+    """Check each K32 nibble against its source word and charge it once."""
     from tessera.compact_prep import prepare_window_lut_compact
     from tessera.container import parse
     from tessera.footprint import account_terminal
@@ -583,10 +583,11 @@ def test_minor10_identity_shared_spans_and_k16_slots():
     assert len(blob) - parse(blob).side_bytes == price.recomputed_bytes + len(table)
     wire = parse_compact_wire(shared, device="cpu", shared_tables={key: table})
     compact = prepare_window_lut_compact(wire, device="cpu")
-    pairs = compact.scale_plane.view(8, 4).T
+    assert compact.half == 32 and compact.scale_plane.nbytes == scales.numel() // 2
+    pairs = compact.scale_plane.view(4, 4).T
     slots = torch.stack((pairs >> 4, pairs & 15), 1).flatten(0, 1)
     decoded = compact.scale_lut[slots.long()].view(torch.float8_e4m3fn).float() * compact.global_scale
-    assert torch.equal(decoded, torch.exp2(scales.float() - 127).repeat_interleave(2, 1))
+    assert torch.equal(decoded, torch.exp2(scales.float() - 127))
     for axis, dim in (("row", 0), ("column", 1)):
         for rank in range(2):
             cut = dict(axis=axis, tp_size=2, tp_rank=rank)

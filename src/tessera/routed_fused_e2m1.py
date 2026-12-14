@@ -49,6 +49,7 @@ import os
 
 import torch
 
+from .e2m1_scale_groups import E2M1_SCALE_GROUPS, scale_group_reason
 from .e2m1_scales import require_positive_scale, static_global_ratio
 from .errors import GrammarError
 from .fp8 import POSITIVE_FINITE_E4M3FN
@@ -192,6 +193,7 @@ def library_abi(prefetch: int) -> "tuple[tuple[str, object], ...]":
     ``ROUTED_PDL``: the routed launch takes the programmatic-dependent-launch flag (tessera#2734)."""
     return (("BM", BM), ("BM_T2", BM_T2), ("BN", BN), ("HALF_ROWS", HALF_ROWS), ("BK", BK),
             ("TAIL_TUPLES", TAIL_TUPLES), ("ROUTED_PDL", True),
+            ("MAX_SCALE_SHIFT", max(E2M1_SCALE_GROUPS).bit_length() - 5),
             ("RATE_MIN", RATE_MIN), ("RATE_MAX", RATE_MAX), ("SLOT_WORDS_MAX", SLOT_WORDS_MAX),
             ("WORD_STAGES", WORD_STAGES), ("DESC_WORDS", DESC_WORDS),
             ("WINDOW_BITS", WINDOW_BITS), ("SMEM_FIXED_GATE_UP", SMEM_FIXED[0]),
@@ -269,7 +271,7 @@ def chunk_desc(perm: torch.Tensor, n_lo: int, cols: int) -> torch.Tensor:
     (bit ``c`` of word ``c >> 5`` set when original column ``64 kc + c`` is in
     the high-rate run), word 2 the number of low-rate columns in the chunks
     before, word 3 zero.  The kernel keeps the chunk in ORIGINAL column order
-    (a producer decodes one scale group's 16 consecutive columns) and recovers
+    (a producer decodes 16 consecutive columns per instruction slot) and recovers
     each column's rank within its run by counting mask bits (``col_map4``).
     A one-run unit's map is computed, not read, but its descriptors are built
     all the same so every launch takes one tensor shape.
@@ -338,6 +340,8 @@ def fused_routed_e2m1_supported(gate, up, down) -> "str | None":
                                             "down": "down_proj"}[name])
         if why is not None:
             return why
+        if reason := scale_group_reason(b.cols, b.half):
+            return f"{name} {reason}"
         why = _run_stack_reason(name, b, e, tail=TAIL_TUPLES) or resident_rows(b)[1]
         if why is not None:
             return why
@@ -346,7 +350,7 @@ def fused_routed_e2m1_supported(gate, up, down) -> "str | None":
         # One code table every expert reads (tessera#2560), or one per expert.
         tables = 1 if b.codes_all is not None and b.codes_all.shape[:1] == (1,) else e
         for field, shape, dtype in (("codes_all", (tables, TABLE_ENTRIES), torch.uint8),
-                                    ("scale_plane_all", (e, b.rows * (b.cols // 16) // 2), torch.uint8),
+                                    ("scale_plane_all", (e, b.rows * (b.cols // b.half) // 2), torch.uint8),
                                     ("scale_lut_all", (e, 16), torch.uint8),
                                     ("global_all", (e,), torch.float32)):
             t = getattr(b, field)
@@ -356,6 +360,8 @@ def fused_routed_e2m1_supported(gate, up, down) -> "str | None":
             return f"{name} {why}"
     if gate.rows != up.rows or gate.rows != down.cols:
         return f"gate rows {gate.rows}, up rows {up.rows} and down cols {down.cols} disagree"
+    if gate.half != up.half:
+        return f"gate half {gate.half} != up half {up.half}"
     if gate.cols != up.cols:
         return f"gate cols {gate.cols} != up cols {up.cols}"
     if gate.cols != down.rows:
@@ -462,6 +468,8 @@ class _E2M1Class:
     slot_words_down: int
     rows_p_gate_up: int
     rows_p_down: int
+    scale_shift_gate_up: int = 0
+    scale_shift_down: int = 0
 
     def named_tensors(self):
         """The run and chunk tables this class owns; its other operands view tensors the
@@ -524,9 +532,11 @@ def _launch_class(mode, c: _E2M1Class, rows: int, xq, sfa, offsets, prefix, coun
     lib = load_for_device(out.device, _ext)
     if mode == 2:
         p0 = p1 = c.down
+        scale_shift = c.scale_shift_down
         tile_words, slot_words, rows_p = c.tile_words_down, c.slot_words_down, c.rows_p_down
     else:
         p0, p1 = c.gate, c.up
+        scale_shift = c.scale_shift_gate_up
         tile_words, slot_words, rows_p = c.tile_words_gate_up, c.slot_words_gate_up, c.rows_p_gate_up
     device = out.device
     index = device.index if device.index is not None else torch.cuda.current_device()
@@ -542,7 +552,7 @@ def _launch_class(mode, c: _E2M1Class, rows: int, xq, sfa, offsets, prefix, coun
         int(rows), int(tile_words), int(slot_words), int(rows_p),
         offsets, routing.flat_sorted, routing.rw_sorted, prefix, counter,
         int(routing.top_k), int(a_row_mode), bool(mul_weight), float(limit),
-        out, _sm_count(index), bool(pdl), *extra)
+        out, _sm_count(index), bool(pdl), *extra, scale_shift)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -655,7 +665,8 @@ class FusedRoutedE2M1MoE:
                 _class_operands(full, view, start, end, scale, table)
                 for full, view, scale, table in zip((gate, up, down), (g, u, d), scales, codes))
             classes.append(_E2M1Class(start, end, og, ou, od, tw_gate, tw_down, max(sw_gate, sw_up), sw_down,
-                                      resident_rows(g)[0], resident_rows(d)[0]))
+                                      resident_rows(g)[0], resident_rows(d)[0],
+                                      g.half.bit_length() - 5, d.half.bit_length() - 5))
         dispatch = None
         if len(classes) > 1:
             from .routed_class_dispatch import _make_dispatch_resources
@@ -884,8 +895,16 @@ class _DenseWeights:
     codes: torch.Tensor       # uint8 [1, 2^L]
     init: torch.Tensor        # int32 [1, K]
     has_init: torch.Tensor    # int32 [1]
-    plane: torch.Tensor       # uint8 [1, rows * cols / 32]
+    plane: torch.Tensor       # uint8 [1, rows * (cols / half) / 2]
     lut: torch.Tensor         # uint8 [1, 16]
+    half: int = dataclasses.field(default=16, kw_only=True)
+
+    def __post_init__(self):
+        if reason := scale_group_reason(self.cols, self.half):
+            raise GrammarError(reason)
+        size = self.rows * (self.cols // self.half) // 2
+        if self.plane.shape != (1, size) or self.plane.dtype != torch.uint8:
+            raise GrammarError(f"plane must be uint8 [1, {size}] for half={self.half}")
 
     def named_tensors(self):
         """The tensors that this projection retains."""
@@ -934,8 +953,8 @@ def dense_role_reason(unit) -> "str | None":
         return f"window_bits {unit.window_bits} != {WINDOW_BITS}"
     if unit.arity != 2:
         return f"code arity {unit.arity}; the E2M1 launch reads E2M1x2 tuples"
-    if unit.half != 16:
-        return f"scale group {unit.half}; the E2M1 launch reads group-16 scales"
+    if reason := scale_group_reason(unit.cols, unit.half):
+        return reason
     from .serving.scheme import e2m1_shape_reason
     why = e2m1_shape_reason(unit.rows, unit.cols)
     if why is not None:
@@ -948,6 +967,9 @@ def dense_role_reason(unit) -> "str | None":
         return why
     if unit.rep.perm.numel() != unit.cols:
         return f"perm must have {unit.cols} columns"
+    size = unit.rows * (unit.cols // unit.half) // 2
+    if unit.scale_plane.dtype != torch.uint8 or unit.scale_plane.numel() != size:
+        return f"scale_plane must have {size} uint8 entries for half={unit.half}"
     return (perm_reason(unit.rep.perm, int(pair[2]), unit.cols)
             or held_rows((unit.rep.words.numel(),), pair_tile_words(pair), unit.rows // 2)[1]
             or lut_bytes_reason(unit.scale_lut))
@@ -991,7 +1013,7 @@ def _dense_role(unit, g: "torch.Tensor | None") -> DenseE2M1Role | DenseE2M1Role
     init = unit.permuted_start_state()
     cols = int(unit.cols)
     operands = dict(
-        rows=int(unit.rows), cols=cols,
+        rows=int(unit.rows), cols=cols, half=unit.half,
         words=unit.rep.words.reshape(1, -1).to(torch.int32).contiguous(),
         codes=unit.codes.reshape(1, -1).contiguous(),
         init=(init.to(torch.int32) if init is not None
@@ -1065,7 +1087,8 @@ def _dense_forward_quantized(role, packed, scales, *, k_split, out):
     load_for_device(device, _ext).dense_forward_fp4(packed.contiguous(), scales.view(torch.uint8).contiguous(),
                              role.words, role.codes, role.init, role.has_init, role.plane, role.lut,
                              role.ratio, role.runs, role.desc, role.rows, int(role.tile_words),
-                             int(role.slot_words), counter, split, partial, out, _sm_count(index))
+                             int(role.slot_words), counter, split, partial, out, _sm_count(index),
+                             role.half.bit_length() - 5)
     return out
 
 
@@ -1128,7 +1151,7 @@ def _dense_forward_quantized_t2(role, packed, scales, globals_, *, k_split, out,
                                 role.words, role.codes, role.init, role.has_init, role.plane, role.lut,
                                 role.weight_global, role.runs, role.desc, role.rows, role.tile_words,
                                 role.slot_words, slot, split, partial, out, _sm_count(device.index),
-                                globals_, counters)
+                                globals_, counters, role.half.bit_length() - 5)
     return out
 
 

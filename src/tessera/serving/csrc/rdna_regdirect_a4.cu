@@ -883,10 +883,11 @@ using tessera::rdna::require_planes;
 
 int scale_shift(const at::Tensor& plane, int64_t e, int64_t tiles, int64_t proj, int64_t groups) {
     const auto sg = plane.dim() == 5 ? plane.size(3) : 0;
-    TORCH_CHECK(sg > 0 && groups % sg == 0 && (groups / sg == 1 || groups / sg == 2 || groups / sg == 4) &&
+    const auto ratio = sg > 0 ? groups / sg : 0;
+    TORCH_CHECK(ratio > 0 && ratio <= 16 && !(ratio & (ratio - 1)) && groups % sg == 0 &&
                 plane.sizes() == at::IntArrayRef({e, tiles, proj, sg, 32}) && plane.scalar_type() == at::kByte,
-                "invalid A4 scale shape: scale_plane needs [E,T,P,G or G/2 or G/4,32]");
-    return groups == sg ? 0 : groups / sg == 2 ? 1 : 2;
+                "invalid A4 scale shape: scale_plane needs [E,T,P,G or G/2 or G/4 or G/8 or G/16,32]");
+    return __builtin_ctz(static_cast<unsigned>(ratio));
 }
 
 void run(const Tensors& wire, const Tensors& inputs, const Tensors& routing, at::Tensor out,

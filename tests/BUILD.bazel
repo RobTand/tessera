@@ -3319,6 +3319,7 @@ ts_py_library(
         "test_doc_scope_69.py",
         "test_e2m1_dense_tail.py",
         "test_e2m1_routed_tail.py",
+        "test_e2m1_scale_groups.py",
         "test_e4m3_ladder.py",
         "test_e4m3_prefill.py",
         "test_embedding_export.py",
@@ -6353,6 +6354,65 @@ ts_py_library(
         "//src/tessera:window_layout",
         ":serving_nvfp4_moe_route_support",
         ":window_lut_reference",
+    ],
+)
+
+ts_py_test(
+    name = "test_e2m1_scale_groups",
+    path = "tests/test_e2m1_scale_groups.py",
+    library = ":test_e2m1_scale_groups_lib",
+    deps = [
+        "//src/tessera:identity",
+    ],
+    lane = "torch",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_test(
+    name = "test_e2m1_scale_groups.bytes",
+    path = "tests/test_e2m1_scale_groups.py",
+    library = ":test_e2m1_scale_groups_lib",
+    deps = [
+        "//src/tessera:identity",
+    ],
+    lane = "bytes",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_library(
+    name = "test_e2m1_scale_groups_lib",
+    srcs = [
+        "test_e2m1_scale_groups.py",
+    ],
+    deps = [
+        "//src/tessera:__init__",
+        "//src/tessera:alphabet",
+        "//src/tessera:compact_prep",
+        "//src/tessera:e2m1_scale_groups",
+        "//src/tessera:errors",
+        "//src/tessera:export",
+        "//src/tessera:lane_planes",
+        "//src/tessera:manifest",
+        "//src/tessera:native_window_moe",
+        "//src/tessera:rdna_fragment_wire_a4",
+        "//src/tessera:resident_pricing",
+        "//src/tessera:routed_fused",
+        "//src/tessera:routed_fused_e2m1",
+        "//src/tessera:serving/__init__",
+        "//src/tessera:serving/nvfp4_moe_route",
+        "//src/tessera:serving/nvfp4_quant",
+        "//src/tessera:serving/nvfp4_route",
+        "//src/tessera:serving/storage",
+        "//src/tessera:serving/tied_vocab",
+        "//src/tessera:serving_parts",
+        "//src/tessera:unit_codec",
+        ":window_pack_reference",
     ],
 )
 
@@ -11377,6 +11437,7 @@ ts_py_library(
         "//src/tessera:decode.py",
         "//src/tessera:dev_mode.py",
         "//src/tessera:diagonals.py",
+        "//src/tessera:e2m1_scale_groups.py",
         "//src/tessera:e2m1_scales.py",
         "//src/tessera:e2m1_values.py",
         "//src/tessera:e4m3_operands.py",
@@ -11751,6 +11812,7 @@ ts_py_library(
         "test_doc_scope_69.py",
         "test_e2m1_dense_tail.py",
         "test_e2m1_routed_tail.py",
+        "test_e2m1_scale_groups.py",
         "test_e4m3_ladder.py",
         "test_e4m3_prefill.py",
         "test_embedding_export.py",
@@ -26196,6 +26258,7 @@ ts_py_library(
         "//src/tessera:serving/scheme",
         "//src/tessera:serving/telemetry",
         "//src/tessera:stock",
+        "//src/tessera:unit_codec",
         ":_nvfp4_stock",
         ":window_nvfp4_serving_support",
     ],
