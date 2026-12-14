@@ -1,6 +1,6 @@
 {
  "default_repo": "RobTand/tessera",
- "generated": "2026-12-14T18:22:05Z",
+ "generated": "2026-12-14T20:03:56Z",
  "repos": {
   "RobTand/prismaquant": {
    "1": {
@@ -23947,9 +23947,57 @@
     "state": "CLOSED",
     "title": "A2 \u00b7 Add DeepSeek V4.1 text prefill, grouped SwiGLU routing and reference identity"
    },
+   "6388": {
+    "state": "CLOSED",
+    "title": "A3 \u00b7 Replay differentiable decoder boundaries for Stage 1 and output Fisher"
+   },
+   "6389": {
+    "state": "OPEN",
+    "title": "[P1] Stage 1 wire-shard throughput: unpacked MoE sibling batching, memory-aware chunk budget, and lookahead prefetch"
+   },
    "639": {
     "state": "CLOSED",
     "title": "selected_anchor_resources charges ~0.19 GiB per anchor-batch slot; encoder measures ~0.43 GiB per slot"
+   },
+   "6390": {
+    "state": "OPEN",
+    "title": "[P1] DAG reconciler (pact_campaign run) cutover readiness for unpacked MoE, discrete VRAM caps, EP>1, and file-backed tables"
+   },
+   "6391": {
+    "state": "OPEN",
+    "title": "[P2+] Admit one CUDA producer device reserved with four Flux shares"
+   },
+   "6392": {
+    "state": "CLOSED",
+    "title": "B4 \u00b7 Batch unpacked MoE wires and prefetch one routed chunk"
+   },
+   "6393": {
+    "state": "CLOSED",
+    "title": "B5 \u00b7 Bind DAG worker placement, rank evidence and file-backed exports to the campaign plan"
+   },
+   "6394": {
+    "state": "OPEN",
+    "title": "[P1] Rust-sole-implementation purge: delete dead production Python fallbacks and fail closed across all 13 Rust-backed PQ engines"
+   },
+   "6395": {
+    "state": "OPEN",
+    "title": "[P1] Stage 0 capture: logical MXFP4 source width preflight and device-admitted weighted MoE Hessian budget"
+   },
+   "6396": {
+    "state": "OPEN",
+    "title": "B6 \u00b7 Check logical MXFP4 widths and admit weighted MoE Hessians by device capacity"
+   },
+   "6397": {
+    "state": "OPEN",
+    "title": "A5a \u00b7 Require the seven Rust solvers and pricing engines"
+   },
+   "6398": {
+    "state": "OPEN",
+    "title": "[P1] DAG reconciler & scheduler cutover: canary affine split, Stage 3 x86_64 CPU, TTL/queue-slot/SQLite fixes, speed-weighted wire balance & B2 span bundling"
+   },
+   "6399": {
+    "state": "OPEN",
+    "title": "A5b \u00b7 Require Rust for resource reports, shipcards, route traces, prices, catalogs and I/O"
    },
    "64": {
     "state": "CLOSED",
@@ -35010,16 +35058,44 @@
     "title": "C2a G2 \u2014 Read stock MXFP4 and block FP8 with checkpoint descriptors"
    },
    "3127": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "W2.4a \u2014 Remove redundant tile seeds from RDNA A4Fragment (-0.25 bpp) with [word][quartet] 64 B layout"
    },
    "3128": {
     "state": "OPEN",
     "title": "[P2] Bind the served-KL audit to the runtime platform for mixed activation maps"
    },
+   "3129": {
+    "state": "CLOSED",
+    "title": "W2.4a-ext \u2014 Remove redundant wave and tile seeds from RDNA RDNAFragmentWire (-1.00 bpp) for E4M3 and BF16"
+   },
    "313": {
     "state": "CLOSED",
     "title": "contract v21: record a routed-MoE greedy smoke the BF16 source does not degenerate on (prismaquant#198)"
+   },
+   "3130": {
+    "state": "CLOSED",
+    "title": "D3 \u2014 Reuse sealed Hessian factors and verify CPU batches on framing workers"
+   },
+   "3131": {
+    "state": "OPEN",
+    "title": "[P1] Add W4A16 BF16 WMMA, H6 K in {16,32,64} scale widths, and [U,Pt,2^L] table bank to RDNA A4 (W2.4c)"
+   },
+   "3132": {
+    "state": "OPEN",
+    "title": "[P2] v90 cutover: flip native_libraries.when_unavailable to refused & complete tessera-alphabet-rs sole-implementation prerequisites"
+   },
+   "3133": {
+    "state": "CLOSED",
+    "title": "Keep expert-parallel MoE routing in fixed top-k slots for CUDA graphs"
+   },
+   "3134": {
+    "state": "OPEN",
+    "title": "D4 \u2014 Reuse Hessian identities and initial LUT scales, and bind refit settings"
+   },
+   "3135": {
+    "state": "OPEN",
+    "title": "Require the pinned Rust CPU wire engine and bundle platform wheels"
    },
    "314": {
     "state": "CLOSED",
