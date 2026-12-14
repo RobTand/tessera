@@ -267,12 +267,10 @@ def test_native_low_rate_shared_memory(grid, rate, bc):
 def _cols_for(kind: str, rate: int, bc: int, sm: int) -> int:
     """A column count whose batch width (including persistent-plan rounding) selects ``bc``."""
     if bc == 1:
-        if sm <= 1:
-            return 1
-        # Keep the largest power of two strictly below sm so _plan_cols rounding stays at bc=1.
-        return 1 << ((sm - 1).bit_length() - 1)
+        return 1 << max(0, (sm - 1).bit_length() - 1)
     if bc == 2:
-        return 2 * sm + 1
+        # Keep odd widths. At R >= 4 rounding up from 2 * sm + 1 can select BC = 4.
+        return 2 * sm + (1 if rate <= 3 else -1)
     return (4 * wv._A1_R4_BC4_MIN_CTAS_PER_SM if (kind, rate) == ("a1", 4) else 4) * sm + 5
 
 
