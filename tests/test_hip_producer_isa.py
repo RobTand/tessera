@@ -130,6 +130,18 @@ def test_every_native_lds_bound_is_a_constant_of_its_source(source):
     assert native_dynamic(source, (SRC / "tessera" / "csrc" / source).read_text())[1] == []
 
 
+@pytest.mark.parametrize("spec", ["9SingleFanINS_7FanSpecILi2ELi1ELi1ELi1024EEELb1E",
+                                  "9SingleFanINS_7FanSpecILi2ELi2ELi2ELi1024EEELb1E",
+                                  "7FanSpecILi2ELi2ELi1ELi1024E"])
+def test_indexed_fan_charges_the_table_and_minima(spec):
+    name = "viterbi_fan_kernelINS_" + spec + "EELb1EEEv"
+    dynamic, bad = native_dynamic("window_viterbi.cu", (SRC / "tessera/csrc/window_viterbi.cu").read_text())
+    text = disassembly((name, KERNEL))
+    assert not bad and not failures(text, (kernel(name, 256),), dynamic)
+    assert failures(text, (kernel(name, 14337),), dynamic) == [
+        f"t {name}: LDS 14337 static + 51200 dynamic exceeds 65536"]
+
+
 def test_raising_a_native_lds_constant_raises_the_audited_lds():
     general = kernel("_ZN12_GLOBAL__N_126tcq_viterbi_general_kernelILi1ELi2ELb1EEEvNS_4ArgsE", static=2048)
     text = disassembly((general[".name"], KERNEL))
