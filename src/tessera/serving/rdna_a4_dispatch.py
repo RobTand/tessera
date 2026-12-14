@@ -68,21 +68,22 @@ def _rdna_dense_e2m1(
             f"RDNA W4A4 dense expects BF16 [M, {cols}] on {words[0].device}, "
             f"got {x.dtype} {tuple(x.shape)} on {x.device}"
         )
+    fragments = (A4Fragment(*planes) for planes in zip(
+        words, seeds, kperm, rate_offsets, expert_offsets, tables, scale_plane, scale_lut, weight_global,
+        role_rows, window_bits, strict=True,
+    ))
     if int(x.shape[0]) == 0:
+        for frag in fragments:
+            rdna_regdirect_a4._wire(frag)
         return torch.empty((0, total), dtype=torch.bfloat16, device=x.device)
     ac, asc = rdna_quant.e2m1_group16_ue4m3_static(x.contiguous(), float(input_global))
     # One role returns its own output. Several roles write their columns of one output: no concatenation.
     out = None if len(role_rows) == 1 else torch.empty((x.shape[0], total), dtype=torch.bfloat16, device=x.device)
     col = 0
-    for i, rows in enumerate(role_rows):
-        frag = A4Fragment(
-            words[i], seeds[i], kperm[i], rate_offsets[i], expert_offsets[i],
-            tables[i], scale_plane[i], scale_lut[i], weight_global[i],
-            int(rows), int(window_bits[i]),
-        )
+    for frag in fragments:
         part = rdna_regdirect_a4.dense(frag, ac, asc, input_global=float(input_global),
-                                       out=None if out is None else out[:, col:col + int(rows)])
-        col += int(rows)
+                                       out=None if out is None else out[:, col:col + frag.rows])
+        col += frag.rows
     return part if out is None else out
 
 

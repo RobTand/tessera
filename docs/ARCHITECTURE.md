@@ -1430,20 +1430,30 @@ It reports exact and bounded comparisons separately and uses the native two-term
 
 ## Standalone RDNA register-direct W4A4
 
-The entry points in `tessera.rdna_regdirect_a4` run both standalone and via
-`tessera.serving.rdna_a4_dispatch` on probed `gfx1151`/`gfx1201` devices (dense and
-routed T1 W4A4; two-term W4A4 refuses on RDNA, and `runtime_contract.json` `v79`
-still keeps `TESSERA_E4M3_K1` and `TESSERA_E2M1_K2` unbacked at the platform gate until served ROCm
-censuses qualify them). The module prepares `TESSERA_E2M1_K2` from one
+The entry points in `tessera.rdna_regdirect_a4` run standalone and through
+`tessera.serving.rdna_a4_dispatch` on probed `gfx1151` and `gfx1201` devices.
+They support dense and routed T1 W4A4. RDNA refuses two-term W4A4.
+The module prepares `TESSERA_E2M1_K2` from one
 `WindowLutUnit` or an expert-by-projection stack. Each original K=16 group
 has one rate in 1..8. Both projections of a gate/up expert use the same
 schedule. A stable sort moves complete groups. All 16 columns retain their
 original positions within the group.
 
 A 64-row tile holds 32 pairs. At rate R, each column has exactly R dwords
-of MSB-first pair codes. The resident order within a group is
-`[four-column quartet, dword, column in quartet]`. An incoming int16 state
-per column supplies history across tile boundaries. Each wave owns 16 rows.
+of MSB-first pair codes. Each `A4Fragment` group uses
+`[word, quartet, column in quartet]` order. The 16 columns of one word fill
+one 64-byte cache line. Only tile zero stores an int16 seed for each column
+in `[E, 1, P, G, 16]`. Other tiles read the low L bits of the previous
+tile's last word. A prefix keeps the compact seeds. Other selections store
+the input state of each selected tile in `[E, T, P, G, 16]`.
+
+For `identity-v1` at R=8, each pair supplies the full table result.
+Projection, dump and gather skip history loads within and between tiles.
+Preparation checks that every physical table maps each state `s` to `s & 255`.
+The result applies only to that tensor and version. A device cache miss
+uses the full history path without a host read.
+
+Each wave owns 16 rows.
 Adjacent lanes look up complementary K quartets for the same row pair and
 exchange the results in registers. The even weight row uses the high nibble.
 On the activation side the even K column uses the low nibble.
@@ -1565,8 +1575,10 @@ Because the canonical K-partition boundaries and balanced binary FP32 reduction 
 
 For E experts, P projections, G groups, T = ceil(rows/64), and physical table
 axes Et and Pt, `resident_bytes` charges
-`64*T*P*(sum(R[e,g])+E*G) + 4*E*(2*G+1) + 8*(E+1) + Et*Pt*2**L + 20*E*P`.
-The first term covers words, seeds and packed scale indices. The last term
+`64*T*P*sum(R[e,g]) + 32*(T+1)*P*E*G + 4*E*(2*G+1) + 8*(E+1) + Et*Pt*2**L + 20*E*P`.
+The first term covers words. The second covers one seed plane and T packed
+scale planes. Compact seeds save `32*(T-1)*P*E*G` bytes per stack.
+The saving approaches 0.25 bits per weight as T increases. The last term
 covers each projection's 16 scale bytes and FP32 global. Pricing and packing
 default to one table per expert and projection. To share identical tables, pass
 the Et and Pt from `physical_table_counts(source_tables)` as `table_experts`
@@ -9070,6 +9082,23 @@ The exporter writes the resolved ID into the module manifest and the config grou
 The loader supplies the family's legacy ID when an older scheme omits the field.
 The compile identity includes the SHA-256 digest of the sorted mapping from checkpoint targets to activation operators.
 
+**Closed platform maps.** A plan entry can give `activation_operators`, a nonempty map from platform tokens to operator IDs.
+For example, a module can select `e2m1_group16_ue4m3_dynamic_t2` on `sm_121` and `e2m1_group16_ue4m3_static` on `gfx1201`.
+Each platform must support the selected quantizer for the payload family. Fused members and expert groups must agree on the map.
+The exporter checks every binding before it encodes a head, an embedding or a tied vocabulary.
+For a head, export and part assembly check the dense cell, rank shape and required lanes on each platform.
+Assembly also checks the sealed map and each platform's layout against the wire.
+A tied FP8 projection can use both terms of the T2 quantizer or only its high term. The map keeps the exact operator ID.
+A tied NVFP4 projection requires the static operator.
+The exporter copies the map into the manifest and the scheme. Both part records must include
+`activation_contract` for the operator used to price resident bytes.
+Different operators require an explicit `--target-platform` for pricing. Offline readers can omit the platform if all values agree.
+The plugin probes the serving device and requires an exact key, even for a one-entry map.
+Once vLLM initializes its parallel groups, the plugin checks that participating TP ranks agree on the operator for each mapped target.
+EP ranks also check routed targets.
+The checkpoint requires `tessera_activation_v1` if any declared operator requires it.
+Existing single-operator checkpoints keep their original fields and defaults.
+
 A checkpoint that selects either T2 operator uses the vLLM quantization method
 `tessera_activation_v1`. T1-only checkpoints use `tessera`. vLLM registers both
 names with `TesseraConfig`. A reader registered only for `tessera` rejects a T2
@@ -9081,7 +9110,9 @@ Cached export verifies the same original weight and calibration identities for
 both choices. Changing only the activation contract reuses every dense
 `.wire_bytes` and expert `.wire` payload. Static NVFP4 writes one FP32
 `trellis_input_global_scale` per dense module and one `input_global_scale` per
-expert projection. Dynamic NVFP4 omits these tensors and their donor requirements.
+expert projection. The exporter includes these tensors if any mapped platform needs them.
+T2 loaders validate and release the portable scales. They use dynamic multipliers for execution.
+Dynamic-only NVFP4 omits these tensors and their donor requirements.
 If the source checkpoint contains a scale with the same name, the exporter
 takes the static value from the calibrated donor or omits the dynamic sidecar.
 For the same weight layout, each dense rank keeps one FP32 weight multiplier per
@@ -10483,7 +10514,11 @@ complete transition table. Only `identity-v1` can use that table at minor 10.
 The integer path preserves both signs of zero
 and skips rotation, fitting and Viterbi. `export.unpack_mxfp4` recovers
 both source byte tensors. `wire_recipes.identity_v1_recipe()` describes
-the wire without changing the runtime contract.
+the wire without changing the runtime contract. The exporter passes that
+recipe to `metadata.attested_wire` for the routed role. Its rate must match.
+Pricing reads the scale group width from each wire and keeps it across TP cuts.
+The CUDA table plan counts distinct tables within the declared expert classes.
+Dispatch reads the first class table dtype when the stack has no common table.
 
 ### 4.1 The allocator proposes; nothing here re-prices quality
 
@@ -13112,6 +13147,25 @@ names the method, and the residency knob is `TESSERA_SERVE_MODE`
 (`resident` or `streamed`, `src/tessera/serving/lane.py`). The entry point
 has to resolve without vLLM present, because the producer imports the same
 package on a box that has none; `tests/test_packaging.py` holds it to that.
+
+**Stock checkpoint inputs.** `source_descriptor.CheckpointLayoutDescriptor`
+owns body and draft prefixes, MoE owners, vocabulary keys, vision weights,
+and ordered fusion rules. A compressor with a ratio of one has a standalone
+`wkv`. Higher ratios use the pair `wkv` and `wgate`. The exporter can also read a runtime
+`stacked_params_mapping`. Only the construction census can admit a runtime owner.
+
+`SourceWeightDescriptor` reads the source quantization settings and tensor
+headers. Packed MXFP4 has two E2M1 codes per byte, low nibble first, and
+one E8M0 scale per 32 columns. The logical width is twice the stored width.
+Block FP8 uses the declared block size or a row of 32 values per MXFP8 scale.
+Edge blocks stop at the matrix boundary. The reader multiplies both operands
+in FP32. It rejects E8M0 byte 255. Plain floating point tensors keep their dtype.
+
+A selected weight consumes its companion scale, even across source shards.
+A copy keeps both original tensors. Cached units also bind the two raw planes
+and their interpretation by SHA-256. Plain weights keep their existing identity.
+Every part carries the same source settings, including parts with no wires.
+The merge refuses any difference and checks the expected output keys.
 
 **Source quantization for ignored layers.** When an export writes Tessera groups,
 it copies the source quantization settings into

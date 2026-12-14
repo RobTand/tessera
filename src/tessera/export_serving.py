@@ -168,6 +168,11 @@ from tessera.cached_unit import (CachedUnitIdentity, HESSIAN_IDENTITY_MODES, den
                                 dense_role_input_identity, dense_role_name, dense_role_unit_key)
 from tessera.alphabet import (  # noqa: E402
     BF16_GRID, E2M1_GRID, E4M3_GRID, tuple_grid)
+from tessera.source_descriptor import (
+    CheckpointLayoutDescriptor, MERGED_ALIASES, MTP_DRAFT_ARCHITECTURES, MTP_LAYER, VISION_LINEAR,
+    SourceWeightDescriptor, classify_scale_companion, read_source_weight, source_plane_digest,
+)
+from tessera.wire_recipes import identity_v1_recipe
 from tessera.bf16_route import BF16_FAMILY  # noqa: E402
 from tessera.container import SHARED_ALPHABET_SCHEMA_MINOR  # noqa: E402
 from tessera.e2m1_scales import static_global_ratio
@@ -184,9 +189,9 @@ from tessera.serving.contract import (  # noqa: E402
     require_head_source_names, require_stock_target_names)
 from tessera.errors import GrammarError
 from tessera.embedding_export import encode_embedding, is_embedding_weight, pack_embedding, plan_embedding
-from tessera.metadata import (FP8_T2, MOE_OWNER, MOE_ROUTER, SUPPORTED_QUANT_METHODS, activation_quant_method, fused_module,
-                              module_activation_contract, passthrough_quant_method, requires_input_global_scale,
-                              routed_native_library)
+from tessera.metadata import (FP8_T2, MOE_OWNER, MOE_ROUTER, SUPPORTED_QUANT_METHODS, activation_quant_method,
+                              attested_wire, fused_module, module_activation_contract, module_activation_selection,
+                              passthrough_quant_method, requires_input_global_scale, routed_native_library)
 from tessera.serving.dense_ownership import (  # noqa: E402
     partition_members, source_padding_rows)
 from tessera.serving.scheme import (  # noqa: E402
@@ -194,7 +199,7 @@ from tessera.serving.scheme import (  # noqa: E402
     MOE_SHARD_PROJECTIONS as SHARD_PROJECTION, STRUCTURE_DENSE,
     STRUCTURE_ROUTED_MOE, MOE_SOURCE_IN_FIRST_INTERLEAVED,
     MOE_SOURCE_OUT_FIRST_CHUNKED, MOE_SOURCE_UNPACKED,
-    attested_cells, refuse_a_family_with_no_expert_route, refuse_unserveable_wire,
+    attested_cells, checked_activation_map, refuse_a_family_with_no_expert_route, refuse_unserveable_wire,
     require_head_admission, require_head_source_shape, require_lane_compatibility, validate_tessera_moe_scheme)
 from tessera.stock import (  # noqa: E402
     FLOAT_QUANTIZED, MIXED_PRECISION, NVFP4_PACK_QUANTIZED, materialize_stock,
@@ -239,17 +244,6 @@ def save_serving_shard(payload: dict, destination: Path) -> None:
         staging.unlink(missing_ok=True)
 
 
-#: A body Linear, and WHICH decoder layer it belongs to.  Not
-#: ``startswith("model.layers.")``: a multimodal checkpoint roots its decoder
-#: under a sub-model (GLM-5.3-Flash is ``model.language_model.layers.N.``), and
-#: the prefix test silently found NOTHING there -- an "export" that quantized
-#: zero Linears and reported success.  The vision tower is ``model.visual.
-#: blocks.N.``, which this does not match, so it stays BF16 -- and is named in
-#: ``ignore`` by ``ignored_modules``, which runs over the tensors WRITTEN rather
-#: than over the ones this pattern matched.  Staying BF16 and being named are
-#: different facts and the plugin reads the second one (#86).
-# BODY_LAYER is shared with the whole-layer partition ownership rule.
-
 #: GLM writes descriptive names; LFM writes shard ids. The shared scheme
 #: table normalises both, while the emitted wire retains the source spelling
 #: so the model's own FusedMoE mapping can hand it the shard id.
@@ -259,8 +253,8 @@ EXPERT_SOURCE_PROJECTIONS = tuple(
 #: A ROUTED expert leaf in the unpacked (per-expert 2-D) source layout.  The
 #: ``\d+`` segment is load-bearing: it is what distinguishes a routed expert
 #: from ``mlp.shared_experts.gate_proj``, which is an ordinary dense Linear and
-#: is quantized as one.  The owner is named ``mlp`` by GLM and ``feed_forward``
-#: by LFM; its source projections are respectively gate/up/down and w1/w3/w2.
+#: is quantized as one. The layout names the owners. The shard table maps
+#: each source projection to its runtime role.
 ROUTED_EXPERT_2D = re.compile(
     rf"^(?P<moe>.*\.{MOE_OWNER})\.experts\.(?P<expert>\d+)\."
     rf"(?P<proj>{'|'.join(map(re.escape, EXPERT_SOURCE_PROJECTIONS))})\.weight$")
@@ -287,21 +281,11 @@ ROUTED_EXPERT_2D = re.compile(
 PACKED_EXPERT_ND = re.compile(
     rf"^(?P<moe>.*\.{MOE_OWNER})\.experts\.(?P<proj>gate_up_proj|down_proj|gate_proj|up_proj)\.weight$")
 
-#: A Qwen4 MTP draft tensor (tessera#2747): outside ``BODY_LAYER`` and admitted
-#: only where the plan selects it, so a checkpoint whose plan names no draft
-#: module keeps the draft at source precision and in ``ignore`` as before. The
-#: draft sits after every decoder layer, so a ``--layers`` smoke bound stops
-#: before it.
 MTP_TENSOR = re.compile(r"^mtp\.")
-MTP_LAYER = re.compile(r"^mtp\.layers\.(\d+)\.")
-#: The draft architecture vLLM builds for a checkpoint's one-step MTP
-#: (``speculative.py`` at vLLM ``dae9b505a``); its construction receipt, not the
-#: body's, says which draft Linears a quant config is asked about.
-MTP_DRAFT_ARCHITECTURES = {"Qwen4MoeForConditionalGeneration": "Qwen4ExpMTP"}
 
 
-def selected_mtp(name: str, selected, architecture: str | None = None) -> bool:
-    """Whether the plan selects this Qwen4 MTP draft tensor.
+def selected_mtp(name: str, selected, architecture: str | None = None, *, config=None) -> bool:
+    """Whether the plan selects this MTP draft tensor.
 
     A dense weight is selected with its fused group (``fused_module``): one
     selected member admits every member, so the group cannot be split between a
@@ -314,31 +298,8 @@ def selected_mtp(name: str, selected, architecture: str | None = None) -> bool:
     stack = PACKED_EXPERT_ND.match(probe) or ROUTED_EXPERT_2D.match(probe)
     if stack is not None:
         return f"{stack.group('moe')}.experts" in selected
-    fused = fused_module(probe, architecture)
+    fused = fused_module(probe, architecture, config=config)
     return any(member in selected for member in (fused[1] if fused else (probe,)))
-
-#: A module vLLM builds under a SECOND name, beside the checkpoint's spelling.
-#: Not a taste and not a guess: CONSTRUCTED on the pinned build
-#: ``prismaquant/glm53-mia-sm121:487ecf187`` with a recording quant config, the
-#: GLM vision tower offers ``visual.blocks.N.attn.qkv_proj`` -- because
-#: ``Glm5NextVisionAttention`` builds its projection at
-#: ``f"{prefix}.qkv_proj" if quant_config else f"{prefix}.qkv"``
-#: (``models/glm5next/nvidia/multimodal.py:167``) -- while the tensor on disk is
-#: ``...attn.qkv.weight`` and the module ATTRIBUTE path is ``...attn.qkv``.  The
-#: run, its script and its verbatim output are
-#: ``docs/measurements/glm53-vision-tower-prefixes-2026-09-03.md``.
-#: Which name exists depends on whether that runtime
-#: passes a quant config, which the producer cannot know; an ignore entry is
-#: only ever LOOKED UP or prefix-mapped -- never silently dropped, since
-#: ``TesseraConfig.apply_vllm_mapper`` refuses a name the mapper maps away --
-#: so carrying both spellings costs nothing and carrying
-#: one is a load-time refusal in whichever world the runtime turns out to be
-#: in.  Body attention never reaches here: its q/k/v arrive unmerged and the
-#: FUSED table already names ``qkv_proj``.
-MERGED_ALIASES = ((re.compile(r"^(.*\.)qkv\.weight$"), "qkv_proj"),)
-VISION_LINEAR = re.compile(
-    r"^model\.visual\.(?:blocks\.\d+\.(?:attn\.(?:qkv|proj)|mlp\.(?:gate_proj|up_proj|down_proj))"
-    r"|merger\.(?:proj|gate_proj|up_proj|down_proj))\.weight$")
 
 NVFP4 = "TESSERA_NVFP4"
 FP8 = "TESSERA_FP8"
@@ -733,7 +694,7 @@ def validate_nvfp4_routed_input_scales(
     """
     resolved: dict[str, tuple[str, float]] = {}
     for stack, record in sorted(stack_plan.items()):
-        if not requires_input_global_scale(module_activation_contract(record["family"], record, stack)):
+        if not requires_input_global_scale(module_activation_selection(record["family"], record, stack)):
             continue
         for unit in expert_work_units(stack, record):
             wire = unit["wire"]
@@ -921,12 +882,30 @@ def grid_for(name: str):
 # imported above and re-exported here unchanged for the same callers.
 
 
+def _activation_fields(family, selection, target, platform, contract=None):
+    """Bind the resident price to one platform and keep every declared operator on disk."""
+    try:
+        operator = module_activation_contract(family, selection, target, platform=platform)
+        bindings = (checked_activation_map(family, selection, target, contract)
+                    if "activation_operators" in selection else None)
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from exc
+    fields = {"activation_contract": operator}
+    if bindings:
+        fields["activation_operators"] = bindings
+    return fields
+
+
+def _activation_bindings(fields, platform=None):
+    return fields.get("activation_operators", {platform: fields["activation_contract"]})
+
+
 def check_recipe(grid, q256: int, where: "str | None" = None, *,
                  allow_unserveable: bool = False, overrides: "list | None" = None,
                  structure: str = STRUCTURE_DENSE, research_selected=None,
                  research_records: "list | None" = None,
                  platforms: "frozenset[str] | None" = None,
-                 activation_contract: "str | None" = None):
+                 activation_contract: "str | None" = None, activation_operators=None):
     """The recipe this plugin build publishes a decode for, or a refusal.
 
     THE SEAM IS HERE, and it is the export-time half of the load-time gate.
@@ -967,6 +946,15 @@ def check_recipe(grid, q256: int, where: "str | None" = None, *,
     """
     recipe = served_recipe(grid, q256, structure)
     target = where or f"--grid {grid.name} --q256 {q256}"
+    bindings = {None: activation_contract}
+    if activation_operators is not None:
+        selection = {"activation_operators": activation_operators}
+        if activation_contract is not None:
+            selection["activation_contract"] = activation_contract
+        try:
+            bindings = checked_activation_map(family_for(grid), selection, target)
+        except ValueError as exc:
+            raise SystemExit(str(exc)) from exc
     if research_selected is not None and structure == STRUCTURE_ROUTED_MOE:
         try:
             family = research_selected.require_wire_recipe(
@@ -984,10 +972,11 @@ def check_recipe(grid, q256: int, where: "str | None" = None, *,
         # reads THAT route's published range rather than resolving the route
         # from the grid alone -- ambiguous the moment two routes hold one
         # grid, with the winner decided by dict order (#51).
-        refuse_unserveable_wire(grid.name, q256, recipe.body.name, recipe.scale_plane.name,
-                                family=family_for(grid), span=recipe.span, target=target,
-                                structure=structure, platforms=platforms,
-                                activation_contract=activation_contract)
+        for token, operator in bindings.items():
+            refuse_unserveable_wire(grid.name, q256, recipe.body.name, recipe.scale_plane.name,
+                                    family=family_for(grid), span=recipe.span, target=target,
+                                    structure=structure, platforms=frozenset([token]) if token else platforms,
+                                    activation_contract=operator)
     except ValueError as exc:
         if not allow_unserveable:
             raise SystemExit(
@@ -1195,9 +1184,8 @@ def ignored_modules(tensor_name: str, shape, architecture: str | None = None, *,
     if fused:
         return (fused[0],)
     names = [module_of(probe)]
-    if architecture != "Glm5NextForConditionalGeneration":
-        names.extend(match.group(1) + alias for pattern, alias in MERGED_ALIASES
-                     if (match := pattern.match(probe)))
+    layout = CheckpointLayoutDescriptor.from_config(config, architecture=architecture)
+    names.extend(match[1] + alias for pattern, alias in layout.merged_aliases if (match := pattern.match(probe)))
     return tuple(names)
 
 
@@ -1224,7 +1212,7 @@ def checkpoint_files(directory: Path, *patterns):
 
 
 def quantizable(src: Path, *, selected=(), config=None, snapshot=None, inspected_shapes=None,
-                head_owners=None):
+                head_owners=None, source_weights=None):
     """Project the decoder body and explicitly selected head or vision weights.
 
     Returns ``(shards, shapes, expert_shapes, routed_shapes)``:
@@ -1263,6 +1251,9 @@ def quantizable(src: Path, *, selected=(), config=None, snapshot=None, inspected
             with safe_open(str(path), framework="pt") as handle:
                 shards[path.name] = list(handle.keys())
     shapes, expert_shapes, routed_shapes = {}, {}, {}
+    locations = {name: shard for shard, names in shards.items() for name in names}
+    companions = {key: scale for key in locations if (scale := classify_scale_companion(key, locations))}
+    planes = dict.fromkeys((*companions, *companions.values()))
     architecture = None
     if selected:
         if config is None:
@@ -1298,10 +1289,15 @@ def quantizable(src: Path, *, selected=(), config=None, snapshot=None, inspected
                         if observed is not None:
                             observed[key] = shape
             for name in names:
+                if name in planes:
+                    plane = handle.get_slice(name)
+                    planes[name] = plane.get_dtype(), tuple(plane.get_shape())
+                    if observed is not None:
+                        observed[name] = planes[name][1]
                 if head_owners and name in head_owners:
                     continue
                 if (not BODY_LAYER.match(name) and not (name in selected and VISION_LINEAR.match(name))
-                        and not (selected and selected_mtp(name, selected, architecture))):
+                        and not (selected and selected_mtp(name, selected, architecture, config=config))):
                     continue
                 # ``.weight`` is not what makes a tensor a body weight, and
                 # gating on it here is what dropped a whole layout: a
@@ -1354,6 +1350,19 @@ def quantizable(src: Path, *, selected=(), config=None, snapshot=None, inspected
                     (routed_shapes if ROUTED_EXPERT_2D.match(name) else shapes)[name] = shape
     if head_owners and (missing := sorted(head_owners.keys() - shapes.keys())):
         raise SystemExit(f"{missing[0]}: the selected head is missing from the checkpoint or its index shard")
+    if companions and config is None:
+        config = read_serving_manifest(src / "config.json")
+    for name, scale in companions.items():
+        try:
+            spec = SourceWeightDescriptor.from_headers(config.get("quantization_config"), *planes[name], *planes[scale])
+        except ValueError as exc:
+            raise ValueError(f"{name} with {scale}: {exc}") from exc
+        if source_weights is not None:
+            other = locations[scale] if locations[name] != locations[scale] else None
+            source_weights[name] = scale, other, spec
+        for group in (shapes, routed_shapes):
+            if name in group:
+                group[name] = spec.logical_shape
     return shards, shapes, expert_shapes, routed_shapes
 
 
@@ -1618,7 +1627,7 @@ def plan_expert_stack(stack: str, experts: dict, grid, q256: int, *,
               "experts": len(indices), "hidden_size": hidden, "intermediate_size": inter,
               "source_layout": source_layout, "groups": groups, "units": units}
     selection = {} if selection is None else selection
-    record["activation_contract"] = module_activation_contract(family, selection, stack)
+    record.update(_activation_fields(family, selection, stack, target_platform))
     record["native_library"] = None
     if is_rdna_pricing_backend(target_platform):
         from tessera.metadata import NVFP4_T2
@@ -1780,7 +1789,7 @@ def _routed_unit_bytes(family, layout, activation_contract=None, *, backend: str
 
     return routed_window_unit_resident_bytes(
         family, layout["rows"], layout["cols"], layout["rates"],
-        window_bits=layout["window_bits"], tile_rows=TILE_ROWS, backend=backend)
+        window_bits=layout["window_bits"], tile_rows=TILE_ROWS, backend=backend, half=layout.get("half", 16))
 
 
 def _pricing_backend(target_platform: str | None) -> str:
@@ -1894,7 +1903,7 @@ def routed_stack_resident_bytes(family: str, experts: int, layouts, *,
         return regdirect_stack_resident_bytes(experts, layouts, tp_size=tp_size, tp_rank=tp_rank, backend=backend)
     from tessera.expert_classes import normalize_expert_classes
 
-    normalize_expert_classes(expert_classes, experts)
+    classes = normalize_expert_classes(expert_classes, experts)
     if not layouts:
         return 0, 0
     if native_library is None:
@@ -1907,7 +1916,7 @@ def routed_stack_resident_bytes(family: str, experts: int, layouts, *,
     cuts = (routed_unit_rank_cut(layout, tp_size, tp_rank) for layout in layouts)
     return lut_stack_resident_bytes(family, experts, cuts, tile_rows=TILE_ROWS,
                                     table_element_bytes=1 if library_mma8(native_library) else 2,
-                                    table_plan=routed_table_plan, backend=backend)
+                                    table_plan=routed_table_plan, backend=backend, expert_classes=classes)
 
 
 def reprice_routed_tables(manifest: dict, read_wire, *, shared_tables=None) -> dict:
@@ -2004,11 +2013,12 @@ def reprice_routed_tables(manifest: dict, read_wire, *, shared_tables=None) -> d
             layouts.append({"expert": storage_expert, "group": group, "projection": projection,
                             "rows": int(meta.rows), "cols": int(meta.columns),
                             "rates": tuple(int(r) for r in meta.rates),
+                            "half": meta.manifest.geometry.half_weights,
                             "window_bits": int(meta.manifest.window_bits), "table_sha256": served_table_sha256(meta)})
         routed_table_keys(layouts, record["experts"])   # every projection and expert, exactly once
-        activation_contract = module_activation_contract(record["family"], record, name)
-        native_library = routed_native_library(
-            record["family"], {**record, "activation_contract": activation_contract}, name)
+        platform = manifest.get("target_platform")
+        activation_contract = module_activation_contract(record["family"], record, name, platform=platform)
+        native_library = routed_native_library(record["family"], record, name, platform=platform)
         price = functools.partial(
             routed_stack_resident_bytes, record["family"], record["experts"], layouts,
             expert_classes=record["expert_classes"], native_library=native_library,
@@ -2097,7 +2107,7 @@ def _e2m1_stack_resident_bytes(experts: int, layouts, *, expert_classes, tp_size
     if refused:
         raise SystemExit("the fused E2M1 stack has unequal expert schedules within a class or gate/up strides")
     stack_total = len(parts) * routed_window_part_resident_bytes(experts)
-    codes = held_table_bytes(layouts, experts, element_bytes=1, table_plan=routed_table_plan)
+    codes = held_table_bytes(layouts, experts, element_bytes=1, table_plan=routed_table_plan, expert_classes=classes)
     inverse = 4 * experts if has_inverse else 0
     return units_total, (stack_total + codes + fused_total + inverse
                          + 2 * static_input_scale_bytes(NVFP4, activation_contract))
@@ -2179,13 +2189,18 @@ def check_native_class_geometry(record, *, fit_tp_size=1, allow_unserveable=Fals
     A routed ``down`` is K-sharded at any TP above one, so the loader's
     full-logical-K refusal is asked here, by the loader's own rule.
     """
+    fields = _activation_fields(record["family"], record, record["stack"], target_platform)
+    for platform, operator in _activation_bindings(fields, target_platform).items():
+        _check_class_geometry(record, fit_tp_size, allow_unserveable, overrides, platform, operator, placement_may_vary)
+
+
+def _check_class_geometry(record, fit_tp_size, allow_unserveable, overrides, target_platform, operator, placement_may_vary):
     from tessera.serving.scheme import require_full_activation_k
 
     if type(fit_tp_size) is not int or fit_tp_size < 1:
         raise SystemExit(f"--fit-tp-size {fit_tp_size!r} is not a tensor-parallel size")
     try:
-        require_full_activation_k(record["stack"], module_activation_contract(record["family"], record, record["stack"]),
-                                  fit_tp_size > 1)
+        require_full_activation_k(record["stack"], operator, fit_tp_size > 1)
     except ValueError as exc:
         raise SystemExit(str(exc)) from exc
     if record["family"] == NVFP4:
@@ -2272,7 +2287,7 @@ def check_native_class_geometry(record, *, fit_tp_size=1, allow_unserveable=Fals
                                 overrides.append({"target": record["stack"], "structure": STRUCTURE_ROUTED_MOE,
                                                   "refusal": refusal})
         return
-    if record.get("activation_contract") == FP8_T2:
+    if operator == FP8_T2:
         from tessera.fragment_geometry import require_routed_stack
 
         require_routed_stack(record["hidden_size"], record["intermediate_size"], record["expert_classes"])
@@ -2484,7 +2499,7 @@ def pack_cached_expert_unit(blob: bytes, record: dict, expected_identity: dict, 
 
 
 def cached_input_identity(producer, weight, unit_name, unit, grid, q256, *,
-                          activation=None, row_slice=None, parent_rows=None):
+                          activation=None, row_slice=None, parent_rows=None, source_plane_sha256=None):
     """Derive original inputs under the exact producer that wrote the receipt.
 
     The structure is the one this exporter serves the unit AS: a projected
@@ -2528,8 +2543,10 @@ def cached_input_identity(producer, weight, unit_name, unit, grid, q256, *,
             raise ValueError(
                 f"{unit_name}: the historical producer that wrote this receipt does not support "
                 "weighted dense row slices")
-        return derive(weight, unit_name, original_grid, q256, **kwargs)
-    return derive(weight, unit, original_grid, q256, **kwargs)
+    identity = derive(weight, unit_name if unit is None else unit, original_grid, q256, **kwargs)
+    if source_plane_sha256 is not None:
+        identity["source"]["plane_sha256"] = source_plane_sha256
+    return identity
 
 
 def _warm_encoder_fixture_id(build) -> None:
@@ -2767,8 +2784,8 @@ class JoinedExpertEncode:
     then takes from here instead of reading it again.
     """
 
-    def __init__(self, handle, shard_units, batch, encode):
-        self.handle = handle
+    def __init__(self, handle, shard_units, batch, encode, *, read=None):
+        self.read = read or handle.get_tensor
         self.encode = encode
         self.staged: dict = {}
         self.done: dict = {}
@@ -2783,7 +2800,7 @@ class JoinedExpertEncode:
     def source(self, name):
         """The loop's tensor for ``name``: the staged read if a batch took it, else a fresh one."""
         tensor = self.staged.pop(name, None)
-        return self.handle.get_tensor(name) if tensor is None else tensor
+        return self.read(name) if tensor is None else tensor
 
     def take(self, name, unit, tensor):
         key = unit["tensor"]
@@ -2795,7 +2812,7 @@ class JoinedExpertEncode:
                 else:
                     held = self.staged.get(member_name)
                     if held is None:
-                        held = self.staged[member_name] = self.handle.get_tensor(member_name)
+                        held = self.staged[member_name] = self.read(member_name)
                 members.append((member, held))
             for (member, _held), result in zip(members, self.encode(members)):
                 self.done[member["tensor"]] = result
@@ -3106,13 +3123,18 @@ class VerifiedShards:
     refusal surfaces when its own shard is opened.
     """
 
-    def __init__(self, source, digests, inspected_shapes, order=(), ahead_bytes=0):
+    def __init__(self, source, digests, inspected_shapes, order=(), ahead_bytes=0, *, companions=None):
         from concurrent.futures import ThreadPoolExecutor
 
         self.source = source
         self.digests = digests
         self.inspected_shapes = inspected_shapes
         self.order = list(order)
+        self.companions = companions or {}
+        last = {name: shard for shard in self.order for name in (shard, *self.companions.get(shard, ()))}
+        self.release = {shard: [] for shard in self.order}
+        for name, shard in last.items():
+            self.release[shard].append(name)
         self.ahead_bytes = ahead_bytes
         self._staged = {}
         self._pool = ThreadPoolExecutor(default_intake_threads(), thread_name_prefix="stage-shard")
@@ -3139,9 +3161,10 @@ class VerifiedShards:
         self._staged[shard] = self._pool.submit(self._stage, shard)
 
     def open(self, shard):
-        staged = self._staged.get(shard)
-        if staged is None or staged.exception() is not None:
-            self._submit(shard)
+        for name in (shard, *self.companions.get(shard, ())):
+            staged = self._staged.get(name)
+            if staged is None or staged.exception() is not None:
+                self._submit(name)
         room = self.ahead_bytes
         for name in self.order[self.order.index(shard) + 1:] if shard in self.order else ():
             try:
@@ -3152,8 +3175,16 @@ class VerifiedShards:
                 break
             if name not in self._staged:
                 self._submit(name)
+        return self.open_staged(shard)
+
+    def open_staged(self, shard):
+        """Workers can read a companion without changing the staging queue."""
         handle, _identity = self._staged[shard].result()
         return safe_open(f"/dev/fd/{handle.fileno()}", framework="pt")
+
+    def finish(self, shard):
+        for name in self.release.get(shard, (shard,)):
+            self.discard(name)
 
     def discard(self, shard):
         """After the shard's last read: refuse a source path that moved since staging."""
@@ -3177,7 +3208,7 @@ class VerifiedShards:
 
 
 def write_dense_cache(resources, args, shards, roles_by_tensor, plan, source, snapshot, inspected_shapes,
-                      identity_for, activation):
+                      identity_for, activation, *, read=None, companions=None):
     from tessera.cached_unit import CACHE_SCHEMA, make_unit_record
 
     parents = []
@@ -3189,14 +3220,12 @@ def write_dense_cache(resources, args, shards, roles_by_tensor, plan, source, sn
     for parent in reversed(parents):
         sync_directory(parent)
     records = {}
-    with closing(VerifiedShards(args.src, source["files"], inspected_shapes)) as verified:
-        for shard, names in sorted(shards.items()):
-            selected = roles_by_tensor.keys() & set(names)
-            if not selected:
-                continue
+    selected = {shard: keys for shard, names in sorted(shards.items()) if (keys := roles_by_tensor.keys() & names)}
+    with closing(VerifiedShards(args.src, source["files"], inspected_shapes, selected, companions=companions)) as verified:
+        for shard, keys in selected.items():
             with verified.open(shard) as handle:
-                for tensor in sorted(selected):
-                    weight = handle.get_tensor(tensor)
+                for tensor in sorted(keys):
+                    weight = read(handle, tensor, verified.open_staged) if read else handle.get_tensor(tensor)
                     grid, q256, total_rows, _ = plan[tensor]
                     for module, part in roles_by_tensor[tensor]:
                         role_weight = dense_role_weight(weight, part)
@@ -3213,7 +3242,7 @@ def write_dense_cache(resources, args, shards, roles_by_tensor, plan, source, sn
                             wire.flush()
                             os.fsync(wire.fileno())
                         records[identity["unit"]] = record
-            verified.discard(shard)
+            verified.finish(shard)
     if len(records) != sum(map(len, roles_by_tensor.values())):
         raise ValueError("dense cache coverage differs from the complete dense role plan")
     staging = args.out / ".manifest.json.partial"
@@ -3550,10 +3579,11 @@ def _main(resources):
     stock_heads = {name for name in source_precision if name in selected_heads or is_lm_head_weight(name)}
     for name in stock_heads:
         selected_heads.pop(name, None)
+    source_weights = {}
     inspected_shapes = {} if cached_export else None
     shards, shapes, expert_shapes, routed_shapes = quantizable(
         args.src, selected=selected_names - stock_heads, config=src_config, snapshot=source_snapshot,
-        inspected_shapes=inspected_shapes, head_owners=selected_heads)
+        inspected_shapes=inspected_shapes, head_owners=selected_heads, source_weights=source_weights)
     if SIDECAR_NAME in shards:
         # An exported shard keeps its source name, and the loader reads this
         # name as the shared-table sidecar
@@ -3585,7 +3615,7 @@ def _main(resources):
     if not (shapes or expert_shapes or routed_shapes or selected_names):
         raise SystemExit(
             f"no body weight tensors found under {args.src}. BODY_LAYER matches "
-            f"``model.<...>.layers.<N>.``; this checkpoint's names do not, so there is nothing "
+            f"``[model.<...>.]layers.<N>.``; this checkpoint's names do not, so there is nothing "
             "to export rather than nothing to do.")
 
     # THE EXECUTED MODULE REMAINS THE ROUTED STACK. Its expert projections
@@ -3623,17 +3653,11 @@ def _main(resources):
                 structure = (STRUCTURE_ROUTED_MOE if name in stacks or name in packed_stacks
                              else STRUCTURE_DENSE)
                 if name not in selected_heads:
-                    act = None
-                    if structure == STRUCTURE_ROUTED_MOE:
-                        fam = family_for(g)
-                        if fam is not None:
-                            try:
-                                act = module_activation_contract(fam, spec, name)
-                            except ValueError as exc:
-                                raise SystemExit(str(exc)) from exc
+                    activation_fields = (_activation_fields(family_for(g), spec, name, args.target_platform, contract)
+                                         if structure == STRUCTURE_ROUTED_MOE or "activation_operators" in spec else {})
                     check_recipe(g, int(spec["q256"]), where=name, structure=structure,
                                  allow_unserveable=args.allow_unserveable, overrides=gate_overrides,
-                                 platforms=serves_on, activation_contract=act,
+                                 platforms=serves_on, **activation_fields,
                                  research_selected=(research_execution.config
                                                     if research_execution is not None else None),
                                  research_records=research_gate_records)
@@ -3746,6 +3770,7 @@ def _main(resources):
                 check_recipe(grid, rung, where=unit["tensor"], structure=STRUCTURE_ROUTED_MOE,
                              allow_unserveable=args.allow_unserveable, overrides=gate_overrides,
                              platforms=serves_on, activation_contract=record["activation_contract"],
+                             activation_operators=record.get("activation_operators"),
                              research_selected=(research_execution.config
                                                 if research_execution is not None else None),
                              research_records=research_gate_records)
@@ -3797,7 +3822,7 @@ def _main(resources):
     if routed_passthrough:
         print(f"  {len(routed_passthrough)} routed expert tensors across layers "
               f"{passthrough_layers(routed_passthrough)} stay "
-              f"BF16 and are named in ignore (no plan entry names their stack); "
+              f"at source precision and are named in ignore (no plan entry names their stack), "
               f"e.g. {sorted(routed_passthrough)[0]}", flush=True)
     # An EXPLICIT quantized plan entry is an obligation (#211): the merge path
     # holds a partitioned export to it through validate_explicit_plan, and the
@@ -3806,7 +3831,7 @@ def _main(resources):
     # BF16 passthrough.  Implicit --grid/--q256 defaults keep their deliberate
     # passthrough fallbacks; explicit "PASSTHROUGH"/"BF16" stays a passthrough.
     explicit = {name for name, spec in overrides.items() if spec is not None}
-    operators: dict[str, str] = {}
+    dense_activations = {}
     plan: dict[str, tuple] = {}          # tensor -> (grid, q256, rows, cols)
     passthrough: list[str] = []
     for name, (rows, cols) in shapes.items():
@@ -3843,7 +3868,7 @@ def _main(resources):
                     "PASSTHROUGH to keep it at source precision deliberately.")
             passthrough.append(name); continue
         selection = plan_snapshot.entries[name] if name in explicit else {}
-        operators[name] = module_activation_contract(family, selection, name)
+        dense_activations[name] = _activation_fields(family, selection, name, args.target_platform, contract)
         plan[name] = (grid, q256, rows, cols)
     # Group by vLLM module: every role quantizable, and every role on the same
     # ``module_scheme_key`` -- one family, grid, body, plane, and activation. The rate may differ
@@ -3859,7 +3884,8 @@ def _main(resources):
         key, members = fused
         if key in modules:
             continue
-        recipes = {module_scheme_key(*plan[m][:2], activation_contract=operators[m])
+        recipes = {(module_scheme_key(*plan[m][:2], activation_contract=dense_activations[m]["activation_contract"]),
+                    tuple(dense_activations[m].get("activation_operators", {}).items()))
                    for m in members if m in plan}
         if all(m in plan for m in members) and len(recipes) == 1:
             modules[key] = list(members)
@@ -4028,14 +4054,14 @@ def _main(resources):
             grid, q256, rows, cols = plan[name]
             recipe = served_recipe(grid, q256)
             scheme = {"family": family_for(grid), "q256": q256, "rows": part.rows, "columns": cols,
-                      "padding_rows": part.padding_rows, "source_rows": part.source_rows,
-                      "activation_contract": operators[name]}
+                      "padding_rows": part.padding_rows, "source_rows": part.source_rows}
             try:
-                require_head_admission(scheme, module, grid, (rows, cols), body=recipe.body,
-                                       plane=recipe.scale_plane, span=recipe.span, window_bits=recipe.window_bits,
-                                       fit_tp_size=args.fit_tp_size,
-                                       target_platform=args.target_platform, runtime_image=args.partition_runtime_image,
-                                       required_lanes=required_lanes, wire_facts=None)
+                for token, operator in _activation_bindings(dense_activations[name], args.target_platform).items():
+                    require_head_admission(
+                        dict(scheme, activation_contract=operator), module, grid, (rows, cols), body=recipe.body,
+                        plane=recipe.scale_plane, span=recipe.span, window_bits=recipe.window_bits,
+                        fit_tp_size=args.fit_tp_size, target_platform=token, runtime_image=args.partition_runtime_image,
+                        required_lanes=required_lanes, wire_facts=None)
             except ValueError as exc:
                 raise SystemExit(f"{name}: {exc}") from exc
             partitions[module] = parts
@@ -4048,8 +4074,10 @@ def _main(resources):
                 if reason is not None:
                     raise SystemExit(f"{module} role {part.role}: {reason}")
         if axis is not None and args.fit_tp_size > 1:
-            require_dense_rank_fit(module, parts, plan, operators[members[0]], axis, args.fit_tp_size,
-                                   target_platform=args.target_platform, required_lanes=required_lanes)
+            bindings = _activation_bindings(dense_activations[members[0]], args.target_platform)
+            for token, operator in bindings.items():
+                require_dense_rank_fit(module, parts, plan, operator, axis, args.fit_tp_size,
+                                       target_platform=token, required_lanes=required_lanes)
             if axis != "none":
                 cut_axes[module] = axis
         unfit = [part for part in parts
@@ -4084,8 +4112,9 @@ def _main(resources):
         check_lanes(required_lanes, default_grid, args.q256)
     if args.stock_twin is not None:
         for name in plan:
-            if activation_quant_method(operators[name]) != SUPPORTED_QUANT_METHODS[0]:
-                raise SystemExit(f"{name}: --stock-twin cannot execute activation_contract {operators[name]!r}")
+            for operator in _activation_bindings(dense_activations[name]).values():
+                if activation_quant_method(operator) != SUPPORTED_QUANT_METHODS[0]:
+                    raise SystemExit(f"{name}: --stock-twin cannot execute activation_contract {operator!r}")
         for family in (NVFP4, FP8):
             paths = (selected_heads.get(member, module_of(member)) for members in modules.values()
                      if family_for(plan[members[0]][0]) == family for member in members)
@@ -4136,7 +4165,7 @@ def _main(resources):
                 for family, operators_for_family in
                 contract["lane_eligibility"]["platforms"][key]["activation_contracts"].items()
                 for operator in operators_for_family}
-    selections = {module: (family_for(plan[first][0]), operators[first])
+    selections = {module: (family_for(plan[first][0]), dense_activations[first]["activation_contract"])
                   for module, (first, *_) in modules.items() if module not in head_modules}
     selections.update((stack, (record["family"], record["activation_contract"]))
                       for stack, record in stack_plan.items())
@@ -4174,10 +4203,11 @@ def _main(resources):
         raise SystemExit("cached export requires a nonempty planned unit roster")
     if cached_export and args.out.exists():
         raise SystemExit("cached export requires a fresh output directory")
+    scale_selections = {name: _activation_bindings(fields) for name, fields in dense_activations.items()}
     scale_free = {module_of(member) for members in modules.values() for member in members
-                  if not requires_input_global_scale(operators[member])}
+                  if not requires_input_global_scale(scale_selections[member])}
     scale_free.update(module_of(unit["tensor"]) for spec in stack_plan.values()
-                      if not requires_input_global_scale(spec["activation_contract"]) for unit in spec["units"])
+                      if not requires_input_global_scale(_activation_bindings(spec)) for unit in spec["units"])
     omitted_scales = {name + ".input_global_scale" for name in scale_free}
     input_scales, input_scales_sha256 = read_input_scales(args.input_scales, omitted=omitted_scales)
     embedding_scale = None
@@ -4194,7 +4224,7 @@ def _main(resources):
         scale_modules = {m: members for m, members in modules.items()
                          if owns(m) or (args.cached_units and m in sliced_modules)}
     dense_input_scales = validate_nvfp4_dense_input_scales(
-        scale_modules, plan, input_scales, args.input_scales, operators=operators)
+        scale_modules, plan, input_scales, args.input_scales, operators=scale_selections)
     slice_scales = {}
     if args.cached_units:
         slice_scales = {dense_role_unit_key(p, plan[p.tensor][2]): dense_input_scales.get(m)
@@ -4346,6 +4376,40 @@ def _main(resources):
     source_scales = {wire_input_scale_key(module + ".wire_bytes") for module in modules}
     source_scales.update(source_input_scale_key(unit["tensor"]) for spec in stack_plan.values()
                          for unit in spec["units"])
+    encoded = set(plan) | {unit["source_tensor"] for spec in stack_plan.values() for unit in spec["units"]}
+    if embedding is not None:
+        encoded.add(embedding.weight_name)
+    companions = {}
+    for name in encoded & source_weights.keys():
+        key, other, _ = source_weights[name]
+        source_scales.add(key)
+        if cached_export and other and (not args.encode_dense_only or name in plan):
+            companions.setdefault(inventory[name], set()).add(other)
+    plane_digests = {}
+
+    def read_weight(handle, name, open_source):
+        weight = handle.get_tensor(name)
+        if name not in encoded:
+            return weight
+        if name not in source_weights:
+            if weight.dtype in (torch.int8, torch.uint8, torch.float8_e4m3fn):
+                raise ValueError(f"{name}: missing source scale")
+            return read_source_weight(weight)
+        key, other, spec = source_weights[name]
+        if other is None:
+            scale = handle.get_tensor(key)
+        else:
+            with open_source(other) as scale_handle:
+                scale = scale_handle.get_tensor(key)
+        if cached_export:
+            plane_digests[name] = source_plane_digest(weight, scale, spec)
+        return read_source_weight(weight, scale, spec)
+
+    def input_identity(producer, weight, name, unit, grid, q256, **kwargs):
+        key = unit["source_tensor"] if unit is not None else name
+        digest = plane_digests[key] if key in source_weights else None
+        return cached_input_identity(producer, weight, name, unit, grid, q256, source_plane_sha256=digest, **kwargs)
+
     sharded_source = len(shards) > 1
     shards = {shard: kept for shard, names in shards.items()
               if (kept := [name for name in names if name not in source_scales])}
@@ -4365,9 +4429,7 @@ def _main(resources):
                    "input_scales_sha256": input_scales_sha256, "layers": args.layers,
                    "default_grid": default_grid.name, "default_q256": args.q256}
         dense_identity = CachedUnitIdentity(
-            lambda weight, name, unit, grid, q256, *, activation, row_slice=None, parent_rows=None:
-                cached_input_identity(None, weight, name, unit, grid, q256,
-                                      activation=activation, row_slice=row_slice, parent_rows=parent_rows),
+            functools.partial(input_identity, None),
             activation, mode=args.cached_hessian_identity)
 
         def identity_for(weight, module, part, grid, q256):
@@ -4405,7 +4467,7 @@ def _main(resources):
             producers = {seal: load_historical_producer(Path(bound["path"]), bound["sha256"])
                          for seal, bound in cached_units.producer_packages.items()}
             cached_identity = ProducerCachedUnitIdentities(
-                cached_units, producers, cached_input_identity,
+                cached_units, producers, input_identity,
                 activation, mode=args.cached_hessian_identity)
         else:
             if args.cached_producer_package is not None:
@@ -4413,7 +4475,7 @@ def _main(resources):
                 historical_producer = load_historical_producer(
                     args.cached_producer_package, args.cached_producer_source_sha256)
             cached_identity = CachedUnitIdentity(
-                functools.partial(cached_input_identity, historical_producer),
+                functools.partial(input_identity, historical_producer),
                 activation, mode=args.cached_hessian_identity)
 
     # Check the donor values from the same snapshot as the partition digest.
@@ -4426,14 +4488,15 @@ def _main(resources):
 
     if args.encode_dense_only:
         write_dense_cache(resources, args, shards, roles_by_tensor, plan, source, source_snapshot,
-                          inspected_shapes, identity_for, activation)
+                          inspected_shapes, identity_for, activation, read=read_weight, companions=companions)
         return
 
     twin = args.stock_twin
     claim_export_outputs(resources, args.out, twin, fresh=cached_export)
     if cached_export:
         verified = VerifiedShards(args.src, source["files"], inspected_shapes,
-                                  order=sorted(shards), ahead_bytes=args.cached_intake_window_bytes)
+                                  order=sorted(shards), ahead_bytes=args.cached_intake_window_bytes,
+                                  companions=companions)
         resources.callback(verified.close)
     else:
         for folder in (args.out,) if twin is None else (args.out, twin):
@@ -4458,6 +4521,8 @@ def _main(resources):
         if fresh_shards is not None:
             return fresh_shards.open(args.src / shard)
         return safe_open(str(args.src / shard), framework="pt")
+
+    open_scale = verified.open_staged if verified is not None else open_shard
 
     started = time.time()
     new_weight_map: dict[str, str] = {}
@@ -4491,7 +4556,9 @@ def _main(resources):
             expert_units.setdefault(unit["source_tensor"], []).append(unit)
     # An unbacked operator has empty attested_by only under --allow-unserveable.
     # Reader-only admission and mixed rungs can also lack a serving cell.
-    moe_records = {stack: {"family": record["family"], "activation_contract": record["activation_contract"], "grid": record["grid"].name,
+    moe_records = {stack: {"family": record["family"], "activation_contract": record["activation_contract"],
+                           **({"activation_operators": record["activation_operators"]} if "activation_operators" in record else {}),
+                           "grid": record["grid"].name,
                            "q256": record["q256"], "experts": record["experts"],
                            "expert_ids": record["expert_ids"],
                            "expert_classes": record["expert_classes"],
@@ -4544,7 +4611,7 @@ def _main(resources):
                 return cached_units.read_observed(unit)
             stack_spec = stack_plan[unit["stack"]]
             unit_grid, unit_q256 = stack_spec["grid"], expert_unit_q256(stack_spec, unit)
-            source_weight = packed_expert_weight(handle.get_tensor(name), unit)
+            source_weight = packed_expert_weight(read_weight(handle, name, open_scale), unit)
             expected = cached_identity(source_weight, unit["tensor"], unit, unit_grid, unit_q256)
             cached_blob, cache_record, observed = cached_units.read_observed(expected["unit"])
             accepted = _accept_cached_unit(cached_blob, cache_record, expected, producer_for(expected["unit"]), observed)
@@ -4557,7 +4624,8 @@ def _main(resources):
             if isinstance(unit, str):
                 return cached_units.units[unit]["blob_bytes"]
             record = cached_units.units[ActivationSource.unit_name(unit["tensor"])]
-            return 3 * int(record["blob_bytes"]) + 2 * int(unit["rows"]) * int(unit["cols"])
+            item_size = 4 if unit["source_tensor"] in source_weights else 2
+            return 3 * int(record["blob_bytes"]) + item_size * int(unit["rows"]) * int(unit["cols"])
 
         threads = (default_intake_threads() if args.cached_intake_threads is None
                    else args.cached_intake_threads)
@@ -4609,7 +4677,7 @@ def _main(resources):
             if args.encode_batch > 1 and intake is None and cached_units is None:
                 joined = JoinedExpertEncode(
                     handle, fresh_expert_units(names, plan, expert_units),
-                    args.encode_batch, encode_joined)
+                    args.encode_batch, encode_joined, read=lambda name: read_weight(handle, name, open_scale))
             for name in names:
                 # The intake reads its own source slices through its shared
                 # handle; the loop does not stage a tensor it never touches.
@@ -4618,11 +4686,11 @@ def _main(resources):
                 elif joined is not None:
                     tensor = joined.source(name)
                 else:
-                    tensor = handle.get_tensor(name)
+                    tensor = read_weight(handle, name, open_scale)
                 # The legacy MTP draft allocates both source-sized tables even
                 # when the target head uses a wire.
                 vocab_table = (name in selected_heads or is_lm_head_weight(name)
-                               or name.endswith("embed_tokens.weight"))
+                               or is_embedding_weight(name) or name.endswith("embed_tokens.weight"))
                 if vocab_table and tensor.dim() == 2:
                     vocab_tensors[name] = (*tensor.shape, tensor.element_size())
                 if embedding is not None and name == embedding.weight_name:
@@ -4630,7 +4698,7 @@ def _main(resources):
                     try:
                         if cached_embedding:
                             producer = producer_for(embedding.owner)
-                            expected = cached_input_identity(producer, tensor, name, None, embedding.grid, embedding.q256)
+                            expected = input_identity(producer, tensor, name, None, embedding.grid, embedding.q256)
                             raw, receipt, observed = intake.take(None, name, embedding.owner)
                             accepted = _accept_cached_unit(raw, receipt, expected, producer, observed)
                             exported = ExportedUnit(name, raw, *tensor.shape, embedding.q256, accepted.wire_bytes)
@@ -4711,12 +4779,15 @@ def _main(resources):
                             scale_key, a_scale = routed_input_scales[unit["wire"]]
                             shard_payload[scale_key] = torch.tensor([a_scale], dtype=torch.float32)
                             expert_scale = {"input_global_scale": a_scale}
+                        if unit_manifest.body_recipe and unit_manifest.body_recipe == identity_v1_recipe()["body_recipe"]:
+                            expert_scale["attested_wire"] = [attested_wire(
+                                unit_manifest.body_recipe, unit_q256, identity_v1_recipe)]
                         layout = {
                             "expert": unit["storage_expert"], "group": unit["group"], "projection": unit["projection"],
                             "rows": int(unit_manifest.geometry.rows),
                             "cols": int(unit_manifest.geometry.columns),
                             "rates": tuple(int(r) for r in unit_manifest.rates),
-                            "window_bits": int(unit_manifest.window_bits),
+                            "window_bits": int(unit_manifest.window_bits), "half": unit_manifest.geometry.half_weights,
                             "table_sha256": table_sha256}
                         if stack_spec["family"] != NVFP4:
                             if (layout["rows"], layout["cols"]) != (exported.rows, exported.columns):
@@ -4724,11 +4795,12 @@ def _main(resources):
                                     f"{unit['tensor']}: the wire's manifest says "
                                     f"{layout['rows']}x{layout['cols']} for a unit exported as "
                                     f"{exported.rows}x{exported.columns}")
-                        require_plannable_unit_layout(
-                            layout, unit_q256, unit["tensor"],
-                            manifest=unit_manifest, fit_tp_size=args.fit_tp_size,
-                            arity=unit_grid.arity, target_platform=args.target_platform,
-                            allow_unserveable=args.allow_unserveable, overrides=gate_overrides)
+                        for platform in stack_spec.get("activation_operators", (args.target_platform,)):
+                            require_plannable_unit_layout(
+                                layout, unit_q256, unit["tensor"],
+                                manifest=unit_manifest, fit_tp_size=args.fit_tp_size,
+                                arity=unit_grid.arity, target_platform=platform,
+                                allow_unserveable=args.allow_unserveable, overrides=gate_overrides)
                         if not is_rdna_pricing_backend(_pricing_backend(args.target_platform)):
                             try:
                                 stack_record["resident_bytes_resident_mode"] += _routed_unit_bytes(
@@ -4775,7 +4847,7 @@ def _main(resources):
             members = modules[module]
             grid, _q0, _r, _c = plan[members[0]]
             family = family_for(grid)
-            operator = operators[members[0]]
+            operator = dense_activations[members[0]]["activation_contract"]
             # The module-level facts, which the grouping key already proved every
             # member shares.  The RATE is read per member below.
             recipe = served_recipe(grid, plan[members[0]][1])
@@ -4873,7 +4945,7 @@ def _main(resources):
             # theirs when they do not, the same spelling the scheme uses (#37).
             module_q256 = rungs[0] if len(set(rungs)) == 1 else list(rungs)
             record = {
-                "family": family, "activation_contract": operator, "grid": grid.name, "q256": module_q256, "roles": role_records,
+                "family": family, **dense_activations[members[0]], "grid": grid.name, "q256": module_q256, "roles": role_records,
                 "container_bytes": len(blob), "rows": rows_total, "cols": cols,
                 "wire_bytes": sum(r["wire_bytes"] for r in role_records),
                 # Whether the roles above are the runtime's attested output
@@ -4943,7 +5015,7 @@ def _main(resources):
                 # loop writes ``dense`` -- one blob per LinearBase.  The other
                 # value the plugin serves, ``routed_moe``, is declared after
                 # the shard loop, where the expert stacks' strides are known.
-                "family": family, "structure": STRUCTURE_DENSE, "activation_contract": operator,
+                "family": family, "structure": STRUCTURE_DENSE, **dense_activations[members[0]],
                 "grid": grid.name, "body": recipe.body.name, "plane": recipe.scale_plane.name,
                 # An int when every role took the same rung -- what every
                 # checkpoint before #37 carries -- and one rung per role, in
@@ -4972,7 +5044,7 @@ def _main(resources):
                 prefix = "twin " if folder == twin else ""
                 print(f"wrote {prefix}{shard}: {len(payload)} tensors", flush=True)
         if verified is not None:
-            verified.discard(shard)
+            verified.finish(shard)
     if intake is not None:
         if intake.taken != len(intake.tasks):
             raise SystemExit(f"cached intake took {intake.taken} of {len(intake.tasks)} planned cached units")
@@ -5005,6 +5077,7 @@ def _main(resources):
                 "roles": spec["groups"][group]["roles"], "wire_stride": max(lengths)}
         scheme = {
             "family": spec["family"], "structure": STRUCTURE_ROUTED_MOE, "activation_contract": spec["activation_contract"],
+            **({"activation_operators": spec["activation_operators"]} if "activation_operators" in spec else {}),
             "source_layout": spec["source_layout"], "native_library": spec["native_library"],
             "expert_ids": spec["expert_ids"], "expert_classes": spec["expert_classes"],
             "grid": spec["grid"].name, "body": recipe.body.name,
@@ -5013,7 +5086,8 @@ def _main(resources):
         # The reader is the gate, so the writer is held to it here rather than
         # at load: this is the exact function ``TesseraConfig`` calls, on the
         # exact dict about to be written.
-        validate_tessera_moe_scheme(scheme, stack)
+        for platform in spec.get("activation_operators", (args.target_platform,)):
+            validate_tessera_moe_scheme(scheme, stack, platform=platform)
         config_groups[f"tessera_{stack.replace('.', '_')}"] = {
             "format": "TESSERA", "targets": [stack], "scheme": scheme}
         stack_record["structure"] = STRUCTURE_ROUTED_MOE
@@ -5086,7 +5160,7 @@ def _main(resources):
         source_quantization_config = config.get("quantization_config")
         config["quantization_config"] = serving_quantization_config(
             config_groups, ignore, passthrough_quantization_config=(
-                source_quantization_config if config_groups and source_quantization_config != {} else None))
+                source_quantization_config if source_quantization_config != {} else None))
         if research_execution is not None:
             config["quantization_config"]["research_selected_moe"] = research_execution.config.as_checkpoint()
     elif config.get("quantization_config") is None:

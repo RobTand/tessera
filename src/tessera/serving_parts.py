@@ -106,11 +106,11 @@ else:
         contract = import_module(".serving.contract", _namespace)
         return contract.require_part_runtime_names(config, output_keys, **kwargs)
 
+from .source_descriptor import BODY_LAYER, LAYOUTS, classify_scale_companion
 from .checkpoint_files import tensor_header, wire_input_scale_key
 from .window_layout import DENSE_WINDOW_RATE_MAX as NATIVE_DENSE_WINDOW_RATE_MAX
 
 SCHEMA = "tessera.serving-part.v1"
-BODY_LAYER = re.compile(r"^model\.(?:[^.]+\.)*layers\.(\d+)\.")
 
 
 def parse_partition(value: str) -> tuple[int, int]:
@@ -525,7 +525,8 @@ def merged_mtp_draft_layers(config, recorded) -> int:
 #: both as the target's objects, with 1.600 GiB drafter-only bytes. The 0 holds for the
 #: default speculative config only: ``draft_lm_head_quantization`` (fp8 or nvfp4) installs a
 #: separate quantized copy of the head (``quantized_lm_head_copy``), which is not priced here.
-MTP_DRAFT_SHARES_TARGET_VOCABULARY = frozenset({"Qwen4MoeForConditionalGeneration"})
+MTP_DRAFT_SHARES_TARGET_VOCABULARY = frozenset(
+    name for name, layout in LAYOUTS.items() if layout.draft and layout.draft.shared_vocabulary)
 
 
 def mtp_draft_duplicates_vocabulary(config) -> bool:
@@ -647,10 +648,21 @@ def summarize_modules(modules: dict, passthrough_bytes: int, checkpoint_bytes: i
             **({"shared_alphabet_bytes": sidecar_bytes} if sidecar_bytes else {})}
 
 
+def _selection(record, target, family=None):
+    from .metadata import module_activation_selection
+
+    return module_activation_selection(family or record["family"], record, target)
+
+
 def checkpoint_quant_method(config_groups):
-    methods = (activation_quant_method(module_activation_contract(
-        group["scheme"]["family"], group["scheme"], name)) for name, group in config_groups.items())
-    return max(methods, key=SUPPORTED_QUANT_METHODS.index, default=SUPPORTED_QUANT_METHODS[0])
+    from .activation_operators import activation_quant_method_for_operators
+
+    def operators():
+        for name, group in config_groups.items():
+            selection = _selection(group["scheme"], name)
+            yield from (selection,) if isinstance(selection, str) else selection.values()
+
+    return activation_quant_method_for_operators(operators())
 
 
 def _part_axes(record, target):
@@ -680,17 +692,23 @@ def _validate_part_schemes(qconfig, modules, rank, options):
         raise ValueError(f"partition {rank}: config targets disagree with manifest modules")
     for target, scheme in declared.items():
         module = modules[target]
-        if module_activation_contract(scheme["family"], scheme, target) != module_activation_contract(
-                module["family"], module, target):
+        selection = _selection(scheme, target)
+        if selection != _selection(module, target):
             raise ValueError(f"partition {rank}: {target} activation_contract disagrees with manifest")
+        platform = options.get("target_platform")
+        if isinstance(selection, dict):
+            priced = module_activation_contract(module["family"], module, target, platform=platform)
+            if any(record.get("activation_contract") != priced for record in (scheme, module)):
+                raise ValueError(f"partition {rank}: {target} activation_contract disagrees with {platform}")
         structure = module.get("structure", "dense")
         if _part_axes(scheme, target) != _part_axes(module, target):
             raise ValueError(f"partition {rank}: {target} tp_axis disagrees with manifest")
         if structure not in ("dense", "routed_moe"):
             continue
         resolve = routed_native_library if structure == "routed_moe" else dense_native_library
-        library = resolve(module["family"], module, target)
-        if resolve(scheme["family"], scheme, target) != library:
+        kwargs = {"platform": platform} if structure == "routed_moe" else {}
+        library = resolve(module["family"], module, target, **kwargs)
+        if resolve(scheme["family"], scheme, target, **kwargs) != library:
             raise ValueError(f"partition {rank}: {target} native_library disagrees with manifest")
         if structure == "routed_moe" and "native_libraries" in options:
             sealed = options["native_libraries"]
@@ -713,6 +731,10 @@ def _module_wires(name: str, module: dict) -> list:
     return [(name + ".wire_bytes", module)]
 
 
+def _source_planes(consumed, inventory):
+    return consumed | {key for name in consumed if (key := classify_scale_companion(name, inventory))}
+
+
 def _expected_outputs(owned: set[str], modules: dict) -> set[str]:
     from .vocab_geometry import EMBEDDING_OWNERS
 
@@ -720,7 +742,7 @@ def _expected_outputs(owned: set[str], modules: dict) -> set[str]:
     for name, module in modules.items():
         roles = require_manifest_roles(module, name)
         structure = module.get("structure")
-        operator = module_activation_contract(module["family"], module, name)
+        operator = _selection(module, name)
         static = name not in EMBEDDING_OWNERS and requires_input_global_scale(operator)
         consumed.update(manifest_role_source(structure, role) for role in roles)
         for wire, record in _module_wires(name, module):
@@ -734,7 +756,7 @@ def _expected_outputs(owned: set[str], modules: dict) -> set[str]:
                 outputs.add(scale)
     if not consumed <= owned:
         raise ValueError(f"module consumes source tensors outside its partition: {sorted(consumed - owned)[:3]}")
-    return (owned - consumed) | outputs
+    return (owned - _source_planes(consumed, owned)) | outputs
 
 
 def routed_role_wire(stack: str, role, declared: str | None = None) -> str:
@@ -843,7 +865,9 @@ def validate_explicit_plan(plan, modules: dict, config_groups: dict, *, source_t
         if name in planned_stacks:
             record, scheme = modules[name], stack_schemes[name]
             roles = record.get("roles", ())
-            declared = validate_tessera_moe_scheme(scheme, f"explicit plan {name}")
+            selection = _selection(scheme, name)
+            for platform in selection if isinstance(selection, dict) else (None,):
+                declared = validate_tessera_moe_scheme(scheme, f"explicit plan {name}", platform=platform)
             experts = declared["experts"]
             from .expert_classes import inverse_expert_ids
 
@@ -864,7 +888,7 @@ def validate_explicit_plan(plan, modules: dict, config_groups: dict, *, source_t
                 consumed = {r.get("source_tensor", r["tensor"]) for r in roles}
                 source_scales = {source_input_scale_key(r["tensor"])
                                  for r in roles if "tensor" in r}
-                if consumed != expected_sources - source_scales:
+                if _source_planes(consumed, expected_sources) != expected_sources - source_scales:
                     raise ValueError(f"explicit plan stack {name}: source projection coverage differs")
             if record.get("grid") != wanted_grid or scheme.get("grid") != wanted_grid:
                 raise ValueError(f"explicit plan stack {name}: manifest/declared grid differs from plan")
@@ -928,9 +952,9 @@ def validate_explicit_plan(plan, modules: dict, config_groups: dict, *, source_t
             if "structure" in record and "structure" not in spec
             else spec
         )
-        operator = module_activation_contract(record["family"], spec_for_operator, name)
-        if (module_activation_contract(record["family"], record, target) != operator
-                or module_activation_contract(scheme["family"], scheme, target) != operator):
+        operator = _selection(spec_for_operator, name, record["family"])
+        if (_selection(record, target) != operator or _selection(scheme, target) != operator
+                or isinstance(operator, dict) and record.get("activation_contract") != scheme.get("activation_contract")):
             raise ValueError(f"explicit plan {name}: manifest or scheme differs from activation_contract {operator!r}")
         for role in roles:
             overrides = spec.get("unit_q256", {})
@@ -1057,7 +1081,7 @@ def _prove_head_input_scale(shard, key, declared):
     return stored
 
 
-def _require_dense_head_layout(meta, local_rows, family, operator, options):
+def _require_dense_head_layout(meta, local_rows, family, operator, platform, lanes):
     from .errors import GrammarError
     from .kernel_roster import require_gemv_window_bits
     from .rdna_regdirect_launch import (
@@ -1075,8 +1099,6 @@ def _require_dense_head_layout(meta, local_rows, family, operator, options):
     require_window_rates(meta.rates, rate_max=WINDOW_GEMM_RATE_MAX if fp4 else NATIVE_DENSE_WINDOW_RATE_MAX)
     if not fp4:
         require_gemv_window_bits(window_bits)
-    platform = options.get("target_platform")
-    lanes = options.get("require_lane") or ()
     required = route_launches(family, platform=platform, activation_contract=operator,
                               lanes=lanes, include_experimental=True) if lanes else ()
     native_only = fp4 or operator == FP8_T2
@@ -1107,6 +1129,8 @@ def _prove_head_container(shard, scheme, module, target, source_shard, source_na
                                  require_head_source_shape)
     from .shard_geometry import require_compact_cut, require_no_post_decode_transforms
     key = f"{target}.wire_bytes"
+    options = identity["options"]
+    platform, lanes = options.get("target_platform"), options.get("require_lane")
     try:
         with safe_open(str(shard), framework="pt") as handle:
             tensor = handle.get_slice(key)
@@ -1114,7 +1138,7 @@ def _prove_head_container(shard, scheme, module, target, source_shard, source_na
                 raise ValueError(f"{key}: expected a one-dimensional uint8 tensor")
             blob = handle.get_tensor(key).numpy().tobytes()
         wires = parse_compact_blob_for_scheme(blob, scheme, target, device="cpu", lm_head=True,
-                                              shared_tables=shared_tables)
+                                              shared_tables=shared_tables, platform=platform)
     except (SafetensorError, TesseraError) as exc:
         raise ValueError(f"{key}: {exc}") from exc
     roles = module["roles"]
@@ -1140,27 +1164,25 @@ def _prove_head_container(shard, scheme, module, target, source_shard, source_na
     except SafetensorError as exc:
         raise ValueError(f"{source_name}: {exc}") from exc
     require_head_source_shape(source_name, source_shape, source_config)
-    options = identity["options"]
     plane = meta.manifest.scale_plane.kind
     window_bits = meta.manifest.window_bits
-    operator = module_activation_contract(scheme["family"], scheme, target)
-    local_rows = require_head_admission(
-        {**scheme, "rows": meta.rows, "columns": meta.columns, "source_rows": roles[0]["source_rows"],
-         "padding_rows": roles[0]["padding_rows"],
-         "activation_contract": operator},
-        target, meta.grid, source_shape, body=meta.body, plane=plane,
-        span=meta.span, window_bits=window_bits, fit_tp_size=options.get("fit_tp_size"),
-        target_platform=options.get("target_platform"), runtime_image=identity.get("runtime_image"),
-        required_lanes=options.get("require_lane"),
-        wire_facts={"rates": meta.rates, "grid_arity": meta.grid.arity, "window_bits": window_bits,
-                    "body": meta.body.name, "plane": plane.name, "rotation": meta.rotation.name,
-                    "release_overrides": meta.release_positions, "diagonals": meta.has_diagonals,
-                    "start_state": meta.shard_state is not None},
-    )
+    facts = {"rates": meta.rates, "grid_arity": meta.grid.arity, "window_bits": window_bits,
+             "body": meta.body.name, "plane": plane.name, "rotation": meta.rotation.name,
+             "release_overrides": meta.release_positions, "diagonals": meta.has_diagonals,
+             "start_state": meta.shard_state is not None}
+    selection = _selection(scheme, target)
+    bindings = selection if isinstance(selection, dict) else {platform: selection}
     try:
+        for token, operator in bindings.items():
+            local_rows = require_head_admission(
+                dict(scheme, rows=meta.rows, columns=meta.columns, source_rows=roles[0]["source_rows"],
+                     padding_rows=roles[0]["padding_rows"], activation_contract=operator),
+                target, meta.grid, source_shape, body=meta.body, plane=plane, span=meta.span, window_bits=window_bits,
+                fit_tp_size=options.get("fit_tp_size"), target_platform=token, runtime_image=identity.get("runtime_image"),
+                required_lanes=lanes, wire_facts=facts)
+            _require_dense_head_layout(meta, local_rows, scheme["family"], operator, token, lanes)
         if input_global is not None:
             static_global_ratio(meta.manifest.scale_plane.global_scale, input_global, f"role {name!r}")
-        _require_dense_head_layout(meta, local_rows, scheme["family"], operator, options)
         memo = {}
         for start in range(0, meta.rows, local_rows):
             require_compact_cut(wire, rows=(start, start + local_rows), memo=memo)
@@ -1563,6 +1585,9 @@ def merge_serving_parts(paths, out: Path, source: Path, *, move=False,
     # artifact that declares nothing -- which the loader gate then refuses
     # above one rank rather than reading as permission (tessera#328).
     base_format = base_slicing = research_execution = None
+    passthrough_key = "passthrough_quantization_config"
+    first = loaded[0][4]["quantization_config"]
+    passthrough = {passthrough_key: first[passthrough_key]} if passthrough_key in first else {}
     plan_schema = loaded[0][3].get("plan_schema")
     modules, groups, weight_map, copies, tables = {}, {}, {}, [], {}
     ignore, covered = set(), set()
@@ -1582,6 +1607,8 @@ def merge_serving_parts(paths, out: Path, source: Path, *, move=False,
                 raise ValueError(f"partition {rank}: source tensor coverage disagrees with ownership")
             covered.update(owned)
             qconfig = config["quantization_config"]
+            if not _same_json({k: qconfig[k] for k in (passthrough_key,) if k in qconfig}, passthrough):
+                raise ValueError(f"partition {rank}: the parts disagree on {passthrough_key}")
             slicing = {k: qconfig[k] for k in ("schema_minor", "tp_agnostic") if k in qconfig}
             if rank == 0:
                 base_format, base_slicing = qconfig["format"], slicing
@@ -1620,7 +1647,9 @@ def merge_serving_parts(paths, out: Path, source: Path, *, move=False,
     if groups or base_slicing.get("schema_minor") not in (SHARED_ALPHABET_SCHEMA_MINOR, SCALE_GRID_SCHEMA_MINOR):
         config["quantization_config"] = {
             "quant_method": checkpoint_quant_method(groups), "format": base_format,
-            **base_slicing, **execution_config, "config_groups": groups, "ignore": sorted(ignore)}
+            **base_slicing, **execution_config, **passthrough, "config_groups": groups, "ignore": sorted(ignore)}
+    elif passthrough:
+        config["quantization_config"] = passthrough[passthrough_key]
     manifest = copy.deepcopy(loaded[0][3])
     manifest.pop("export_partition")
     manifest["requires_lanes"] = canonical_required_lanes(identity["options"].get("require_lane"))

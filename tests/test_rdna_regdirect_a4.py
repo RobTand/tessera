@@ -21,7 +21,7 @@ def rd():
 def test_byte_price(rd):
     rates = [1] * 16 + [8] * 16
     # Two tiles, three experts, two projections and two K groups.
-    planes = 2 * 3 * 2 * (64 * 9 + 2 * (32 + 32))
+    planes = 3 * 2 * (2 * 64 * 9 + 2 * (32 + 2 * 32))
     indices = 4 * 3 * (2 * 2 + 1) + 8 * 4
     for te in (0, 1, 3):
         for nt in (1, 2):
@@ -84,6 +84,7 @@ def test_all_rates_and_physical_storage(rd, l):
         u = replace(a, codes=a.codes ^ 0xff) if distinct else a
         v = replace(b, codes=b.codes ^ 0xff) if distinct else b
         wire = rd.repack_a4_stack([(a, u), (b, v)], tables_per_expert=1 + distinct)
+        assert wire.seeds.shape == (2, 1, 2, len(first), 16)
         assert torch.equal(rd.decode_a4_fragment(wire), torch.stack([
             torch.stack((w, w ^ (15 if distinct else 0))) for w in (wa, wb)]))
         assert wire.kperm[0].tolist() == sorted(range(len(first)), key=first.__getitem__)
@@ -101,6 +102,58 @@ def test_all_rates_and_physical_storage(rd, l):
     shared = rd.repack_a4_stack([(a,), (a,)], tables=one.tables)
     assert shared.tables.data_ptr() == one.tables.data_ptr()
     assert rd.prepared_bytes(one, shared) == rd.prepared_bytes(one) + rd.prepared_bytes(shared) - one.tables.nbytes
+
+
+def test_word_lines_and_selected_tiles(rd):
+    torch = pytest.importorskip("torch")
+    rates = (8, 1, 7, 2, 6, 3, 5, 4)
+    a, wa, _ = sample(rates, n=192)
+    b, wb, _ = sample(rates[::-1], n=192, seed=2)
+    wire = rd.repack_a4_stack([(a, a), (b, b)])
+    # Each line must match the same word from 16 independent source columns.
+    lines = wire.words.view(2, 3, 2, -1, 16)
+    for expert, unit in enumerate((a, b)):
+        for r, _, _, base in unit.rep.runs.tolist():
+            cols = unit.rep.words[base:base + 16 * 16 * r].view(16, 16, r)
+            lo = (r - 1) * r // 2
+            assert torch.equal(lines[expert, :, 0, lo:lo+r], cols[:, :3].permute(1, 2, 0))
+    expected = torch.stack((wa, wb))[:, None].expand(-1, 2, -1, -1)
+    for tiles in ([0, 1], [2, 0], [2, 1, 0], [1], [0, 2]):
+        sub = wire.tile_rows(tiles)
+        rd._wire(sub)
+        assert sub.seeds.shape == (2, 1 if tiles == [0, 1] else len(tiles), 2, len(rates), 16)
+        rows = torch.cat([expected[:, :, k*64:(k+1)*64] for k in tiles], 2)
+        assert torch.equal(rd.decode_a4_fragment(sub), rows)
+        assert torch.equal(rd.decode_a4_fragment(sub.tile_rows([0])), rows[:, :, :64])
+
+
+def test_identity_requires_every_table_and_current_version(rd, monkeypatch):
+    torch = pytest.importorskip("torch")
+    unit, _, _ = sample((8,), l=10)
+    unit = replace(unit, codes=torch.arange(1024).byte())
+    with torch.inference_mode():
+        wire = rd.repack_a4_stack([(unit, unit)] * 2)
+    with monkeypatch.context() as warm:
+        warm.setattr(torch, "equal", lambda *_: pytest.fail("read a prepared table again"))
+        assert rd._is_identity_table(wire.tables, 10)
+    assert not rd._is_identity_table(wire.tables, 11)
+    changed = replace(wire, tables=wire.tables.clone())
+    changed.tables[-1, -1, -1] ^= 1
+    assert not rd._is_identity_table(changed.tables, 10)
+    calls = []
+    monkeypatch.setattr(rd, "_extension", lambda _: SimpleNamespace(
+        run=lambda *args, identity_table: calls.append(identity_table)))
+    rd.dump(wire)
+    rd.dump(changed)
+    wire.tables[-1, -1, -1] ^= 1
+    rd.dump(wire)
+    assert calls == [True, False, False]
+    with torch.inference_mode():
+        bank = changed.tables.clone()
+        bank[-1, -1, -1] ^= 1
+        assert rd._is_identity_table(bank, 10)
+        bank[0, 0, 0] ^= 1
+        assert not rd._is_identity_table(bank, 10)
 
 
 def test_serialized_window(rd):
@@ -219,7 +272,8 @@ def test_sum_reads_negative_views(rd, monkeypatch, op):
         raw = tensor.new_empty(0).set_(tensor.untyped_storage(), tensor.storage_offset(), tensor.shape, tensor.stride())
         assert torch.equal(raw, expected), "native code reads unnegated tensor storage"
 
-    def run(*args):
+    def run(*args, identity_table):
+        assert not identity_table
         check_storage(args[-1], shared.neg())
 
     def reduce(tensor, add, *_):
@@ -621,6 +675,9 @@ def test_unaligned_words(rd):
     words.copy_(wire.words)
     with pytest.raises(GrammarError, match="words.*16"):
         rd._wire(replace(wire, words=words))
+    seeds = wire.seeds.new_empty(wire.seeds.numel() + 1)[1:].view_as(wire.seeds)
+    with pytest.raises(GrammarError, match="seeds.*8"):
+        rd._wire(replace(wire, seeds=seeds.copy_(wire.seeds)))
 
 
 def test_lazy_negative_fp8_scales_and_uint8_passthrough(rd, monkeypatch):
@@ -628,7 +685,7 @@ def test_lazy_negative_fp8_scales_and_uint8_passthrough(rd, monkeypatch):
     unit, _, _ = sample((4,), n=16, l=10)
     wire = rd.repack_a4_unit(unit)
     calls = []
-    monkeypatch.setattr(rd, "_extension", lambda _: SimpleNamespace(run=lambda *args: calls.append(args)))
+    monkeypatch.setattr(rd, "_extension", lambda _: SimpleNamespace(run=lambda *args, identity_table: calls.append(args)))
     x = torch.full((2, 8), 0x22, dtype=torch.uint8)
     s_fp8 = torch.full((2, 1), 1., dtype=torch.float8_e4m3fn)
     routing = rd.route(torch.zeros(2, 1, dtype=torch.int32), torch.ones(2, 1), 1)

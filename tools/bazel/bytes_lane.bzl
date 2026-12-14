@@ -233,6 +233,7 @@ BYTES_UNCOLLECTABLE = {
     "tests/test_slice_unit.py": "imports torch",
     "tests/test_sm86_regdirect_cpu.py": "skips without torch",
     "tests/test_sm86_regdirect_cuda.py": "skips without torch",
+    "tests/test_source_descriptor_and_g2.py": "imports torch",
     "tests/test_span2_start_state.py": "skips without torch",
     "tests/test_span_and_lut.py": "imports torch",
     "tests/test_stock.py": "imports torch",

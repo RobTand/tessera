@@ -180,9 +180,9 @@ def rdna_regdirect_stack_bytes(
     g = len(groups[0])
     rate_sum = sum(sum(sched) for sched in groups) * (e // len(groups))
     if family == "TESSERA_NVFP4":
-        # Seeds retain 16 int16 states per original group. Only the scale stride changes.
+        # Only tile zero stores seeds. All tiles store packed scale indices.
         scales = _lut_scale_bytes(tiles * RDNA_TILE_ROWS, g * RDNA_GROUP_COLS, half)
-        return (64 * tiles * p * rate_sum + e * p * (32 * tiles * g + scales)
+        return (64 * tiles * p * rate_sum + e * p * (32 * g + scales)
                 + 4 * e * (2 * g + 1) + 8 * (e + 1)
                 + te * pt * (1 << wb) + 20 * e * p)
     table_elem = 2 if family == "TESSERA_BF16" else 1

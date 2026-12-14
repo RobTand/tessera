@@ -82,6 +82,18 @@ def test_rdna_stack_pricing_matches_all_three_kernel_formulas():
                             assert got == want, (platform, family, rows, proj, wb, te, pt)
 
 
+def test_a4_saves_all_seeds_after_tile_zero():
+    rates = (1,) * 16 + (8,) * 16
+    unit = _lut_unit(192, 32, rates=rates, window_bits=10)
+    wire = rdna_regdirect_a4.repack_a4_stack([(unit, unit)] * 3)
+    opts = dict(projection_group="gate_up", experts=3, window_bits=10)
+    actual = rdna_regdirect_a4.prepared_bytes(wire)
+    assert actual == rdna_regdirect_a4.resident_bytes(192, rates, **opts)
+    assert actual == rdna_regdirect_stack_bytes("TESSERA_NVFP4", 192, rates, **opts)
+    old = 64 * 3 * 2 * 3 * (9 + 2) + 4 * 3 * 5 + 8 * 4 + 3 * 2 * (1024 + 20)
+    assert old - actual == 32 * (3 - 1) * 2 * 3 * 2
+
+
 def _assert_served_equals_priced(device: torch.device, platform: str, *, warm=None):
     rates_a = (3,) * 16 + (5,) * 16 + (4,) * 16 + (2,) * 16
     rates_b = (4,) * 16 + (2,) * 16 + (6,) * 16 + (3,) * 16

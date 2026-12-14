@@ -5,13 +5,17 @@ runtimes. Serving imports these same owners. The API marker grants no admission.
 """
 from __future__ import annotations
 
-import re
 from typing import Any, Mapping
 
 from . import SUPPORTED_QUANT_METHODS
 from .activation_operators import (
     ACTIVATION_OPERATORS, BF16_ACTIVATION_CONTRACT, FP8_ACTIVATION_CONTRACT, FP8_T1_UNFLOORED, FP8_T2,
-    NVFP4_ACTIVATION_CONTRACT, NVFP4_T2,
+    NVFP4_ACTIVATION_CONTRACT, NVFP4_T2, activation_quant_method as activation_quant_method,
+    normalize_activation_operator_map, resolve_activation_operator,
+)
+from .source_descriptor import (
+    FUSED, GLM_FUSED, MOE_OWNER, MOE_ROUTER, QWEN4_FUSED, SEPARATE_QKV_ARCHITECTURES,
+    fused_module, glm_attention_kind,
 )
 from .structure import STRUCTURES, STRUCTURE_ROUTED_MOE, STRUCTURE_TIED_VOCAB, is_embedding_weight
 
@@ -19,7 +23,7 @@ METADATA_API_VERSION = "tessera.producer-metadata.v1"
 
 __all__ = [
     "ACTIVATION_OPERATORS", "SUPPORTED_QUANT_METHODS",
-    "fused_module", "role_name", "glm_fused_groups",
+    "attested_wire", "fused_module", "role_name", "glm_fused_groups",
     "METADATA_API_VERSION", "parse_smoke_record", "smoke_status_is_derived",
     "derive_smoke_status", "derive_smoke_attribution", "decide_lane_requirements",
     "route_family_for_grid", "direct_consumer_activation_contract",
@@ -357,6 +361,14 @@ _ATTESTED_WIRE_PLANE = {"s6b": "S6B", "lut16": "LUT", "channel": "CHANNEL"}
 _ATTESTED_WIRE_ROTATION = {"none": "NONE", "r_in_only": "R_IN_ONLY"}
 
 
+def attested_wire(body_recipe: str, q256: int, recipe_provider) -> dict:
+    """Project a named wire recipe without claiming an activation operator or runtime lane."""
+    recipe = recipe_provider()
+    if body_recipe != recipe["body_recipe"] or q256 != recipe["q256"]:
+        raise ValueError(f"unknown body_recipe={body_recipe!r} at q256={q256!r}")
+    return recipe
+
+
 def route_wire_spelling(field: str, value: str) -> str:
     """``scheme.ROUTES``' spelling of a checkpoint-dialect wire fact name.
 
@@ -631,20 +643,28 @@ def dense_native_library(family: str, fields: Mapping, target: str) -> str | Non
     return library
 
 
-def routed_native_library(family: str, fields: Mapping, target: str) -> str | None:
+def routed_native_library(family: str, fields: Mapping, target: str, *, platform: str | None = None) -> str | None:
     """A missing library uses the historical offline table price for this family."""
     library = fields.get("native_library")
-    if family == TESSERA_FP8 and fields.get("activation_contract") == FP8_T2:
-        if library != REGDIRECT_LIBRARY:
+    operator = (module_activation_contract(family, fields, target, platform=platform)
+                if "activation_operators" in fields else fields.get("activation_contract"))
+    if family == TESSERA_FP8:
+        # Without a singular price, the library can belong to either declared route.
+        priced = ((fields["activation_contract"],) if "activation_contract" in fields
+                  else fields.get("activation_operators", {}).values())
+        if library == REGDIRECT_LIBRARY and FP8_T2 in priced:
+            return library if operator == FP8_T2 else _WINDOW_LIBRARIES[family][0]
+        if FP8_T2 in priced and FP8_ACTIVATION_CONTRACT not in priced:
             raise ValueError(f"{target}: {FP8_T2} requires native_library={REGDIRECT_LIBRARY!r}, got {library!r}")
-        return library
     if library is None:
-        return None if family == TESSERA_NVFP4 else _WINDOW_LIBRARIES[family][0]
-    return dense_native_library(family, fields, target)
+        library = None if family == TESSERA_NVFP4 else _WINDOW_LIBRARIES[family][0]
+    else:
+        library = dense_native_library(family, fields, target)
+    return REGDIRECT_LIBRARY if family == TESSERA_FP8 and operator == FP8_T2 else library
 
 
-def module_activation_contract(family: str, fields: Mapping, target: str) -> str:
-    """Resolve a legacy omission and require a compatible operator."""
+def module_activation_selection(family: str, fields: Mapping, target: str) -> str | dict[str, str]:
+    """Validate the full declaration before selecting a platform."""
     if family not in ROUTES:
         raise ValueError(f"{target}: unknown activation_contract family {family!r}")
     route = ROUTES[family]
@@ -656,29 +676,50 @@ def module_activation_contract(family: str, fields: Mapping, target: str) -> str
         choices = (FP8_T1_UNFLOORED, FP8_T2) if tied else (*choices, FP8_T1_UNFLOORED)
         if tied:
             default = FP8_T1_UNFLOORED
+    bindings = None
+    if "activation_operators" in fields:
+        bindings = normalize_activation_operator_map(fields["activation_operators"], allowed_operators=choices,
+                                                     target=target)
+        choices = tuple(dict.fromkeys(bindings.values()))
+        default = choices[0] if len(choices) == 1 else None
     operator = fields.get("activation_contract", default)
-    if operator not in choices:
+    if ("activation_contract" in fields or bindings is None) and operator not in choices:
         raise ValueError(f"{target}: activation_contract {operator!r} is invalid for {family}; "
                          f"expected one of {choices}")
     groups = fields.get("groups", {})
     if isinstance(groups, Mapping):
         for name, group in groups.items():
-            if isinstance(group, Mapping) and group.get("activation_contract", operator) != operator:
+            if not isinstance(group, Mapping):
+                continue
+            if "activation_operators" in group and (not bindings or group["activation_operators"] != bindings):
+                raise ValueError(f"{target} group {name!r}: activation_operators disagree with the stack")
+            if "activation_contract" in group and (operator is None or group["activation_contract"] != operator):
                 raise ValueError(f"{target} group {name!r}: activation_contract={group['activation_contract']!r} "
                                  f"disagrees with the stack's {operator!r}")
-    return operator
+    return bindings or operator
 
 
-def requires_input_global_scale(operator: str) -> bool:
+def module_activation_operators(family: str, fields: Mapping, target: str) -> dict[str, str] | None:
+    selection = module_activation_selection(family, fields, target)
+    return selection if isinstance(selection, dict) else None
+
+
+def module_activation_contract(family: str, fields: Mapping, target: str, *, platform: str | None = None) -> str:
+    selection = module_activation_selection(family, fields, target)
+    if isinstance(selection, str):
+        return selection
+    if platform is not None:
+        return resolve_activation_operator(selection, platform, target=target)
+    operators = set(selection.values())
+    if len(operators) != 1:
+        raise ValueError(f"{target}: activation_operators requires an explicit platform")
+    return operators.pop()
+
+
+def requires_input_global_scale(operator: str | Mapping[str, str]) -> bool:
+    if isinstance(operator, Mapping):
+        return any(map(requires_input_global_scale, operator.values()))
     return operator not in (BF16_ACTIVATION_CONTRACT, FP8_T1_UNFLOORED) and ACTIVATION_OPERATORS[operator]["requires_input_global_scale"]
-
-
-def activation_quant_method(operator: str) -> str:
-    if operator == BF16_ACTIVATION_CONTRACT:
-        return SUPPORTED_QUANT_METHODS[0]
-    if operator == FP8_T1_UNFLOORED:
-        return "tessera_activation_v1"
-    return ACTIVATION_OPERATORS[operator]["required_quant_method"]
 
 
 def passthrough_quant_method(config: object) -> str:
@@ -735,110 +776,12 @@ def direct_consumer_activation_contract(module, role):
     return None
 
 
-# GLM names the MoE owner mlp and LFM names it feed_forward. Routers keep
-# source precision unless a plan selects a GateLinear offered by the census.
-MOE_OWNER = r"(?:mlp|feed_forward)"
-MOE_ROUTER = re.compile(rf"^(?P<moe>.*\.{MOE_OWNER})\.(?:gate|router)\.weight$")
-
-
-FUSED = (
-    (re.compile(r"^(.*\.self_attn\.)(q_proj|k_proj|v_proj)\.weight$"), "qkv_proj", ("q_proj", "k_proj", "v_proj")),
-    # NOT scoped to ``.mlp.``: a shared expert is its own MLP module
-    # (``...mlp.shared_experts.{gate,up,down}_proj`` in the checkpoint) and vLLM
-    # merges ITS gate/up too -- ``Glm5NextMLP`` takes ``prefix=f"{prefix}.gate_up_proj"``
-    # for whatever prefix it is built at (glm5next/nvidia/model.py:124, :216).
-    # Naming the unmerged leaves there declares two modules vLLM never builds
-    # and leaves the one it does build undeclared, which the plugin refuses at
-    # load.  The lookahead keeps ROUTED experts out: their gate/up merge into
-    # ``w13`` inside the FusedMoE, which is a different mechanism entirely.
-    (re.compile(r"^(?!.*\.experts\.\d+\.)(.*\.)(gate_proj|up_proj)\.weight$"), "gate_up_proj", ("gate_proj", "up_proj")),
-    # Lfm2MoeMlp uses w1/w3 source leaves for its dense gate/up pair and
-    # constructs one w13 Linear. Routed experts have an intervening
-    # .experts.INDEX segment and remain owned by the expert stack rule.
-    (re.compile(r"^(.*\.feed_forward\.)(w1|w3)\.weight$"), "w13", ("w1", "w3")),
-)
-
-QWEN4_FUSED = (
-    ("linear_attn", "in_proj_qkvz", ("in_proj_qkv", "in_proj_z")),
-    ("linear_attn", "in_proj_ba", ("in_proj_b", "in_proj_a")),
-    ("ple", "kv_proj", ("key_proj", "value_proj")),
-)
-
-# These architectures have no generic three-member qkv_proj owner.
-# GLM KDA uses its six-member input owner; MLA can keep a standalone query.
-SEPARATE_QKV_ARCHITECTURES = frozenset({"Glm5NextForConditionalGeneration"})
-
-
 def glm_mtp_vocab_weights(first_layer: int, layer_count: int, *, head: bool) -> set[str]:
     """Return exact source keys from Glm5NextMTP._rewrite_spec_layer_name."""
     module = "shared_head.head" if head else "embed_tokens"
     return {f"{root}layers.{layer}.{module}.weight"
             for layer in range(first_layer, first_layer + layer_count)
             for root in ("model.", "model.language_model.")}
-
-
-# GLM member order follows the current loader's stacked_params_mapping.
-GLM_FUSED = (
-    (re.compile(r"^(.*\.self_attn\.)(q_proj|k_proj|v_proj|b_proj|f_a_proj|g_a_proj)\.weight$"),
-     "in_proj_qkvbfg_a", ("q_proj", "k_proj", "v_proj", "b_proj", "f_a_proj", "g_a_proj")),
-    (re.compile(r"^(.*\.self_attn\.)(q_a_proj|kv_a_proj_with_mqa)\.weight$"),
-     "fused_qkv_a_proj", ("q_a_proj", "kv_a_proj_with_mqa")),
-    (re.compile(r"^(.*\.self_attn\.indexer\.)(wk|weights_proj)\.weight$"),
-     "wk_weights_proj", ("wk", "weights_proj")),
-)
-
-
-def glm_attention_kind(tensor_name: str, config: Mapping | None) -> str | None:
-    """Read the layer kind from the checkpoint construction config."""
-    if config is None:
-        return None
-    text = config.get("text_config", config)
-    match = re.search(r"(?:^|\.)layers\.(\d+)\.self_attn\.", tensor_name)
-    kinds = text.get("layer_types", ())
-    if match and int(match.group(1)) < len(kinds):
-        return kinds[int(match.group(1))]
-    return None
-
-
-def fused_module(tensor_name: str, architecture: str | None = None, *,
-                 config: Mapping | None = None, tensor_names=None
-                 ) -> tuple[str, tuple[str, ...]] | None:
-    """Return the dense owner and its ordered checkpoint members.
-
-    GLM q_proj can be a KDA member or a standalone MLA projection.
-    The construction config identifies the layer; source names are the fallback.
-    Neither rule determines partition sizes.
-    """
-    if architecture == "Qwen4MoeForConditionalGeneration":
-        parent, _, leaf = tensor_name.removesuffix(".weight").rpartition(".")
-        if tensor_name.endswith(".weight") and re.fullmatch(r"model\.language_model\.layers\.\d+\.\w+", parent):
-            for block, owner, members in QWEN4_FUSED:
-                if parent.endswith("." + block) and leaf in members:
-                    return parent + "." + owner, tuple(f"{parent}.{member}.weight" for member in members)
-    separate_qkv = architecture in SEPARATE_QKV_ARCHITECTURES
-    if separate_qkv:
-        for pattern, fused, members in GLM_FUSED:
-            match = pattern.match(tensor_name)
-            if match is None:
-                continue
-            prefix = match.group(1)
-            if fused == "in_proj_qkvbfg_a":
-                kind = glm_attention_kind(tensor_name, config)
-                if kind != "linear_attention":
-                    if kind is not None or tensor_names is None or prefix + "b_proj.weight" not in tensor_names:
-                        continue
-            if fused == "fused_qkv_a_proj" and config is not None:
-                text = config.get("text_config", config)
-                if "q_lora_rank" in text and text["q_lora_rank"] is None:
-                    continue
-            return prefix + fused, tuple(prefix + m + ".weight" for m in members)
-    for pattern, fused, members in FUSED:
-        if separate_qkv and fused == "qkv_proj":
-            continue
-        match = pattern.match(tensor_name)
-        if match:
-            return match.group(1) + fused, tuple(match.group(1) + m + ".weight" for m in members)
-    return None
 
 
 def require_manifest_roles(module: Mapping, target: str) -> list[dict]:
