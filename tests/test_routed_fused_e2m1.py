@@ -1610,11 +1610,12 @@ def test_window_t2_wide_row_bits(k):
 def test_live_native_scale_planes(shift, routed):
     """Check both activation contracts against single products in every K16 slot."""
     k, m = 512, 32
-    op, a = _raw_window("e2m1", routed=routed, k=k, m=m, split=1 if routed else 2)
+    split = 1 if routed else 3  # kc0 in {0, 2, 5}: crosses K256 boundary on an odd chunk
+    op, a = _raw_window("e2m1", routed=routed, k=k, m=m, split=split)
     n = a["N"] if routed else 160
     a["N"] = n
     if not routed:
-        a["partial"] = a["partial"].new_empty(2 * m * n)
+        a["partial"] = a["partial"].new_empty(split * m * n)
     device = a["x"].device
     j = torch.arange(m, device=device)
     a["x"][j, 8 * j] = 2  # 1.0 at the first column of each K16 group
@@ -1630,20 +1631,22 @@ def test_live_native_scale_planes(shift, routed):
     scales = lut.view(torch.float8_e4m3fn).float()
     weight = scales[(rows + (j[:, None] >> shift)) % 16]
     want = weight * (48 + j).byte().view(torch.float8_e4m3fn).float()[:, None]
-    if routed:
-        a["mode"] = 1
-        want = want.repeat(1, 2)[:, None, :]
-    a["out"] = torch.empty_like(want, dtype=torch.bfloat16)
-    op(*a.values(), scale_shift=shift)
-    assert torch.equal(a["out"], want.bfloat16())
-    a["counter"].zero_()
-    a["out"].fill_(float("nan"))
-    t2 = dict(a, x=a["x"].repeat(2, 1, 1), a_scale=a["a_scale"].repeat(2, 1, 1))
-    if not routed:
-        t2["partial"] = a["partial"].new_empty(2 * m * n * 2)
-    launch = fe._ext().routed_fused_forward_fp4_t2 if routed else fe._ext().dense_forward_fp4_t2
-    launch(*t2.values(), torch.ones(2, m, device=device), None, shift)
-    assert torch.equal(a["out"], (want * 2).bfloat16())
+    modes = ((2, want[:, None, :]), (1, want.repeat(1, 2)[:, None, :])) if routed else ((None, want),)
+    for mode, expected in modes:
+        if mode is not None:
+            a["mode"] = mode
+        a["counter"].zero_()
+        a["out"] = torch.empty_like(expected, dtype=torch.bfloat16)
+        op(*a.values(), scale_shift=shift)
+        assert torch.equal(a["out"], expected.bfloat16())
+        a["counter"].zero_()
+        a["out"].fill_(float("nan"))
+        t2 = dict(a, x=a["x"].repeat(2, 1, 1), a_scale=a["a_scale"].repeat(2, 1, 1))
+        if not routed:
+            t2["partial"] = a["partial"].new_empty(split * m * n * 2)
+        launch = fe._ext().routed_fused_forward_fp4_t2 if routed else fe._ext().dense_forward_fp4_t2
+        launch(*t2.values(), torch.ones(2, m, device=device), None, shift)
+        assert torch.equal(a["out"], (expected * 2).bfloat16())
     key = "plane1" if routed else "plane"
     for delta in (-16, 16):
         bad = a[key].new_empty((a[key].size(0), plane.numel() + delta))

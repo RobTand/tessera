@@ -154,3 +154,54 @@ def test_native_scale_dense_launch(grouped_unit, monkeypatch):
         args[7] = [q.new_empty((1, 17))]
         with pytest.raises(ValueError, match="plane"):
             route._project(x.new_empty((0, u.cols)), None, *args)
+
+
+def test_end_to_end_encode_compact_priced_equals_served_cuda_and_rdna():
+    from tessera import export, manifest, rdna_fragment_wire_a4 as a4w, resident_pricing
+    from tessera.alphabet import E2M1_GRID, tuple_grid
+    from tessera.compact_prep import prepare_window_lut_compact
+    from tessera.e2m1_scale_groups import E2M1_SCALE_GROUPS
+    from tessera.serving.storage import resident_storage_bytes
+    from tessera.serving_parts import dense_resident_bytes_resident_mode
+    from tessera.unit_codec import parse_compact_wire
+
+    assert E2M1_SCALE_GROUPS == manifest.SCALE_GROUP_KS
+    pair = tuple_grid(E2M1_GRID, 2)
+    rows, cols = 64, 256
+    weight = torch.randn(rows, cols, generator=torch.Generator().manual_seed(3142))
+    cuda_routed_k16 = None
+    for k in manifest.SCALE_GROUP_KS:
+        blob = export.encode_linear(
+            weight, grid=pair, q256=512, scale_group_k=k, scale_grid="ue4m3", scale_refit=0,
+        ).blob
+        wire_in = parse_compact_wire(blob, device="cpu")
+        unit_cuda = prepare_window_lut_compact(wire_in, device="cpu", tail=fe.e2m1_tail(False))
+        assert unit_cuda.half == k
+        assert unit_cuda.scale_plane.nbytes == rows * (cols // k) // 2
+        assert fe.dense_role_reason(unit_cuda) is None
+        role = fe._dense_role(unit_cuda, torch.tensor(1.))
+        layout = dict(rows=rows, cols=cols, rates=unit_cuda.rep.rates, half=k,
+                      arity=2, window_bits=14, tile_rows=512)
+        assert (dense_resident_bytes_resident_mode("TESSERA_NVFP4", rows, cols, native_roles=[layout])
+                == resident_storage_bytes(role.named_tensors()))
+        cuda_routed = resident_pricing.routed_window_unit_resident_bytes(
+            "TESSERA_NVFP4", rows, cols, unit_cuda.rep.rates, window_bits=14,
+            tile_rows=512, backend="cuda", half=k,
+        )
+        if k == 16:
+            cuda_routed_k16 = cuda_routed
+        else:
+            assert cuda_routed_k16 - cuda_routed == rows * (cols // 16 - cols // k) // 2
+
+        unit_rdna = prepare_window_lut_compact(wire_in, device="cpu", tail=fe.e2m1_tail(True))
+        assert unit_rdna.half == k
+        rdna_wire = a4w.repack_a4_unit(unit_rdna)
+        assert rdna_wire.scale_shift == k.bit_length() - 5
+        pb = a4w.prepared_bytes(rdna_wire)
+        rb = a4w.resident_bytes(rows, unit_rdna.rep.rates, projection_group="down", window_bits=14,
+                                experts=1, table_experts=1, tables_per_expert=1, half=k)
+        sb = resident_pricing.rdna_regdirect_stack_bytes(
+            "TESSERA_NVFP4", rows, unit_rdna.rep.rates, projection_group="down", window_bits=14,
+            experts=1, table_experts=1, tables_per_expert=1, half=k,
+        )
+        assert pb == rb == sb
