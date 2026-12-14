@@ -132,6 +132,30 @@ HCAs are ordered by node, then name. With `1 < TP <= n` HCAs, every shard of ran
 Tier 1 `PinnedHostTier` pins only the spans a rank owns (`owned=`), or whole units without it, so `TP` workers pin each unit once; it copies host-to-device. A backend serves a read only when it holds the whole byte range, matches any requested `generation` (fail-closed when a backend attests no generation or a different one, tessera#2933), and can stage the slice; otherwise the next tier is tried, and the store refuses a range that no tier can serve. Tier 2 `RdmaRemoteRamdiskTier` reads through an `RdmaTransport` into one fixed staging buffer (gating `serves()` on staging capacity so a small buffer never masks a slower capable tier), which one read owns from the transport read until its copy out completes. Each transport read returns its completed byte count as an `int`, and the tier refuses any other count than the slice length before the copy out. It refuses a destination that overlaps the staging bytes before the transport read. Generation-bound reads require atomic `read_generation(unit_id, generation, offset, into)` on the transport (eliminating check-then-read refresh races; transports without it are ineligible fail-closed). Only `LoopbackRdmaTransport` exists: no `libibverbs` or UCX binding ships. NVMe is not a decode weight tier.
 `serving.expert_cache.ExpertLru` is a pure function of the router's `topk_ids`. It takes distinct experts in ascending order, puts a miss in the lowest free slot, and otherwise evicts the least recently used expert that this step does not use (on a tie, the lowest ID). It has no rank, clock or backend argument, so TP ranks that see the same IDs hold the same slots and need no collective. `ExpertCache` holds the rank's shard per slot and fetches each miss through a `TierStore` as its layout says: `PrepackedSplit` reads the rank's contiguous `1/TP` of a unit stored in rank order, and `SpanAssembly` reads the rank's spans of a wire (T#2912's `plan_tp_byte_slices` shape) and assembles the slot's bytes. A raw equal split of a wire is not a shard, so there is no default. Steps run one at a time per cache. On a GPU each fill records an event, and the stream of a later overwrite or hit of that slot waits on it, with no host synchronization. Router IDs must be integers in rectangular rows; a Python `Sequence` is read once into a snapshot, and the cache refuses every later step after a failed fetch. It declares its slot buffer through `named_tensors()` for `residency`. Each MoE layer reads the router IDs to the host once per step, and that copy cannot be captured in a CUDA graph.
 
+### Byte table lookup on unified memory
+
+`serving.table_tier_offload.TieredTableHook` calls the lookup object's
+`bind_table(table)` once when storage is configured and the host probe cannot
+verify discrete mapped memory. With an empty store or verified discrete
+memory, the hook leaves the original lookup intact. No serving route
+installs the hook automatically.
+
+`build_storage_tier_store` assigns transports with `RdmaNumaTopology.hca_for`.
+It uses active port rates and the caller's measured file bandwidths.
+`TierStore` selects the fastest eligible source for each byte range.
+Without a transport or active port, only the configured files remain.
+`PosixPreadFileTier` reads whole-file units or bounded `FileSpan` units
+with positional reads. The caller supplies verified generations, keeps
+the open files immutable and closes the tier after use.
+
+`TieredRowTable.gather_rows` sorts distinct row IDs and reads adjacent runs.
+The byte limit and RDMA staging capacity bound each read. A wider row
+uses several reads. A caller can allow gaps and request a companion table
+with a separate row width and generation. Both tables use the same runs.
+`GatherStats` counts reads and transferred bytes, including gaps and
+companion data. The gather restores the original order and duplicates.
+Index `-1` gives a zero row without a storage request.
+
 ## Standalone RDNA window projections
 
 `tessera.rdna_window` consumes compact channel and group-16 LUT window units on gfx1201.
