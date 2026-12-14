@@ -79,3 +79,20 @@ def test_rdna_routed_table_plan_refuses_anything_but_gate_up_and_down_of_one_exp
 
     with pytest.raises(GrammarError, match="gate, up and down"):
         rdna_routed_table_plan(keys)
+
+
+@pytest.mark.parametrize("keys, expected", [
+    (("aaa", "aaa", "aaa"), (1, 1, 1, True, None, None)),
+    (("abc", "abc", "abc"), (3, 1, 3, True, None, None)),
+    (("abc", "abc", "cab"), (3, 1, 3, True, None, (2, 0, 1))),
+    (("aba", "aba", "bbb"), (2, 1, 2, True, (0, 1, 0), (1, 1, 1))),
+    (("bab", "aba", "aab"), (2, 2, 2, False, (0, 1, 0), (0, 0, 1))),
+    (("aaa", "aba", "abc"), (2, 2, 3, False, (0, 1, 0), None)),
+])
+def test_rdna_bank_first_occurrence_and_shared_order(keys, expected):
+    from tessera.table_plan import rdna_table_bank_plan
+
+    assert rdna_table_bank_plan(keys) == expected
+    for bad in (keys[:2], ("", "", ""), (*keys[:2], "a")):
+        with pytest.raises(GrammarError, match="gate, up and down"):
+            rdna_table_bank_plan(bad)

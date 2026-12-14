@@ -33,6 +33,8 @@ int main() {
         }
     };
 
+    for (int l = 10; l <= 14; ++l) for (int nt : {1, 2}) for (int mt : {1, 2, 4})
+        check_eq("W4A16 table LDS", dynamic_lds_bytes(l, nt, mt, false, true), nt << l);
     for (int n : {16, 80, 144}) assert(!quant_error(2, n, 1.75f));
     for (int n : {0, 2, 78}) assert(std::strstr(quant_error(2, n, 1.f), "rows"));
     assert(std::strstr(quant_error(1, 16, 1.f), "projection"));
@@ -489,6 +491,7 @@ static void fused_parity(Params a, int P, int NT, LaunchShape shape, int guard,
 // The host expands every operand independently. This reproduces the signed
 // WMMA cancellation and canonical balanced-binary-tree order without reading
 // production fragment planes.
+template<bool Bf16Act>
 __global__ void reference_dots(const uint16_t* acts, const uint16_t* weights, const int* experts,
                                const int* rows, const int* order, float* out, int N, int G, int P, int parts) {
 #if defined(TESSERA_RDNA_GFX11)
@@ -503,13 +506,19 @@ __global__ void reference_dots(const uint16_t* acts, const uint16_t* weights, co
         F32Fragment c{};
         for (int s = int((int64_t(G) * part) / parts); s < int((int64_t(G) * (part + 1)) / parts); ++s) {
             int start = order[e*G+s] * 16;
-            Fp16Fragment a, b;
+            std::conditional_t<Bf16Act, Bf16Fragment, Fp16Fragment> a, b;
             #pragma unroll
             for (int j = 0; j < 16; ++j) {
-                a[j] = __builtin_bit_cast(_Float16, x[start+j]);
-                b[j] = __builtin_bit_cast(_Float16, w[start+j]);
+                if constexpr (Bf16Act) {
+                    a[j] = x[start+j];
+                    b[j] = w[start+j];
+                } else {
+                    a[j] = __builtin_bit_cast(_Float16, x[start+j]);
+                    b[j] = __builtin_bit_cast(_Float16, w[start+j]);
+                }
             }
-            c = wmma_f32_fp16(a, b, c);
+            if constexpr (Bf16Act) c = wmma_f32_bf16(a, b, c);
+            else c = wmma_f32_fp16(a, b, c);
         }
         float v = c[0];
         if ((part & 1) == 0) { c0 = v; continue; }
@@ -578,10 +587,17 @@ static void gather_rows_check(const Params& a, int64_t words_numel, const Gather
 
 enum class History { Compact, Sliced, Identity, HighBits };
 
+struct Inputs {
+    int shift = 0;
+    bool bf16 = false, indexed = false;
+};
+
 static void exercise(int L, int E, int P, int NT, int M, int a_mode, bool dump_only = false, bool global_table = false, float limit = 2.117f, int G = 8, int N = 70,
                      int live_slices = 0, int guard = 0, int partial_offset = 0, bool expect_collapse = false,
                      int bpw_override = 0, int expected_planned = 0, int expected_live = 0,
-                     Fusion fusion = {}, LaunchShape forced = {}, bool compare_dense = false, History history = History::Compact) {
+                     Fusion fusion = {}, LaunchShape forced = {}, bool compare_dense = false, History history = History::Compact,
+                     Inputs mode = {}) {
+    const int SG = G >> mode.shift;
     const int T = (N + 63) / 64;
     const int K = 16 * G;
     const int top = fusion.top ? fusion.top : (E == 1 ? 1 : 3), routes = M * top, size = 1 << L;
@@ -593,9 +609,9 @@ static void exercise(int L, int E, int P, int NT, int M, int a_mode, bool dump_o
         shape = forced;
     } else if (bpw_override) {
         shape = launch_shape(N, routes, E, P, G, bm, dump_only, device_wgps, L, NT, rdna3,
-                             [=](int, bool) { return bpw_override; });
+                             [=](int, bool) { return bpw_override; }, mode.bf16);
     } else {
-        check(device_shape(device, L, NT, N, routes, E, P, G, bm, dump_only, shape));
+        check(device_shape(device, L, NT, N, routes, E, P, G, bm, dump_only, shape, mode.bf16));
     }
     if (expected_planned && shape.splits != expected_planned) {
         std::fprintf(stderr, "expected planned K slices %d, got %d (L=%d P=%d N=%d routes=%d bm=%d)\n",
@@ -609,9 +625,12 @@ static void exercise(int L, int E, int P, int NT, int M, int a_mode, bool dump_o
     std::vector<int64_t> expert_offsets{0};
     const int seed_tiles = history == History::Sliced ? T : 1;
     std::vector<int16_t> seeds(E * seed_tiles * P * G * 16);
-    int table_experts = global_table ? 1 : E;
+    // Expert 1 is empty. Experts 0 and 2 share one row, then 3 changes the resident row.
+    std::vector<int32_t> slots;
+    if (mode.indexed) slots = {1, 0, 1, 0};
+    int table_experts = mode.indexed ? 2 : global_table ? 1 : E;
     std::vector<uint8_t> tables(table_experts * NT * size), decoded(E * P * N * K);
-    std::vector<uint8_t> scale_plane(E*T*P*G*32), lut(E*P*16), ws(E*P*N*G);
+    std::vector<uint8_t> scale_plane(E*T*P*SG*32), lut(E*P*16), ws(E*P*N*G);
     std::vector<float> scales(E * P);
     for (auto& x : lut) x = 0x30 + gen() % 16;
     if (expect_collapse) std::fill(lut.begin(), lut.end(), 0x38);
@@ -639,8 +658,8 @@ static void exercise(int L, int E, int P, int NT, int M, int a_mode, bool dump_o
                 }
                 auto* scale = lut.data() + (e*P+p)*16;
                 scale[0] = 0; scale[1] = 0x38; scale[15] = 0x7f;
-                for (int g = 0; g < G; ++g) {
-                    auto* tile = scale_plane.data() + ((e*T*P+p)*G+g)*32;
+                for (int g = 0; g < SG; ++g) {
+                    auto* tile = scale_plane.data() + ((e*T*P+p)*SG+g)*32;
                     std::fill_n(tile, 16, 0x11);
                     if (!p) tile[8] = 0xf1;
                     std::fill_n(tile + 16, 8, 0);
@@ -668,7 +687,7 @@ static void exercise(int L, int E, int P, int NT, int M, int a_mode, bool dump_o
                 unsigned state = 1 + gen() % (size - 1);
                 for (int pair = 0; pair < T * 32; ++pair) {
                     int t = pair / 32, local = pair % 32;
-                    int slot = ((e*T + t)*P + p)*G + s;
+                    int slot = ((e*T + t)*P + p)*SG + g / (1 << mode.shift);
                     if (!local && t < seed_tiles) {
                         if (t) state = 1 + gen() % (size - 1);  // A slice can start after any preceding tile.
                         seeds[(((e*seed_tiles + t)*P + p)*G + s)*16+c] = state;
@@ -680,7 +699,8 @@ static void exercise(int L, int E, int P, int NT, int M, int a_mode, bool dump_o
                         words[base + 16*(i/32) + c] |= ((code >> (r-1-bit)) & 1u) << (31-i%32);
                     }
                     state = ((state << r) | code) & (size - 1);
-                    auto val = tables[((global_table ? 0 : e)*NT + (NT == 1 ? 0 : p))*size + state];
+                    int bank = mode.indexed ? slots[e] : global_table ? 0 : e;
+                    auto val = tables[(bank*NT + (NT == 1 ? 0 : p))*size + state];
                     for (int parity : {0, 1}) {
                         int n = 2 * pair + parity;
                         if (n >= N) continue;
@@ -693,13 +713,14 @@ static void exercise(int L, int E, int P, int NT, int M, int a_mode, bool dump_o
         }
         expert_offsets.push_back(words.size());
     }
-    Buffer<int32_t> w(words), kp(perm), rs(sums);
+    Buffer<int32_t> w(words), kp(perm), rs(sums), index(slots);
     Buffer<int64_t> eo(expert_offsets);
     Buffer<int16_t> sd(seeds);
     Buffer<uint8_t> tab(tables), bytes(std::vector<uint8_t>(decoded.size(), 0xad));
     Params a{};
     a.words = w.ptr; a.expert_offsets = eo.ptr; a.kperm = kp.ptr; a.rate_offsets = rs.ptr;
     a.seeds = sd.ptr; a.tables = tab.ptr; a.dump = bytes.ptr;
+    a.scale_shift = mode.shift; a.table_index = index.ptr; a.bf16_act = mode.bf16;
     a.seed_tiles = seed_tiles; a.identity_table = history == History::Identity;
     a.experts = E; a.table_experts = table_experts; a.rows = N; a.groups = G; a.window = L;
     a.routes = routes; a.top_k = top; a.a_row_mode = a_mode; a.limit = limit;
@@ -753,10 +774,17 @@ static void exercise(int L, int E, int P, int NT, int M, int a_mode, bool dump_o
     Buffer<float> globals(scales), rw(weights);
     Buffer<uint8_t> ax(x), axs(as), pl(scale_plane), sl(lut);
     Buffer<int> off(offsets), sort(sorted), pre(prefix);
-    a.weight_global = globals.ptr; a.scale_plane = pl.ptr; a.scale_lut = sl.ptr; a.input_global = 1.75f; a.a_scale = axs.ptr; a.route_weight = E > 1 && P == 1 ? rw.ptr : nullptr;
-    a.x = ax.ptr; a.out = out.ptr + guard;
+    std::vector<uint16_t> bf(mode.bf16 ? xrows * K : 0);
+    for (auto& v : bf) v = bf16((int(gen() % 63) - (positive_splits ? 0 : 31)) / 16.f);
+    Buffer<uint16_t> bx(bf);
+    a.weight_global = globals.ptr; a.scale_plane = pl.ptr; a.scale_lut = sl.ptr;
+    a.input_global = mode.bf16 ? 1.f : 1.75f;
+    if (mode.bf16) a.x_bf16 = bx.ptr;
+    else { a.x = ax.ptr; a.a_scale = axs.ptr; }
+    a.route_weight = E > 1 && P == 1 ? rw.ptr : nullptr;
+    a.out = out.ptr + guard;
     if (E > 1) { a.offsets = off.ptr; a.sorted = sort.ptr; a.prefix = pre.ptr; }
-    const int lds_bytes = int(dynamic_lds_bytes(L, NT, shape.mt, dump_only));
+    const int lds_bytes = int(dynamic_lds_bytes(L, NT, shape.mt, dump_only, mode.bf16));
     auto live_splits = [&](int cap) {
         return choose_splits<true>(
             int64_t(prefix.back()) * T,
@@ -800,7 +828,7 @@ static void exercise(int L, int E, int P, int NT, int M, int a_mode, bool dump_o
         equal("dense and persistent BF16 outputs and canaries", actual, ref.read());
         if (L == 10 && P == 1 && shape.mt == 1 && shape.splits == 1 && shape.tiles == T)
             check_dense_contract(a, shape, sort.ptr, rw.ptr);
-        if (P == 2) fused_parity(a, P, NT, shape, guard, sorted, unwritten, partial_offset, true);
+        if (P == 2 && !mode.bf16) fused_parity(a, P, NT, shape, guard, sorted, unwritten, partial_offset, true);
         return;
     }
     if (fusion.top) {
@@ -860,17 +888,22 @@ static void exercise(int L, int E, int P, int NT, int M, int a_mode, bool dump_o
         }
         for (size_t i = 0; i < ha.size(); ++i) {
             _Float16 v = fp4(x[i/2] >> (4*(i%2))) * fp8(as[i/16]);
-            ha[i] = __builtin_bit_cast(uint16_t, v);
+            ha[i] = mode.bf16 ? bf[i] : __builtin_bit_cast(uint16_t, v);
         }
         for (size_t i = 0; i < hw.size(); ++i) {
             _Float16 v = fp4(decoded[i]) * fp8(ws[i/16]);
-            hw[i] = __builtin_bit_cast(uint16_t, v);
+            hw[i] = mode.bf16 ? bf16(float(v)) : __builtin_bit_cast(uint16_t, v);
         }
         Buffer<uint16_t> ra(ha), rb(hw);
         Buffer<int> re(er), rr(ar);
         Buffer<float> ref(std::vector<float>(routes*P*N, NAN));
-        hipLaunchKernelGGL(reference_dots, dim3((N+15)/16, routes, P), dim3(32), 0, nullptr,
-                           ra.ptr, rb.ptr, re.ptr, rr.ptr, kp.ptr, ref.ptr, N, G, P, shape.parts);
+        const dim3 grid((N+15)/16, routes, P);
+        if (mode.bf16)
+            hipLaunchKernelGGL(reference_dots<true>, grid, dim3(32), 0, nullptr,
+                               ra.ptr, rb.ptr, re.ptr, rr.ptr, kp.ptr, ref.ptr, N, G, P, shape.parts);
+        else
+            hipLaunchKernelGGL(reference_dots<false>, grid, dim3(32), 0, nullptr,
+                               ra.ptr, rb.ptr, re.ptr, rr.ptr, kp.ptr, ref.ptr, N, G, P, shape.parts);
         check(hipGetLastError());
         signed_reference = ref.read();
     }
@@ -881,7 +914,7 @@ static void exercise(int L, int E, int P, int NT, int M, int a_mode, bool dump_o
             for (int p = 0; p < P; ++p) {
                 float positive = 0, negative = 0;
                 for (int k = 0; k < K; ++k) {
-                    auto av = fp4(x[(m*K+k)/2] >> (4*(k%2))) * fp8(as[m*G+k/16]);
+                    auto av = mode.bf16 ? f32(bf[m*K+k]) : fp4(x[(m*K+k)/2] >> (4*(k%2))) * fp8(as[m*G+k/16]);
                     auto wv = fp4(decoded[((e*P+p)*N+n)*K+k]) * fp8(ws[((e*P+p)*N+n)*G+k/16]);
                     float product = av * wv;
                     positive += std::max(product, 0.f);
@@ -954,9 +987,9 @@ static void dense_persistent_parity() {
             int routes = items * 16 * mt - 3;
             unsigned tiles = items * ((rows + 63) / 64);
             LaunchShape shape{mt, splits, parts, 0, 0, tiles, tiles};
-            for (int p : {1, 2}) for (int nt = 1; nt <= p; ++nt)
+            for (int p : {1, 2}) for (int nt = 1; nt <= p; ++nt) for (bool bf16 : {false, true})
                 exercise(window, 1, p, nt, routes, 0, false, false, 2.117f, groups, rows,
-                         0, 0, 0, false, 0, 0, 0, {}, shape, true);
+                         0, 0, 0, false, 0, 0, 0, {}, shape, true, History::Compact, {0, bf16});
         }
     }
     std::printf("PASS dense and persistent Down, GateUp and GateQuant parity\n");
@@ -1397,6 +1430,20 @@ int main() {
         exercise(12, 1, p, 1, 4, 0, false, true, INFINITY, 32, 132);
         exercise(12, 1, p, 1, 4, 0, false, true, INFINITY, 32, 132, 0, 1);
         exercise(12, 1, p, 1, 4, 0, false, true, INFINITY, 32, 132, 0, 4, 1);
+    }
+    for (int shift : {0, 1, 2}) {
+        auto run = [=](int e, int p, int nt, bool dump, bool bf16, Fusion fusion = {}) {
+            exercise(14, e, p, nt, dump ? 0 : 7, e > 1 && p == 1, dump, false, 2.117f,
+                     fusion.top ? 64 : 8, 134, 0, 0, 0, false, 0, 0, 0, fusion, {}, false,
+                     History::Compact, {shift, bf16, e > 1});
+        };
+        run(1, 1, 1, true, false);
+        run(4, 2, 2, true, false);
+        for (bool bf16 : {false, true}) {
+            for (int e : {1, 4}) for (int p : {1, 2}) for (int nt = 1; nt <= p; ++nt)
+                run(e, p, nt, false, bf16);
+            for (int splits : {1, 2}) run(4, 1, 1, false, bf16, {3, splits});
+        }
     }
     dense_mt4();
     dense_gate_quant_mt4();

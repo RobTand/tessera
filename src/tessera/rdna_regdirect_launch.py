@@ -13,21 +13,25 @@ RDNA_DENSE_BF16_PAIR = ("tessera::rdna_regdirect_dense_bf16", "native_rdna_regdi
 RDNA_DENSE_FP8_PAIR = ("tessera::rdna_regdirect_dense_e4m3", "native_rdna_regdirect_dense_e4m3")
 RDNA_DENSE_FP8_T2_PAIR = ("tessera::rdna_regdirect_dense_e4m3_t2", "native_rdna_regdirect_dense_e4m3_t2")
 RDNA_DENSE_A4_PAIR = ("tessera::rdna_regdirect_dense_e2m1", "native_rdna_regdirect_dense_e2m1")
+RDNA_DENSE_A4_BF16_PAIR = ("tessera::rdna_regdirect_dense_e2m1_bf16", "native_rdna_regdirect_dense_e2m1_bf16")
 
 RDNA_ROUTED_BF16_PAIR = ("tessera::rdna_regdirect_routed_bf16", "native_rdna_regdirect_routed_bf16")
 RDNA_ROUTED_FP8_PAIR = ("tessera::rdna_regdirect_routed_e4m3", "native_rdna_regdirect_routed_e4m3")
 RDNA_ROUTED_FP8_T2_PAIR = ("tessera::rdna_regdirect_routed_e4m3_t2", "native_rdna_regdirect_routed_e4m3_t2")
 RDNA_ROUTED_A4_PAIR = ("tessera::rdna_regdirect_routed_e2m1", "native_rdna_regdirect_routed_e2m1")
+RDNA_ROUTED_A4_BF16_PAIR = ("tessera::rdna_regdirect_routed_e2m1_bf16", "native_rdna_regdirect_routed_e2m1_bf16")
 
 RDNA_REGDIRECT_PAIRS = (
     RDNA_DENSE_BF16_PAIR,
     RDNA_DENSE_FP8_PAIR,
     RDNA_DENSE_FP8_T2_PAIR,
     RDNA_DENSE_A4_PAIR,
+    RDNA_DENSE_A4_BF16_PAIR,
     RDNA_ROUTED_BF16_PAIR,
     RDNA_ROUTED_FP8_PAIR,
     RDNA_ROUTED_FP8_T2_PAIR,
     RDNA_ROUTED_A4_PAIR,
+    RDNA_ROUTED_A4_BF16_PAIR,
 )
 
 RDNA_REGDIRECT_DECODERS: frozenset[str] = frozenset(decoder for _, decoder in RDNA_REGDIRECT_PAIRS)

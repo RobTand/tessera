@@ -54,9 +54,9 @@ def validate_window_gather_metadata(
 
 def validate_a4_gather_metadata(
     ids, words, seeds, kperm, rate_offsets, expert_offsets, tables, scale_plane, scale_lut, weight_global,
-    rows, window_bits,
+    rows, window_bits, *, scale_shift,
 ):
-    """Validate W4A4 gather metadata identically across eager, empty, and FakeTensor paths."""
+    """Check E2M1 gather metadata for eager, empty and FakeTensor calls."""
     tiles, table_size = _check_ids_and_geometry(ids, rows, window_bits, even_rows=True)
     if not isinstance(seeds, torch.Tensor) or seeds.ndim != 5 or seeds.shape[1] not in (1, tiles):
         raise ValueError(f"RDNA W4A4 gather seeds need [1, 1 or {tiles}, 1, groups, 16]")
@@ -71,7 +71,7 @@ def validate_a4_gather_metadata(
         ("rate_offsets", rate_offsets, (1, groups + 1), torch.int32, False),
         ("expert_offsets", expert_offsets, (2,), torch.int64, False),
         ("tables", tables, (1, 1, table_size), torch.uint8, False),
-        ("scale_plane", scale_plane, (1, tiles, 1, groups, 32), torch.uint8, False),
+        ("scale_plane", scale_plane, (1, tiles, 1, groups >> scale_shift(groups, scale_plane), 32), torch.uint8, False),
         ("scale_lut", scale_lut, (1, 1, 16), torch.uint8, False),
         ("weight_global", weight_global, (1, 1), torch.float32, True),
     ):

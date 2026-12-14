@@ -186,3 +186,24 @@ def test_repack_inside_inference_mode_leaves_tracked_checked_planes(family, host
     else:
         rdna_regdirect._weights(stack.wire, stack.tables)
     assert not host_reads
+
+
+def test_a4_bank_bounds_follow_index_version_and_table_count(host_reads):
+    base, validate = _stack("W4A4")
+    with torch.inference_mode():
+        wire = replace(base, table_index=torch.zeros(1, dtype=torch.int32))
+    assert not wire.table_index.is_inference()
+    validate(wire)
+    assert len(host_reads) == 4
+    validate(replace(wire))
+    assert len(host_reads) == 4
+    for bad in (-1, 1):
+        wire.table_index[0] = bad
+        with pytest.raises(GrammarError, match="table_index"):
+            validate(wire)
+    for bad in (torch.zeros(1), torch.zeros(2, dtype=torch.int32)):
+        with pytest.raises(GrammarError, match="table_index"):
+            validate(replace(wire, table_index=bad))
+    for sg in (0, 3, 4):
+        with pytest.raises(GrammarError, match="scale_plane"):
+            validate(replace(base, scale_plane=base.scale_plane.new_empty((1, 1, 1, sg, 32))))

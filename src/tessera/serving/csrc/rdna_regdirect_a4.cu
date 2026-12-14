@@ -1,7 +1,8 @@
-// Standalone Wave32 W4A4. Each wave decodes 16 output rows into its WMMA B operand.
+// Wave32 E2M1 weights with packed E2M1 or BF16 inputs. Each wave decodes 16 output rows into its WMMA B operand.
 #include "rdna_regdirect_a4.cuh"
 #include "rdna_quant.cuh"
 
+#include <type_traits>
 #include <unordered_map>
 
 #if !defined(__HIP_PLATFORM_AMD__) || (defined(__HIP_DEVICE_COMPILE__) && !defined(__gfx1151__) && !defined(__gfx1201__))
@@ -26,7 +27,9 @@ struct Params {
     const int32_t *words, *kperm, *rate_offsets;
     const int64_t* expert_offsets;
     const int16_t* seeds;
-    const uint8_t *tables, *x, *a_scale, *scale_plane, *scale_lut;
+    const uint8_t *tables, *a_scale, *scale_plane, *scale_lut;
+    union { const uint8_t* x; const uint16_t* x_bf16; };
+    const int32_t* table_index = nullptr;
     const float* weight_global;
     union { const float* route_weight; float output_global; };
     const int32_t *offsets, *sorted, *prefix;
@@ -37,6 +40,8 @@ struct Params {
     float limit, input_global;
     int split_capacity, wgps, lds_bytes, parts;
     int seed_tiles = 1;
+    int scale_shift = 0;
+    bool bf16_act = false;
     bool identity_table = false;
     float* partials;
     float* carry;
@@ -172,14 +177,25 @@ template<bool Odd> __device__ __forceinline__ uint32_t pair_lane(uint32_t bytes)
     return __builtin_amdgcn_mov_dpp(int(bytes), Odd ? 0xf5 : 0xa0, 15, 15, false);
 }
 
-__device__ __forceinline__ Fp16Fragment operand(Fp16Pairs pairs, uint16_t scale_bits, int lane) {
+template<bool Bf16Act>
+using Fragment = std::conditional_t<Bf16Act, Bf16Fragment, Fp16Fragment>;
+
+template<bool Bf16Act = false>
+__device__ __forceinline__ Fragment<Bf16Act> operand(Fp16Pairs pairs, uint16_t scale_bits, int lane) {
     auto local = __builtin_bit_cast(Vec<_Float16, 8>, pairs) * __builtin_bit_cast(_Float16, scale_bits);
+    auto words = __builtin_bit_cast(Quad, local);
+    if constexpr (Bf16Act) {
+        // Each finite E2M1 times UE4M3 product fits exactly in both FP16 and BF16.
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            auto f0 = __builtin_bit_cast(uint32_t, float(local[2*j]));
+            auto f1 = __builtin_bit_cast(uint32_t, float(local[2*j+1]));
+            words[j] = __builtin_amdgcn_perm(f1, f0, 0x07060302u);
+        }
+    }
 #if defined(TESSERA_RDNA_GFX12)
-    return local;
+    return __builtin_bit_cast(Fragment<Bf16Act>, words);
 #else
-    // RDNA3.5 duplicates K0..15 in the two half-waves. Local quarters
-    // alternate between the halves in the shared RDNA4 fragment layout.
-    auto words = __builtin_bit_cast(Vec<uint32_t, 4>, local);
     Vec<uint32_t, 8> all;
     #pragma unroll
     for (int j = 0; j < 4; ++j) {
@@ -188,12 +204,41 @@ __device__ __forceinline__ Fp16Fragment operand(Fp16Pairs pairs, uint16_t scale_
         all[base] = lane < 16 ? words[j] : other;
         all[base + 2] = lane < 16 ? other : words[j];
     }
-    return __builtin_bit_cast(Fp16Fragment, all);
+    return __builtin_bit_cast(Fragment<Bf16Act>, all);
 #endif
 }
 
 __device__ __forceinline__ Fp16Fragment activation_operand(uint64_t bytes, uint16_t scale_bits, int lane) {
     return operand(activation_fp16_pairs(bytes, lane >> 4), scale_bits, lane);
+}
+
+__device__ __forceinline__ Bf16Fragment bf16_activation_operand(const uint16_t* src, int lane) {
+    const auto words = __builtin_bit_cast(Quad, *reinterpret_cast<const uint4*>(src + 8 * (lane >> 4)));
+    const bool hi = lane >= 16;
+#if defined(TESSERA_RDNA_GFX12)
+    Quad result;
+    #pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        auto peer = __shfl_xor(hi ? words[i] : words[i + 2], 16, 32);
+        result[i] = hi ? peer : words[i];
+        result[i + 2] = hi ? words[i + 2] : peer;
+    }
+#else
+    Vec<uint32_t, 8> result;
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        auto peer = __shfl_xor(words[i], 16, 32);
+        result[i] = hi ? peer : words[i];
+        result[i + 4] = hi ? words[i] : peer;
+    }
+#endif
+    return __builtin_bit_cast(Bf16Fragment, result);
+}
+
+template<bool Bf16Act>
+__device__ __forceinline__ F32Fragment mma(Fragment<Bf16Act> a, Fragment<Bf16Act> b, F32Fragment acc) {
+    if constexpr (Bf16Act) return wmma_f32_bf16(a, b, acc);
+    else return wmma_f32_fp16(a, b, acc);
 }
 #endif
 
@@ -212,7 +257,8 @@ __global__ __launch_bounds__(gather_threads) void gather_rows_kernel(Params p, G
         const auto* first = reinterpret_cast<const uint32_t*>(p.words) + s.eo0
                             + (int64_t(row >> 6) * s.total_rate + s.p0) * 16;
         const ReadPosition pos = run_position<L>(s.rate, pair, lane);
-        const int64_t at = gather_tile_slot(row, p.groups, slot);
+        const int scale_groups = p.groups >> p.scale_shift;
+        const int64_t at = int64_t(row >> 6) * scale_groups + (s.orig >> p.scale_shift);
         Quad words = load_words<false>(first + pos.word), before[1]{};
         load_history(before, p, pos, first, int64_t(s.total_rate) * 16, s.rate, lane, 0, row >> 6, slot);
         const uint32_t codes = lookup<L>(words, before[0], pos.shift, p.tables) >> (odd ? 0 : 4);
@@ -241,7 +287,7 @@ enum Operation { Down = 1, GateUp, GateQuant, DownPartials };
 constexpr int projection_count(int op) { return op == GateUp || op == GateQuant ? 2 : 1; }
 
 // Single-source tile body shared by kernel and dense_kernel without a device-call CGSCC boundary
-// (keeping persistent BF16/dump producer ISA and VGPR allocation bit-identical). Uses a plain
+// between decode and WMMA. Uses a plain
 // block (not do/while) so the canonical-part carry branch continues the enclosing loop directly.
 #define TESSERA_RDNA_A4_TILE_BODY(DENSE) \
     { \
@@ -251,7 +297,8 @@ constexpr int projection_count(int op) { return op == GateUp || op == GateQuant 
             const int* prefix = weights.rate_offsets + int64_t(e) * (weights.groups + 1); \
             const int64_t stride = int64_t(prefix[weights.groups]) * 16; \
             const auto* plane = reinterpret_cast<const uint32_t*>(weights.words) + weights.expert_offsets[e] + tile * P * stride; \
-            const int64_t tile_group = (int64_t(e) * tiles + tile) * P * weights.groups; \
+            const int scale_groups = weights.groups >> weights.scale_shift; \
+            const int64_t scale_tile = (int64_t(e) * tiles + tile) * P * scale_groups; \
             const int pair = wave * 8 + ((lane & 15) >> 1); \
             const int parity = lane & 1, quartet = 2 * parity + (lane >> 4); \
             const int part = int(slice) * per_slice + j; \
@@ -278,7 +325,7 @@ constexpr int projection_count(int op) { return op == GateUp || op == GateQuant 
                     _Pragma("unroll") \
                     for (int proj = 0; proj < P; ++proj) { \
                         const uint32_t* src = first + proj * stride + pos.word; \
-                        int64_t slot = tile_group + int64_t(proj) * weights.groups + step; \
+                        const int64_t slot = scale_tile + int64_t(proj) * scale_groups + (original >> weights.scale_shift); \
                         words[proj] = load_words<MT == 1 && !Dump>(src); \
                         if constexpr (!Dump) scale_index[proj] = weights.scale_plane[slot * 32 + pair]; \
                     } \
@@ -297,14 +344,18 @@ constexpr int projection_count(int op) { return op == GateUp || op == GateQuant 
                     } \
                     auto activation = [&](int m) { \
                         int64_t index = int64_t(a_rows[m]) * weights.groups + original; \
-                        uint64_t bytes; \
-                        __builtin_memcpy(&bytes, __builtin_assume_aligned(weights.x + 8 * index, 8), 8); \
-                        uint8_t sb = weights.a_scale[index]; \
-                        uint16_t scale = use_scale_table ? scale_table[sb] : e4m3fn_scale_to_fp16_bits(sb); \
-                        return activation_operand(bytes, scale, lane); \
+                        if constexpr (Bf16Act) { \
+                            return bf16_activation_operand(weights.x_bf16 + index * 16, lane); \
+                        } else { \
+                            uint64_t bytes; \
+                            __builtin_memcpy(&bytes, __builtin_assume_aligned(weights.x + 8 * index, 8), 8); \
+                            uint8_t sb = weights.a_scale[index]; \
+                            uint16_t scale = use_scale_table ? scale_table[sb] : e4m3fn_scale_to_fp16_bits(sb); \
+                            return activation_operand(bytes, scale, lane); \
+                        } \
                     }; \
                     constexpr bool stream_acts = !Dump && P == 2 && MT == 4; \
-                    Fp16Fragment acts[MT], bs[P]; \
+                    Fragment<Bf16Act> acts[MT], bs[P]; \
                     if constexpr (!Dump && P == 2 && !stream_acts) { \
                         _Pragma("unroll") \
                         for (int m = 0; m < MT; ++m) acts[m] = activation(m); \
@@ -324,14 +375,14 @@ constexpr int projection_count(int op) { return op == GateUp || op == GateQuant 
                         } else { \
                             int si = (scale_index[proj] >> (parity ? 0 : 4)) & 15; \
                             auto sb = __shfl(int(lut[proj]), si, 16); \
-                            auto b = operand(weight_fp16_pairs(pair_lane<false>(mine), pair_lane<true>(mine), parity), sb, lane); \
+                            auto b = operand<Bf16Act>(weight_fp16_pairs(pair_lane<false>(mine), pair_lane<true>(mine), parity), sb, lane); \
                             if constexpr (stream_acts) bs[proj] = b; \
                             else { \
                                 _Pragma("unroll") \
                                 for (int m = 0; m < MT; ++m) { \
                                     if (P == 1 && m && 16 * m >= available) continue; \
                                     auto a = P == 2 ? acts[m] : activation(m); \
-                                    acc[proj][m] = wmma_f32_fp16(a, b, acc[proj][m]); \
+                                    acc[proj][m] = mma<Bf16Act>(a, b, acc[proj][m]); \
                                 } \
                             } \
                         } \
@@ -340,8 +391,8 @@ constexpr int projection_count(int op) { return op == GateUp || op == GateQuant 
                         _Pragma("unroll") \
                         for (int m = 0; m < MT; ++m) { \
                             auto a = activation(m); \
-                            acc[0][m] = wmma_f32_fp16(a, bs[0], acc[0][m]); \
-                            acc[1][m] = wmma_f32_fp16(a, bs[1], acc[1][m]); \
+                            acc[0][m] = mma<Bf16Act>(a, bs[0], acc[0][m]); \
+                            acc[1][m] = mma<Bf16Act>(a, bs[1], acc[1][m]); \
                         } \
                     } \
                 } \
@@ -427,11 +478,12 @@ constexpr int projection_count(int op) { return op == GateUp || op == GateQuant 
             } \
     }
 
-template<int L, int Op, int NT, int MT, bool Dump>
+template<int L, int Op, int NT, int MT, bool Dump, bool Bf16Act = false>
 __global__ __launch_bounds__(128) void kernel(Params launch, unsigned items) {
 #if defined(TESSERA_RDNA_GFX11) || defined(TESSERA_RDNA_GFX12)
     constexpr int P = projection_count(Op);
     static_assert(!Dump || Op == Down || Op == GateUp);
+    static_assert(!Bf16Act || (!Dump && Op != GateQuant));
     constexpr int size = 1 << L, bm = 16 * MT;
     extern __shared__ __align__(16) uint8_t table[];
     int tid = threadIdx.x, lane = tid % 32, wave = tid / 32;
@@ -450,7 +502,7 @@ __global__ __launch_bounds__(128) void kernel(Params launch, unsigned items) {
     const unsigned part_shift = Dump ? 0u : unsigned(__ffs(parts) - 1);
     const int per_slice = Dump ? 1 : (parts >> shift);
     auto* scale_table = reinterpret_cast<uint16_t*>(table + NT * size);
-    constexpr bool use_scale_table = has_scale_table(L, NT, MT, Dump);
+    constexpr bool use_scale_table = has_scale_table(L, NT, MT, Dump, Bf16Act);
     if constexpr (use_scale_table) {
         scale_table[tid] = e4m3fn_to_fp16_bits(tid);
         scale_table[tid + 128] = e4m3fn_to_fp16_bits(tid + 128);
@@ -465,7 +517,8 @@ __global__ __launch_bounds__(128) void kernel(Params launch, unsigned items) {
             begin = setup.offsets[e] + (range.item - setup.prefix[e]) * bm;
             end = setup.offsets[e + 1];
         }
-        int physical_expert = setup.table_experts == 1 ? 0 : e;
+        int physical_expert = setup.table_index ? setup.table_index[e] : (setup.table_experts == 1 ? 0 : e);
+        if (unsigned(physical_expert) >= unsigned(setup.table_experts)) __builtin_trap();
         if (physical_expert != loaded_expert) {
             if (loaded_expert >= 0) __syncthreads();
             auto src = setup.tables + int64_t(physical_expert) * NT * size;
@@ -510,9 +563,9 @@ __global__ __launch_bounds__(128) void kernel(Params launch, unsigned items) {
 #endif
 }
 
-template<int L, int Op, int NT, int MT>
+template<int L, int Op, int NT, int MT, bool Bf16Act = false>
 __global__ __launch_bounds__(launch_threads) void dense_kernel(Params launch, unsigned items, FastDiv div4t) {
-    static_assert(Op == Down || Op == GateUp || Op == GateQuant);
+    static_assert(Op == Down || Op == GateUp || (!Bf16Act && Op == GateQuant));
 #if defined(TESSERA_RDNA_GFX11) || defined(TESSERA_RDNA_GFX12)
     constexpr int P = projection_count(Op), size = 1 << L, bm = 16 * MT;
     extern __shared__ __align__(16) uint8_t table[];
@@ -525,7 +578,7 @@ __global__ __launch_bounds__(launch_threads) void dense_kernel(Params launch, un
     const unsigned part_shift = unsigned(__ffs(parts) - 1);
     const int per_slice = parts >> shift;
     auto* scale_table = reinterpret_cast<uint16_t*>(table + NT * size);
-    constexpr bool use_scale_table = has_scale_table(L, NT, MT, false);
+    constexpr bool use_scale_table = has_scale_table(L, NT, MT, false, Bf16Act);
     if constexpr (use_scale_table) {
         scale_table[tid] = e4m3fn_to_fp16_bits(tid);
         scale_table[tid + launch_threads] = e4m3fn_to_fp16_bits(tid + launch_threads);
@@ -636,11 +689,11 @@ __global__ void reduce_splits_token_sum(Params p, int splits, unsigned chunks, T
 #endif
 }
 
-template<int Op, int NT, int MT, bool Dump, bool Dense = false>
+template<int Op, int NT, int MT, bool Dump, bool Dense = false, bool Bf16Act = false>
 inline const void* window_kernel(int window) {
     #define RDNA_WINDOW(L) case L: \
-        if constexpr (Dense) return reinterpret_cast<const void*>(dense_kernel<L, Op, NT, MT>); \
-        else return reinterpret_cast<const void*>(kernel<L, Op, NT, MT, Dump>)
+        if constexpr (Dense) return reinterpret_cast<const void*>(dense_kernel<L, Op, NT, MT, Bf16Act>); \
+        else return reinterpret_cast<const void*>(kernel<L, Op, NT, MT, Dump, Bf16Act>)
     switch (window) {
         RDNA_WINDOW(10); RDNA_WINDOW(11); RDNA_WINDOW(12); RDNA_WINDOW(13); RDNA_WINDOW(14);
         default: return nullptr;
@@ -648,45 +701,51 @@ inline const void* window_kernel(int window) {
     #undef RDNA_WINDOW
 }
 
-template<int Op, int NT, bool Dense>
+template<int Op, int NT, bool Dense, bool Bf16Act = false>
 inline const void* tile_kernel(int window, int mt, bool dump) {
-    if constexpr (!Dense && (Op == Down || Op == GateUp))
+    if constexpr (!Bf16Act && !Dense && (Op == Down || Op == GateUp))
         if (dump) return window_kernel<Op, NT, 1, true>(window);
-    if (mt == 1) return window_kernel<Op, NT, 1, false, Dense>(window);
-    if (mt == 2) return window_kernel<Op, NT, 2, false, Dense>(window);
+    if (mt == 1) return window_kernel<Op, NT, 1, false, Dense, Bf16Act>(window);
+    if (mt == 2) return window_kernel<Op, NT, 2, false, Dense, Bf16Act>(window);
     if constexpr (has_mt4_kernel(projection_count(Op), NT))
-        if (mt == 4) return window_kernel<Op, NT, 4, false, Dense>(window);
+        if (mt == 4) return window_kernel<Op, NT, 4, false, Dense, Bf16Act>(window);
     return nullptr;
 }
 
-template<bool Dense>
+template<bool Dense, bool Bf16Act = false>
 inline const void* kernel_for(int window, Operation op, int nt, int mt, bool dump) {
     switch (op) {
         case Down:
-            if (nt == 1) return tile_kernel<Down, 1, Dense>(window, mt, dump);
+            if (nt == 1) return tile_kernel<Down, 1, Dense, Bf16Act>(window, mt, dump);
             break;
         case GateUp:
-            if (nt == 1) return tile_kernel<GateUp, 1, Dense>(window, mt, dump);
-            if (nt == 2) return tile_kernel<GateUp, 2, Dense>(window, mt, dump);
+            if (nt == 1) return tile_kernel<GateUp, 1, Dense, Bf16Act>(window, mt, dump);
+            if (nt == 2) return tile_kernel<GateUp, 2, Dense, Bf16Act>(window, mt, dump);
             break;
         case GateQuant:
+            if constexpr (Bf16Act) return nullptr;
             if (nt == 1) return tile_kernel<GateQuant, 1, Dense>(window, mt, false);
             if (nt == 2) return tile_kernel<GateQuant, 2, Dense>(window, mt, false);
             break;
         case DownPartials:
             if constexpr (!Dense)
-                if (nt == 1) return tile_kernel<DownPartials, 1, false>(window, mt, false);
+                if (nt == 1) return tile_kernel<DownPartials, 1, false, Bf16Act>(window, mt, false);
             break;
     }
     return nullptr;
 }
 
-inline const void* kernel_for(int window, Operation op, int nt, int mt, bool dump, bool dense) {
+inline const void* kernel_for(int window, Operation op, int nt, int mt, bool dump, bool dense, bool bf16_act = false) {
+    if (bf16_act) {
+        if (dump || op == GateQuant) return nullptr;
+        return dense ? kernel_for<true, true>(window, op, nt, mt, false)
+                     : kernel_for<false, true>(window, op, nt, mt, false);
+    }
     return dense ? kernel_for<true>(window, op, nt, mt, dump) : kernel_for<false>(window, op, nt, mt, dump);
 }
 
 inline hipError_t device_shape(int device, int window, int nt, int rows, int routes, int experts,
-                               int p, int groups, int bm, bool dump, LaunchShape& shape) {
+                               int p, int groups, int bm, bool dump, LaunchShape& shape, bool bf16_act = false) {
     if (p != 1 && p != 2) return hipErrorInvalidValue;
     struct Device {
         int wgps = 0, lds_per_cu = 0;
@@ -706,24 +765,25 @@ inline hipError_t device_shape(int device, int window, int nt, int rows, int rou
         info.gfx11 = is_gfx1151(props.gcnArchName);
     }
     auto occupancy = [&](int mt, bool dense) {
-        const void* fn = kernel_for(window, p == 1 ? Down : GateUp, nt, mt, dump, dense);
+        const void* fn = kernel_for(window, p == 1 ? Down : GateUp, nt, mt, dump, dense, bf16_act);
         if (!fn) { status = hipErrorInvalidValue; return 0; }
         int& alu = info.alu[fn];
         if (!alu) {
             status = hipOccupancyMaxActiveBlocksPerMultiprocessor(&alu, fn, launch_threads, 0);
             if (status != hipSuccess) return 0;
         }
-        int blocks = blocks_per_wgp(alu, info.lds_per_cu, int(dynamic_lds_bytes(window, nt, mt, dump)));
+        int blocks = blocks_per_wgp(alu, info.lds_per_cu, int(dynamic_lds_bytes(window, nt, mt, dump, bf16_act)));
         if (!blocks) status = hipErrorInvalidConfiguration;
         return blocks;
     };
-    shape = launch_shape(rows, routes, experts, p, groups, bm, dump, info.wgps, window, nt, info.gfx11, occupancy);
+    shape = launch_shape(rows, routes, experts, p, groups, bm, dump, info.wgps, window, nt, info.gfx11, occupancy, bf16_act);
     return status;
 }
 
 inline hipError_t launch(Params p, int projections, int tables, bool dump, hipStream_t stream,
                          LaunchShape shape, QuantOutput quant = {}, TokenOutput token = {}) {
     const bool want_quant = quant.codes || quant.scales;
+    if (p.bf16_act && (want_quant || dump || p.input_global != 1.f)) return hipErrorInvalidValue;
     if (want_quant && (quant_error(projections, p.rows, quant.global) ||
                        (tables != 1 && tables != 2) || dump || token.out))
         return hipErrorInvalidValue;
@@ -750,7 +810,7 @@ inline hipError_t launch(Params p, int projections, int tables, bool dump, hipSt
     const bool split_tokens = token.out && shape.splits > 1;
     const Operation op = quant.codes ? GateQuant : split_tokens ? DownPartials : projections == 1 ? Down : GateUp;
     const bool dense = use_dense_kernel(dump, p.prefix != nullptr, shape.tiles, shape.blocks);
-    const void* fn = kernel_for(p.window, op, tables, shape.mt, dump, dense);
+    const void* fn = kernel_for(p.window, op, tables, shape.mt, dump, dense, p.bf16_act);
     if (!fn) return hipErrorInvalidValue;
     const unsigned row_tiles = (unsigned(p.rows) + 63u) / 64u;
     unsigned items;
@@ -772,7 +832,7 @@ inline hipError_t launch(Params p, int projections, int tables, bool dump, hipSt
     } else if (split_tokens) {
         p.inverse = token.inverse;
     }
-    unsigned bytes = dynamic_lds_bytes(p.window, tables, shape.mt, dump);
+    unsigned bytes = dynamic_lds_bytes(p.window, tables, shape.mt, dump, p.bf16_act);
     if (!p.out_stride) p.out_stride = p.rows;
     p.split_capacity = shape.split_capacity;
     p.wgps = shape.wgps;
@@ -821,6 +881,14 @@ using Tensors = std::vector<at::Tensor>;
 using tessera::rdna::aligned;
 using tessera::rdna::require_planes;
 
+int scale_shift(const at::Tensor& plane, int64_t e, int64_t tiles, int64_t proj, int64_t groups) {
+    const auto sg = plane.dim() == 5 ? plane.size(3) : 0;
+    TORCH_CHECK(sg > 0 && groups % sg == 0 && (groups / sg == 1 || groups / sg == 2 || groups / sg == 4) &&
+                plane.sizes() == at::IntArrayRef({e, tiles, proj, sg, 32}) && plane.scalar_type() == at::kByte,
+                "invalid A4 scale shape: scale_plane needs [E,T,P,G or G/2 or G/4,32]");
+    return groups == sg ? 0 : groups / sg == 2 ? 1 : 2;
+}
+
 void run(const Tensors& wire, const Tensors& inputs, const Tensors& routing, at::Tensor out,
          int rows, int window, int top_k, float limit, float input_global, int routed_bm,
          const std::optional<at::Tensor>& out_scales, float output_global, bool sum_tokens,
@@ -833,13 +901,21 @@ void run(const Tensors& wire, const Tensors& inputs, const Tensors& routing, at:
     const c10::DeviceGuard guard(out.device());
     require_planes(wire, out); require_planes(inputs, out); require_planes(routing, out);
     tessera::rdna::require_disjoint_output(out, {&wire, &inputs, &routing});
-    tessera::rdna::require_fragment_extents(wire, 9, {16}, rows, window, 16);
+    const std::optional<at::Tensor> table_index = wire.size() == 10 ? std::make_optional(wire[9]) : std::nullopt;
+    tessera::rdna::require_fragment_extents(wire, table_index ? 10 : 9, {16}, rows, window, 16, bool(table_index));
     const auto& seeds = wire[1];
     const auto tables = aligned(wire[5], 16);
+    TORCH_CHECK(seeds.size(0) <= INT32_MAX && seeds.size(3) <= INT32_MAX / 16, "invalid A4 experts or groups");
     int e = seeds.size(0), proj = seeds.size(2), groups = seeds.size(3), nt = tables.size(1);
     const int64_t tiles = (rows - 1) / 64 + 1;
-    TORCH_CHECK(wire[6].sizes() == at::IntArrayRef({e, tiles, proj, groups, 32}) &&
-                wire[7].sizes() == at::IntArrayRef({e, proj, 16}) && wire[8].sizes() == at::IntArrayRef({e, proj}),
+    Params p{};
+    p.scale_shift = scale_shift(wire[6], e, tiles, proj, groups);
+    if (table_index) {
+        TORCH_CHECK(table_index->scalar_type() == at::kInt && table_index->sizes() == at::IntArrayRef({e}),
+                    "table_index must be contiguous int32 [E]");
+        p.table_index = static_cast<const int32_t*>(table_index->const_data_ptr());
+    }
+    TORCH_CHECK(wire[7].sizes() == at::IntArrayRef({e, proj, 16}) && wire[8].sizes() == at::IntArrayRef({e, proj}),
                 "invalid W4A4 scale shape");
     if (out_scales) {
         const char* error = quant_error(proj, rows, output_global);
@@ -851,7 +927,6 @@ void run(const Tensors& wire, const Tensors& inputs, const Tensors& routing, at:
     TORCH_CHECK(!shared || sum_tokens, "shared requires a token sum");
     TORCH_CHECK(std::isfinite(input_global) && input_global > 0, "input_global must be finite and positive in FP32");
     TORCH_CHECK(rows % 2 == 0 && top_k > 0 && (proj == 1 || proj == 2), "invalid W4A4 dimensions");
-    Params p{};
     p.seed_tiles = seeds.size(1); p.identity_table = identity_table;
     TORCH_CHECK(uintptr_t(wire[0].const_data_ptr()) % 16 == 0, "words must be 16-byte aligned");
     TORCH_CHECK(uintptr_t(seeds.const_data_ptr()) % 8 == 0, "seeds must be 8-byte aligned");
@@ -866,23 +941,33 @@ void run(const Tensors& wire, const Tensors& inputs, const Tensors& routing, at:
     QuantOutput quant{};
     TokenOutput token{};
     bool dump = inputs.empty();
+    p.bf16_act = inputs.size() == 1;
+    TORCH_CHECK(!p.bf16_act || (!out_scales && input_global == 1.f),
+                "BF16 activations require input_global=1 and BF16 output");
     if (dump) {
         TORCH_CHECK(out.sizes() == at::IntArrayRef({e, proj, rows, 16LL*groups}), "invalid dump shape");
         p.dump = out.mutable_data_ptr<uint8_t>();
     } else {
-        TORCH_CHECK(inputs.size() == 2 && out.dim() == 2 && out.size(1) == (out_scales ? rows / 2 : rows),
+        TORCH_CHECK((p.bf16_act || inputs.size() == 2) && out.dim() == 2 && out.size(1) == (out_scales ? rows / 2 : rows),
                     "invalid W4A4 output shape");
         const int factor = sum_tokens ? top_k : 1;
         TORCH_CHECK(out.size(0) <= INT32_MAX / factor && (sum_tokens || out.size(0) % top_k == 0),
                     "invalid W4A4 route count");
         p.routes = out.size(0) * factor;
         int m = p.a_row_mode ? p.routes : p.routes / top_k;
-        TORCH_CHECK(inputs[0].sizes() == at::IntArrayRef({m, 8LL*groups}) && inputs[0].scalar_type() == at::kByte,
-                    "activation codes require uint8 [input rows, K/2]");
-        TORCH_CHECK(inputs[1].sizes() == at::IntArrayRef({m, groups}) && inputs[1].scalar_type() == at::kByte,
-                    "activation scales require uint8 [input rows, K/16]");
-        x = aligned(inputs[0], 8);
-        p.x = x.mutable_data_ptr<uint8_t>(); p.a_scale = inputs[1].mutable_data_ptr<uint8_t>();
+        if (p.bf16_act) {
+            TORCH_CHECK(inputs[0].sizes() == at::IntArrayRef({m, 16LL*groups}) &&
+                        inputs[0].scalar_type() == at::kBFloat16 && uintptr_t(inputs[0].const_data_ptr()) % 16 == 0,
+                        "BF16 activations require 16-byte aligned bfloat16 [input rows, K]");
+            p.x_bf16 = reinterpret_cast<const uint16_t*>(inputs[0].const_data_ptr());
+        } else {
+            TORCH_CHECK(inputs[0].sizes() == at::IntArrayRef({m, 8LL*groups}) && inputs[0].scalar_type() == at::kByte,
+                        "activation codes require uint8 [input rows, K/2]");
+            TORCH_CHECK(inputs[1].sizes() == at::IntArrayRef({m, groups}) && inputs[1].scalar_type() == at::kByte,
+                        "activation scales require uint8 [input rows, K/16]");
+            x = aligned(inputs[0], 8);
+            p.x = x.mutable_data_ptr<uint8_t>(); p.a_scale = inputs[1].mutable_data_ptr<uint8_t>();
+        }
         if (out_scales) {
             TORCH_CHECK(out.scalar_type() == at::kByte, "output codes must have uint8 dtype");
             TORCH_CHECK(!out_scales->is_neg(), "RDNA output scales must not be a lazy negative view");
@@ -916,7 +1001,7 @@ void run(const Tensors& wire, const Tensors& inputs, const Tensors& routing, at:
     LaunchShape shape;
     // The BF16 producer sets the split order for both fused outputs.
     C10_HIP_CHECK(device_shape(out.device().index(), window, nt, rows, p.routes, e, proj, groups,
-                               routed_bm, dump, shape));
+                               routed_bm, dump, shape, p.bf16_act));
     TORCH_CHECK(!shape.tiles || valid_producer_grid(shape.blocks, shape.splits),
                 "RDNA W4A4 launch produced invalid grid blocks=", shape.blocks, " splits=", shape.splits);
     const int expected_parts = dump ? 1 : canonical_parts(rows, groups);
@@ -961,15 +1046,15 @@ void gather(const Tensors& wire, const at::Tensor& ids, at::Tensor out, int rows
                 wire[3].sizes() == at::IntArrayRef({1, groups + 1}) && wire[3].scalar_type() == at::kInt &&
                 wire[4].sizes() == at::IntArrayRef({2}) && wire[4].scalar_type() == at::kLong &&
                 wire[5].sizes() == at::IntArrayRef({1, 1, 1LL << window}) && wire[5].scalar_type() == at::kByte &&
-                wire[6].sizes() == at::IntArrayRef({1, tiles, 1, groups, 32}) && wire[6].scalar_type() == at::kByte &&
                 wire[7].sizes() == at::IntArrayRef({1, 1, 16}) && wire[7].scalar_type() == at::kByte &&
                 wire[8].sizes() == at::IntArrayRef({1, 1}) && wire[8].scalar_type() == at::kFloat,
                 "W4A4 gather needs a one-expert, one-projection stack with 16-byte aligned words, 8-byte aligned seeds, "
                 "one table and even rows");
+    Params p{};
+    p.scale_shift = scale_shift(wire[6], 1, tiles, 1, groups);
     auto g = tessera::rdna::gather_args(ids, out, rows, groups, wire[0].numel(),
                                         {wire[0], wire[1], wire[2], wire[3], wire[4],
                                          wire[5], wire[6], wire[7], wire[8]});
-    Params p{};
     p.seed_tiles = seed_tiles; p.identity_table = identity_table;
     p.words = wire[0].mutable_data_ptr<int32_t>(); p.seeds = wire[1].mutable_data_ptr<int16_t>();
     p.kperm = wire[2].mutable_data_ptr<int32_t>(); p.rate_offsets = wire[3].mutable_data_ptr<int32_t>();

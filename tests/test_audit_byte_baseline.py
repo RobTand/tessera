@@ -686,6 +686,10 @@ def test_rdna_routed_stacks_hold_each_table_once_at_the_exporters_price():
     """Real encoded units: one shared table, or two when one down wire's table differs by one
     bit, and the bytes held are the bytes the exporter prices over its own table keys."""
     result = _load().rdna_routed_table_hashes()
+    bank = "rdna-routed-e2m1-indexed/"
+    assert result[bank + "w2_reads_w13"] and result[bank + "tables"] == [[2, 1, 1 << 14]] * 2
+    assert result[bank + "indices"] == [[0, 1, 0], [1, 0, 1]]
+    assert result[bank + "resident_bytes"] == result[bank + "priced_bytes"]
     for family in ("value", "e4m3", "e2m1"):
         shared, one_bit = (f"rdna-routed-{family}-{condition}/" for condition in ("shared", "one_bit"))
         for label in (shared, one_bit):
@@ -1457,3 +1461,13 @@ def test_initial_lut_preserves_price_and_served_values_after_transforms():
         assert price.payload_bpp == cached.bpp
         assert price.wire_bpp * cached.params == 8 * len(cached.blob)
         assert torch.equal(read_unit_artifact(cached.blob), read_unit_artifact(fresh.blob))
+
+
+@pytest.mark.parametrize("half", (32, 64))
+def test_a4_wide_scale_bytes_round_trip(half):
+    result = _load().fragment_a4_hashes(half)
+    for group in ("gate_up", "down"):
+        label = f"fragment-a4-{group}/"
+        assert result[label + "rdna_a4_resident_bytes"] == result[label + "rdna_a4_priced_bytes"]
+        assert result[label + "rdna_a4_decode"] == result[label + "reference"]
+        assert result[label + "rdna_a4_restored_body"] == result[label + "body"]

@@ -182,7 +182,7 @@ def expand_scale_indices(indices: torch.Tensor, scale_group_k: int, *, dim: int 
 
 def _compact_scale_nibbles(metadata: ParsedMetadata, *, r0: int, r1: int,
                            c0: int, c1: int, device,
-                           scratch: "dict | None" = None) -> torch.Tensor:
+                           scratch: "dict | None" = None, expand=True) -> torch.Tensor:
     """The LUT refinement plane as ``pack_scale_nibbles`` writes it, gathered
     from the packed 4-bit words over the rank-local rectangle.
 
@@ -204,7 +204,7 @@ def _compact_scale_nibbles(metadata: ParsedMetadata, *, r0: int, r1: int,
     even = _nibble_at(packed, base)
     odd = _nibble_at(packed, base + groups_parent)
     pairs = ((even << 4) | odd).to(torch.uint8).t().contiguous()
-    if metadata.manifest.scale_grid is not None:
+    if expand and metadata.manifest.scale_grid is not None:
         pairs = expand_scale_indices(pairs, half, dim=0)
     return pairs.reshape(-1)
 
@@ -767,9 +767,10 @@ class WindowLutUnit:
 def prepare_window_lut_compact(wire: CompactWire, *, rows=None, cols=None,
                                device="cuda",
                                scratch: "dict | None" = None,
-                               tail: int = TILE_ROWS) -> WindowLutUnit:
+                               tail: int = TILE_ROWS, preserve_groups=False) -> WindowLutUnit:
     """A LUT-plane window unit (E2M1x2) -> :class:`WindowLutUnit`.
 
+    With ``preserve_groups``, keep each H6 scale index once for RDNA.
     The cut is validated by :func:`require_compact_cut` (weight rows, whole
     tuples).  Refused by name: a body other than WINDOW, a plane other than
     LUT, a grid other than the E2M1 pair grid, a post-decode transform, and
@@ -808,20 +809,20 @@ def prepare_window_lut_compact(wire: CompactWire, *, rows=None, cols=None,
         diagonals=metadata.has_diagonals, rotation=metadata.rotation)
     (r0, r1), (c0, c1) = require_compact_cut(wire, rows, cols)
     half = int(metadata.manifest.geometry.half_weights)
-    if (c1 - c0) % half:
+    if c0 % half or (c1 - c0) % half:
         raise GrammarError(f"{c1 - c0} columns is not a whole number of {half}-wide scale groups")
     device = torch.device(device)
     codes = served_table_row(metadata).to(device=device)
     rep = _repack_window_compact(metadata, (r0, r1), (c0, c1), device, scratch, tail=tail)
     state = _window_cut_state(metadata, r0, c0, c1, device, scratch).to(torch.int32)
     plane = _compact_scale_nibbles(metadata, r0=r0, r1=r1, c0=c0, c1=c1,
-                                   device=device, scratch=scratch)
+                                   device=device, scratch=scratch, expand=not preserve_groups)
     return WindowLutUnit(
         rep=rep, codes=codes, scale_plane=plane,
         scale_lut=lp.lut_scale_bytes(metadata.scale_lut, device),
         global_scale=float(metadata.manifest.scale_plane.global_scale),
         window_bits=int(metadata.manifest.window_bits), rows=r1 - r0, cols=c1 - c0,
-        arity=int(grid.arity), half=16 if metadata.manifest.scale_grid else half,
+        arity=int(grid.arity), half=16 if metadata.manifest.scale_grid and not preserve_groups else half,
         initial_state=state, row_offset=r0)
 
 

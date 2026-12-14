@@ -880,6 +880,8 @@ def require_activation_execution(declared: Mapping, target: str) -> None:
 
 
 def window_nvfp4_two_term(declared: Mapping, target: str, mode: str) -> bool:
+    if declared["activation_contract"] == BF16_ACTIVATION_CONTRACT:
+        return False
     return _window_two_term(declared, target, mode, NVFP4_T2)
 
 
@@ -1006,19 +1008,27 @@ def require_head_admission(scheme, prefix, grid, source_shape, *, body, plane, s
 
 
 def checked_activation_map(family, fields, target, contract=None):
-    """Require positive runtime support for every declared binding."""
+    """Check each binding against the supplied contract or the local serving implementation."""
     from .contract import PAYLOAD_FAMILY_BY_ROUTE, cached_serving_contract
 
     bindings = module_activation_operators(family, fields, target)
     tied = fields.get("structure") == STRUCTURE_TIED_VOCAB
-    if tied and NVFP4_T2 in (bindings.values() if bindings else (fields.get("activation_contract"),)):
-        raise ValueError(f"{target}: tied_vocab does not support activation_contract {NVFP4_T2!r}")
+    if tied and family == TESSERA_NVFP4:
+        for operator in bindings.values() if bindings else (fields.get("activation_contract"),):
+            if operator in (NVFP4_T2, BF16_ACTIVATION_CONTRACT):
+                raise ValueError(f"{target}: tied_vocab does not support activation_contract {operator!r}")
     if bindings:
         platforms = (contract if contract is not None else cached_serving_contract())["lane_eligibility"]["platforms"]
         payload = PAYLOAD_FAMILY_BY_ROUTE[family]
         for token, operator in bindings.items():
             # The tied projection takes the high term from the T2 quantizer on both backends.
             required = FP8_T2 if tied and operator == FP8_T1_UNFLOORED else operator
+            if (contract is None and family == TESSERA_NVFP4 and operator == BF16_ACTIVATION_CONTRACT and not tied
+                    and token in platforms and launch_pairs(family, platform=token, activation_contract=operator,
+                                                           structure=fields.get("structure", STRUCTURE_DENSE),
+                                                           include_experimental=True)):
+                # Local RDNA dispatch support does not qualify an export or a runtime cell.
+                continue
             if required not in platforms.get(token, {}).get("activation_contracts", {}).get(payload, ()):
                 raise ValueError(f"{target}: platform {token!r} does not support {operator!r} for {payload}")
     return bindings
@@ -1237,14 +1247,14 @@ def _per_weight_q256(root: int, arity: int, target: str, name: str) -> int:
     return root // int(arity)
 
 
-def _role_expected(declared: Mapping, member, member_q256: int) -> dict:
+def _role_expected(declared: Mapping, member, member_q256: int, *, half=GROUP_SIZE) -> dict:
     """What the sidecar promises THIS role -- its own rung, not the module's."""
     expected = {"grid": declared["grid"], "body": declared["body"], "plane": declared["plane"],
                 "q256": int(member_q256), "rows": member.rows,
                 "columns": declared["columns"],
                 "span": ROUTES[declared["family"]]["span"]}
     if declared["family"] == TESSERA_NVFP4:
-        expected.update(window_bits=ROUTES[TESSERA_NVFP4]["window_bits"], half=GROUP_SIZE)
+        expected.update(window_bits=ROUTES[TESSERA_NVFP4]["window_bits"], half=half)
     return expected
 
 
@@ -1298,7 +1308,7 @@ def _dense_unit_ids(source, roles):
 
 
 def _parse_container(blob: bytes, declared: Mapping, target: str, device="cpu",
-                     expect_bytes=None, *, compact=False, memo=None, shared_tables=None) -> list:
+                     expect_bytes=None, *, compact=False, memo=None, shared_tables=None, rdna=False) -> list:
     """Check the same role facts and source identities for both readers.
 
     ``shared_tables`` (sha256 hex -> bytes) supplies a minor-9 member's ALPHABET."""
@@ -1327,7 +1337,10 @@ def _parse_container(blob: bytes, declared: Mapping, target: str, device="cpu",
         }
         if declared["family"] == TESSERA_NVFP4:
             actual.update(window_bits=int(manifest.window_bits), half=int(geometry.half_weights))
-        _require_role_facts(actual, _role_expected(declared, member, member_q256), target, member.name)
+            if rdna and (actual["half"] not in (16, 32, 64) or geometry.columns % actual["half"]):
+                raise ValueError(f"{target}: invalid RDNA half={actual['half']} for {geometry.columns} columns")
+        half = geometry.half_weights if rdna else GROUP_SIZE
+        _require_role_facts(actual, _role_expected(declared, member, member_q256, half=half), target, member.name)
         unit_id = manifest.branch.unit_id
         if "logical_expert" in declared:
             _require_expert_identity(unit_id, declared["logical_expert"], member.name,
@@ -1375,7 +1388,7 @@ def _require_expert_identity(unit_id: str, logical: int, role: str, target: str,
 
 
 def parse_compact_blob_for_scheme(blob: bytes, scheme: Mapping, target: str,
-                                  device="cuda", *, lm_head: bool = False, shared_tables=None, platform=None) -> list:
+                                  device="cuda", *, lm_head: bool = False, shared_tables=None, platform=None, rdna=False) -> list:
     """The compact twin of ``parse_tessera_blob_for_scheme``: a module's fused
     container, validated against the scheme it declares, with no weight plane
     expanded and no reference decode.  ``[(role, CompactWire)]``.
@@ -1385,12 +1398,12 @@ def parse_compact_blob_for_scheme(blob: bytes, scheme: Mapping, target: str,
     """
     declared = validate_tessera_scheme(scheme, target, lm_head=lm_head, platform=platform)
     return _parse_container(blob, declared, target, device, declared["wire_bytes"], compact=True,
-                            shared_tables=shared_tables)
+                            shared_tables=shared_tables, rdna=rdna)
 
 
 def parse_compact_tessera_expert_blob(blob: bytes, declared_role: Mapping, target: str,
                                       device="cpu", memo: "dict | None" = None,
-                                      shared_tables=None) -> list:
+                                      shared_tables=None, rdna=False) -> list:
     """The compact twin of ``parse_tessera_expert_blob``, signature for signature.
 
     ``declared_role`` is one entry of :func:`expert_role_declarations`.  The
@@ -1407,7 +1420,7 @@ def parse_compact_tessera_expert_blob(blob: bytes, declared_role: Mapping, targe
             f"group's declared wire_stride={stride} -- the parameter row it was copied into "
             "ends before the blob does, so this is truncated data rather than a shorter read")
     return _parse_container(blob, declared_role, target, device, compact=True, memo=memo,
-                            shared_tables=shared_tables)
+                            shared_tables=shared_tables, rdna=rdna)
 
 
 def expert_role_declarations(declared_group: Mapping, *,

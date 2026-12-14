@@ -51,7 +51,7 @@ def test_launch_geometry(rd, tmp_path):
     subprocess.run([exe], check=True)
 
 
-def sample(steps, n=134, l=14, seed=1):
+def sample(steps, n=134, l=14, seed=1, half=16):
     torch = pytest.importorskip("torch")
     from tessera.compact_prep import WindowLutUnit
     from tessera.decode import replay_window
@@ -64,10 +64,10 @@ def sample(steps, n=134, l=14, seed=1):
     body = torch.stack([torch.randint(1 << r, (n // 2,), generator=rng) for r in rates], -1)
     initial = torch.randint(1 << l, (k,), generator=rng)
     tab = torch.randint(256, (1 << l,), dtype=torch.uint8, generator=rng)
-    scales = torch.randint(16, (n, len(steps)), generator=rng)
+    scales = torch.randint(16, (n, k // half), generator=rng)
     lut = torch.arange(0x30, 0x40, dtype=torch.uint8)
-    unit = WindowLutUnit(pack_bitstream(body, rates), tab, pack_scale_nibbles(scales, n, k),
-                         lut, 0.5 * seed, l, n, k, 2, 16, initial.int(), 0)
+    unit = WindowLutUnit(pack_bitstream(body, rates), tab, pack_scale_nibbles(scales, n, k, half),
+                         lut, 0.5 * seed, l, n, k, 2, half, initial.int(), 0)
     pairs = torch.cat([tab[replay_window(b, l, r, s)] for r, b, s in
                        zip(steps, body.split(16, -1), initial.split(16))], -1)
     codes = torch.stack((pairs >> 4, pairs & 15), 1).reshape(n, k)
@@ -92,7 +92,7 @@ def test_all_rates_and_physical_storage(rd, l):
             for p in range(2):
                 packed = wire.scale_plane[e, :, p].transpose(0, 1).reshape(len(first), -1)
                 plane = torch.stack((packed >> 4, packed & 15), -1).flatten(1)[:, :a.rows]
-                assert torch.equal(wire.scale_lut[e, p][plane.long()], scale.T[wire.kperm[e].long()])
+                assert torch.equal(wire.scale_lut[e, p][plane.long()], scale.T)
         opts = dict(projection_group="gate_up", window_bits=l, tables_per_expert=1 + distinct)
         rates = [a.rep.rates, b.rep.rates]
         physical = sum(t.untyped_storage().nbytes() for t in wire.planes())
@@ -421,7 +421,10 @@ def test_gfx1201_gfx1151_entry_points(rd):
     down = rd.repack_a4_unit(pairs[0][0]).to("cuda")
     gu = rd.repack_a4_stack([(pairs[0][0], pairs[1][0])]).to("cuda")
     assert torch.equal(rd.dense(down, ac, sc, input_global=2.).cpu(), projections[0].bfloat16())
+    bf = (a / 2).bfloat16().cuda()
+    assert torch.equal(rd.dense_bf16(down, bf).cpu(), projections[0].bfloat16())
     acts = [activate(*projections[i:i+2]) for i in (0, 2)]
+    assert torch.equal(rd.dense_gate_up_bf16(gu, bf, limit=1.75).cpu(), acts[0])
     # At 33 rows the last BM=32 item has one live row and a whole padded M tile.
     for rows in (16, 33, m):
         actual = rd.dense_gate_up(gu, ac[:rows], sc[:rows], input_global=2., limit=1.75)
@@ -430,16 +433,19 @@ def test_gfx1201_gfx1151_entry_points(rd):
     down = rd.repack_a4_stack([(pairs[i][0],) for i in (0, 2)]).to("cuda")
     expected = torch.stack([acts[ids.flatten()[f]][f // top] for f in order])
     assert torch.equal(rd.routed_gate_up(gu, ac, sc, routes, input_global=2., limit=1.75).cpu(), expected)
+    assert torch.equal(rd.routed_gate_up_bf16(gu, bf, routes, limit=1.75).cpu(), expected)
     token = (order // top).cuda()
     actual = rd.routed_down(down, ac[token], sc[token], routes, input_global=2.)
     flat = torch.stack([(projections[2 * ids.flatten()[f]][f // top] * rw.flatten()[f]).bfloat16()
                         for f in range(m * top)])
     assert torch.equal(actual.cpu(), flat)
+    assert torch.equal(rd.routed_down_bf16(down, bf[token], routes).cpu(), flat)
     total = flat.reshape(m, top, -1).float().sum(1).bfloat16()
     assert torch.equal(rd.token_sum(actual, top).cpu(), total)
     shared = torch.linspace(-2, 2, total.numel()).reshape_as(total).bfloat16()
     gpu_shared = shared.cuda()
     assert torch.equal(rd.token_sum_shared(actual, gpu_shared, top).cpu(), total + shared)
+    assert torch.equal(rd.routed_down_sum_bf16(down, bf[token], routes, shared=gpu_shared).cpu(), total + shared)
     for negative in (gpu_shared.neg(), torch._neg_view(gpu_shared)):
         summed = rd.routed_down_sum(down, ac[token], sc[token], routes, input_global=2., shared=negative)
         assert torch.equal(summed.cpu(), total - shared)
@@ -479,6 +485,7 @@ def test_routed_projections_replay_new_experts(rd):
     experts = [replace(unit, global_scale=(e + 1) / 1024) for e in range(4)]
     gu = rd.repack_a4_stack([(u, u) for u in experts]).to("cuda")
     down = rd.repack_a4_stack([(u,) for u in experts]).to("cuda")
+    bank = rd.repack_a4_stack([(u,) for u in experts], table_index=(1, 0, 1, 0)).to("cuda")
     ids = torch.zeros((4, 1), device="cuda", dtype=torch.int32)
     rw = torch.ones_like(ids, dtype=torch.float32)
     codes = torch.full((4, 512), 0x22, device="cuda", dtype=torch.uint8)
@@ -488,7 +495,8 @@ def test_routed_projections_replay_new_experts(rd):
         routes = rd.route(ids, rw, len(experts))
         gate = rd.routed_gate_up(gu, codes, scales, routes)
         ac, sc = e2m1_group16_ue4m3_static(gate, 1.)
-        return routes.superblocks(16), gate, rd.routed_down(down, ac, sc, routes)
+        return (routes.superblocks(16), gate, rd.routed_down(down, ac, sc, routes),
+                rd.routed_down_sum_bf16(bank, gate, routes))
 
     skew = project()
     graph = torch.cuda.CUDAGraph()
@@ -980,3 +988,37 @@ def test_topk_route_pack_matches_reference(rd):
     if not torch.version.hip or not torch.cuda.is_available():
         pytest.skip("requires a ROCm device")
     _rdna_route_checks.topk_matches_reference(rd)
+
+
+@pytest.mark.parametrize("half", [16, 32, 64])
+def test_original_scale_groups_across_sorted_slots(rd, half):
+    torch = pytest.importorskip("torch")
+    from tessera.alphabet import E2M1_VALUES
+
+    unit, codes, scales = sample((7, 1, 6, 2, 5, 3, 8, 4), half=half)
+    wire = rd.repack_a4_unit(unit)
+    assert wire.half == half and wire.scale_plane.shape == (1, 3, 1, 128 // half, 32)
+    assert rd.resident_bytes(unit.rows, unit.rep.rates, projection_group="down", window_bits=14,
+                             half=half) == rd.prepared_bytes(wire)
+    ids = torch.tensor([133, 64, 65, 0, 63])
+    values = torch.tensor(E2M1_VALUES)[codes.long()]
+    scale = scales.view(torch.float8_e4m3fn).float().repeat_interleave(half, dim=1)
+    assert torch.equal(rd.gather(ids, wire), (values * scale * unit.global_scale)[ids].bfloat16())
+    other = replace(unit, half=32 if half == 16 else 16)
+    for stack in ([(unit, other)], [(unit,), (other,)]):
+        with pytest.raises(GrammarError, match="half"):
+            rd.repack_a4_stack(stack)
+
+
+def test_bf16_operand_boundary(rd, monkeypatch):
+    torch = pytest.importorskip("torch")
+    wire = rd.repack_a4_unit(sample((4,), n=16)[0])
+    x = torch.zeros(2, 16, dtype=torch.bfloat16)
+    monkeypatch.setattr(rd, "_extension", lambda *_: pytest.fail("loaded before validation"))
+    for bad in (x.half(), x.reshape(1, -1), x[:, ::2], x.to("meta"), torch.zeros(33).bfloat16()[1:].view_as(x)):
+        with pytest.raises(GrammarError, match="activation"):
+            rd.dense_bf16(wire, bad)
+    with pytest.raises(GrammarError, match="overlap"):
+        rd.dense_bf16(wire, x, out=x)
+    with pytest.raises(GrammarError, match="negative"):
+        rd.dense_bf16(wire, x, out=x.clone()._neg_view())
