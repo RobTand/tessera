@@ -11,6 +11,7 @@ import os
 from concurrent.futures import ThreadPoolExecutor
 import threading
 from typing import Mapping, NamedTuple, Sequence
+from weakref import WeakKeyDictionary
 
 import torch
 
@@ -18,13 +19,14 @@ from .alphabet import (
     GAUSSIAN_SOURCE, SERIALISABLE_GRIDS, PayloadGrid, build_forest,
 )
 from .decode import _weights_from_codes
-from .encode import EncodedUnit, InitialLutScales, encode_units
+from .encode import EncodedUnit, InitialLutScales, _refit_checks, _tensor_binding, encode_units
 from .errors import GrammarError
 from .grammar import Q256_UNIT, bresenham_rate_schedule, importance_rate_schedule
 from .activation_source import (
     DEFAULT_LDLQ_BLOCK,
     _check_full_refit_metric,
     _check_hessian_diag,
+    check_row_weight,
     column_importance_tensor,
     validate_column_importance_scores,
 )
@@ -349,6 +351,155 @@ def _stage_framing_planes(units):
     return framed
 
 
+def _batch_inputs(names, per_unit, ldl, hessian_diag, refit_metric, trailing, row_weight):
+    """Split each unit's tensors from settings that must agree across the batch."""
+    count = len(names)
+    values = (ldl, hessian_diag, refit_metric, trailing, row_weight)
+    if per_unit is None:
+        inputs = {}
+        for key, seq in zip(_PER_UNIT_KEYS, values):
+            if key in ("hessian_diag", "row_weight") and isinstance(seq, torch.Tensor):
+                raise GrammarError(f"{key}: expected a per-unit sequence of 1-D tensors, got a bare Tensor")
+            entries = [None] * count if seq is None else list(seq)
+            if len(entries) != count:
+                raise GrammarError(f"{key}: {len(entries)} entries for {count} units -- a per-unit "
+                                   "argument is one entry per weight, in order")
+            inputs[key] = entries
+        return inputs, {}
+    if any(value is not None for value in values):
+        raise ValueError("per_unit carries each unit's tensors. Pass one spelling, not both")
+    mappings = [dict(m) for m in per_unit]
+    if len(mappings) != count:
+        raise ValueError(f"{len(mappings)} per_unit mappings for {count} weights")
+    inputs = {key: [m.pop(key, None) for m in mappings] for key in _PER_UNIT_KEYS}
+    for key in sorted(set().union(*mappings)):
+        if key not in SHARED_PER_UNIT_SETTINGS:
+            raise GrammarError(f"per_unit carries keys this entry point does not route: {key!r}")
+        missing = [name for name, m in zip(names, mappings) if key not in m]
+        if missing:
+            raise GrammarError(f"per_unit[{key!r}] is missing for {missing!r} but present for another unit")
+        if any(m[key] != mappings[0][key] for m in mappings[1:]):
+            raise GrammarError(f"per_unit[{key!r}] differs across the batch. Split the batch")
+    return inputs, mappings[0]
+
+
+def _score_inputs(weights, inputs, block, rotation, with_diagonals):
+    return [dict(weight=w, ldl_block=block, rotation=rotation, with_diagonals=with_diagonals,
+                 **{k: seq[i] for k, seq in inputs.items() if k != "refit_metric_trailing"})
+            for i, w in enumerate(weights)]
+
+
+def _check_score_metrics(names, inputs):
+    by_device = {}
+    for name, args in zip(names, inputs):
+        cols = args["weight"].shape[1]
+        diag = args["hessian_diag"]
+        if diag is not None:
+            d = _check_hessian_diag(diag, cols, name=name)
+            by_device.setdefault(d.device, []).append((d.isfinite() & (d >= 0)).all())
+        _check_full_refit_metric(args["refit_metric"], cols, name=name)
+    for flags in by_device.values():
+        if not torch.stack(flags).all():
+            raise GrammarError("hessian_diag must contain finite non-negative values")
+
+
+def _host_scores(inputs):
+    """Copy the scores and validation flags to the host in one batch."""
+    scored = []
+    for i, args in enumerate(inputs):
+        computed = column_importance_tensor(**args)
+        if computed is not None:
+            scored.append((i, *computed))
+    rows = [None] * len(inputs)
+    if scored:
+        packed = torch.stack([torch.cat((s, (d.isfinite() & (d >= 0)).all().to(s.dtype).view(1)))
+                              for _, s, d in scored]).detach().cpu().tolist()
+        for (i, _, diag), row in zip(scored, packed):
+            valid = validate_column_importance_scores(row[:-1], diag, diag_ok=bool(row[-1]))
+            if valid is not None:
+                rows[i] = tuple(valid)
+    return rows
+
+
+def _score_binding(*, ldl_block, rotation, with_diagonals, **tensors):
+    def bind(t):
+        if t is None:
+            return None
+        if not isinstance(t, torch.Tensor) or t.layout != torch.strided or t.is_inference():
+            raise GrammarError("column_importance requires strided tensors with version counters")
+        return _tensor_binding(t)
+
+    if type(ldl_block) is not int or type(with_diagonals) is not bool or type(rotation) is not RotationState:
+        raise GrammarError("column_importance needs an integer block, a RotationState and a diagonal flag")
+    return (ldl_block, rotation, with_diagonals, *(bind(t) for t in tensors.values()))
+
+
+def _column_importance_handles():
+    # Keep the scores and binding together. A caller cannot replace one field.
+    entries = WeakKeyDictionary()
+
+    @dataclass(frozen=True, eq=False, repr=False)
+    class ColumnImportanceScores:
+        """Validated FP64 scores for one unchanged unit. None selects the uniform schedule."""
+
+        __slots__ = ("__weakref__",)
+
+        @property
+        def scores(self) -> tuple[float, ...] | None:
+            return entries[self][1]
+
+    def issue(binding, scores):
+        handle = ColumnImportanceScores()
+        entries[handle] = binding, scores
+        return handle
+
+    def consume(handle, inputs):
+        entry = entries.get(handle) if type(handle) is ColumnImportanceScores else None
+        if entry is None or entry[0] != _score_binding(**inputs):
+            raise GrammarError("column_importance differs from the weight, calibration or transform")
+        return entry[1]
+
+    return ColumnImportanceScores, issue, consume
+
+
+ColumnImportanceScores, _issue_scores, _consume_scores = _column_importance_handles()
+
+
+@torch.no_grad()
+def prepare_column_importance_scores(
+    weights: Sequence[torch.Tensor], *, per_unit=None, ldl=None, ldl_block=DEFAULT_LDLQ_BLOCK,
+    hessian_diag=None, refit_metric=None, row_weight=None, rotation=RotationState.NONE,
+    with_diagonals=False,
+) -> tuple[ColumnImportanceScores, ...]:
+    """Prepare one vector per matrix for reuse across fractional rates.
+
+    Pass the tuple as column_importance to encode_linears_planes or one entry to
+    encode_linear_planes. Keep all input storage unchanged until the last encode.
+    Integer rates check the bindings and keep their original schedules.
+    """
+    weights = list(weights)
+    if not weights or any(w.ndim != 2 or not w.numel() or w.shape != weights[0].shape
+                          or w.device != weights[0].device for w in weights):
+        raise GrammarError("column_importance needs same-shape nonempty matrices on one device")
+    names = ["unit"] * len(weights)
+    inputs, settings = _batch_inputs(names, per_unit, ldl, hessian_diag, refit_metric, None, row_weight)
+    block = settings.get("ldl_block", ldl_block)
+    rows, cols = weights[0].shape
+    args = _score_inputs(weights, inputs, block, rotation, with_diagonals)
+    bindings = [_score_binding(**a) for a in args]
+    _check_score_metrics(names, args)
+    for a in args:
+        factor, metric = a["ldl"], a["refit_metric"]
+        if factor is not None and (block < 1 or cols % block or factor.shape != (cols, cols)):
+            raise GrammarError("column_importance needs an LDL factor and block that fit the columns")
+        check_row_weight(a["row_weight"], rows)
+        if metric is not None:
+            for valid, message in _refit_checks(metric, cols, "refit_metric"):
+                if not valid:
+                    raise GrammarError(message)
+    return tuple(_issue_scores(key, row) for key, row in zip(bindings, _host_scores(args)))
+
+
 def encode_linears_planes(
     weights: "Sequence[torch.Tensor]",
     *,
@@ -364,6 +515,7 @@ def encode_linears_planes(
     scale_grid: str | None = None,
     scale_headroom: float = 1.0,
     initial_lut_scales: Sequence[InitialLutScales] | None = None,
+    column_importance: Sequence[ColumnImportanceScores] | None = None,
     rotation: RotationState = RotationState.NONE,
     with_diagonals: bool = False,
     completion: "int | None" = 0,
@@ -430,59 +582,20 @@ def encode_linears_planes(
     for name, weight in zip(names, weights):
         if weight.ndim != 2:
             raise ValueError(f"{name}: expected a 2-D weight, got {tuple(weight.shape)}")
-    if per_unit is not None:
-        if (
-            ldl is not None
-            or hessian_diag is not None
-            or refit_metric is not None
-            or refit_metric_trailing is not None
-            or row_weight is not None
-        ):
-            raise ValueError(
-                "per_unit carries each unit's ldl / hessian_diag / refit_metric / "
-                "refit_metric_trailing / row_weight; pass one spelling, not both"
-            )
-        per_unit = [dict(m) for m in per_unit]
-        if len(per_unit) != count:
-            raise ValueError(f"{len(per_unit)} per_unit mappings for {count} weights")
-        ldl = [m.pop("ldl", None) for m in per_unit]
-        hessian_diag = [m.pop("hessian_diag", None) for m in per_unit]
-        refit_metric = [m.pop("refit_metric", None) for m in per_unit]
-        refit_metric_trailing = [m.pop("refit_metric_trailing", None) for m in per_unit]
-        row_weight = [m.pop("row_weight", None) for m in per_unit]
-        for key in sorted(set().union(*(m.keys() for m in per_unit))):
-            missing = [name for name, m in zip(names, per_unit) if key not in m]
-            if missing:
-                raise GrammarError(
-                    f"per_unit[{key!r}] is missing for {missing!r} but present "
-                    "for another unit. Shared settings must be explicit in "
-                    "every mapping or omitted from every mapping"
-                )
-        shared: dict = {}
-        for name, m in zip(names, per_unit):
-            for key, value in m.items():
-                if key not in shared:
-                    shared[key] = (name, value)
-                elif shared[key][1] != value:
-                    raise GrammarError(
-                        f"per_unit[{key!r}] differs across the batch: {name} "
-                        f"has {value!r}, {shared[key][0]} has {shared[key][1]!r}. "
-                        "The joined trellis runs one schedule, so an encoder "
-                        "setting is one value per batch -- split the batch"
-                    )
-        unknown = set(shared) - SHARED_PER_UNIT_SETTINGS
-        if unknown:
-            raise GrammarError(
-                f"per_unit carries keys this entry point does not route: "
-                f"{sorted(unknown)}; it accepts what ActivationSource.for_unit "
-                f"returns ({sorted(SHARED_PER_UNIT_SETTINGS | set(_PER_UNIT_KEYS))})"
-            )
-        if "ldl_block" in shared:
-            ldl_block = shared["ldl_block"][1]
-        if "refit_reach_floor" in shared:
-            refit_reach_floor = shared["refit_reach_floor"][1]
-        if "refit_gauss_seidel" in shared:
-            refit_gauss_seidel = shared["refit_gauss_seidel"][1]
+    inputs, settings = _batch_inputs(names, per_unit, ldl, hessian_diag, refit_metric,
+                                     refit_metric_trailing, row_weight)
+    ldl_block = settings.get("ldl_block", ldl_block)
+    refit_reach_floor = settings.get("refit_reach_floor", refit_reach_floor)
+    refit_gauss_seidel = settings.get("refit_gauss_seidel", refit_gauss_seidel)
+    score_inputs = _score_inputs(weights, inputs, ldl_block, rotation, with_diagonals)
+    if column_importance is not None:
+        if not isinstance(column_importance, Sequence) or len(column_importance) != count:
+            raise GrammarError("column_importance needs one entry per weight")
+        scores = [_consume_scores(handle, args) for handle, args in zip(column_importance, score_inputs)]
+    else:
+        _check_score_metrics(names, score_inputs)
+    for name, w, trailing in zip(names, weights, inputs["refit_metric_trailing"]):
+        _check_full_refit_metric(trailing, w.shape[1], name=name, field="refit_metric_trailing")
     # Compute the encoder identity here, before any encode and on the calling
     # thread, rather than leaving ``build_unit_artifact`` to trigger it from
     # wherever the last unit happens to finish.  The fixture encodes are torch
@@ -507,95 +620,24 @@ def encode_linears_planes(
     window_bits, window_seed = recipe.window_bits, recipe.window_seed
     window_sigma, channel_sigma = recipe.window_sigma, recipe.channel_sigma
     source_sigma = channel_sigma if scale_plane is ScalePlaneKind.CHANNEL else None
-    ldl_seq = [None] * count if ldl is None else list(ldl)
-    if isinstance(hessian_diag, torch.Tensor):
-        raise GrammarError(
-            "hessian_diag: expected a per-unit sequence of 1-D tensors, got a bare Tensor"
-        )
-    hessian_diag_seq = [None] * count if hessian_diag is None else list(hessian_diag)
-    if len(hessian_diag_seq) != count:
-        raise GrammarError(
-            f"hessian_diag: {len(hessian_diag_seq)} entries for {count} units -- a per-unit "
-            "argument is one entry per weight, in order"
-        )
-    metric_seq = [None] * count if refit_metric is None else list(refit_metric)
-    trailing_seq = (
-        [None] * count if refit_metric_trailing is None else list(refit_metric_trailing)
-    )
-    if isinstance(row_weight, torch.Tensor):
-        raise GrammarError(
-            "row_weight: expected a per-unit sequence of 1-D tensors, got a bare Tensor"
-        )
-    rw_seq = [None] * count if row_weight is None else list(row_weight)
-    by_device: dict[torch.device, list[torch.Tensor]] = {}
-    for name, weight, diag in zip(names, weights, hessian_diag_seq):
-        if diag is not None:
-            checked = _check_hessian_diag(diag, weight.shape[1], name=name)
-            by_device.setdefault(checked.device, []).append((checked.isfinite() & (checked >= 0)).all())
-    # Validate full Hessians before column allocation. The encoder also
-    # accepts direct calls and checks both metric shapes in working precision.
-    for field, seq in (("refit_metric", metric_seq), ("refit_metric_trailing", trailing_seq)):
-        if len(seq) == count:
-            for name, weight, metric in zip(names, weights, seq):
-                _check_full_refit_metric(metric, weight.shape[1], name=name, field=field)
-    for flags in by_device.values():
-        if not torch.stack(flags).all():
-            raise GrammarError("hessian_diag must contain finite non-negative values")
     rates, forests = _plan_for(grid, q256, columns, body, source_sigma)
     if body is BodyKind.WINDOW and completion not in (None, 0):
         raise GrammarError(f"{names[0]}: a window body has no completion axis")
     rates_arg: "tuple[int, ...] | list[tuple[int, ...]]" = rates
     if (
         len(set(rates)) > 1
-        and len(ldl_seq) == count
-        and len(metric_seq) == count
-        and len(rw_seq) == count
         and all(w.shape == (rows, columns) for w in weights)
         and len({str(w.device) for w in weights}) == 1
-        and all(l is not None for l in ldl_seq)
+        and all(l is not None for l in inputs["ldl"])
         and not (with_diagonals and scale_plane in (ScalePlaneKind.CHANNEL, ScalePlaneKind.MX))
     ):
         root = Fraction(q256 * grid.arity, 256)
         cap = body_rate_cap(body, grid)
-        scored: list[tuple[int, torch.Tensor, torch.Tensor]] = []
-        for i in range(count):
-            computed = column_importance_tensor(
-                weights[i],
-                ldl=ldl_seq[i],
-                ldl_block=ldl_block,
-                hessian_diag=hessian_diag_seq[i],
-                refit_metric=metric_seq[i],
-                row_weight=rw_seq[i],
-                rotation=rotation,
-                with_diagonals=with_diagonals,
-            )
-            if computed is not None:
-                scored.append((i, computed[0], computed[1]))
-        if scored:
-            packed = (
-                torch.stack(
-                    [
-                        torch.cat(
-                            [s, (d.isfinite() & (d >= 0)).all().to(s.dtype).unsqueeze(0)]
-                        )
-                        for _, s, d in scored
-                    ]
-                )
-                .detach()
-                .cpu()
-                .tolist()
-            )
-            per_unit_rates = [rates] * count
-            for (i, _, d_col), row in zip(scored, packed):
-                s_host, diag_ok = row[:-1], bool(row[-1])
-                valid = validate_column_importance_scores(s_host, d_col, diag_ok=diag_ok)
-                if valid is not None:
-                    per_unit_rates[i] = importance_rate_schedule(root, valid, cap=cap)
-            rates_arg = (
-                per_unit_rates[0]
-                if count == 1 or len(set(per_unit_rates)) == 1
-                else per_unit_rates
-            )
+        if column_importance is None:
+            scores = _host_scores(score_inputs)
+        schedules = [rates if row is None else importance_rate_schedule(root, list(row), cap=cap)
+                     for row in scores]
+        rates_arg = schedules[0] if len(set(schedules)) == 1 else schedules
     verification_scales = [] if verify else None
     units = encode_units(
         weights, forests, rates_arg, code, _verification_scales=verification_scales,
@@ -606,13 +648,13 @@ def encode_linears_planes(
         trellis_weighting=trellis_weighting,
         body=body, window_bits=window_bits, window_seed=window_seed,
         window_sigma=window_sigma, channel_sigma=channel_sigma,
-        ldl=ldl, ldl_block=ldl_block, refit_metric=refit_metric,
-        refit_metric_trailing=refit_metric_trailing,
+        ldl=inputs["ldl"], ldl_block=ldl_block, refit_metric=inputs["refit_metric"],
+        refit_metric_trailing=inputs["refit_metric_trailing"],
         refit_reach_floor=refit_reach_floor,
         refit_gauss_seidel=refit_gauss_seidel,
         refit_lut_exact=refit_lut_exact,
         refit_coupled_landing=refit_coupled_landing,
-        row_weight=row_weight,
+        row_weight=inputs["row_weight"],
     )
     # The manifest declares bits per code. The rung prices each of its arity positions.
     device = weights[0].device
@@ -702,6 +744,7 @@ def encode_linear_planes(
     scale_grid: str | None = None,
     scale_headroom: float = 1.0,
     initial_lut_scales: InitialLutScales | None = None,
+    column_importance: ColumnImportanceScores | None = None,
     rotation: RotationState = RotationState.NONE,
     with_diagonals: bool = False,
     completion: "int | None" = 0,
@@ -796,6 +839,7 @@ def encode_linear_planes(
         [weight], stamp=stamp, grid=grid, q256=q256, names=[name], code=code, group=group,
         half=half, scale_group_k=scale_group_k, scale_grid=scale_grid, scale_headroom=scale_headroom,
         initial_lut_scales=None if initial_lut_scales is None else [initial_lut_scales],
+        column_importance=None if column_importance is None else [column_importance],
         rotation=rotation, with_diagonals=with_diagonals,
         completion=completion, verify=verify, scale_refit=scale_refit,
         span=span, scale_plane=scale_plane, trellis_weighting=trellis_weighting,

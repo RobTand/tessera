@@ -68,6 +68,7 @@ from .diagonals import (
     apply_diagonals,
     apply_rotation,
     fit_diagonals,
+    _LDL_FINITE_ERROR, _ldl_feedback_check, _remember_ldl, _tensor_binding,
     ldl_diagonals_match,
     require_ldl_diagonal,
     undo_diagonals,
@@ -3110,10 +3111,7 @@ def _initial_lut_steps(work, half, peak, headroom, scale_grid, batched):
 def _lut_binding(weight, grid, half, headroom, scale_grid, rotation, with_diagonals):
     if weight.is_inference():
         raise GrammarError("initial_lut_scales requires a weight with a version counter")
-    # Retain the storage to prevent address reuse. Views of a batched weight
-    # can be new Python objects on each call.
-    return (weight.device, weight.dtype, weight.shape, weight.stride(), weight.storage_offset(),
-            weight.untyped_storage(), weight.data_ptr(), weight.is_neg(), weight._version,
+    return (*_tensor_binding(weight),
             grid, _grid_peak(grid), half, headroom, scale_grid, rotation, with_diagonals, _LUT_LANDING)
 
 
@@ -3736,7 +3734,7 @@ def _encode_unit_steps(
         row_weight32 = shared_row_weight(row_weight, fitted.sv if fitted else None).to(device)
     checks = [(work.isfinite().all(), "nonfinite weights are refused: no scale plane has a "
                                       "word that says a block held NaN or inf")]
-    ldl_factor = None
+    ldl_factor = signature = None
     if ldl is not None:
         if ldl.shape != (cols, cols):
             raise GrammarError(
@@ -3756,11 +3754,11 @@ def _encode_unit_steps(
         key = ("ldl", id(ldl))
         if key not in _shared_tables:
             factor = ldl.to(device=device, dtype=torch.float32)
-            blocks = cols // ldl_block
-            finite = factor.isfinite().reshape(blocks, ldl_block, blocks, ldl_block).all(dim=(1, 3))
-            _shared_tables[key] = factor, ~((~finite).tril(-1).any())
-        ldl_factor, valid = _shared_tables[key]
-        checks.append((valid, "LDL feedback blocks must be finite in float32"))
+            valid, signature = _ldl_feedback_check(factor, ldl_block)
+            _shared_tables[key] = factor
+            if valid is not None:
+                checks.append((valid, _LDL_FINITE_ERROR))
+        ldl_factor = _shared_tables[key]
     for field, metric in (("refit_metric", refit_metric), ("refit_metric_trailing", refit_metric_trailing)):
         key = ("metric", id(metric))
         if metric is not None and key not in _shared_tables:
@@ -3771,6 +3769,8 @@ def _encode_unit_steps(
         yield request
     else:
         _run_finite_checks([request])
+    if signature is not None and ldl_factor is ldl:
+        _remember_ldl(ldl, ldl_block, signature)
 
     peak = _grid_peak(grid)
     scale_plane = ScalePlaneKind(scale_plane)

@@ -388,19 +388,43 @@ _validated_ldls = {}
 _ldl_lock = threading.RLock()  # GC can call forget while this thread holds the lock.
 
 
+def _tensor_binding(tensor):
+    """Retain the storage so a new allocation cannot reuse its address."""
+    storage = tensor.untyped_storage()
+    return (storage, storage.nbytes(), tensor.data_ptr(), tensor.storage_offset(), tensor.shape,
+            tensor.stride(), tensor.dtype, tensor.device, tensor.is_neg(), tensor._version)
+
+
 def _ldl_signature(ldl):
-    return (ldl.shape, ldl.dtype, ldl.device, ldl.stride(), ldl.data_ptr(), ldl._version)
+    if (ldl.dtype == torch.float32 and ldl.layout == torch.strided and ldl.is_contiguous()
+            and not ldl.is_neg() and not ldl.is_inference()):
+        return _tensor_binding(ldl)
 
 
-def checked_ldl_for_encode(ldl, block, *, clone=False):
-    """Publish a checked factor. A held factor stays private to its source."""
-    require_ldl_diagonal(ldl, block)
-    if clone or ldl.is_inference():
-        # A caller can mutate the result through a view, even in inference mode.
-        # Allocate a normal tensor so these writes increment its version.
-        grad = torch.is_grad_enabled()
-        with torch.inference_mode(False), torch.set_grad_enabled(grad):
-            ldl = ldl.clone()
+def _ldl_entry(ldl):
+    with _ldl_lock:
+        entry = _validated_ldls.get(id(ldl))
+    return entry if entry is not None and entry[0]() is ldl else None
+
+
+_LDL_FINITE_ERROR = "LDL feedback blocks must be finite in float32"
+
+
+def _ldl_feedback_check(factor, block):
+    """Return the pending flag and its input signature. Only feedback blocks matter."""
+    signature = _ldl_signature(factor)
+    entry = _ldl_entry(factor)
+    if entry is not None and entry[1:3] == (block, signature):
+        return None, None
+    blocks = factor.shape[0] // block
+    finite = factor.isfinite().reshape(blocks, block, blocks, block).all(dim=(1, 3))
+    return ~((~finite).tril(-1).any()), signature
+
+
+def _remember_ldl(ldl, block, signature, *, produced=False):
+    """Publish only after both the identity and FP32 feedback checks pass."""
+    if signature is None or signature != _ldl_signature(ldl):
+        return
     key = id(ldl)
 
     def forget(ref):
@@ -408,9 +432,26 @@ def checked_ldl_for_encode(ldl, block, *, clone=False):
             if _validated_ldls.get(key, (None,))[0] is ref:
                 del _validated_ldls[key]
 
-    entry = weakref.ref(ldl, forget), block, _ldl_signature(ldl)
     with _ldl_lock:
-        _validated_ldls[key] = entry
+        old = _ldl_entry(ldl)
+        produced = produced or (old is not None and old[3])
+        _validated_ldls[key] = weakref.ref(ldl, forget), block, signature, produced
+
+
+def checked_ldl_for_encode(ldl, block, *, clone=False):
+    """Check a produced factor once. Its private clones inherit both checks."""
+    require_ldl_diagonal(ldl, block)
+    valid, signature = _ldl_feedback_check(ldl.float(), block)
+    if valid is not None:
+        if not valid:
+            raise GrammarError(_LDL_FINITE_ERROR)
+        _remember_ldl(ldl, block, signature, produced=True)
+    if clone or ldl.is_inference():
+        # Even a write in inference mode must advance the caller's version.
+        grad = torch.is_grad_enabled()
+        with torch.inference_mode(False), torch.set_grad_enabled(grad):
+            ldl = ldl.clone()
+        _remember_ldl(ldl, block, _ldl_signature(ldl), produced=True)
     return ldl
 
 
@@ -419,13 +460,12 @@ def ldl_diagonals_match(factors, block):
     unchecked = []
     other_block = None
     for ldl in factors:
-        with _ldl_lock:
-            entry = _validated_ldls.get(id(ldl))
-        if entry is not None and entry[0]() is ldl:
-            if entry[1] != block:
-                other_block = entry[1]
-            elif ldl.layout == torch.strided and entry[2] == _ldl_signature(ldl):
+        entry = _ldl_entry(ldl)
+        if entry is not None:
+            if entry[1] == block and entry[2] == _ldl_signature(ldl):
                 continue
+            if entry[1] != block and entry[3]:
+                other_block = entry[1]
         unchecked.append(ldl)
     if not unchecked:
         return True

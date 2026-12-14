@@ -512,7 +512,8 @@ def test_repeated_planes_reuse_one_ldl_check_and_write_the_same_bytes(dense, mon
             assert checks == [8]
             for w, kw, blob in zip(weights, raw, cached):
                 assert encode_linear_planes(w, **kwargs, **kw)[0].blob == blob
-            assert checks == [8, 8, 8]
+            # Only the first raw factor passed the joined check. Inference copies have no version.
+            assert checks == ([8, 8, 8] if inference else [8, 8])
             checks.clear()
 
 
@@ -602,3 +603,52 @@ def test_a_capture_written_before_the_marker_still_loads(tmp_path):
 def test_an_explicit_fit_marker_loads(tmp_path):
     assert ActivationSource.from_capture(
         _payload(tmp_path, "fit.pt", hessian_role="fit"))
+
+
+def test_ldl_feedback_scan_follows_the_checked_storage(dense, monkeypatch):
+    from tessera.alphabet import E4M3_GRID
+    from tessera.linear_encoding import encode_linear_planes
+
+    source = _source(dense[0], refit_objective="plain")
+    w = torch.randn(16, 4, generator=torch.Generator().manual_seed(11))
+    scans = []
+    finite = torch.Tensor.isfinite
+
+    def count(t):
+        if t.shape == (4, 4) and t.dtype == torch.float32:
+            scans.append(t.data_ptr())
+        return finite(t)
+
+    def encode(ldl, q=768, block=2):
+        return encode_linear_planes(w, stamp=lambda: None, grid=E4M3_GRID, q256=q,
+                                    window_bits=6, group=4, half=2, scale_refit=0,
+                                    ldl=ldl, ldl_block=block)[0].blob
+
+    with source.hessians:
+        def factor():
+            return source.for_unit("a.weight", 4, scale_plane=ScalePlaneKind.CHANNEL)["ldl"]
+
+        original = factor()
+        raw = original.clone()
+        rates = (512, 768, 1024, 512, 768, 1024)
+        monkeypatch.setattr(torch.Tensor, "isfinite", count)
+        expected = [encode(raw, q) for q in rates]
+        assert scans == [raw.data_ptr()]
+        assert [encode(factor(), q) for q in rates] == expected
+        assert scans == [raw.data_ptr()]
+        with pytest.raises(GrammarError, match="block_ldl at block 2"):
+            encode(original, block=1)
+        for changed, value in ((raw, float("inf")), (original, float("nan"))):
+            changed[3, 0] = value
+            with pytest.raises(GrammarError, match="feedback blocks must be finite"):
+                encode(changed)
+        with torch.inference_mode():
+            unversioned = factor().clone()
+        for other in (unversioned, factor().double(), factor().T, torch._neg_view(-factor())):
+            scans.clear()
+            assert encode(other) == encode(other)
+            assert len(scans) == 2
+        overflow = factor().double()
+        overflow[3, 0] = 1e100
+        with pytest.raises(GrammarError, match="feedback blocks must be finite"):
+            encode(overflow)

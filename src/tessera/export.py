@@ -72,6 +72,7 @@ from .wire_recipes import (
 from .linear_encoding import (
     DEFAULT_CODE, DEFAULT_GROUP, DEFAULT_HALF, DEFAULT_SCALE_REFIT, DEFAULT_TRELLIS_WEIGHTING,
     ExportedUnit, SHARED_PER_UNIT_SETTINGS, _plan_for, plan_cache_bound,
+    ColumnImportanceScores, prepare_column_importance_scores,
 )
 from . import linear_encoding
 
@@ -81,6 +82,8 @@ __all__ = [
     "DEFAULT_SCALE_PLANE",
     "ExportReport",
     "ExportedUnit",
+    "ColumnImportanceScores",
+    "prepare_column_importance_scores",
     "WireRecipe",
     "wire_recipe",
     "served_recipe",
