@@ -1,0 +1,122 @@
+{
+  "schema": "tessera.v83_lm_head_live_serve.v1",
+  "arm": "e4m3-t1-lm-head",
+  "tessera": "1.89.0",
+  "checkpoint_sidecars": {
+    "config.json": "ac66c7301d07cb647895447bcd92599869b5cb0488e6b7d7bc1d26c54759b97b",
+    "tessera_serving_manifest.json": "c66a10058607b536f769e6b98967bb25f508e909d831507ebd49d1420636019a",
+    "tessera_shared_alphabets.safetensors": "60da783a0341d9c79c7af1fe8ddd45668d2a36bd49d62ef4ad8949619922f4c1"
+  },
+  "tessera_commit": "46de4f36c438fa23753fc10764795c7d1257b837",
+  "serving_image": "192.168.1.107:5000/prismaquant/spark-vllm-nccl230@sha256:008bfe7b637722ea22255f2149c19755faee6a14bac58c1e2f9f9d9c1db8e61e",
+  "load_seconds": 115.53,
+  "manifest_head_bytes": 256293924,
+  "live_cuda_bytes": 256293924,
+  "post_forward_delta_bytes": 0,
+  "residency_before": {
+    "lm_head_class": "ParallelLMHead",
+    "lm_head_quant_method": "TesseraFp8LinearMethod",
+    "lm_head_unique_cuda_bytes": 256293924,
+    "lm_head_storages": 8
+  },
+  "residency_after": {
+    "lm_head_class": "ParallelLMHead",
+    "lm_head_quant_method": "TesseraFp8LinearMethod",
+    "lm_head_unique_cuda_bytes": 256293924,
+    "lm_head_storages": 8
+  },
+  "decode_tokens": [
+    350,
+    1186,
+    314,
+    279
+  ],
+  "decode_records": [
+    {
+      "kind": "dense",
+      "policy": "TESSERA_FP8:resident",
+      "symbol": "tessera::fused_window_dense",
+      "tile_m": 0,
+      "shape": "M1:N248320:K2048",
+      "contract": "fp8_per_token_dynamic",
+      "num_terms": 1,
+      "state": "served",
+      "reason": null,
+      "decoder": "native_fused_window_dense_e4m3mma",
+      "platform": "sm_121",
+      "kernel_schedule": "tessera::fused_window_dense"
+    },
+    {
+      "kind": "dense",
+      "policy": "TESSERA_FP8:resident",
+      "symbol": "tessera::fused_window_dense",
+      "tile_m": 0,
+      "shape": "M1:N248320:K2048",
+      "contract": "fp8_per_token_dynamic",
+      "num_terms": 1,
+      "state": "served",
+      "reason": null,
+      "decoder": "native_fused_window_dense_e4m3mma",
+      "platform": "sm_121",
+      "kernel_schedule": "tessera::fused_window_dense"
+    },
+    {
+      "kind": "dense",
+      "policy": "TESSERA_FP8:resident",
+      "symbol": "tessera::fused_window_dense",
+      "tile_m": 0,
+      "shape": "M1:N248320:K2048",
+      "contract": "fp8_per_token_dynamic",
+      "num_terms": 1,
+      "state": "served",
+      "reason": null,
+      "decoder": "native_fused_window_dense_e4m3mma",
+      "platform": "sm_121",
+      "kernel_schedule": "tessera::fused_window_dense"
+    },
+    {
+      "kind": "dense",
+      "policy": "TESSERA_FP8:resident",
+      "symbol": "tessera::fused_window_dense",
+      "tile_m": 0,
+      "shape": "M1:N248320:K2048",
+      "contract": "fp8_per_token_dynamic",
+      "num_terms": 1,
+      "state": "served",
+      "reason": null,
+      "decoder": "native_fused_window_dense_e4m3mma",
+      "platform": "sm_121",
+      "kernel_schedule": "tessera::fused_window_dense"
+    }
+  ],
+  "batch_tokens": [
+    [
+      57487
+    ],
+    [
+      117
+    ],
+    [
+      123
+    ],
+    [
+      114
+    ]
+  ],
+  "batch_records": [
+    {
+      "kind": "dense",
+      "policy": "TESSERA_FP8:resident",
+      "symbol": "tessera::fused_window_dense",
+      "tile_m": 0,
+      "shape": "M4:N248320:K2048",
+      "contract": "fp8_per_token_dynamic",
+      "num_terms": 1,
+      "state": "served",
+      "reason": null,
+      "decoder": "native_fused_window_dense_e4m3mma",
+      "platform": "sm_121",
+      "kernel_schedule": "tessera::fused_window_dense"
+    }
+  ]
+}
