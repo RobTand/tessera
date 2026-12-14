@@ -27,11 +27,14 @@ def isa(text, name, end):
 
 
 def k_loop(ops):
-    """The shortest backward-branch range that holds a WMMA is the innermost K-loop."""
+    """The shortest backward-branch range that holds a WMMA and encloses no inner WMMA loop."""
     labels = {op[:-1]: i for i, op in enumerate(ops) if op.endswith(":")}
-    loops = [ops[labels[op.split()[-1]]:i] for i, op in enumerate(ops)
+    loops = [(labels[op.split()[-1]], i) for i, op in enumerate(ops)
              if op.startswith(("s_branch", "s_cbranch")) and labels.get(op.split()[-1], i) < i]
-    return min((loop for loop in loops if any(op.startswith("v_wmma") for op in loop)), key=len, default=[])
+    wmma_loops = [(start, end) for start, end in loops if any(op.startswith("v_wmma") for op in ops[start:end])]
+    headers = {start for start, _ in wmma_loops}
+    inner = [ops[start:end] for start, end in wmma_loops if not any(start < h < end for h in headers)]
+    return min(inner, key=len, default=[])
 
 
 def main():
