@@ -9076,6 +9076,23 @@ The exporter writes the resolved ID into the module manifest and the config grou
 The loader supplies the family's legacy ID when an older scheme omits the field.
 The compile identity includes the SHA-256 digest of the sorted mapping from checkpoint targets to activation operators.
 
+**Closed platform maps.** A plan entry can give `activation_operators`, a nonempty map from platform tokens to operator IDs.
+For example, a module can select `e2m1_group16_ue4m3_dynamic_t2` on `sm_121` and `e2m1_group16_ue4m3_static` on `gfx1201`.
+Each platform must support the selected quantizer for the payload family. Fused members and expert groups must agree on the map.
+The exporter checks every binding before it encodes a head, an embedding or a tied vocabulary.
+For a head, export and part assembly check the dense cell, rank shape and required lanes on each platform.
+Assembly also checks the sealed map and each platform's layout against the wire.
+A tied FP8 projection can use both terms of the T2 quantizer or only its high term. The map keeps the exact operator ID.
+A tied NVFP4 projection requires the static operator.
+The exporter copies the map into the manifest and the scheme. Both part records must include
+`activation_contract` for the operator used to price resident bytes.
+Different operators require an explicit `--target-platform` for pricing. Offline readers can omit the platform if all values agree.
+The plugin probes the serving device and requires an exact key, even for a one-entry map.
+Once vLLM initializes its parallel groups, the plugin checks that participating TP ranks agree on the operator for each mapped target.
+EP ranks also check routed targets.
+The checkpoint requires `tessera_activation_v1` if any declared operator requires it.
+Existing single-operator checkpoints keep their original fields and defaults.
+
 A checkpoint that selects either T2 operator uses the vLLM quantization method
 `tessera_activation_v1`. T1-only checkpoints use `tessera`. vLLM registers both
 names with `TesseraConfig`. A reader registered only for `tessera` rejects a T2
@@ -9087,7 +9104,9 @@ Cached export verifies the same original weight and calibration identities for
 both choices. Changing only the activation contract reuses every dense
 `.wire_bytes` and expert `.wire` payload. Static NVFP4 writes one FP32
 `trellis_input_global_scale` per dense module and one `input_global_scale` per
-expert projection. Dynamic NVFP4 omits these tensors and their donor requirements.
+expert projection. The exporter includes these tensors if any mapped platform needs them.
+T2 loaders validate and release the portable scales. They use dynamic multipliers for execution.
+Dynamic-only NVFP4 omits these tensors and their donor requirements.
 If the source checkpoint contains a scale with the same name, the exporter
 takes the static value from the calibrated donor or omits the dynamic sidecar.
 For the same weight layout, each dense rank keeps one FP32 weight multiplier per

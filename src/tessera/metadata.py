@@ -10,7 +10,8 @@ from typing import Any, Mapping
 from . import SUPPORTED_QUANT_METHODS
 from .activation_operators import (
     ACTIVATION_OPERATORS, BF16_ACTIVATION_CONTRACT, FP8_ACTIVATION_CONTRACT, FP8_T1_UNFLOORED, FP8_T2,
-    NVFP4_ACTIVATION_CONTRACT, NVFP4_T2,
+    NVFP4_ACTIVATION_CONTRACT, NVFP4_T2, activation_quant_method as activation_quant_method,
+    normalize_activation_operator_map, resolve_activation_operator,
 )
 from .source_descriptor import (
     FUSED, GLM_FUSED, MOE_OWNER, MOE_ROUTER, QWEN4_FUSED, SEPARATE_QKV_ARCHITECTURES,
@@ -642,20 +643,28 @@ def dense_native_library(family: str, fields: Mapping, target: str) -> str | Non
     return library
 
 
-def routed_native_library(family: str, fields: Mapping, target: str) -> str | None:
+def routed_native_library(family: str, fields: Mapping, target: str, *, platform: str | None = None) -> str | None:
     """A missing library uses the historical offline table price for this family."""
     library = fields.get("native_library")
-    if family == TESSERA_FP8 and fields.get("activation_contract") == FP8_T2:
-        if library != REGDIRECT_LIBRARY:
+    operator = (module_activation_contract(family, fields, target, platform=platform)
+                if "activation_operators" in fields else fields.get("activation_contract"))
+    if family == TESSERA_FP8:
+        # Without a singular price, the library can belong to either declared route.
+        priced = ((fields["activation_contract"],) if "activation_contract" in fields
+                  else fields.get("activation_operators", {}).values())
+        if library == REGDIRECT_LIBRARY and FP8_T2 in priced:
+            return library if operator == FP8_T2 else _WINDOW_LIBRARIES[family][0]
+        if FP8_T2 in priced and FP8_ACTIVATION_CONTRACT not in priced:
             raise ValueError(f"{target}: {FP8_T2} requires native_library={REGDIRECT_LIBRARY!r}, got {library!r}")
-        return library
     if library is None:
-        return None if family == TESSERA_NVFP4 else _WINDOW_LIBRARIES[family][0]
-    return dense_native_library(family, fields, target)
+        library = None if family == TESSERA_NVFP4 else _WINDOW_LIBRARIES[family][0]
+    else:
+        library = dense_native_library(family, fields, target)
+    return REGDIRECT_LIBRARY if family == TESSERA_FP8 and operator == FP8_T2 else library
 
 
-def module_activation_contract(family: str, fields: Mapping, target: str) -> str:
-    """Resolve a legacy omission and require a compatible operator."""
+def module_activation_selection(family: str, fields: Mapping, target: str) -> str | dict[str, str]:
+    """Validate the full declaration before selecting a platform."""
     if family not in ROUTES:
         raise ValueError(f"{target}: unknown activation_contract family {family!r}")
     route = ROUTES[family]
@@ -667,29 +676,50 @@ def module_activation_contract(family: str, fields: Mapping, target: str) -> str
         choices = (FP8_T1_UNFLOORED, FP8_T2) if tied else (*choices, FP8_T1_UNFLOORED)
         if tied:
             default = FP8_T1_UNFLOORED
+    bindings = None
+    if "activation_operators" in fields:
+        bindings = normalize_activation_operator_map(fields["activation_operators"], allowed_operators=choices,
+                                                     target=target)
+        choices = tuple(dict.fromkeys(bindings.values()))
+        default = choices[0] if len(choices) == 1 else None
     operator = fields.get("activation_contract", default)
-    if operator not in choices:
+    if ("activation_contract" in fields or bindings is None) and operator not in choices:
         raise ValueError(f"{target}: activation_contract {operator!r} is invalid for {family}; "
                          f"expected one of {choices}")
     groups = fields.get("groups", {})
     if isinstance(groups, Mapping):
         for name, group in groups.items():
-            if isinstance(group, Mapping) and group.get("activation_contract", operator) != operator:
+            if not isinstance(group, Mapping):
+                continue
+            if "activation_operators" in group and (not bindings or group["activation_operators"] != bindings):
+                raise ValueError(f"{target} group {name!r}: activation_operators disagree with the stack")
+            if "activation_contract" in group and (operator is None or group["activation_contract"] != operator):
                 raise ValueError(f"{target} group {name!r}: activation_contract={group['activation_contract']!r} "
                                  f"disagrees with the stack's {operator!r}")
-    return operator
+    return bindings or operator
 
 
-def requires_input_global_scale(operator: str) -> bool:
+def module_activation_operators(family: str, fields: Mapping, target: str) -> dict[str, str] | None:
+    selection = module_activation_selection(family, fields, target)
+    return selection if isinstance(selection, dict) else None
+
+
+def module_activation_contract(family: str, fields: Mapping, target: str, *, platform: str | None = None) -> str:
+    selection = module_activation_selection(family, fields, target)
+    if isinstance(selection, str):
+        return selection
+    if platform is not None:
+        return resolve_activation_operator(selection, platform, target=target)
+    operators = set(selection.values())
+    if len(operators) != 1:
+        raise ValueError(f"{target}: activation_operators requires an explicit platform")
+    return operators.pop()
+
+
+def requires_input_global_scale(operator: str | Mapping[str, str]) -> bool:
+    if isinstance(operator, Mapping):
+        return any(map(requires_input_global_scale, operator.values()))
     return operator not in (BF16_ACTIVATION_CONTRACT, FP8_T1_UNFLOORED) and ACTIVATION_OPERATORS[operator]["requires_input_global_scale"]
-
-
-def activation_quant_method(operator: str) -> str:
-    if operator == BF16_ACTIVATION_CONTRACT:
-        return SUPPORTED_QUANT_METHODS[0]
-    if operator == FP8_T1_UNFLOORED:
-        return "tessera_activation_v1"
-    return ACTIVATION_OPERATORS[operator]["required_quant_method"]
 
 
 def passthrough_quant_method(config: object) -> str:

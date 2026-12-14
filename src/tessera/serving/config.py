@@ -72,8 +72,9 @@ from vllm.model_executor.layers.quantization.base_config import (
 
 from ..structure import STRUCTURE_TIED_VOCAB
 from ..vocab_geometry import VOCAB_OWNER
-from ..metadata import SUPPORTED_QUANT_METHODS, activation_quant_method, passthrough_quant_method
-from . import stock_interface
+from ..activation_operators import activation_quant_method_for_operators, require_rank_operator_agreement
+from ..metadata import SUPPORTED_QUANT_METHODS, passthrough_quant_method, requires_input_global_scale
+from . import backend, stock_interface
 from .contract import construction_entry
 from .compile_identity import declare_compile_identity, note_traced_dispatch
 from .lane import build_tessera_method, serve_mode
@@ -256,6 +257,32 @@ def _looks_like_moe_layer(layer: torch.nn.Module) -> bool:
         "moe" in type(layer).__name__.lower() or "expert" in type(layer).__name__.lower())
 
 
+def _bind_scheme(scheme, target, platform):
+    """Give route builders a single operator and the checkpoint's scale requirement."""
+    declared = validate_tessera_scheme(scheme, target, platform=platform)
+    bound = dict(scheme, activation_contract=declared["activation_contract"])
+    bound.pop("load_input_global_scale", None)
+    if bindings := bound.pop("activation_operators", None):
+        bound["load_input_global_scale"] = requires_input_global_scale(bindings)
+        if declared["structure"] == STRUCTURE_TIED_VOCAB and platform.startswith("gfx"):
+            bound.pop("native_library", None)
+        if declared["structure"] == STRUCTURE_ROUTED_MOE:
+            bound["native_library"] = declared["native_library"]
+            bound["groups"] = {name: {k: v for k, v in group.items()
+                                      if k not in ("activation_contract", "activation_operators")}
+                               for name, group in scheme["groups"].items()}
+    return bound
+
+
+def _check_rank_operators(group, local):
+    if group.world_size == 1:
+        return
+    peers = [None] * group.world_size
+    torch.distributed.all_gather_object(peers, local, group=group.cpu_group)
+    for name in sorted(set().union(*peers)):
+        require_rank_operator_agreement(name, [rank.get(name) for rank in peers])
+
+
 class TesseraConfig(QuantizationConfig):
     """Dispatch declared projections, routed experts and input embeddings for both Tessera checkpoint methods."""
 
@@ -273,6 +300,9 @@ class TesseraConfig(QuantizationConfig):
         self._passthrough_mappers: list = []
         self.ignore = tuple(str(i) for i in ignore)
         self.target_scheme: dict[str, dict] = {}
+        self._portable = {}
+        self._platform = None
+        operators = set()
         for name, group in config_groups.items():
             scheme = group.get("scheme")
             targets = [str(t) for t in group.get("targets", ())]
@@ -283,14 +313,20 @@ class TesseraConfig(QuantizationConfig):
                     "written for another runtime, not a group to skip")
             if not targets:
                 raise ValueError(f"config group {name!r} names no target")
+            if "activation_operators" in scheme and self._platform is None:
+                self._platform = backend.platform_of_this_process() or ""
             for target in targets:
-                operator = validate_tessera_scheme(scheme, target)["activation_contract"]
-                required = activation_quant_method(operator)
-                if full_config.get("quant_method", QUANT_METHOD) == QUANT_METHOD and required != QUANT_METHOD:
-                    raise ValueError(f"{target}: activation_contract {operator!r} requires quant_method {required!r}")
                 if target in self.target_scheme:
                     raise ValueError(f"target {target!r} is declared by two config groups")
-                self.target_scheme[target] = dict(scheme, activation_contract=operator)
+                self.target_scheme[target] = _bind_scheme(scheme, target, self._platform)
+                if bindings := scheme.get("activation_operators"):
+                    self._portable[target] = copy.deepcopy(scheme)
+                    operators.update(bindings.values())
+                else:
+                    operators.add(self.target_scheme[target]["activation_contract"])
+        required = activation_quant_method_for_operators(operators)
+        if (self._portable or required != QUANT_METHOD) and full_config.get("quant_method", QUANT_METHOD) != required:
+            raise ValueError(f"activation_contract selections {sorted(operators)} require quant_method {required!r}")
         self._check_overlap()
         self._tied_scheme = self.target_scheme.get(VOCAB_OWNER, {})
         if self._tied_scheme.get("structure") != STRUCTURE_TIED_VOCAB:
@@ -505,8 +541,25 @@ class TesseraConfig(QuantizationConfig):
     def _declare_once(self) -> None:
         if self._declared:
             return
-        # The mode selects a different compiled forward over the same files, so
-        # it must be in vLLM's compile-cache key before any hash is computed.
+        if self._portable:
+            from vllm import distributed
+
+            # A worker can inherit a config parsed on a different device. All mapped views share these dicts.
+            platform = backend.platform_of_this_process() or ""
+            if platform != self._platform:
+                for name, scheme in self._portable.items():
+                    bound = _bind_scheme(scheme, name, platform)
+                    self._source_target_scheme[name].clear()
+                    self._source_target_scheme[name].update(bound)
+                self._platform = platform
+            state = getattr(distributed, "parallel_state", None)
+            if torch.distributed.is_initialized() and getattr(state, "model_parallel_is_initialized", lambda: True)():
+                local = {name: self._source_target_scheme[name]["activation_contract"] for name in self._portable}
+                _check_rank_operators(distributed.get_tp_group(), local)
+                routed = {name: op for name, op in local.items()
+                          if self._portable[name].get("structure") == STRUCTURE_ROUTED_MOE}
+                if routed:
+                    _check_rank_operators(distributed.get_ep_group(), routed)
         contracts = {name: scheme["activation_contract"] for name, scheme in self._source_target_scheme.items()}
         facts = {"serve_mode": self._mode, "activation_contracts": _compile_digest(contracts)}
         if self._research_selected_moe is not None:
@@ -673,6 +726,8 @@ class TesseraConfig(QuantizationConfig):
             if (current := get_current_vllm_config_or_none()) is not None:
                 install_mhc_fusion(current)
         install_glm53_graphs()
+        if self._portable:
+            self._declare_once()
         lookup_prefix, target_scheme, ignored = self._module_lookup(prefix)
 
         if self._tied_scheme:

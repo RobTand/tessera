@@ -20,7 +20,7 @@ entry. ``unit_q256`` is an optional stack mapping of canonical projected
 names to positive integer rungs. Mixed schedules are research-only on the
 WINDOW E4M3/BF16 routes until a lane qualification packet admits them;
 the exporter refuses mixed NVFP4 schedules before writing bytes.
-Each grid entry can select a compatible ``activation_contract``. Omission
+Each grid entry can select an ``activation_contract`` or a closed ``activation_operators`` map. Omission
 selects the family's legacy operator. Fused members share one operator,
 and one routed stack selects the operator for both GEMMs.
 A dense entry may state its ``tp_axis`` (``TP_AXES``): the axis the vLLM
@@ -46,7 +46,7 @@ writing a plan, without importing an entry point -- and ``family_for``, the
 grid-to-family statement that rule and the exporter share.
 """
 
-from .metadata import TESSERA_BF16, TESSERA_FP8, TESSERA_NVFP4, module_activation_contract
+from .metadata import TESSERA_BF16, TESSERA_FP8, TESSERA_NVFP4, module_activation_contract, module_activation_selection
 from .structure import (ROUTED_UNIT_ASSIGNMENT as ROUTED_UNIT_ASSIGNMENT, STRUCTURE_DENSE,
                         TP_AXES as TP_AXES, declared_tp_axis)
 
@@ -65,7 +65,7 @@ PRODUCER_ANNOTATIONS = "producer_annotations"
 STACK_SUFFIX = ".experts"
 
 _PASSTHROUGH = ("PASSTHROUGH", "BF16")
-_OWNED_FIELDS = ("grid", "q256", "source_layout", "unit_q256", "activation_contract", "tp_axis")
+_OWNED_FIELDS = ("grid", "q256", "source_layout", "unit_q256", "activation_contract", "activation_operators", "tp_axis")
 
 _SOURCE_LAYOUTS = ("unpacked_per_expert", "out_first_chunked", "in_first_interleaved")
 
@@ -157,7 +157,7 @@ def validate_serving_plan(entries) -> None:
         except GrammarError as exc:
             raise ValueError(
                 f"has an invalid entry {name!r}: {exc}") from exc
-        module_activation_contract(family_for(grid), spec, name)
+        module_activation_selection(family_for(grid), spec, name)
         layout = spec.get("source_layout")
         if layout is not None:
             if not isinstance(name, str) or not name.endswith(STACK_SUFFIX):

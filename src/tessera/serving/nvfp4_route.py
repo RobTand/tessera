@@ -160,6 +160,7 @@ def build_tessera_nvfp4_method(scheme, prefix: str, mode: str):
         raise ValueError(f"{prefix}: the NVFP4 route serves {TESSERA_NVFP4}, not {declared['family']}")
     operator = declared["activation_contract"]
     two_term = window_nvfp4_two_term(declared, prefix, mode)
+    has_scale = not two_term or scheme.get("load_input_global_scale", False)
     columns, wire_bytes = declared["columns"], declared["wire_bytes"]
     assert columns % GROUP_SIZE == 0
 
@@ -197,7 +198,7 @@ def build_tessera_nvfp4_method(scheme, prefix: str, mode: str):
             weight_loader = extra_weight_attrs.get("weight_loader")
             layer.register_parameter("wire_bytes", BasevLLMParameter(
                 data=torch.empty(wire_bytes, dtype=torch.uint8), weight_loader=weight_loader))
-            if not two_term:
+            if has_scale:
                 layer.register_parameter("trellis_input_global_scale", BasevLLMParameter(
                     data=torch.full((1,), math.nan, dtype=torch.float32), weight_loader=weight_loader))
             layer.tessera_shard_plan = plan
@@ -211,19 +212,19 @@ def build_tessera_nvfp4_method(scheme, prefix: str, mode: str):
         def process_weights_after_loading(self, layer) -> None:
             """Prepare the rank-local WINDOW roles for the checkpoint operator."""
             device = layer.wire_bytes.device
-            scale = None
-            if two_term:
-                from .nvfp4_quant import extension
-
-                native_ops.require_window_nvfp4_t2_device(device, prefix)
-                extension(device)
-            else:
-                scale = layer.trellis_input_global_scale
+            scale = layer.trellis_input_global_scale if has_scale else None
+            if has_scale:
                 gs = float(scale.data.reshape(-1)[0])
                 if not (gs > 0.0 and math.isfinite(gs)):
                     raise ValueError(f"{prefix}: trellis_input_global_scale must be a finite positive scalar, got {gs!r}")
-                if device.type != "cuda":
-                    device = torch.device("cuda")
+            if two_term:
+                from .nvfp4_quant import extension
+
+                scale = None
+                native_ops.require_window_nvfp4_t2_device(device, prefix)
+                extension(device)
+            elif device.type != "cuda":
+                device = torch.device("cuda")
             blob = layer.wire_bytes.detach().cpu()
             from ..compact_prep import prepare_window_lut_compact
 
@@ -275,7 +276,7 @@ def build_tessera_nvfp4_method(scheme, prefix: str, mode: str):
             del layer.wire_bytes
             if two_term:
                 install_short_conv_profile_output()
-            else:
+            if has_scale:
                 del layer.trellis_input_global_scale
 
         # -- residency declaration (#580) -------------------------------

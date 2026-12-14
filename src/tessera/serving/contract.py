@@ -131,7 +131,7 @@ from ..metadata import (
     derive_smoke_attribution,
     derive_smoke_status,
     manifest_role_source,
-    module_activation_contract,
+    module_activation_selection,
     parse_smoke_record,
     require_manifest_roles,
     route_wire_spelling,
@@ -4145,9 +4145,11 @@ def require_part_runtime_names(config, output_keys, *, source_keys=(), modules=N
                     if (choice["grid"] not in ROUTES[family]["grids"]
                             or family != module["family"] or family != role.get("family", family)):
                         raise ValueError(f"{source}: LM head scheme family disagrees with the sealed plan or manifest")
-                    operator = module_activation_contract(family, scheme, name)
-                    if (operator != module_activation_contract(family, choice, source)
-                            or operator != role.get("activation_contract", operator)):
+                    selection = module_activation_selection(family, scheme, name)
+                    priced = scheme.get("activation_contract", selection)
+                    declarations = (choice, role) if "activation_operators" in role else (choice,)
+                    if (any(module_activation_selection(family, r, source) != selection for r in declarations)
+                            or any(r.get("activation_contract", priced) != priced for r in (choice, role))):
                         raise ValueError(f"{source}: LM head scheme activation_contract disagrees with the sealed plan or role")
                     if source in owners:
                         raise ValueError(f"explicit plan tensor {source}: expected one emitted role, got more than one")

@@ -23,7 +23,8 @@ from .export import _plan_for, _recipe_kwargs, encode_linear, served_recipe
 from .fused import pack_fused
 from .serving.contract import classify_construction, construction_entry
 from .serving.dispatch_spec import e2m1_shape_reason, fused_dense_shape_reason
-from .serving.scheme import STRUCTURE_EMBEDDING, _refuse_an_unreadable_rung, require_embedding_shape
+from .serving.scheme import (STRUCTURE_EMBEDDING, _refuse_an_unreadable_rung, checked_activation_map,
+                             require_embedding_shape, validate_tessera_scheme)
 from .serving_parts import dense_resident_bytes_resident_mode
 from .serving_plan import family_for
 from .unit_artifact import parse_unit_metadata, read_unit_artifact
@@ -54,6 +55,8 @@ class EmbeddingPlan:
     native_library: str | None = None
     weight_name: str = EMBEDDING_WEIGHT
     owner: str = OWNER
+    platform: str | None = None
+    activation_operators: dict[str, str] | None = None
 
 
 def _require_tied_serving(family, rows, columns, rates, backend):
@@ -74,7 +77,6 @@ def plan_embedding(src, shards, config, spec, fit_tp, *, platform=None, weight_n
         validate_platform_token(platform, "target_platform")
     owner = embedding_owner(weight_name)
     declared_tp_axis(spec, owner, vocab=True)
-    backend = pricing_backend(platform)
     text = config.get("text_config", config)
     ties = [scope["tie_word_embeddings"] for scope in (config, text) if "tie_word_embeddings" in scope]
     tied = any(v is True for v in ties)
@@ -117,22 +119,31 @@ def plan_embedding(src, shards, config, spec, fit_tp, *, platform=None, weight_n
     recipe = served_recipe(grid, q256)
     require_embedding_shape(grid.name, rows, columns, weight_name)
     embedding_partition(rows, fit_tp, 0)
-    _refuse_an_unreadable_rung(family_for(grid), grid.name, q256, weight_name)
-    rates, _ = _plan_for(grid, q256, columns, recipe.body)
+    family = family_for(grid)
+    _refuse_an_unreadable_rung(family, grid.name, q256, weight_name)
     structure = STRUCTURE_TIED_VOCAB if tied else STRUCTURE_EMBEDDING
-    operator = module_activation_contract(family_for(grid), dict(spec, structure=structure), owner)
+    fields = dict(spec, structure=structure)
+    bindings = checked_activation_map(family, fields, owner)
+    operator = module_activation_contract(family, fields, owner, platform=platform)
+    backend = pricing_backend(platform)
+    rates, _ = _plan_for(grid, q256, columns, recipe.body)
     library = None
     if tied:
         width, _, _ = tied_partition(rows, fit_tp, 0, grid.name)
-        _require_tied_serving(family_for(grid), width, columns, rates, backend)
-        if backend == "cuda":
-            if platform is not None and int(platform[3:]) < CUDA_PLUGIN_MIN_CAPABILITY:
+        for token in bindings or (platform,):
+            route = pricing_backend(token)
+            _require_tied_serving(family, width, columns, rates, route)
+            if route != "cuda":
+                continue
+            if token is not None and int(token[3:]) < CUDA_PLUGIN_MIN_CAPABILITY:
                 raise ValueError(
-                    f"{owner}: CUDA tied_vocab requires sm_{CUDA_PLUGIN_MIN_CAPABILITY} or later, got {platform!r}"
+                    f"{owner}: CUDA tied_vocab requires sm_{CUDA_PLUGIN_MIN_CAPABILITY} or later, got {token!r}"
                 )
-            library = library_for(TIED_LIBRARY_FAMILY[family_for(grid)], token=platform)
+            library = library_for(TIED_LIBRARY_FAMILY[family], token=token)
+        if platform is None and bindings and library is None:
+            backend = pricing_backend(next(iter(bindings)))
     return EmbeddingPlan(grid, q256, recipe, structure, operator, backend, library,
-                         weight_name=weight_name, owner=owner)
+                         weight_name=weight_name, owner=owner, platform=platform, activation_operators=bindings)
 
 
 def encode_embedding(weight, plan, *, verify, fit_tp, stock_twin, input_global_scale=None, shared_tables=None):
@@ -152,20 +163,22 @@ def pack_embedding(exported, plan, *, fit_tp, stock_twin, verify_decode=False, i
     meta = parse_unit_metadata(exported.blob)
     member = stored_unit(exported.blob, meta.body, shared_tables)
     blob = pack_fused([(role, rows, member)])
+    activation = {}
+    if plan.structure == STRUCTURE_TIED_VOCAB or plan.activation_operators:
+        activation["activation_contract"] = plan.operator
+    if plan.activation_operators:
+        activation["activation_operators"] = plan.activation_operators
     scheme = dict(structure=plan.structure, tp_axis="column", family=family_for(grid), grid=grid.name,
                   q256=q256, body=recipe.body.name, plane=recipe.scale_plane.name,
-                  rows=rows, columns=columns, roles=[[role, rows]], wire_bytes=len(blob))
+                  rows=rows, columns=columns, roles=[[role, rows]], wire_bytes=len(blob), **activation)
     unit = dict(tensor=plan.weight_name, role=role, family=scheme["family"], grid=grid.name,
                 q256=q256, rows=rows, cols=columns, wire_bytes=exported.exact_bytes,
                 blob_bytes=len(member), wire_bpp=float(exported.bpp))
     if plan.structure == STRUCTURE_TIED_VOCAB:
-        from .serving.scheme import validate_tessera_scheme
-
-        scheme["activation_contract"] = plan.operator
         if plan.native_library is not None:
             scheme["native_library"] = plan.native_library
-        validate_tessera_scheme(scheme, plan.owner)
-        if requires_input_global_scale(plan.operator) and plan.backend == "cuda":
+        validate_tessera_scheme(scheme, plan.owner, platform=plan.platform)
+        if requires_input_global_scale(plan.operator) and plan.native_library is not None:
             if input_global_scale is None:
                 raise ValueError(f"{plan.owner}: a CUDA W4A4 tied_vocab needs its calibrated input_global_scale")
             # The CUDA E2M1 role serves weight_global / input_global_scale as one FP32 ratio.
@@ -177,7 +190,8 @@ def pack_embedding(exported, plan, *, fit_tp, stock_twin, verify_decode=False, i
                         half=meta.manifest.geometry.half_weights)
             return dense_resident_bytes_resident_mode(
                 scheme["family"], count, columns, native_roles=[role], backend=plan.backend,
-                activation_contract=plan.operator, tied_vocab=True, native_library=plan.native_library)
+                activation_contract=plan.operator, tied_vocab=True,
+                native_library=plan.native_library if plan.backend == "cuda" else None)
     else:
         def price(start, stop):
             return EmbeddingLayout(meta, start, stop).resident_bytes()
@@ -185,9 +199,9 @@ def pack_embedding(exported, plan, *, fit_tp, stock_twin, verify_decode=False, i
     record = dict(structure=plan.structure, tp_axis=scheme["tp_axis"], family=scheme["family"], grid=grid.name,
                   q256=q256, roles=[unit], rows=rows, cols=columns, wire_bytes=exported.exact_bytes,
                   container_bytes=len(blob), resident_bytes_resident_mode=price(0, rows),
-                  resident_bytes_by_rank=[price(start, stop) for _, start, stop in partitions])
+                  resident_bytes_by_rank=[price(start, stop) for _, start, stop in partitions], **activation)
     if plan.structure == STRUCTURE_TIED_VOCAB:
-        record["activation_contract"] = unit["activation_contract"] = plan.operator
+        unit["activation_contract"] = plan.operator
         record["checkpoint_tensor_bytes"] = len(blob) + (4 if requires_input_global_scale(plan.operator) else 0)
     decoded = read_unit_artifact(exported.blob) if stock_twin or verify_decode else None
     twin = decoded.to(torch.bfloat16) if stock_twin else None
