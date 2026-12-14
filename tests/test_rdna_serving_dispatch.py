@@ -1145,18 +1145,22 @@ def test_live_rdna_dense_w4a16_w4a8_w4a4_match_reference():
             assert torch.isfinite(got_t2).all()
             assert torch.equal(got_t2, want_t2)
 
-    # 3. W4A4 (TESSERA_NVFP4) T1 multi-role fused module via rdna_quant + rdna_regdirect_a4
+    # 3. W4A4 and W4A16 (TESSERA_NVFP4) multi-role fused modules via rdna_regdirect_a4
+    from tessera.rdna_regdirect_launch import RDNA_DENSE_A4_BF16_PAIR
     a0 = _make_lut_unit(64, 64, rates=rates, row_offset=64, global_scale=0.5, seed=71, device=device)
     a1 = _make_lut_unit(64, 64, rates=rates, row_offset=0, global_scale=0.75, seed=72, device=device)
     mod_a4 = rd.prepare_rdna_dense_module([("q", a0), ("k", a1)], family="e2m1", device=device, input_global=1.25)
+    mod_a4_bf16 = rd.prepare_rdna_dense_module([("q", a0), ("k", a1)], family="e2m1", device=device, w4a16=True)
     assert mod_a4.launch_pair == RDNA_DENSE_A4_PAIR
+    assert mod_a4_bf16.launch_pair == RDNA_DENSE_A4_BF16_PAIR
     w0 = rdna_regdirect_a4.repack_a4_unit(a0, device=device)
     w1 = rdna_regdirect_a4.repack_a4_unit(a1, device=device)
     for m in (0, 1, 5, 19):
         x = x_full[:m].contiguous()
         got_a4 = mod_a4.apply(x)
+        got_a4_bf16 = mod_a4_bf16.apply(x)
         if m == 0:
-            assert got_a4.shape == (0, 128)
+            assert got_a4.shape == (0, 128) and got_a4_bf16.shape == (0, 128)
         else:
             ac, asc = rdna_quant.e2m1_group16_ue4m3_static(x, 1.25)
             want_a4 = torch.cat([
@@ -1165,6 +1169,12 @@ def test_live_rdna_dense_w4a16_w4a8_w4a4_match_reference():
             ], dim=1)
             assert torch.isfinite(got_a4).all()
             assert torch.equal(got_a4, want_a4)
+            want_a4_bf16 = torch.cat([
+                rdna_regdirect_a4.dense_bf16(w0, x),
+                rdna_regdirect_a4.dense_bf16(w1, x),
+            ], dim=1)
+            assert torch.isfinite(got_a4_bf16).all()
+            assert torch.equal(got_a4_bf16, want_a4_bf16)
 
 
 @pytest.mark.parametrize("family", ["value", "e4m3", "e2m1"])
@@ -1192,7 +1202,8 @@ def test_live_rdna_routed_moe_all_families_match_reference():
     _live_rdna()
     from tessera import rdna_quant, rdna_regdirect, rdna_regdirect_a4, rdna_regdirect_bf16
     from tessera.rdna_regdirect_launch import (
-        RDNA_ROUTED_A4_PAIR, RDNA_ROUTED_BF16_PAIR, RDNA_ROUTED_FP8_PAIR, RDNA_ROUTED_FP8_T2_PAIR,
+        RDNA_ROUTED_A4_BF16_PAIR, RDNA_ROUTED_A4_PAIR, RDNA_ROUTED_BF16_PAIR, RDNA_ROUTED_FP8_PAIR,
+        RDNA_ROUTED_FP8_T2_PAIR,
     )
     from tessera.serving import rdna_dispatch as rd
 
@@ -1217,6 +1228,7 @@ def test_live_rdna_routed_moe_all_families_match_reference():
         ("e4m3", False, RDNA_ROUTED_FP8_PAIR, {}),
         ("e4m3", True, RDNA_ROUTED_FP8_T2_PAIR, {}),
         ("e2m1", False, RDNA_ROUTED_A4_PAIR, {"gs13": 1.25, "gs2": 0.75}),
+        ("e2m1", False, RDNA_ROUTED_A4_BF16_PAIR, {"w4a16": True}),
     ):
         bundles, _, _, _ = _make_packed_moe_bundles(
             family, experts=experts, hidden=64, inter=64,
@@ -1262,6 +1274,11 @@ def test_live_rdna_routed_moe_all_families_match_reference():
                                                hh, s2h, x_lo=hl, a_scale_lo=s2l,
                                                routing=rt, a_row_mode=1, mul_weight=not on_input)
                     want = rdna_regdirect.token_sum(r, ids.shape[1], shared=sh)
+                elif gs_kw.get("w4a16"):
+                    rw_eff = torch.ones_like(rw[:m]) if on_input else rw[:m]
+                    rt = rdna_regdirect_a4.route(ids[:m], rw_eff, experts)
+                    h = rdna_regdirect_a4.routed_gate_up_bf16(owner.w13, x_in, rt, limit=limit)
+                    want = rdna_regdirect_a4.routed_down_sum_bf16(owner.w2, h, rt, shared=sh)
                 else:
                     rw_eff = torch.ones_like(rw[:m]) if on_input else rw[:m]
                     rt = rdna_regdirect_a4.route(ids[:m], rw_eff, experts)
