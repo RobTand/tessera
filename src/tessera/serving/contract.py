@@ -112,6 +112,7 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Mapping
 
+from ..source_descriptor import is_lm_head_weight
 from ..metadata import (
     fused_module, glm_mtp_vocab_weights,
     ACTIVATION_OPERATORS, ROUTES, SUPPORTED_QUANT_METHODS,
@@ -4049,10 +4050,6 @@ def _mapped_parameters(entry, keys):
         except ValueError:
             continue  # The mapper drops this key.
         yield key, mapped
-
-
-def is_lm_head_weight(key):
-    return key.rsplit(".", 2)[-2:] == ["lm_head", "weight"]
 
 
 def mapped_head_owner(entry, key, offered, *, required=False):

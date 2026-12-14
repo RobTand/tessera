@@ -40,6 +40,15 @@ from .telemetry import emit_route, route_shape
 ENV_PIECE_MAJOR = "TESSERA_ROUTED_PIECE_MAJOR"
 
 
+def _dispatch_table_dtype(native, family):
+    table = getattr(native, "table_gate", None)
+    if table is None and getattr(native, "classes", None):
+        table = getattr(native.classes[0], "table_gate", None)
+    if table is not None:
+        return table.dtype
+    return torch.bfloat16 if family == TESSERA_BF16 else torch.uint8
+
+
 def _piece_major_requested() -> bool:
     """An explicit request, separate from the eligibility-scoped default."""
     from .flags import latched_bool
@@ -1091,9 +1100,7 @@ def build_tessera_moe_method(scheme: Mapping, prefix: str, mode: str, layer, *,
             self._research_phase = 'ready'
             self._bind_routing(layer, self._native)
             if self.note_dispatch:
-                table = getattr(self._native, "table_gate", None)
-                dtype = (table.dtype if table is not None else
-                         torch.bfloat16 if family == TESSERA_BF16 else torch.uint8)
+                dtype = _dispatch_table_dtype(self._native, family)
                 self.note_dispatch(prefix, *self._native.launch_pair, record_platform(), dtype)
 
         def get_fused_moe_quant_config(self, layer):

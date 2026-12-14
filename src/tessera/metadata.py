@@ -5,7 +5,6 @@ runtimes. Serving imports these same owners. The API marker grants no admission.
 """
 from __future__ import annotations
 
-import re
 from typing import Any, Mapping
 
 from . import SUPPORTED_QUANT_METHODS
@@ -14,13 +13,17 @@ from .activation_operators import (
     NVFP4_ACTIVATION_CONTRACT, NVFP4_T2, activation_quant_method as activation_quant_method,
     normalize_activation_operator_map, resolve_activation_operator,
 )
+from .source_descriptor import (
+    FUSED, GLM_FUSED, MOE_OWNER, MOE_ROUTER, QWEN4_FUSED, SEPARATE_QKV_ARCHITECTURES,
+    fused_module, glm_attention_kind,
+)
 from .structure import STRUCTURES, STRUCTURE_ROUTED_MOE, STRUCTURE_TIED_VOCAB, is_embedding_weight
 
 METADATA_API_VERSION = "tessera.producer-metadata.v1"
 
 __all__ = [
     "ACTIVATION_OPERATORS", "SUPPORTED_QUANT_METHODS",
-    "fused_module", "role_name", "glm_fused_groups",
+    "attested_wire", "fused_module", "role_name", "glm_fused_groups",
     "METADATA_API_VERSION", "parse_smoke_record", "smoke_status_is_derived",
     "derive_smoke_status", "derive_smoke_attribution", "decide_lane_requirements",
     "route_family_for_grid", "direct_consumer_activation_contract",
@@ -356,6 +359,14 @@ _ATTESTED_WIRE_PLANE = {"s6b": "S6B", "lut16": "LUT", "channel": "CHANNEL"}
 #: ``manifest.RotationState`` names, in the checkpoint dialect a lane
 #: predicate speaks (``lane.requires.rotation``, #264).
 _ATTESTED_WIRE_ROTATION = {"none": "NONE", "r_in_only": "R_IN_ONLY"}
+
+
+def attested_wire(body_recipe: str, q256: int, recipe_provider) -> dict:
+    """Project a named wire recipe without claiming an activation operator or runtime lane."""
+    recipe = recipe_provider()
+    if body_recipe != recipe["body_recipe"] or q256 != recipe["q256"]:
+        raise ValueError(f"unknown body_recipe={body_recipe!r} at q256={q256!r}")
+    return recipe
 
 
 def route_wire_spelling(field: str, value: str) -> str:
@@ -765,110 +776,12 @@ def direct_consumer_activation_contract(module, role):
     return None
 
 
-# GLM names the MoE owner mlp and LFM names it feed_forward. Routers keep
-# source precision unless a plan selects a GateLinear offered by the census.
-MOE_OWNER = r"(?:mlp|feed_forward)"
-MOE_ROUTER = re.compile(rf"^(?P<moe>.*\.{MOE_OWNER})\.(?:gate|router)\.weight$")
-
-
-FUSED = (
-    (re.compile(r"^(.*\.self_attn\.)(q_proj|k_proj|v_proj)\.weight$"), "qkv_proj", ("q_proj", "k_proj", "v_proj")),
-    # NOT scoped to ``.mlp.``: a shared expert is its own MLP module
-    # (``...mlp.shared_experts.{gate,up,down}_proj`` in the checkpoint) and vLLM
-    # merges ITS gate/up too -- ``Glm5NextMLP`` takes ``prefix=f"{prefix}.gate_up_proj"``
-    # for whatever prefix it is built at (glm5next/nvidia/model.py:124, :216).
-    # Naming the unmerged leaves there declares two modules vLLM never builds
-    # and leaves the one it does build undeclared, which the plugin refuses at
-    # load.  The lookahead keeps ROUTED experts out: their gate/up merge into
-    # ``w13`` inside the FusedMoE, which is a different mechanism entirely.
-    (re.compile(r"^(?!.*\.experts\.\d+\.)(.*\.)(gate_proj|up_proj)\.weight$"), "gate_up_proj", ("gate_proj", "up_proj")),
-    # Lfm2MoeMlp uses w1/w3 source leaves for its dense gate/up pair and
-    # constructs one w13 Linear. Routed experts have an intervening
-    # .experts.INDEX segment and remain owned by the expert stack rule.
-    (re.compile(r"^(.*\.feed_forward\.)(w1|w3)\.weight$"), "w13", ("w1", "w3")),
-)
-
-QWEN4_FUSED = (
-    ("linear_attn", "in_proj_qkvz", ("in_proj_qkv", "in_proj_z")),
-    ("linear_attn", "in_proj_ba", ("in_proj_b", "in_proj_a")),
-    ("ple", "kv_proj", ("key_proj", "value_proj")),
-)
-
-# These architectures have no generic three-member qkv_proj owner.
-# GLM KDA uses its six-member input owner; MLA can keep a standalone query.
-SEPARATE_QKV_ARCHITECTURES = frozenset({"Glm5NextForConditionalGeneration"})
-
-
 def glm_mtp_vocab_weights(first_layer: int, layer_count: int, *, head: bool) -> set[str]:
     """Return exact source keys from Glm5NextMTP._rewrite_spec_layer_name."""
     module = "shared_head.head" if head else "embed_tokens"
     return {f"{root}layers.{layer}.{module}.weight"
             for layer in range(first_layer, first_layer + layer_count)
             for root in ("model.", "model.language_model.")}
-
-
-# GLM member order follows the current loader's stacked_params_mapping.
-GLM_FUSED = (
-    (re.compile(r"^(.*\.self_attn\.)(q_proj|k_proj|v_proj|b_proj|f_a_proj|g_a_proj)\.weight$"),
-     "in_proj_qkvbfg_a", ("q_proj", "k_proj", "v_proj", "b_proj", "f_a_proj", "g_a_proj")),
-    (re.compile(r"^(.*\.self_attn\.)(q_a_proj|kv_a_proj_with_mqa)\.weight$"),
-     "fused_qkv_a_proj", ("q_a_proj", "kv_a_proj_with_mqa")),
-    (re.compile(r"^(.*\.self_attn\.indexer\.)(wk|weights_proj)\.weight$"),
-     "wk_weights_proj", ("wk", "weights_proj")),
-)
-
-
-def glm_attention_kind(tensor_name: str, config: Mapping | None) -> str | None:
-    """Read the layer kind from the checkpoint construction config."""
-    if config is None:
-        return None
-    text = config.get("text_config", config)
-    match = re.search(r"(?:^|\.)layers\.(\d+)\.self_attn\.", tensor_name)
-    kinds = text.get("layer_types", ())
-    if match and int(match.group(1)) < len(kinds):
-        return kinds[int(match.group(1))]
-    return None
-
-
-def fused_module(tensor_name: str, architecture: str | None = None, *,
-                 config: Mapping | None = None, tensor_names=None
-                 ) -> tuple[str, tuple[str, ...]] | None:
-    """Return the dense owner and its ordered checkpoint members.
-
-    GLM q_proj can be a KDA member or a standalone MLA projection.
-    The construction config identifies the layer; source names are the fallback.
-    Neither rule determines partition sizes.
-    """
-    if architecture == "Qwen4MoeForConditionalGeneration":
-        parent, _, leaf = tensor_name.removesuffix(".weight").rpartition(".")
-        if tensor_name.endswith(".weight") and re.fullmatch(r"model\.language_model\.layers\.\d+\.\w+", parent):
-            for block, owner, members in QWEN4_FUSED:
-                if parent.endswith("." + block) and leaf in members:
-                    return parent + "." + owner, tuple(f"{parent}.{member}.weight" for member in members)
-    separate_qkv = architecture in SEPARATE_QKV_ARCHITECTURES
-    if separate_qkv:
-        for pattern, fused, members in GLM_FUSED:
-            match = pattern.match(tensor_name)
-            if match is None:
-                continue
-            prefix = match.group(1)
-            if fused == "in_proj_qkvbfg_a":
-                kind = glm_attention_kind(tensor_name, config)
-                if kind != "linear_attention":
-                    if kind is not None or tensor_names is None or prefix + "b_proj.weight" not in tensor_names:
-                        continue
-            if fused == "fused_qkv_a_proj" and config is not None:
-                text = config.get("text_config", config)
-                if "q_lora_rank" in text and text["q_lora_rank"] is None:
-                    continue
-            return prefix + fused, tuple(prefix + m + ".weight" for m in members)
-    for pattern, fused, members in FUSED:
-        if separate_qkv and fused == "qkv_proj":
-            continue
-        match = pattern.match(tensor_name)
-        if match:
-            return match.group(1) + fused, tuple(match.group(1) + m + ".weight" for m in members)
-    return None
 
 
 def require_manifest_roles(module: Mapping, target: str) -> list[dict]:
