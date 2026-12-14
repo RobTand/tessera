@@ -1,7 +1,7 @@
-"""Bandwidth-ordered weight tiers that serve rank-local byte slices (tessera#2748).
+"""Weight tiers that serve rank-local byte slices (tessera#2748).
 
 A ``TierStore`` holds backends, filtered for eligibility when they are built
-and ordered by measured bandwidth. ``read_into`` copies the contiguous byte
+and ranked by bandwidth or predicted service time. ``read_into`` copies the contiguous byte
 slice that one ``ByteSliceDescriptor`` names into a caller-owned ``uint8``
 buffer. A rank therefore fetches only its ``1/TP`` share of a unit.
 
@@ -9,11 +9,11 @@ buffer. A rank therefore fetches only its ``1/TP`` share of a unit.
   a slice host-to-device. It refuses unified memory through
   ``host_topology.require_discrete_mapped_host``: there a host copy frees 0 B.
 * ``RdmaRemoteRamdiskTier`` (Tier 2) does a one-sided read from a remote RAM
-  disk into one fixed staging buffer, through a transport. That buffer is the
-  only host memory it holds, also on unified memory. ``LoopbackRdmaTransport``
+  disk into a leased staging slot. The slots are the only host memory it
+  holds, also on unified memory. ``LoopbackRdmaTransport``
   runs the same code in one process. No ``libibverbs`` binding ships here.
 
-NVMe is not a decode weight tier, so no backend reads from it. The bandwidth
+NVMe is not a decode weight tier. The bandwidth
 of a tier is an input: measure it, or read the HCA port rate from
 ``rdma_numa``. No figure is assumed.
 
@@ -24,8 +24,10 @@ distinct table rather than once per expert that names it.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
+from numbers import Real
 import threading
-from typing import Iterable, Mapping, Protocol
+from typing import Iterable, Mapping, Protocol, Sequence
 
 import torch
 
@@ -114,10 +116,33 @@ def rank_slice(unit_id: str, nbytes: int, tp_rank: int, tp_size: int, *,
 class TierBackend(Protocol):
     name: str
     bandwidth_bytes_per_s: float
+    small_read_latency_us: float | None = None
 
     def serves(self, desc: ByteSliceDescriptor) -> bool: ...
 
     def read_into(self, desc: ByteSliceDescriptor, out: torch.Tensor) -> None: ...
+
+
+def _finite_real(name, value):
+    if isinstance(value, Real) and not isinstance(value, bool):
+        try:
+            value = float(value)
+        except OverflowError:
+            raise ValueError(f"{name} exceeds the float range") from None
+        if math.isfinite(value):
+            return value
+    raise ValueError(f"{name} must be a finite real number")
+
+
+def _measurements(bandwidth, latency):
+    bandwidth = _finite_real("bandwidth_bytes_per_s", bandwidth)
+    if bandwidth <= 0:
+        raise ValueError("bandwidth_bytes_per_s must be positive and finite")
+    if latency is not None:
+        latency = _finite_real("small_read_latency_us", latency)
+        if latency < 0:
+            raise ValueError("small_read_latency_us must be nonnegative and finite")
+    return bandwidth, latency
 
 
 def _pinned(nbytes: int) -> torch.Tensor:
@@ -138,9 +163,11 @@ class PinnedHostTier:
     def __init__(self, topology: HostMemoryTopology, units: Mapping[str, torch.Tensor], *,
                  bandwidth_bytes_per_s: float, owned: Iterable[ByteSliceDescriptor] | None = None,
                  generations: Mapping[str, bytes] | None = None,
-                 name: str = "pinned_host"):
+                 name: str = "pinned_host", small_read_latency_us: float | None = None):
         require_discrete_mapped_host(topology, f"TierStore {name}")
-        self.name, self.bandwidth_bytes_per_s = name, float(bandwidth_bytes_per_s)
+        self.name = name
+        self.bandwidth_bytes_per_s, self.small_read_latency_us = _measurements(
+            bandwidth_bytes_per_s, small_read_latency_us)
         self._generations = _normalize_generations(generations, units.keys(), name)
         owned = None if owned is None else tuple(owned)
         if owned is not None:
@@ -249,19 +276,36 @@ class LoopbackRdmaTransport:
 
 
 class RdmaRemoteRamdiskTier:
-    """Tier 2: one-sided reads into one fixed staging buffer, then one copy to the destination.
+    """Lease the smallest available slot that fits until the destination copy completes."""
 
-    One read owns the staging buffer from the transport read until its copy out
-    completes, so a concurrent read cannot overwrite bytes not yet copied. A
-    transport count that is not the slice length is refused before the copy out.
-    """
+    def __init__(self, transport: RdmaTransport, staging: memoryview | Sequence[memoryview], *,
+                 bandwidth_bytes_per_s: float, name: str = "rdma_ramdisk", small_read_latency_us: float | None = None):
+        self.name, self._transport = name, transport
+        self.bandwidth_bytes_per_s, self.small_read_latency_us = _measurements(
+            bandwidth_bytes_per_s, small_read_latency_us)
+        single = isinstance(staging, memoryview)
+        slots = (staging,) if single else tuple(staging)
+        if not slots or any(not isinstance(s, memoryview) or s.ndim != 1 or s.itemsize != 1 or
+                            s.readonly or not s.c_contiguous or (not single and not s.nbytes) for s in slots):
+            raise ValueError("staging requires nonempty, writable, contiguous 1-D byte views")
+        # A legacy empty buffer can only attest a zero-byte generation read.
+        self._slots = sorted((s.cast("B") for s in slots), key=len)
+        self._staging = self._slots[-1]
+        self._buffers = [torch.frombuffer(s, dtype=torch.uint8) if s else None for s in self._slots]
+        self._ranges = sorted((t.data_ptr(), t.data_ptr() + t.nbytes) for t in self._buffers if t is not None)
+        if any(end > start for (_, end), (start, _) in zip(self._ranges, self._ranges[1:])):
+            raise ValueError("staging slots overlap")
+        self._free = [True] * len(slots)
+        self._available = threading.Condition()
 
-    def __init__(self, transport: RdmaTransport, staging: memoryview, *, bandwidth_bytes_per_s: float,
-                 name: str = "rdma_ramdisk"):
-        self.name, self.bandwidth_bytes_per_s = name, float(bandwidth_bytes_per_s)
-        self._transport, self._staging = transport, staging.cast("B")
-        self._staged = torch.frombuffer(self._staging, dtype=torch.uint8) if self._staging.nbytes else None
-        self._staging_owner = threading.Lock()
+    def _lease(self, size):
+        with self._available:
+            while True:
+                for i, slot in enumerate(self._slots):
+                    if self._free[i] and len(slot) >= size:
+                        self._free[i] = False
+                        return i
+                self._available.wait()
 
     def unit_generation(self, unit_id: str) -> bytes | None:
         return _backend_generation(self._transport, unit_id)
@@ -290,26 +334,41 @@ class RdmaRemoteRamdiskTier:
         if desc.length_bytes > self._staging.nbytes:
             raise ValueError(f"{self.name}: slice of {desc.unit_id} is {desc.length_bytes} B; "
                              f"the staging buffer holds {self._staging.nbytes} B")
-        if desc.length_bytes and out.device.type == "cpu" and out.data_ptr() < self._staged.data_ptr() + \
-                desc.length_bytes and self._staged.data_ptr() < out.data_ptr() + out.nbytes:
-            raise ValueError(f"{self.name}: destination for {desc.unit_id} overlaps the staging buffer")
-        with self._staging_owner:
+        size = desc.length_bytes
+        if size and out.device.type == "cpu":
+            start = out.data_ptr()
+            for lo, hi in self._ranges:
+                if start < (hi if len(self._slots) > 1 else lo + size) and lo < start + out.nbytes:
+                    raise ValueError(f"{self.name}: destination for {desc.unit_id} overlaps the staging buffer")
+        i = self._lease(size)
+        try:
+            slot = self._slots[i][:size]
             done = 0
             if want is not None:
-                done = reader(desc.unit_id, want, desc.offset_bytes, self._staging[:desc.length_bytes])
-            elif desc.length_bytes:
-                done = self._transport.read(desc.unit_id, desc.offset_bytes, self._staging[:desc.length_bytes])
-            if type(done) is not int or done != desc.length_bytes:
-                raise OSError(f"{self.name}: read of {desc.unit_id} completed {done!r} of {desc.length_bytes} B")
-            if desc.length_bytes:
-                out.copy_(self._staged[:desc.length_bytes])
+                done = reader(desc.unit_id, want, desc.offset_bytes, slot)
+            elif size:
+                done = self._transport.read(desc.unit_id, desc.offset_bytes, slot)
+            if type(done) is not int or done != size:
+                raise OSError(f"{self.name}: read of {desc.unit_id} completed {done!r} of {size} B")
+            if size:
+                out.copy_(self._buffers[i][:size])
+        finally:
+            with self._available:
+                self._free[i] = True
+                self._available.notify_all()
 
 
 class TierStore:
-    """Eligible backends in descending bandwidth; a read uses the fastest one that holds its bytes."""
+    """Use service time only with complete latency measurements. Otherwise use bandwidth."""
 
     def __init__(self, backends):
-        self.backends = tuple(sorted(backends, key=lambda b: (-b.bandwidth_bytes_per_s, b.name)))
+        def by_bandwidth(backend):
+            rate, _ = _measurements(backend.bandwidth_bytes_per_s, getattr(backend, "small_read_latency_us", None))
+            return -rate, backend.name
+
+        self.backends = tuple(sorted(backends, key=by_bandwidth))
+        self._timed = len(self.backends) > 1 and all(
+            getattr(b, "small_read_latency_us", None) is not None for b in self.backends)
 
     @property
     def tiers(self) -> tuple[str, ...]:
@@ -323,7 +382,11 @@ class TierStore:
             raise ValueError(f"{desc.unit_id}: destination holds {out.numel()} B; "
                              f"slice is {desc.length_bytes} B at offset {desc.offset_bytes}")
         want = _want_generation(desc)
-        for backend in self.backends:
+        order = self.backends
+        if self._timed:
+            order = sorted(order, key=lambda b: b.small_read_latency_us * 1e-6
+                           + desc.length_bytes / b.bandwidth_bytes_per_s)
+        for backend in order:
             if want is not None and _backend_generation(backend, desc.unit_id) != want:
                 continue
             if backend.serves(desc):

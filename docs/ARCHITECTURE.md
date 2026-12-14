@@ -128,8 +128,28 @@ These modules are not wired into a served route. No serve measured them, and the
 `serving.rdma_numa.discover(root)` reads an injectable sysfs root. It reads the online nodes, each node's CPUs, SLIT distance row, `MemFree` and the socket of its first CPU (`physical_package_id`). For each `class/infiniband` device it reads `numa_node` (`-1` means unknown) and each port's state and rate, probing `ports/1`, `ports/2`, and so on by name. No host, PCI address or node ID is named in code.
 HCAs are ordered by node, then name. With `1 < TP <= n` HCAs, every shard of rank `r` reads through HCA `r % n`. With one rank, or more ranks than HCAs, a rank's shards stripe over the HCAs starting at HCA `r % n`.
 `place` fills the HCA's socket first, ordered by distance and then by node ID. It takes a remote socket only for what the local socket cannot hold, and its verdict records `zero_cross_socket`. `NumaSlab` binds an anonymous mapping with raw `mbind(MPOL_BIND)`, write-touches every page and reads every page's node back with `get_mempolicy(MPOL_F_NODE | MPOL_F_ADDR)`. It refuses a negative node before the mapping, refuses a slab that has a page on another node, and a failed address setup, bind, touch or check closes the mapping. On a host other than Linux x86_64 or aarch64 it refuses by name. Its `listdir` of `class/infiniband` is a runtime-parameter directory read that the directory census counts.
-`serving.tier_store.TierStore` orders eligible backends by their measured or port-rate bandwidth. `read_into` copies one `ByteSliceDescriptor` (`unit_id, axis, tp_rank, tp_size, offset_bytes, length_bytes`, plus optional non-empty `generation` bytes) into a contiguous 1-D `uint8` buffer, and it checks the destination, generation, and span before it copies. `tp_byte_slices.ShardByteSpan` carries those fields and binds `generation = head.manifest.manifest_digest()`, plugging in by structure with no import.
-Tier 1 `PinnedHostTier` pins only the spans a rank owns (`owned=`), or whole units without it, so `TP` workers pin each unit once; it copies host-to-device. A backend serves a read only when it holds the whole byte range, matches any requested `generation` (fail-closed when a backend attests no generation or a different one, tessera#2933), and can stage the slice; otherwise the next tier is tried, and the store refuses a range that no tier can serve. Tier 2 `RdmaRemoteRamdiskTier` reads through an `RdmaTransport` into one fixed staging buffer (gating `serves()` on staging capacity so a small buffer never masks a slower capable tier), which one read owns from the transport read until its copy out completes. Each transport read returns its completed byte count as an `int`, and the tier refuses any other count than the slice length before the copy out. It refuses a destination that overlaps the staging bytes before the transport read. Generation-bound reads require atomic `read_generation(unit_id, generation, offset, into)` on the transport (eliminating check-then-read refresh races; transports without it are ineligible fail-closed). Only `LoopbackRdmaTransport` exists: no `libibverbs` or UCX binding ships. NVMe is not a decode weight tier.
+`serving.tier_store.TierStore` orders backends by measured bandwidth or port rate.
+If every backend supplies `small_read_latency_us`, it ranks each read by
+`T(n) = L + n / B`. Here `L` is latency in seconds, `n` is the slice length
+in bytes, and `B` is bandwidth in bytes per second. Missing latency on any
+tier keeps the static bandwidth order. A measured zero is valid.
+
+`read_into` copies one `ByteSliceDescriptor` into a contiguous 1-D `uint8` buffer.
+The descriptor gives `unit_id, axis, tp_rank, tp_size, offset_bytes, length_bytes`
+and optional nonempty `generation` bytes. `tp_byte_slices.ShardByteSpan` supplies
+these fields and binds `generation = head.manifest.manifest_digest()`.
+A tier must hold the whole range, have enough staging space and attest any
+requested generation. The store refuses a read if no tier qualifies.
+
+Tier 1 `PinnedHostTier` pins the spans a rank owns (`owned=`), or whole units
+without it. It copies the selected bytes from host to device.
+Tier 2 `RdmaRemoteRamdiskTier` accepts a single buffer or disjoint writable byte
+slots. Each read leases the smallest free slot that fits until the copy ends.
+It checks destination overlap before transport and requires an exact integer
+completion count before copy. A generation request requires atomic
+`read_generation(unit_id, generation, offset, into)` on the transport.
+Only `LoopbackRdmaTransport` ships. NVMe is not a decode weight tier.
+
 `serving.expert_cache.ExpertLru` is a pure function of the router's `topk_ids`. It takes distinct experts in ascending order, puts a miss in the lowest free slot, and otherwise evicts the least recently used expert that this step does not use (on a tie, the lowest ID). It has no rank, clock or backend argument, so TP ranks that see the same IDs hold the same slots and need no collective. `ExpertCache` holds the rank's shard per slot and fetches each miss through a `TierStore` as its layout says: `PrepackedSplit` reads the rank's contiguous `1/TP` of a unit stored in rank order, and `SpanAssembly` reads the rank's spans of a wire (T#2912's `plan_tp_byte_slices` shape) and assembles the slot's bytes. A raw equal split of a wire is not a shard, so there is no default. Steps run one at a time per cache. On a GPU each fill records an event, and the stream of a later overwrite or hit of that slot waits on it, with no host synchronization. Router IDs must be integers in rectangular rows; a Python `Sequence` is read once into a snapshot, and the cache refuses every later step after a failed fetch. It declares its slot buffer through `named_tensors()` for `residency`. Each MoE layer reads the router IDs to the host once per step, and that copy cannot be captured in a CUDA graph.
 
 ### Byte table lookup on unified memory
@@ -141,20 +161,40 @@ memory, the hook leaves the original lookup intact. No serving route
 installs the hook automatically.
 
 `build_storage_tier_store` assigns transports with `RdmaNumaTopology.hca_for`.
-It uses active port rates and the caller's measured file bandwidths.
-`TierStore` selects the fastest eligible source for each byte range.
+It uses active port rates, optional transport latency and measured file rates.
+Each active transport gets `staging_slots` buffers of `staging_bytes` each.
+The default is two slots for concurrent primary and companion reads.
 Without a transport or active port, only the configured files remain.
-`PosixPreadFileTier` reads whole-file units or bounded `FileSpan` units
-with positional reads. The caller supplies verified generations, keeps
-the open files immutable and closes the tier after use.
 
-`TieredRowTable.gather_rows` sorts distinct row IDs and reads adjacent runs.
-The byte limit and RDMA staging capacity bound each read. A wider row
-uses several reads. A caller can allow gaps and request a companion table
-with a separate row width and generation. Both tables use the same runs.
-`GatherStats` counts reads and transferred bytes, including gaps and
-companion data. The gather restores the original order and duplicates.
-Index `-1` gives a zero row without a storage request.
+`PosixPreadFileTier` opens each regular file once with `O_NOFOLLOW`.
+Whole files and bounded `FileSpan` units share a reference-counted descriptor
+per path. Each read checks the descriptor and path before and after `pread`.
+The device, inode, modification time in nanoseconds and size must match
+the open file identity. The caller supplies verified generations and keeps
+the files immutable. Close refuses new leases and waits for all readers.
+
+`TieredRowTable.gather_rows` sorts distinct row IDs and interleaves primary
+and optional companion spans. The byte limit and RDMA capacity bound each
+read. A wider row uses several reads. By default, the table combines only
+adjacent rows. Callers can allow a row gap or set `coalesce_page_bytes` to
+combine runs whose gap stays within a page of that plane. Each merge must
+keep transferred bytes divided by useful bytes within `max_read_amplification`.
+Only a successful gather restores order and duplicates. Index `-1` gives a
+zero row without a read.
+
+`GatherStats.planes` reports unique rows, reads, bytes including gaps, peak
+active reads and merged gaps per plane. It reports p50 and p99 in microseconds
+by linear interpolation over the sorted read durations. An idle plane reports zero.
+
+`TablePrefetcher.submit` checks keys, priority order and disjoint outputs.
+Workers pull spans from the first key until they dispatch its last span.
+Free workers can then start the next key while earlier reads finish.
+The queue holds one stream per key. Only active workers materialize spans,
+so both `max_workers` and `max_inflight_reads` bound outstanding reads.
+`PrefetchHandle.wait(key)` waits for that key alone. `wait_all()` joins all keys.
+Cancellation stops pending reads and prevents pending output writes.
+Use context managers to drain workers and close reusable tables and prefetchers.
+`prefetch_tables` supplies a pool for one batch.
 
 ## Standalone RDNA window projections
 
