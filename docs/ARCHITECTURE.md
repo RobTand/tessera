@@ -8460,7 +8460,10 @@ or in any other function in `.text`; at least one instruction per kernel;
 wave32, fp32 denormals kept, round to nearest even, no scratch in a native
 kernel, and static plus dynamic LDS inside 64 KiB. A native kernel's dynamic LDS
 is the value of the source constant that bounds its launches
-(`kSmemScratchBytes`, `kHotChoiceSmemBytes`, `kBf16SmemBytes`). A Triton
+(`kSmemScratchBytes`, `kHotChoiceSmemBytes`, `kBf16SmemBytes` and
+`kIndexedFanSmemBytes`). On RDNA the audit charges 51,200 dynamic bytes for
+the two compact indexed launches and the R = 2, BC = 1 double buffer.
+The launcher excludes the full fronts that exceed the device limit. A Triton
 kernel's is the `shared` of the `<kernel>.json` launch metadata beside its code
 object, which Triton's AMD driver passes to `hipModuleLaunchKernel`. The gate
 stops when that file is missing, because Triton's LDS is one external array

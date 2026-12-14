@@ -49,6 +49,8 @@ namespace {
 constexpr int kWindowBits = 14;
 constexpr int kStates = 1 << kWindowBits;
 constexpr int kBf16SmemBytes = kStates * static_cast<int>(sizeof(uint16_t));
+// The HIP ISA audit reads the code bytes, float2 grid and half a front of minima.
+constexpr int kIndexedFanSmemBytes = kStates + (256 * 2 + kStates / 2) * static_cast<int>(sizeof(uint32_t));
 
 __device__ __forceinline__ float path_cost_exact(float prev, float br) {
     // Matches tessera.window_viterbi._path_cost:
@@ -1540,6 +1542,7 @@ void dispatch_fan(
     auto launch = [&](auto spec) {
         using T = decltype(spec);
         constexpr int dyn_bytes = T::DYN ? T::SMEM_BYTES : 0;
+        static_assert(!T::DYN || T::BUFS * T::BC * T::LOW == kStates || dyn_bytes == kIndexedFanSmemBytes);
         auto fn = smem_kernel<dyn_bytes, viterbi_fan_kernel<T, true>, viterbi_fan_kernel<T, false>>(dev_idx, has_w);
         if (!fn) return false;
         fn<<<blocks, T::THREADS, dyn_bytes, stream>>>(
