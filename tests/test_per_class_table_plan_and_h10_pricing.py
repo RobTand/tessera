@@ -238,10 +238,15 @@ def test_tied_vocabulary_prices_the_manifest_half(tmp_path):
     plan = ee.plan_embedding(tmp_path, {"model.safetensors": [KEY]}, CONFIG,
                              dict(grid="E2M1x2", q256=896), 2, platform="gfx1201")
     prices = []
-    for half in (16, 32):
+    for group, half in ((32, 16), (32, 32), (64, 64)):
         exported = ee.encode_linear(weight.float(), grid=plan.grid, q256=plan.q256, name=KEY,
-                                    half=half, scale_refit=0, **ee._recipe_kwargs(plan.recipe))
-        assert ee.parse_unit_metadata(exported.blob).manifest.geometry.half_weights == half
+                                    group=group, half=half, scale_refit=0, **ee._recipe_kwargs(plan.recipe))
+        meta = ee.parse_unit_metadata(exported.blob)
+        assert meta.manifest.geometry.half_weights == half
+        assert terminal_rate(plan.q256 * plan.grid.arity, *weight.shape, with_scale_base=False,
+                             with_scale_refine=True, arity=plan.grid.arity, cap=plan.grid.payload_bits,
+                             window_bits=meta.manifest.window_bits, half_weights=half) == meta.terminal.exact_bpp
         _, _, record, _ = ee.pack_embedding(exported, plan, fit_tp=2, stock_twin=False)
         prices.append([record["resident_bytes_resident_mode"], *record["resident_bytes_by_rank"]])
-    assert [a - b for a, b in zip(*prices)] == [128, 64, 64]
+    assert [a - b for a, b, _ in zip(*prices)] == [128, 64, 64]
+    assert [a - c for a, _, c in zip(*prices)] == [192, 96, 96]
