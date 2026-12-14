@@ -3670,6 +3670,7 @@ ts_py_library(
         "test_t8r_output_screen_options.py",
         "test_t8r_wrapper_extensions.py",
         "test_table_plan.py",
+        "test_table_tier_offload.py",
         "test_tcq_fused.py",
         "test_tcq_graph.py",
         "test_tcq_viterbi_cuda.py",
@@ -11980,6 +11981,7 @@ ts_py_library(
         "test_t8r_output_screen_options.py",
         "test_t8r_wrapper_extensions.py",
         "test_table_plan.py",
+        "test_table_tier_offload.py",
         "test_tcq_fused.py",
         "test_tcq_graph.py",
         "test_tcq_viterbi_cuda.py",
@@ -28524,6 +28526,50 @@ ts_py_library(
         "//src/tessera:__init__",
         "//src/tessera:errors",
         "//src/tessera:table_plan",
+    ],
+)
+
+ts_py_test(
+    name = "test_table_tier_offload",
+    path = "tests/test_table_tier_offload.py",
+    library = ":test_table_tier_offload_lib",
+    lane = "torch",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_test(
+    name = "test_table_tier_offload.bytes",
+    path = "tests/test_table_tier_offload.py",
+    library = ":test_table_tier_offload_lib",
+    lane = "bytes",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_library(
+    name = "test_table_tier_offload_lib",
+    srcs = [
+        "test_table_tier_offload.py",
+    ],
+    deps = [
+        "//src/tessera:__init__",
+        "//src/tessera:serving/__init__",
+        "//src/tessera:serving/config",
+        "//src/tessera:serving/endpoint_runtime",
+        "//src/tessera:serving/flags",
+        "//src/tessera:serving/glm53_graphs",
+        "//src/tessera:serving/host_topology",
+        "//src/tessera:serving/mla_sparse_sm120",
+        "//src/tessera:serving/pinned_embedding",
+        "//src/tessera:serving/projection_routes",
+        "//src/tessera:serving/rdma_numa",
+        "//src/tessera:serving/stock_nvfp4_t2",
+        "//src/tessera:serving/tier_store",
     ],
 )
 

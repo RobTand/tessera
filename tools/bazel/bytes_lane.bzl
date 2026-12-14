@@ -240,6 +240,7 @@ BYTES_UNCOLLECTABLE = {
     "tests/test_t4_fused_qualify.py": "imports torch",
     "tests/test_t4_prepare_inputs_release_gate.py": "imports test_t4_fused_qualify, which imports torch",
     "tests/test_t4_route_admission_cpu.py": "skips without torch",
+    "tests/test_table_tier_offload.py": "skips without torch",
     "tests/test_tcq_fused.py": "imports torch",
     "tests/test_tcq_graph.py": "imports torch",
     "tests/test_tcq_viterbi_cuda.py": "imports torch",
