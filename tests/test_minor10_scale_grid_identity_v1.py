@@ -232,3 +232,72 @@ def test_raw_mx_and_invalid_grids_fail_closed():
         with pytest.raises(GrammarError):
             export.encode_linear(torch.ones(4, 64), grid=PAIR, q256=256,
                                  scale_grid=grid, scale_group_k=k, scale_refit=0)
+
+
+@pytest.mark.parametrize("k", [16, 32, 64])
+@pytest.mark.parametrize("scale_grid", ["ue4m3", "po2"])
+def test_reuse_initial_lut_across_rates_and_refits(k, scale_grid, monkeypatch):
+    weights = list(torch.randn(2, 4, 64, generator=torch.Generator().manual_seed(3119)))
+    opts = dict(grid=PAIR, scale_group_k=k, scale_grid=scale_grid)
+    rungs = (384, 512, 640, 768, 896, 960)
+    encoder_fixture_id()
+    initial = "_po2_lut" if scale_grid == "po2" else "_pack_scales_lut_steps"
+    fit = getattr(encode, initial)
+    calls = []
+
+    def counted(*args, **kwargs):
+        calls.append(1)
+        return fit(*args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(encode, initial, counted)
+        scales = encode.prepare_initial_lut_scales(weights, **opts)
+        cold = [export.encode_linear_planes(weights[0], q256=q, scale_refit=0,
+                                            initial_lut_scales=scales[0], **opts) for q in rungs]
+        assert len(calls) == len(weights)
+    for q, (out, unit, _) in zip(rungs, cold):
+        assert out.blob == export.encode_linear(weights[0], q256=q, scale_refit=0, **opts).blob
+        unit.scale_refine.zero_()
+        unit.scale_lut.zero_()
+        for refits in range(5):
+            settings = dict(opts, q256=q, scale_refit=refits)
+            fresh = export.encode_linears(weights, **settings)
+            cached = export.encode_linears(weights, initial_lut_scales=scales, **settings)
+            assert [u.blob for u in cached] == [u.blob for u in fresh]
+            single = export.encode_linear(weights[0], initial_lut_scales=scales[0], **settings)
+            assert single.blob == fresh[0].blob
+
+
+def test_initial_lut_binds_weight_and_transforms(monkeypatch):
+    w = torch.randn(4, 64, generator=torch.Generator().manual_seed(3119))
+    opts = dict(grid=PAIR, scale_grid="ue4m3", scale_group_k=16)
+    scales, = encode.prepare_initial_lut_scales([w], **opts)
+
+    def reuse(weight, **change):
+        return export.encode_linear(weight, q256=384, initial_lut_scales=scales,
+                                    scale_refit=0, **{**opts, **change})
+
+    assert reuse(w).blob == export.encode_linear(w, q256=384, scale_refit=0, **opts).blob
+    for change in (dict(grid=E4M3_GRID), dict(scale_group_k=32), dict(scale_grid="po2"),
+                   dict(rotation=encode.RotationState.R_IN_ONLY), dict(with_diagonals=True),
+                   dict(scale_plane=ScalePlaneKind.CHANNEL)):
+        with pytest.raises(GrammarError):
+            reuse(w, **change)
+    for other in (w.clone(), w[:2], w.double(), w.to("meta")):
+        with pytest.raises(GrammarError, match="initial_lut_scales"):
+            reuse(other)
+    with pytest.raises(GrammarError, match="initial_lut_scales"):
+        encode.encode_unit(w, PAIR, (3,) * 64, scale_plane=ScalePlaneKind.LUT, scale_grid="ue4m3",
+                           window_bits=14, body=BodyKind.WINDOW, initial_lut_scales=scales,
+                           scale_headroom=0.5)
+    with encode.lut_landing("grid"), pytest.raises(GrammarError, match="initial_lut_scales"):
+        reuse(w)
+    with monkeypatch.context() as patch:
+        patch.setattr(encode, "_grid_peak", lambda grid: 7.)
+        with pytest.raises(GrammarError, match="initial_lut_scales"):
+            reuse(w)
+    w.view(-1)[0].add_(1)
+    with pytest.raises(GrammarError, match="initial_lut_scales"):
+        reuse(w)
+    with torch.inference_mode(), pytest.raises(GrammarError, match="initial_lut_scales"):
+        encode.prepare_initial_lut_scales([w.clone()], **opts)

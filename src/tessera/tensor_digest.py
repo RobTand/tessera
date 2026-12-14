@@ -3,6 +3,8 @@ from functools import lru_cache
 import hashlib
 import json
 
+ALGORITHM = "sha256.dtype_shape_contiguous.v1"
+
 
 def _contiguous_tensor_hasher(dtype, shape):
     header = json.dumps({"dtype": dtype, "shape": shape}, sort_keys=True).encode()
@@ -68,5 +70,5 @@ def host_fingerprint(value) -> int:
 def tensor_identity(tensor) -> dict:
     """Hash actual contiguous values, dtype and shape; never a filename."""
     value = tensor.detach().cpu().contiguous()
-    return {"algorithm": "sha256.dtype_shape_contiguous.v1", "dtype": str(value.dtype),
+    return {"algorithm": ALGORITHM, "dtype": str(value.dtype),
             "shape": list(value.shape), "sha256": digest_host_tensor(value)}

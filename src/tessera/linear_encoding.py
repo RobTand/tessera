@@ -18,7 +18,7 @@ from .alphabet import (
     GAUSSIAN_SOURCE, SERIALISABLE_GRIDS, PayloadGrid, build_forest,
 )
 from .decode import _weights_from_codes
-from .encode import EncodedUnit, encode_units
+from .encode import EncodedUnit, InitialLutScales, encode_units
 from .errors import GrammarError
 from .grammar import Q256_UNIT, bresenham_rate_schedule, importance_rate_schedule
 from .activation_source import (
@@ -30,7 +30,7 @@ from .activation_source import (
 )
 from .wire_recipes import (DEFAULT_CHANNEL_SIGMA, DEFAULT_WINDOW_SIGMA, E2M1X2_SERVED_WINDOW_BITS,
                            _resolve_recipe, rung_ceiling, tcq_cap_q256)
-from .manifest import BodyKind, RotationState, ScalePlaneKind, body_rate_cap, scale_group_weights
+from .manifest import BodyKind, RotationState, ScalePlaneKind, body_rate_cap, resolve_scale_grid
 from .trellis import ConvCode
 from .unit_codec import (
     _BatchBodies, _frame_and_parse, _metadata_from_container, _read_container_artifact, prepare_unit,
@@ -362,6 +362,8 @@ def encode_linears_planes(
     half: int = DEFAULT_HALF,
     scale_group_k: int | None = None,
     scale_grid: str | None = None,
+    scale_headroom: float = 1.0,
+    initial_lut_scales: Sequence[InitialLutScales] | None = None,
     rotation: RotationState = RotationState.NONE,
     with_diagonals: bool = False,
     completion: "int | None" = 0,
@@ -414,10 +416,8 @@ def encode_linears_planes(
     ``names`` labels each artifact (``"unit"`` for all when omitted).  Returns
     ``(exported, unit, forests)`` per weight, in order.
     """
-    if scale_group_k is not None or scale_grid is not None:
-        if scale_group_k is not None:
-            group, half = scale_group_weights(scale_group_k), scale_group_k
-        scale_grid = "ue4m3" if scale_grid is None else scale_grid
+    group, half, scale_grid = resolve_scale_grid(grid, scale_grid, scale_group_k, group, half)
+    if scale_grid is not None:
         body = BodyKind.WINDOW if body is None else body
         window_bits = E2M1X2_SERVED_WINDOW_BITS if window_bits is None else window_bits
     weights = list(weights)
@@ -599,6 +599,7 @@ def encode_linears_planes(
     verification_scales = [] if verify else None
     units = encode_units(
         weights, forests, rates_arg, code, _verification_scales=verification_scales,
+        scale_headroom=scale_headroom, initial_lut_scales=initial_lut_scales,
         rotation=rotation, with_diagonals=with_diagonals,
         completion=0 if body is BodyKind.WINDOW else completion, group=group, half=half,
         scale_refit=scale_refit, span=span, scale_plane=scale_plane, scale_grid=scale_grid,
@@ -699,6 +700,8 @@ def encode_linear_planes(
     half: int = DEFAULT_HALF,
     scale_group_k: int | None = None,
     scale_grid: str | None = None,
+    scale_headroom: float = 1.0,
+    initial_lut_scales: InitialLutScales | None = None,
     rotation: RotationState = RotationState.NONE,
     with_diagonals: bool = False,
     completion: "int | None" = 0,
@@ -791,7 +794,8 @@ def encode_linear_planes(
     """
     return encode_linears_planes(
         [weight], stamp=stamp, grid=grid, q256=q256, names=[name], code=code, group=group,
-        half=half, scale_group_k=scale_group_k, scale_grid=scale_grid,
+        half=half, scale_group_k=scale_group_k, scale_grid=scale_grid, scale_headroom=scale_headroom,
+        initial_lut_scales=None if initial_lut_scales is None else [initial_lut_scales],
         rotation=rotation, with_diagonals=with_diagonals,
         completion=completion, verify=verify, scale_refit=scale_refit,
         span=span, scale_plane=scale_plane, trellis_weighting=trellis_weighting,
