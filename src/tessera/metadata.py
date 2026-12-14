@@ -681,6 +681,18 @@ def activation_quant_method(operator: str) -> str:
     return ACTIVATION_OPERATORS[operator]["required_quant_method"]
 
 
+def passthrough_quant_method(config: object) -> str:
+    """Reject invalid source settings and delegation back to Tessera."""
+    if not isinstance(config, dict) or not config:
+        raise ValueError("passthrough_quantization_config must be a nonempty dict")
+    method = config.get("quant_method")
+    if not isinstance(method, str) or not method.strip():
+        raise ValueError(f"passthrough_quantization_config.quant_method must be a nonempty string, got {method!r}")
+    if method in SUPPORTED_QUANT_METHODS:
+        raise ValueError(f"passthrough_quantization_config cannot delegate to Tessera method {method!r}")
+    return method
+
+
 def route_family_for_grid(grid: str) -> str:
     """Return the first declared route family that holds a producer grid."""
     for family, route in ROUTES.items():

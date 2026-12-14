@@ -185,7 +185,8 @@ from tessera.serving.contract import (  # noqa: E402
 from tessera.errors import GrammarError
 from tessera.embedding_export import encode_embedding, is_embedding_weight, pack_embedding, plan_embedding
 from tessera.metadata import (FP8_T2, MOE_OWNER, MOE_ROUTER, SUPPORTED_QUANT_METHODS, activation_quant_method, fused_module,
-                              module_activation_contract, requires_input_global_scale, routed_native_library)
+                              module_activation_contract, passthrough_quant_method, requires_input_global_scale,
+                              routed_native_library)
 from tessera.serving.dense_ownership import (  # noqa: E402
     partition_members, source_padding_rows)
 from tessera.serving.scheme import (  # noqa: E402
@@ -1099,9 +1100,9 @@ def module_of(tensor_name: str) -> str:
     return tensor_name[: -len(".weight")]
 
 
-def serving_quantization_config(config_groups, ignore):
+def serving_quantization_config(config_groups, ignore, *, passthrough_quantization_config=None):
     """Declare the highest serving wire minor in every part, including stock-only parts."""
-    return {
+    config = {
         # The field that selects Tessera's own vLLM plugin (entry point
         # ``tessera = tessera.serving:register``).  No serve flag enables it.
         # ``format`` is NOT derived here, unlike the stock twin below.  vLLM's
@@ -1127,6 +1128,10 @@ def serving_quantization_config(config_groups, ignore):
         "tp_agnostic": tp_agnostic_at_minor(SHARED_ALPHABET_SCHEMA_MINOR),
         "config_groups": config_groups, "ignore": ignore,
     }
+    if passthrough_quantization_config is not None:
+        passthrough_quant_method(passthrough_quantization_config)
+        config["passthrough_quantization_config"] = copy.deepcopy(passthrough_quantization_config)
+    return config
 
 
 def ignored_modules(tensor_name: str, shape, architecture: str | None = None, *,
@@ -5048,15 +5053,15 @@ def _main(resources):
                                                         tensor_names=source_tensor_names)
                                if m not in stack_plan}
     config = src_config.copy()
-    source_quantization_config = config.get("quantization_config")
-    config["quantization_config"] = serving_quantization_config(config_groups, ignore)
-    if research_execution is not None:
-        config["quantization_config"]["research_selected_moe"] = research_execution.config.as_checkpoint()
-    if not args.partition and not config_groups:
-        if source_quantization_config is None:
-            config.pop("quantization_config", None)
-        else:
-            config["quantization_config"] = source_quantization_config
+    if args.partition or config_groups:
+        source_quantization_config = config.get("quantization_config")
+        config["quantization_config"] = serving_quantization_config(
+            config_groups, ignore, passthrough_quantization_config=(
+                source_quantization_config if config_groups and source_quantization_config != {} else None))
+        if research_execution is not None:
+            config["quantization_config"]["research_selected_moe"] = research_execution.config.as_checkpoint()
+    elif config.get("quantization_config") is None:
+        config.pop("quantization_config", None)
     written_quantization = config.get("quantization_config") or {}
     tessera_fp4_predicate = vllm_fp4_predicate(
         written_quantization.get("quant_method"), written_quantization.get("format", ""))
