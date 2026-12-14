@@ -33,6 +33,8 @@ int main() {
         }
     };
 
+    for (int l = 10; l <= 14; ++l) for (int nt : {1, 2}) for (int mt : {1, 2, 4})
+        check_eq("W4A16 table LDS", dynamic_lds_bytes(l, nt, mt, false, true), nt << l);
     for (int n : {16, 80, 144}) assert(!quant_error(2, n, 1.75f));
     for (int n : {0, 2, 78}) assert(std::strstr(quant_error(2, n, 1.f), "rows"));
     assert(std::strstr(quant_error(1, 16, 1.f), "projection"));
