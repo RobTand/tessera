@@ -172,7 +172,7 @@ def test_extension_consumer_freezes_distinct_compiled_arm(monkeypatch, extension
 
 
 @pytest.mark.parametrize("field,value", [("A_PREFETCH", 4), ("BK", 32), ("BM_T2", 16), ("FAMILY_FP4", False),
-                                         ("TAIL_TUPLES", 256)])
+                                         ("TAIL_TUPLES", 256), ("MAX_SCALE_SHIFT", None)])
 def test_extension_consumer_refuses_incompatible_binary(monkeypatch, extension_boundary, field, value):
     compiled, builds, loads = extension_boundary
     monkeypatch.setenv(fe.PREFETCH_ENV, "0")
@@ -1030,12 +1030,12 @@ def _replace(bundle, **changes):
     return dataclasses.replace(bundle, **changes)
 
 
-def _raw_window(library, *, routed, m=4, split=1):
+def _raw_window(library, *, routed, m=4, split=1, k=256):
     """One rate-4, all-zero projection with a valid prefix for each native ABI."""
     fp4 = library == "e2m1"
     lib = fe._ext() if fp4 else rf._ext(library)
     fp8 = lib.FAMILY_FP8
-    k, n, e = 256, 1280 if routed else 256, 2 if routed else 1
+    n, e = 1280 if routed else 256, 2 if routed else 1
     tile_words = 16 * k * 4
     tile_rows = 1024 if fp4 else 512
     with torch.device("cuda"):
@@ -1264,7 +1264,7 @@ def test_shared_memory_opt_in_follows_the_device(tmp_path):
 int device = 0, calls[2] = {};
 namespace c10::cuda { int current_device() { return device; } int device_count() { return 2; } }
 using cudaStream_t = int;
-struct Params { int slot_words, rows_x, dense_sb_group, gate_up_shared; };
+struct Params { int slot_words, rows_x, dense_sb_group, gate_up_shared, scale_shift; };
 constexpr int cudaFuncAttributeMaxDynamicSharedMemorySize = 0;
 template <auto...> void routed_fused_kernel() {}
 template <auto...> void routed_fused_fp4_kernel() {}
@@ -1286,8 +1286,10 @@ int main() {
     for (int d : {0, 1, 0, 1}) {
         device = d;
         launch_variant<false,0,false,false,4,false,64,false>({8}, 1, 0);
-        launch_pair<0,false,false,4,false>({8}, 1, 0);
-        launch_pair<0,false,false,4,false>({8}, 1, 0, false, true);
+        for (int shift : {0, 1, 4}) {
+            launch_pair<0,false,false,4,false>({8, 0, 0, 0, shift}, 1, 0);
+            launch_pair<0,false,false,4,false>({8, 0, 0, 0, shift}, 1, 0, false, true);
+        }
         for (int group : {2, 1})
             launch_variant<false,2,true,false,4,false,64,false>({8, 128, group}, 1, 0);
     }
@@ -1300,7 +1302,7 @@ int main() {
     subprocess.run([compiler, "-std=c++17", "-pthread", "-x", "c++", "-", "-o", str(binary)],
                    input=program, text=True, check=True)
     calls = subprocess.check_output([str(binary)], text=True)
-    assert calls == "4 4", f"expected all four kernels to opt in once on each device, got {calls}"
+    assert calls == "5 5", f"expected all five kernels to opt in once on each device, got {calls}"
 
 
 # ----------------------------------------------------------------------------- held code tables (tessera#2560)
@@ -1600,3 +1602,70 @@ def test_window_t2_wide_row_bits(k):
     scales[:, 0, 0] = scales[:, 1, -1] = 0x7e
     assert torch.equal(q, codes) and torch.equal(sf, scales)
     assert torch.equal(a, a.new_tensor([[1, 1, 1], [2688, 2688, 1]]))
+
+
+@gpu
+@pytest.mark.parametrize("routed", [False, True])
+@pytest.mark.parametrize("shift", range(5))
+def test_live_native_scale_planes(shift, routed):
+    """Check both activation contracts against single products in every K16 slot."""
+    k, m = 512, 32
+    op, a = _raw_window("e2m1", routed=routed, k=k, m=m, split=1 if routed else 2)
+    n = a["N"] if routed else 160
+    a["N"] = n
+    if not routed:
+        a["partial"] = a["partial"].new_empty(2 * m * n)
+    device = a["x"].device
+    j = torch.arange(m, device=device)
+    a["x"][j, 8 * j] = 2  # 1.0 at the first column of each K16 group
+    a["a_scale"][:] = 48 + j
+    lut = (48 + j[:16]).byte()
+    rows = torch.arange(n, device=device)
+    idx = (rows + torch.arange(m >> shift, device=device)[:, None]) % 16
+    plane = ((idx[:, ::2] << 4) | idx[:, 1::2]).byte().flatten()
+    for suffix in (("0", "1") if routed else ("",)):
+        a["table" + suffix].fill_(0x22)
+        a["lut" + suffix][:] = lut
+        a["plane" + suffix] = plane.repeat(2 if routed else 1, 1)
+    scales = lut.view(torch.float8_e4m3fn).float()
+    weight = scales[(rows + (j[:, None] >> shift)) % 16]
+    want = weight * (48 + j).byte().view(torch.float8_e4m3fn).float()[:, None]
+    if routed:
+        a["mode"] = 1
+        want = want.repeat(1, 2)[:, None, :]
+    a["out"] = torch.empty_like(want, dtype=torch.bfloat16)
+    op(*a.values(), scale_shift=shift)
+    assert torch.equal(a["out"], want.bfloat16())
+    a["counter"].zero_()
+    a["out"].fill_(float("nan"))
+    t2 = dict(a, x=a["x"].repeat(2, 1, 1), a_scale=a["a_scale"].repeat(2, 1, 1))
+    if not routed:
+        t2["partial"] = a["partial"].new_empty(2 * m * n * 2)
+    launch = fe._ext().routed_fused_forward_fp4_t2 if routed else fe._ext().dense_forward_fp4_t2
+    launch(*t2.values(), torch.ones(2, m, device=device), None, shift)
+    assert torch.equal(a["out"], (want * 2).bfloat16())
+    key = "plane1" if routed else "plane"
+    for delta in (-16, 16):
+        bad = a[key].new_empty((a[key].size(0), plane.numel() + delta))
+        with pytest.raises(RuntimeError, match="plane"):
+            op(*dict(a, **{key: bad}).values(), shift)
+    for bad in (-1, 5):
+        with pytest.raises(RuntimeError, match="scale_shift"):
+            op(*a.values(), bad)
+    if shift >= 3:
+        _, unaligned = _raw_window("e2m1", routed=routed, k=320)
+        with pytest.raises(RuntimeError, match="scale_group_k"):
+            op(*unaligned.values(), shift)
+    if not routed:
+        def gather(p, s=shift, tokens=m):
+            fe._ext().dense_gather_fp4(j[:tokens], out[:tokens], a["words"], a["table"], a["init"], a["has_init"],
+                                      p, a["lut"], a["ratio"], a["runs"], a["desc"], n, a["tile_words"], s)
+        out = torch.empty(m, k, device=device, dtype=torch.bfloat16)
+        gather(a[key])
+        assert torch.equal(out, weight[:, :m].T.repeat_interleave(16, 1).bfloat16())
+        for delta in (-16, 16):
+            with pytest.raises(RuntimeError, match="plane"):
+                gather(a[key].new_empty((1, plane.numel() + delta)), tokens=0)
+        for bad in (-1, 5):
+            with pytest.raises(RuntimeError, match="scale_shift"):
+                gather(a[key], bad, tokens=0)

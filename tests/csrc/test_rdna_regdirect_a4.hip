@@ -1431,10 +1431,10 @@ int main() {
         exercise(12, 1, p, 1, 4, 0, false, true, INFINITY, 32, 132, 0, 1);
         exercise(12, 1, p, 1, 4, 0, false, true, INFINITY, 32, 132, 0, 4, 1);
     }
-    for (int shift : {0, 1, 2}) {
+    for (int shift : {0, 1, 2, 3, 4}) {
         auto run = [=](int e, int p, int nt, bool dump, bool bf16, Fusion fusion = {}) {
             exercise(14, e, p, nt, dump ? 0 : 7, e > 1 && p == 1, dump, false, 2.117f,
-                     fusion.top ? 64 : 8, 134, 0, 0, 0, false, 0, 0, 0, fusion, {}, false,
+                     fusion.top ? 64 : (shift > 2 ? 32 : 8), 134, 0, 0, 0, false, 0, 0, 0, fusion, {}, false,
                      History::Compact, {shift, bf16, e > 1});
         };
         run(1, 1, 1, true, false);

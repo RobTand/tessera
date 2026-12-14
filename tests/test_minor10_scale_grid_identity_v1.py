@@ -9,7 +9,7 @@ from safetensors.torch import save_file
 from artifact_fixtures import make_artifact
 from tessera import container, decode, encode, export, wire_recipes
 from tessera.alphabet import E2M1_GRID, E4M3_GRID, tuple_grid
-from tessera.compact_prep import prepare_window_lut_compact
+from tessera.compact_prep import prepare_a4_wire_compact, prepare_window_lut_compact
 from tessera.encoder_identity import encoder_fixture_id
 from tessera.errors import GrammarError, ManifestError, SchemaError, TesseraError
 from tessera.fused_frame import pack_fused
@@ -202,8 +202,14 @@ def test_shaped_refit_cut_and_kernel_slots(k, scale_grid, refits):
         slice_unit(parsed, cols=(0, k // 2))
     assert slice_unit(parsed, cols=(0, k)).scale_refine.numel() == 4
     compact = prepare_window_lut_compact(parse_compact_wire(blob, device="cpu"), device="cpu")
-    slots = (indices[::2] * 16 + indices[1::2]).T.repeat_interleave(k // 16, 0)
-    assert compact.half == 16 and torch.equal(compact.scale_plane, slots.flatten())
+    slots = (indices[::2] * 16 + indices[1::2]).T
+    assert compact.half == k and torch.equal(compact.scale_plane, slots.flatten())
+
+
+def test_legacy_a4_refuses_native_coarse_groups():
+    wire = parse_compact_wire(export.repack_mxfp4(*_source()), device="cpu")
+    with pytest.raises(GrammarError, match="sixteen-column scale groups"):
+        prepare_a4_wire_compact(wire, device="cpu")
 
 
 def test_refit_checks_the_new_span(monkeypatch):

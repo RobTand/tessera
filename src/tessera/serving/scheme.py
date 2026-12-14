@@ -75,6 +75,7 @@ from ..metadata import (
 )
 from ..rdna_regdirect_launch import RDNA_REGDIRECT_PLATFORMS
 from ..shared_alphabet import checkpoint_shared_tables
+from ..e2m1_scale_groups import scale_group_reason
 from .dispatch_spec import (
     A4_DENSE_GEMM_SYMBOL, A4_GROUPED_GEMM_SYMBOL,
     DENSE_WINDOW_FP8_F16, DENSE_WINDOW_FP8_T2, DENSE_WINDOW_FP8_E4M3MMA_T2, FUSED_WINDOW_DENSE_T2_SYMBOL,
@@ -1247,14 +1248,14 @@ def _per_weight_q256(root: int, arity: int, target: str, name: str) -> int:
     return root // int(arity)
 
 
-def _role_expected(declared: Mapping, member, member_q256: int, *, half=GROUP_SIZE) -> dict:
+def _role_expected(declared: Mapping, member, member_q256: int) -> dict:
     """What the sidecar promises THIS role -- its own rung, not the module's."""
     expected = {"grid": declared["grid"], "body": declared["body"], "plane": declared["plane"],
                 "q256": int(member_q256), "rows": member.rows,
                 "columns": declared["columns"],
                 "span": ROUTES[declared["family"]]["span"]}
     if declared["family"] == TESSERA_NVFP4:
-        expected.update(window_bits=ROUTES[TESSERA_NVFP4]["window_bits"], half=half)
+        expected["window_bits"] = ROUTES[TESSERA_NVFP4]["window_bits"]
     return expected
 
 
@@ -1336,11 +1337,10 @@ def _parse_container(blob: bytes, declared: Mapping, target: str, device="cpu",
             "rows": geometry.rows, "columns": geometry.columns, "span": int(manifest.span),
         }
         if declared["family"] == TESSERA_NVFP4:
-            actual.update(window_bits=int(manifest.window_bits), half=int(geometry.half_weights))
-            if rdna and (actual["half"] not in (16, 32, 64) or geometry.columns % actual["half"]):
-                raise ValueError(f"{target}: invalid RDNA half={actual['half']} for {geometry.columns} columns")
-        half = geometry.half_weights if rdna else GROUP_SIZE
-        _require_role_facts(actual, _role_expected(declared, member, member_q256, half=half), target, member.name)
+            actual["window_bits"] = int(manifest.window_bits)
+            if reason := scale_group_reason(geometry.columns, geometry.half_weights):
+                raise ValueError(f"{target}: {member.name} {reason}")
+        _require_role_facts(actual, _role_expected(declared, member, member_q256), target, member.name)
         unit_id = manifest.branch.unit_id
         if "logical_expert" in declared:
             _require_expert_identity(unit_id, declared["logical_expert"], member.name,

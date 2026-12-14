@@ -8,9 +8,10 @@ import torch
 
 from ..checkpoint_files import source_inventory
 from ..compact_prep import prepare_window_compact, prepare_window_lut_compact
-from ..rdna_regdirect_launch import gather_pair
+from ..e2m1_scale_groups import e2m1_plane_half
 from ..lane_planes import require_no_post_decode_transforms
 from ..metadata import FP8_T1_UNFLOORED, FP8_T2, requires_input_global_scale
+from ..rdna_regdirect_launch import gather_pair
 from ..vocab_gather import fused_window_states, gather_rows, validate_fused_gather_metadata
 from ..vocab_geometry import VOCAB_OWNER, require_tied_vocab, require_vocab_keys, tied_partition
 from .embedding import check_global_ids
@@ -138,11 +139,12 @@ def _fused_gather_fake(ids, words, table, init, has_init, wscale, runs, bdesc, r
 def _gather_columns_e2m1(ids, words, codes, init, has_init, plane, lut, weight_global, runs, desc, rows, tile_words):
     from ..routed_fused import TABLE_ENTRIES
 
-    return validate_fused_gather_metadata(
+    cols = validate_fused_gather_metadata(
         ids, rows, tile_words, words, init, has_init, runs, desc,
         lambda cols: [("codes", codes, (1, TABLE_ENTRIES), torch.uint8),
-                      ("plane", plane, (1, rows * cols // 32), torch.uint8), ("lut", lut, (1, 16), torch.uint8),
+                      ("plane", plane, (1, plane.numel()), torch.uint8), ("lut", lut, (1, 16), torch.uint8),
                       ("weight_global", weight_global, (1,), torch.float32)], e2m1=True)
+    return cols, e2m1_plane_half(rows, cols, plane)
 
 
 @torch.library.custom_op(FUSED_GATHER_E2M1_SYMBOL, mutates_args=())
@@ -156,17 +158,18 @@ def _fused_gather_e2m1(ids: torch.Tensor, words: torch.Tensor, codes: torch.Tens
     """
     from ..alphabet import E2M1_VALUES
 
-    cols = _gather_columns_e2m1(ids, words, codes, init, has_init, plane, lut, weight_global, runs, desc,
-                                rows, tile_words)
+    cols, half = _gather_columns_e2m1(ids, words, codes, init, has_init, plane, lut, weight_global, runs, desc,
+                                     rows, tile_words)
 
     def native(flat, out):
         _gather_ext(words.device, "e2m1").dense_gather_fp4(
-            flat, out, words, codes, init, has_init, plane, lut, weight_global, runs, desc, rows, tile_words)
+            flat, out, words, codes, init, has_init, plane, lut, weight_global, runs, desc, rows, tile_words,
+            half.bit_length() - 5)
 
     def reference(_tiles, index):
         odd = (index % 2 == 1)[:, None]
         code = codes.reshape(-1)[fused_window_states(words, init, has_init, runs, desc, tile_words, index // 2)].long()
-        group = plane.reshape(-1)[(torch.arange(cols) // 16) * (rows // 2) + index[:, None] // 2].long()
+        group = plane.reshape(-1)[(torch.arange(cols) // half) * (rows // 2) + index[:, None] // 2].long()
         group = lut.reshape(-1).view(torch.float8_e4m3fn).float()[torch.where(odd, group & 15, group >> 4)]
         value = torch.tensor(E2M1_VALUES)[torch.where(odd, code & 15, code >> 4)]
         scale = group * weight_global
@@ -177,8 +180,8 @@ def _fused_gather_e2m1(ids: torch.Tensor, words: torch.Tensor, codes: torch.Tens
 
 @_fused_gather_e2m1.register_fake
 def _fused_gather_e2m1_fake(ids, words, codes, init, has_init, plane, lut, weight_global, runs, desc, rows, tile_words):
-    cols = _gather_columns_e2m1(ids, words, codes, init, has_init, plane, lut, weight_global, runs, desc,
-                                rows, tile_words)
+    cols, _ = _gather_columns_e2m1(ids, words, codes, init, has_init, plane, lut, weight_global, runs, desc,
+                                    rows, tile_words)
     return ids.new_empty((*ids.shape, cols), dtype=torch.bfloat16)
 
 

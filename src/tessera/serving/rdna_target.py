@@ -7,6 +7,7 @@ from math import isfinite
 import torch
 
 from ..errors import GrammarError
+from ..e2m1_scale_groups import scale_group_reason
 from ..rdna_regdirect_launch import (
     LANE_RDNA_REGDIRECT,
     RDNA_DENSE_A4_PAIR, RDNA_DENSE_A4_BF16_PAIR,
@@ -129,13 +130,10 @@ def rdna_unit_refusal(unit, *, family: str) -> str | None:
                     f"{rep.rows_p - (rep.n_tiles - 1) * TILE_ROWS} (a CUDA E2M1 unit, ``routed_fused_e2m1.e2m1_tail``)")
         if not hasattr(unit, "scale_plane"):
             return "e2m1 requires a WindowLutUnit with scale_plane"
-        half = getattr(unit, "half", None)
-        if (getattr(unit, "arity", None) != 2 or type(half) is not int
-                or half not in (16, 32, 64) or unit.cols % half):
-            return (
-                f"e2m1 requires arity=2 and whole groups of half=16, 32 or 64, got arity={getattr(unit, 'arity', None)!r} "
-                f"half={getattr(unit, 'half', None)!r}"
-            )
+        if getattr(unit, "arity", None) != 2:
+            return "e2m1 requires arity=2"
+        if reason := scale_group_reason(unit.cols, getattr(unit, "half", None)):
+            return reason
         gs = float(getattr(unit, "global_scale", 0.0))
         if not (isfinite(gs) and gs > 0.0):
             return f"e2m1 weight global_scale must be finite positive, got {gs!r}"

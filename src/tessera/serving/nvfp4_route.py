@@ -22,6 +22,7 @@ from .scheme import BF16_ACTIVATION_CONTRACT, MODES, checkpoint_shared_tables
 from .residency import layer_resident_tensors
 from ..kernel_a4 import a4_quantize_activation
 from ..kernel_buffers import require_resolved
+from ..e2m1_scale_groups import e2m1_plane_half
 from ..routed_fused_e2m1 import (DenseE2M1Role, DenseE2M1RoleT2, _dense_forward_quantized,
                                  _dense_forward_quantized_t2, dense_k_split, e2m1_tail, prepare_dense_roles)
 from .dispatch_spec import DENSE_WINDOW_NVFP4_T2
@@ -96,6 +97,7 @@ def blocked_scales(plane: torch.Tensor) -> torch.Tensor:
 def _project(x, gs, rows, tile_words, slot_words, words, codes, init, has_init, plane, lut, scales, runs, desc):
     require_resolved(x, "x")
     require_resolved(gs, "gs")
+    halves = [e2m1_plane_half(n, init[i].shape[1], plane[i]) for i, n in enumerate(rows)]
     y = x.new_empty((x.shape[0], sum(rows)), dtype=torch.bfloat16)
     if not x.shape[0]:
         return y
@@ -109,7 +111,7 @@ def _project(x, gs, rows, tile_words, slot_words, words, codes, init, has_init, 
         forward = _dense_forward_quantized
     first = 0
     for i, width in enumerate(rows):
-        weights = dict(rows=width, cols=init[i].shape[1], words=words[i], codes=codes[i], init=init[i],
+        weights = dict(rows=width, cols=init[i].shape[1], half=halves[i], words=words[i], codes=codes[i], init=init[i],
                        has_init=has_init[i], plane=plane[i], lut=lut[i], runs=runs[i], desc=desc[i],
                        tile_words=tile_words[i], slot_words=slot_words[i])
         role = (DenseE2M1RoleT2(**weights, weight_global=scales[i]) if gs is None
@@ -247,15 +249,13 @@ def build_tessera_nvfp4_method(scheme, prefix: str, mode: str):
                 else:
                     native_ops.require_native_fp4_quant(f"{prefix}: the Tessera NVFP4 route's A side")
 
-            options = {"preserve_groups": True} if on_rdna else {}
-
             def local_units():
                 for name, member in members:
                     shard = plan.role(name)
                     cut = (shard.lo, shard.hi)
                     yield (name, prepare_window_lut_compact(member, rows=cut if plan.axis == "row" else None,
                                                             cols=cut if plan.axis == "column" else None, device=device,
-                                                            tail=e2m1_tail(on_rdna), **options))
+                                                            tail=e2m1_tail(on_rdna)))
 
             if on_rdna:
                 prepared = rd_a4.prepare_rdna_a4_dense(

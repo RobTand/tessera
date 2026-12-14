@@ -372,6 +372,13 @@ ts_py_library(
 )
 
 ts_py_library(
+    name = "e2m1_scale_groups",
+    srcs = [
+        "e2m1_scale_groups.py",
+    ],
+)
+
+ts_py_library(
     name = "e2m1_scales",
     srcs = [
         "e2m1_scales.py",
@@ -1413,6 +1420,7 @@ ts_py_library(
     ],
     deps = [
         ":__init__",
+        ":e2m1_scale_groups",
         ":errors",
         ":kernel_window_gemv",
         ":rdna_fragment_wire",
@@ -1704,6 +1712,7 @@ ts_py_library(
     ],
     deps = [
         ":__init__",
+        ":e2m1_scale_groups",
         ":e2m1_scales",
         ":errors",
         ":expert_classes",
@@ -2599,6 +2608,7 @@ ts_py_library(
     deps = [
         ":__init__",
         ":compact_prep",
+        ":e2m1_scale_groups",
         ":kernel_a4",
         ":kernel_buffers",
         ":routed_fused_e2m1",
@@ -2740,6 +2750,7 @@ ts_py_library(
     deps = [
         ":__init__",
         ":compact_prep",
+        ":e2m1_scale_groups",
         ":errors",
         ":kernel_window_gemv",
         ":rdna_regdirect_launch",
@@ -2804,6 +2815,7 @@ ts_py_library(
     deps = [
         ":__init__",
         ":activation_operators",
+        ":e2m1_scale_groups",
         ":errors",
         ":expert_classes",
         ":fused",
@@ -2953,6 +2965,7 @@ ts_py_library(
         ":alphabet",
         ":checkpoint_files",
         ":compact_prep",
+        ":e2m1_scale_groups",
         ":lane_planes",
         ":metadata",
         ":rdna_quant",
@@ -3054,6 +3067,7 @@ ts_py_library(
         ":checkpoint_files",
         ":checkpoint_identity",
         ":container",
+        ":e2m1_scale_groups",
         ":e2m1_scales",
         ":embedding_layout",
         ":errors",
@@ -3505,6 +3519,7 @@ ts_py_library(
     ],
     deps = [
         ":__init__",
+        ":e2m1_scale_groups",
         ":errors",
         ":kernel_buffers",
         ":kernel_window_gemv",

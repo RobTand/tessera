@@ -1761,8 +1761,8 @@ def test_empty_monolithic_checks_metadata(routing_method, boundary, field):
 _GATHER_RATES = tuple(rate for rate in (8, 1, 7, 3, 6, 4, 2, 5) for _ in range(16))
 
 
-def _gather_case(family, rows=130, device="cpu"):
-    """Return (stack, BF16 vocabulary [rows, 128] from the full reference decoders, custom-op call)."""
+def _gather_case(family, rows=130, device="cpu", half=16):
+    """Return the stack, the full BF16 reference vocabulary and the custom-op call."""
     from tessera import rdna_regdirect, rdna_regdirect_a4, rdna_regdirect_bf16
     from tessera.alphabet import E2M1_VALUES
     from tessera.rdna_fragment_wire import decode_rdna_fragment
@@ -1770,15 +1770,16 @@ def _gather_case(family, rows=130, device="cpu"):
     from tessera.wire import scales_from_lut
 
     if family == "e2m1":
-        unit = _make_lut_unit(rows, 128, rates=_GATHER_RATES, row_offset=64, global_scale=0.75, seed=81)
+        rates = _GATHER_RATES * (4 if half > 64 else 1)
+        unit = _make_lut_unit(rows, len(rates), rates=rates, row_offset=64, global_scale=0.75, seed=81, half=half)
         stack = rdna_regdirect_a4.repack_a4_unit(unit, device="cpu")
         nibbles = rdna_regdirect_a4.decode_a4_fragment(stack)[0, 0].long()
-        packed = unit.scale_plane.reshape(8, rows // 2).long()[:, torch.arange(rows) // 2]
+        packed = unit.scale_plane.reshape(-1, rows // 2).long()[:, torch.arange(rows) // 2]
         index = torch.where(torch.arange(rows) % 2 == 0, packed >> 4, packed & 15).T
         scale = scales_from_lut(index, unit.scale_lut, unit.global_scale)
-        want = torch.tensor(E2M1_VALUES)[nibbles].reshape(rows, 8, 16) * scale[..., None]
+        want = torch.tensor(E2M1_VALUES)[nibbles] * scale.repeat_interleave(half, 1)
         stack = stack.to(device)
-        return stack, want.reshape(rows, 128).bfloat16(), lambda ids: rdna_a4_dispatch._rdna_gather_e2m1(
+        return stack, want.bfloat16(), lambda ids: rdna_a4_dispatch._rdna_gather_e2m1(
             ids, *stack.planes(), rows, 12)
     unit = _make_channel_unit(rows, 128, family=family, rates=_GATHER_RATES, row_offset=64, seed=82)
     if family == "value":
@@ -1827,6 +1828,10 @@ def test_rdna_gather_cpu_matches_full_reference_decode(family):
     # All-invalid IDs zero the entire output without touching any weight tile.
     all_bad = torch.tensor([[-1, want.shape[0]], [1 << 40, -7]], dtype=torch.int64)
     assert _same_bits(op(all_bad), torch.zeros((2, 2, want.shape[1]), dtype=torch.bfloat16))
+    if family == "e2m1":
+        for half in (128, 256):
+            _, want, op = _gather_case(family, half=half)
+            _check_gather_contract(op, want, "cpu")
 
 
 @pytest.mark.parametrize("family", ["value", "e4m3"])
@@ -2100,6 +2105,10 @@ def test_live_rdna_gather_matches_reference_in_eager_and_graph_replay(family, ro
     from tessera.errors import GrammarError
 
     device = torch.device("cuda:0")
+    if family == "e2m1" and rows == 130:
+        for half in (128, 256):
+            _, want, op = _gather_case(family, rows, device, half)
+            _check_gather_contract(op, want, device)
     stack, want, op = _gather_case(family, rows, device)
     _check_gather_contract(op, want, device)
     module = _gather_module(family, [stack], rows, device=device)
@@ -2320,11 +2329,11 @@ def test_a4_bf16_dispatch_uses_input_weight_once(monkeypatch):
         moe(x.half(), ids, weights)
 
 
-@pytest.mark.parametrize("half", (32, 64))
+@pytest.mark.parametrize("half", (16, 32, 64, 128, 256))
 def test_a4_grouped_bundles_preserve_scale_width(monkeypatch, half):
     from tessera.serving import rdna_a4_dispatch as rd, rdna_target
 
     monkeypatch.setattr(rdna_target, "require_rdna_device", lambda *_: "gfx1201")
-    bundles, *_ = _make_packed_moe_bundles("e2m1", half=half)
+    bundles, *_ = _make_packed_moe_bundles("e2m1", hidden=256, inter=256, half=half)
     owner = rd.prepare_rdna_a4_moe_from_packed(bundles, w4a16=True, warm=lambda *_: None)
     assert owner.w13.half == owner.w2.half == half

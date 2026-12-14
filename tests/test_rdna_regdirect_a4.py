@@ -990,14 +990,15 @@ def test_topk_route_pack_matches_reference(rd):
     _rdna_route_checks.topk_matches_reference(rd)
 
 
-@pytest.mark.parametrize("half", [16, 32, 64])
+@pytest.mark.parametrize("half", [16, 32, 64, 128, 256])
 def test_original_scale_groups_across_sorted_slots(rd, half):
     torch = pytest.importorskip("torch")
     from tessera.alphabet import E2M1_VALUES
 
-    unit, codes, scales = sample((7, 1, 6, 2, 5, 3, 8, 4), half=half)
+    unit, codes, scales = sample((7, 1, 6, 2, 5, 3, 8, 4) * 4, half=half)
     wire = rd.repack_a4_unit(unit)
-    assert wire.half == half and wire.scale_plane.shape == (1, 3, 1, 128 // half, 32)
+    assert wire.half == half and wire.scale_plane.shape == (1, 3, 1, 512 // half, 32)
+    assert torch.equal(rd.decode_a4_fragment(wire)[0, 0], codes)
     assert rd.resident_bytes(unit.rows, unit.rep.rates, projection_group="down", window_bits=14,
                              half=half) == rd.prepared_bytes(wire)
     ids = torch.tensor([133, 64, 65, 0, 63])
@@ -1008,6 +1009,23 @@ def test_original_scale_groups_across_sorted_slots(rd, half):
     for stack in ([(unit, other)], [(unit,), (other,)]):
         with pytest.raises(GrammarError, match="half"):
             rd.repack_a4_stack(stack)
+
+
+@pytest.mark.parametrize("half", [128, 256])
+def test_live_coarse_scale_groups(rd, half):
+    from tessera.rdna_quant import probed_platform_token
+
+    torch = live()
+    unit, codes, scales = sample((7, 1, 6, 2, 5, 3, 8, 4) * 4, half=half)
+    if probed_platform_token(0, torch) == "gfx1151":
+        # Keep zero products positive for the bit-exact WMMA check.
+        unit, codes = replace(unit, codes=unit.codes & 0x77), codes & 7
+    wire = rd.repack_a4_unit(unit).to("cuda")
+    ids = torch.tensor([0, 1, 64, 133], device="cuda")
+    weights = e2m1(codes) * scales.view(torch.float8_e4m3fn).float().repeat_interleave(half, 1)
+    assert torch.equal(rd.gather(ids, wire).cpu(), (weights[ids.cpu()] * unit.global_scale).bfloat16())
+    x = torch.eye(unit.cols, dtype=torch.bfloat16, device="cuda")
+    assert torch.equal(rd.dense_bf16(wire, x).cpu(), (weights.T * unit.global_scale).bfloat16())
 
 
 def test_bf16_operand_boundary(rd, monkeypatch):

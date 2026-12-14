@@ -861,7 +861,8 @@ def test_native_call_uses_tensor_device(monkeypatch, entry, extension):
         elif "tied_vocab" in entry:
             monkeypatch.setattr("tessera.serving.tied_vocab.validate_fused_gather_metadata", lambda *a, **kw: 64)
             if entry.endswith("e2m1"):
-                op._init_fn(*([x] * 10), 2, 1)
+                plane = x.new_empty((1, 4), dtype=torch.uint8)
+                op._init_fn(*([x] * 5), plane, *([x] * 4), 2, 1)
             else:
                 op._init_fn(*([x] * 8), 2, 1, "value")
         elif entry.endswith("holder_decode"):

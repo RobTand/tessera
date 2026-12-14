@@ -38,6 +38,7 @@ BYTES_UNCOLLECTABLE = {
     "tests/test_diagonals.py": "skips without torch",
     "tests/test_e2m1_dense_tail.py": "imports torch",
     "tests/test_e2m1_routed_tail.py": "imports torch",
+    "tests/test_e2m1_scale_groups.py": "imports torch",
     "tests/test_e4m3_ladder.py": "imports torch",
     "tests/test_e4m3_prefill.py": "imports torch",
     "tests/test_embedding_export.py": "imports torch",

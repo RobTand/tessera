@@ -342,7 +342,9 @@ def test_nvfp4_direct_consumer_reads_shared_alphabet(monkeypatch, tmp_path, pref
 def _cuda_roles(device):
     from tessera.routed_fused_e2m1 import DenseE2M1Role
 
-    return [DenseE2M1Role(64, 256, *(torch.empty(1, device=device),) * 10, 0, 0)]
+    t = torch.empty(1, device=device)
+    plane = torch.empty(1, 64 * 256 // 32, dtype=torch.uint8, device=device)
+    return [DenseE2M1Role(64, 256, t, t, t, t, plane, t, t, t, t, t, 0, 0)]
 
 
 @pytest.mark.parametrize("prefix,roles,buffer", [
