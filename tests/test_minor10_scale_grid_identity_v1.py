@@ -1,0 +1,213 @@
+"""Gate A. Compare the wire with raw E2M1 and E8M0 bytes on CPU."""
+from dataclasses import replace
+import hashlib
+
+import pytest
+import torch
+from safetensors.torch import save_file
+
+from artifact_fixtures import make_artifact
+from tessera import container, decode, encode, export, wire_recipes
+from tessera.alphabet import E2M1_GRID, E4M3_GRID, tuple_grid
+from tessera.compact_prep import prepare_window_lut_compact
+from tessera.encoder_identity import encoder_fixture_id
+from tessera.errors import GrammarError, ManifestError, SchemaError, TesseraError
+from tessera.fused_frame import pack_fused
+from tessera.manifest import BodyKind, Manifest, ScalePlane, ScalePlaneKind
+from tessera.planes import PlaneLayout
+from tessera.serving_parts import _part_tables
+from tessera.shared_alphabet import (SIDECAR_NAME, checkpoint_sidecar, hydrate_shared_alphabet,
+                                     strip_shared_alphabet)
+from tessera.slicing import slice_unit
+from tessera.unit_codec import parse_compact_wire, parse_unit_artifact, serialize_unit, window_table_bytes
+
+
+PAIR = tuple_grid(E2M1_GRID, 2)
+
+
+def _source():
+    packed = torch.arange(256, dtype=torch.uint8).view(8, 32)
+    packed[0, 1], packed[1, 1] = 0x8a, 0x8f
+    scales = torch.tensor([*range(116, 128), 120, 121, 120, 121], dtype=torch.uint8).view(8, 2)
+    return packed, scales
+
+
+def test_legacy_bytes_and_encoder_identity():
+    legacy = make_artifact(layout=PlaneLayout.LEGACY)[0]
+    samples = [legacy.encode(i) for i in range(7)]
+    weight = torch.arange(256).view(4, 64).float()
+    inline, mx = [export.encode_linear(weight, grid=E4M3_GRID, q256=512, body=BodyKind.WINDOW,
+                                       window_bits=8, scale_plane=plane, scale_refit=0).blob
+                  for plane in (ScalePlaneKind.CHANNEL, ScalePlaneKind.MX)]
+    samples.extend(container.parse(blob).manifest.encode() for blob in
+                   (inline, mx, strip_shared_alphabet(inline)[0]))
+    for minor, data in enumerate(samples):
+        assert Manifest.decode(data, minor).encode(minor) == data
+    print("encoder_fixture_id", encoder_fixture_id().hex(),
+          "legacy_manifest_sha256", hashlib.sha256(b"".join(samples)).hexdigest())
+    assert container.SCHEMA_MINOR == 7 and container.SCHEMA_MINORS_READ == tuple(range(11))
+
+
+def test_all_identity_transitions_and_shaped_negative_control():
+    table = encode.window_table(PAIR, 14, half=16)
+    assert 0xaf not in table[:256]
+    wire = export.repack_mxfp4(*_source())
+    parsed = parse_unit_artifact(wire)
+    table = parsed.unit.window_codes
+    codes = torch.arange(256, dtype=torch.uint8).repeat(64)
+    states = decode.replay_window(codes[None], 14, 8, torch.arange(64).repeat_interleave(256))
+    assert torch.equal(states[0], torch.arange(16384))
+    assert torch.equal(table[states[0]], codes)
+    recipe = wire_recipes.identity_v1_recipe()
+    assert (recipe["q256"], recipe["body_recipe"], recipe["scale_group_k"]) == (1024, "identity-v1", 32)
+    assert recipe["table_sha256"] == hashlib.sha256(bytes(range(256)) * 64).hexdigest()
+
+
+def test_all_packed_bytes_at_every_e8m0_word():
+    packed = torch.arange(256, dtype=torch.uint8).view(16, 16)
+    for word in range(256):
+        scales = torch.full((16, 1), word, dtype=torch.uint8)
+        if not -63 - 6 <= word - 127 <= 62 + 8:
+            with pytest.raises((GrammarError, ManifestError), match="E8M0"):
+                export.repack_mxfp4(packed, scales)
+            continue
+        blob = export.repack_mxfp4(packed, scales)
+        got, words = export.unpack_mxfp4(blob)
+        assert torch.equal(got, packed) and torch.equal(words, scales), word
+
+
+def test_1214_slice_and_old_reader(monkeypatch):
+    packed, scales = _source()
+    blob = export.repack_mxfp4(packed.view(torch.int8), scales)
+    assert blob == export.repack_mxfp4(packed, scales)
+    parsed = parse_unit_artifact(blob)
+    m = parsed.manifest
+    assert (m.schema_minor, m.body_recipe, m.scale_grid, m.max_span) == (10, "identity-v1", "po2", 11)
+    assert m.folded_e4m3 and m.shared_alphabet_sha256 is None
+    assert parsed.unit.body_bits[0, 2:4].tolist() == [0xaf, 0x88]
+    pairs = decode.decode_codes_mixed(parsed.unit, parsed.grid, None)
+    assert torch.equal(pairs, parsed.unit.body_bits)
+    assert torch.equal(decode.unit_half_scales(parsed.unit), torch.exp2(scales.float().flatten() - 127))
+    assert m.encode() == Manifest.decode(m.encode(), 10).encode()
+    with pytest.raises(TesseraError):
+        Manifest.decode(m.encode() + b"\0", 10)
+    stripped, key, table = strip_shared_alphabet(blob)
+    assert container.parse_head(stripped).schema_minor == 10
+    assert hydrate_shared_alphabet(stripped, {key: table}, window_table_bytes) == blob
+    assert torch.equal(export.unpack_mxfp4(stripped, shared_tables={key: table})[0], packed)
+    monkeypatch.setattr(container, "SCHEMA_MINORS_READ", tuple(range(10)))
+    for unit in (blob, stripped):
+        with pytest.raises(SchemaError, match="1.10"):
+            parse_unit_artifact(unit)
+
+
+def test_part_table_presence_and_digest(tmp_path):
+    blob = export.repack_mxfp4(*_source())
+    shared, key, table = strip_shared_alphabet(blob)
+    manifest = {"modules": {"w": {}}}
+    path = tmp_path / "part.safetensors"
+
+    def read(*members, minor=10):
+        wire = pack_fused([(str(i), 8, data) for i, data in enumerate(members)])
+        save_file({"w.wire_bytes": torch.frombuffer(bytearray(wire), dtype=torch.uint8)}, path)
+        return _part_tables(0, tmp_path, manifest, {"schema_minor": minor}, {"w.wire_bytes": path.name})
+
+    assert read(blob) == {}
+    with pytest.raises(ValueError):
+        read(shared)
+    data, manifest["shared_alphabets"] = checkpoint_sidecar({key: table})
+    sidecar = tmp_path / SIDECAR_NAME
+    sidecar.write_bytes(data)
+    assert read(blob, shared) == {key: table}
+    with pytest.raises(ValueError):
+        read(shared, minor=9)
+    with pytest.raises(ValueError):
+        read(blob)
+    sidecar.write_bytes(data[:-1])
+    with pytest.raises(ValueError):
+        read(shared)
+
+
+def test_span_refusal_padding_and_false_claims():
+    packed = torch.zeros(16, 16, dtype=torch.uint8)
+    scales = torch.arange(112, 128, dtype=torch.uint8)[:, None]
+    with pytest.raises((GrammarError, ManifestError), match="span"):
+        export.repack_mxfp4(packed, scales)
+    scales[0] = scales[1]
+    blob = export.repack_mxfp4(packed, scales)
+    parsed = parse_unit_artifact(blob)
+    m = parsed.manifest
+    assert m.scale_plane.table == bytes(range(8, 121, 8))
+    assert m.max_span == 14 and not m.folded_e4m3
+    with pytest.raises(ManifestError, match="po2"):
+        replace(m, scale_plane=ScalePlane.lut(bytes([8, 9]), 1))
+    with pytest.raises(ManifestError):
+        replace(m, scale_plane=ScalePlane.lut(m.scale_plane.table, 1.5))
+    with pytest.raises(TesseraError):
+        parse_unit_artifact(container.serialize(replace(m, max_span=11), container.parse(blob).plane_region))
+    cut = slice_unit(parsed, rows=(0, 2))
+    shard, _, _ = serialize_unit(cut, "cut", PAIR, 2048, stamp=lambda: None)
+    assert shard.max_span == 0 and shard.scale_plane.table == m.scale_plane.table
+    parsed.unit.window_codes[0] = 1
+    with pytest.raises(TesseraError, match="identity-v1"):
+        serialize_unit(parsed.unit, "bad", PAIR, 2048, stamp=lambda: None)
+
+
+@pytest.mark.parametrize("k", [16, 32, 64])
+@pytest.mark.parametrize("scale_grid", ["ue4m3", "po2"])
+def test_shaped_refit_cut_and_kernel_slots(k, scale_grid):
+    weight = torch.randn(4, 128, generator=torch.Generator().manual_seed(3119))
+    blob = export.encode_linear(weight, grid=PAIR, q256=256, body=BodyKind.WINDOW,
+                                window_bits=14, scale_plane=ScalePlaneKind.LUT,
+                                scale_group_k=k, scale_grid=scale_grid, scale_refit=2).blob
+    parsed = parse_unit_artifact(blob)
+    m = parsed.manifest
+    assert (m.geometry.group_weights, m.geometry.half_weights) == (max(32, k), k)
+    assert (m.schema_minor, m.scale_grid, m.body_recipe) == (10, scale_grid, "shaped-l14")
+    if scale_grid == "po2":
+        assert not any(b % 8 for b in m.scale_plane.table)
+    indices = parsed.unit.scale_refine.long().view(4, -1)
+    exponents = parsed.unit.scale_lut[indices] >> 3
+    assert m.max_span == int(exponents.max() - exponents.min())
+    with pytest.raises(GrammarError):
+        slice_unit(parsed, cols=(0, k // 2))
+    assert slice_unit(parsed, cols=(0, k)).scale_refine.numel() == 4
+    compact = prepare_window_lut_compact(parse_compact_wire(blob, device="cpu"), device="cpu")
+    slots = (indices[::2] * 16 + indices[1::2]).T.repeat_interleave(k // 16, 0)
+    assert compact.half == 16 and torch.equal(compact.scale_plane, slots.flatten())
+
+
+def test_refit_checks_the_new_span(monkeypatch):
+    weight = torch.ones(4, 64)
+    weight[:, :32] *= 2**14
+    codes = torch.ones_like(weight)
+    codes[:, :32] = 0.5
+    calls = []
+
+    def fixed_codes(*args, **kwargs):
+        calls.append(True)
+        return [(codes, None)]
+
+    monkeypatch.setattr(encode, "_run_pass", fixed_codes)
+    with pytest.raises(GrammarError, match="span"):
+        encode.encode_unit(weight, PAIR, (2,) * 64, scale_grid="po2", half=32, scale_refit=2,
+                           scale_plane=ScalePlaneKind.LUT, body=BodyKind.WINDOW, window_bits=14)
+    assert len(calls) == 1
+
+
+def test_shaped_initial_span_refusal():
+    weight = torch.ones(4, 64)
+    weight[:, :32] *= 2**15
+    with pytest.raises(GrammarError, match="span"):
+        export.encode_linear(weight, grid=PAIR, q256=256, scale_grid="po2", scale_group_k=32,
+                             scale_plane=ScalePlaneKind.LUT, body=BodyKind.WINDOW, window_bits=14)
+
+
+def test_raw_mx_and_invalid_grids_fail_closed():
+    with pytest.raises(GrammarError, match=r"ScalePlaneKind.MX.*E2M1"):
+        encode.encode_unit(torch.ones(4, 64), PAIR, (2,) * 64, body=BodyKind.WINDOW,
+                           window_bits=14, scale_plane=ScalePlaneKind.MX)
+    for k, grid in [(48, "po2"), (16, "other")]:
+        with pytest.raises(GrammarError):
+            export.encode_linear(torch.ones(4, 64), grid=PAIR, q256=256,
+                                 scale_grid=grid, scale_group_k=k, scale_refit=0)

@@ -116,6 +116,7 @@ BYTES_UNCOLLECTABLE = {
     "tests/test_metal_widened.py": "skips without numpy",
     "tests/test_mhc_fusion.py": "imports torch",
     "tests/test_mhc_fusion_cuda.py": "imports torch",
+    "tests/test_minor10_scale_grid_identity_v1.py": "imports torch",
     "tests/test_mla_build_reuse.py": "skips without torch",
     "tests/test_moe_hessian_ab.py": "imports torch",
     "tests/test_moe_hessian_streaming.py": "imports torch",

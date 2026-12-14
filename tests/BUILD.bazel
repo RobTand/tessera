@@ -3414,6 +3414,7 @@ ts_py_library(
         "test_metal_widened.py",
         "test_mhc_fusion.py",
         "test_mhc_fusion_cuda.py",
+        "test_minor10_scale_grid_identity_v1.py",
         "test_mla_build_reuse.py",
         "test_mma8_dual_b_numeric_protocol.py",
         "test_moe_execution.py",
@@ -11728,6 +11729,7 @@ ts_py_library(
         "test_metal_widened.py",
         "test_mhc_fusion.py",
         "test_mhc_fusion_cuda.py",
+        "test_minor10_scale_grid_identity_v1.py",
         "test_mla_build_reuse.py",
         "test_mma8_dual_b_numeric_protocol.py",
         "test_moe_execution.py",
@@ -14442,6 +14444,63 @@ ts_py_library(
         "//src/tessera:serving/glm53_interface",
         "//src/tessera:serving/mhc_fusion",
         ":_jit_output_check",
+    ],
+)
+
+ts_py_test(
+    name = "test_minor10_scale_grid_identity_v1",
+    path = "tests/test_minor10_scale_grid_identity_v1.py",
+    library = ":test_minor10_scale_grid_identity_v1_lib",
+    deps = [
+        "//src/tessera:identity",
+        "//src/tessera:serving/tied_vocab",
+    ],
+    lane = "torch",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_test(
+    name = "test_minor10_scale_grid_identity_v1.bytes",
+    path = "tests/test_minor10_scale_grid_identity_v1.py",
+    library = ":test_minor10_scale_grid_identity_v1_lib",
+    deps = [
+        "//src/tessera:identity",
+        "//src/tessera:serving/tied_vocab",
+    ],
+    lane = "bytes",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_library(
+    name = "test_minor10_scale_grid_identity_v1_lib",
+    srcs = [
+        "test_minor10_scale_grid_identity_v1.py",
+    ],
+    deps = [
+        "//src/tessera:__init__",
+        "//src/tessera:alphabet",
+        "//src/tessera:compact_prep",
+        "//src/tessera:container",
+        "//src/tessera:decode",
+        "//src/tessera:encode",
+        "//src/tessera:encoder_identity",
+        "//src/tessera:errors",
+        "//src/tessera:export",
+        "//src/tessera:fused_frame",
+        "//src/tessera:manifest",
+        "//src/tessera:planes",
+        "//src/tessera:serving_parts",
+        "//src/tessera:shared_alphabet",
+        "//src/tessera:slicing",
+        "//src/tessera:unit_codec",
+        "//src/tessera:wire_recipes",
+        ":artifact_fixtures",
     ],
 )
 
