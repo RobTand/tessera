@@ -4,8 +4,8 @@ pytest runs from the repository root with tests/conftest.py, pyproject.toml,
 the gate's environment, its collection plugin, its node-level quarantine and
 its per-test timeouts. The per-test budgets in tools/ci/gate_budget.json apply
 with the tolerance in tools/ci/gate_budget.py. Each Bazel shard runs whole fixture groups. After the run,
-test.outputs/inventory.json records each node's outcome for parity, and the
-file's seconds; test.outputs/tl3b_outcomes.json records the native pytest
+test.outputs/inventory.json records each node's outcome for parity, the file's
+seconds and its count of fixture components; test.outputs/tl3b_outcomes.json records the native pytest
 outcomes envelope (prismaquant.tl3b_outcomes.v1) for TL3b. Per-test time
 budgets produce budget_warnings.json and never change a verdict. Assertion
 failures and hard timeouts are not rerun.
@@ -335,7 +335,8 @@ def main():
         node: max(limit * rules.BUDGET_ENFORCEMENT_TOLERANCE, PYTEST_TIMEOUT_SECONDS)
         for node, limit in config['slow'].items() if node.split('::', 1)[0] == path})
     environment['PYTEST_DISABLE_PLUGIN_AUTOLOAD'] = '1'
-    pytest_options = ['-p', 'gate_collect', '-p', 'pytest_timeout']
+    components = scratch / 'components'
+    pytest_options = ['-p', 'gate_collect', '-p', 'pytest_timeout', f'--gate-component-count={components}']
     snapshot = scratch / 'tl3b.json'
     plugin = scratch / 'plugin'
     plugin.mkdir()
@@ -449,8 +450,9 @@ def main():
                 (outputs / 'budget_warnings.json').write_text(json.dumps({'warnings': warnings}))
 
         if status == 0:
-            (outputs / 'inventory.json').write_text(json.dumps(
-                dict(record, collected=True, nodes=nodes, budget_warnings=warnings)))
+            (outputs / 'inventory.json').write_text(json.dumps(dict(
+                record, collected=True, nodes=nodes, budget_warnings=warnings,
+                component_count=int(components.read_text()))))
         return status
     finally:
         try:

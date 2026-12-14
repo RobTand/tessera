@@ -15,8 +15,7 @@ kernel restates the stock arithmetic (see its header and
 ``docs/design/mhc-fusion-783.md``); the gate is the GPU comparison in
 ``tests/test_mhc_fusion_cuda.py`` and ``experiments/mhc/mhc_fused_probe.py``.
 The split is read at call time from ``tilelang_kernels.compute_num_split``,
-the attribute :class:`tessera.serving.glm53_prefill.SplitForcer` replaces, so
-an exact-SP shard keeps the full batch's split here exactly as on stock.
+as the stock sequence reads it.
 
 **Install.**  ``TESSERA_GLM53_MHC_FUSED``: unset or ``0`` (default, stock) or
 ``1``.  The packaged contract must publish the override
@@ -37,7 +36,6 @@ from __future__ import annotations
 import ctypes
 import hashlib
 import logging
-import os
 from pathlib import Path
 import subprocess
 import threading
@@ -80,13 +78,18 @@ MODULES = (
     "vllm.utils.deep_gemm",
 )
 
-
-def _interfaces() -> tuple[InspectedInterface, ...]:
-    """These modules' pins, read from the SP interface table that already holds them."""
-    from .glm53_interface import SP_MODULES, _INTERFACES
-
-    index = [SP_MODULES.index(name) for name in MODULES]
-    return tuple(InspectedInterface(i.name, tuple(i.digests[k] for k in index)) for i in _INTERFACES)
+#: sha256 of each module in MODULES order, read inside
+#: localhost/prismaquant/spark-vllm-nccl230@sha256:5be13705acaecc7b4aaf342a84f80d67844c9970ff8375bf9fbeecc9c98ce84a
+#: (vLLM 0.30.1rc1.dev336+gaf5b4857e, nightly-20260929).
+_INTERFACES = (
+    InspectedInterface("nightly-20260929", (
+        "9ad4952e048bdec4991327e2877fae8d1385743a371bf69a2de90610d4d3b68e",
+        "433d750a4d669ad468679b1faf0a3f1e846410198fb4a1eeee2d14cfe55e6a55",
+        "204e19209db5b19eb3dd25ea6ae10c84425dee02ef5bc896eca3f83da6149a8e",
+        "61a384a091344d8207a04b2b7c74d30a81626eec4c068cf1dd034699cbfc34b5",
+        "3c6652c4fcf2a6aa2e8c95d52056c2d86355a057d1234715b2d4b14c052dfc61",
+    )),
+)
 
 
 FLAG = "TESSERA_GLM53_MHC_FUSED"
@@ -191,13 +194,7 @@ def library() -> MhcFusedLibrary:
 
 
 def default_grid(torch: Any, device: Any) -> int:
-    """One persistent CTA per SM: the kernel's register use admits one 256-thread CTA per SM.
-
-    ``TESSERA_MHC_FUSED_CTAS`` overrides it for measurement only.
-    """
-    override = os.environ.get("TESSERA_MHC_FUSED_CTAS")
-    if override:
-        return max(1, int(override))
+    """Use one persistent 256-thread CTA per SM, as allowed by the register count."""
     return torch.cuda.get_device_properties(device).multi_processor_count
 
 
@@ -290,7 +287,7 @@ def fused_post_pre(lib: MhcFusedLibrary, kernels: Any, x: Any, residual: Any, po
         raise ValueError(reason)
     outer = residual.shape[:-2]
     tokens = residual.numel() // (HC_MULT * HIDDEN)
-    # The stock rule, read now: under SplitForcer.full_batch this is the full batch's split.
+    # The stock rule, read now.
     splits = kernels.compute_num_split(64, HC_MULT * HIDDEN, -(-tokens // 64))
     dev = residual.device
     residual_cur = torch.empty((tokens, HC_MULT, HIDDEN), dtype=torch.bfloat16, device=dev)
@@ -354,6 +351,7 @@ def make_hc_fused_post_pre(stock: Callable, op_cls: Any, lib_getter: Callable[[]
 
 
 _DECIDED: dict = {}
+_INSTALL_LOCK = threading.Lock()
 
 
 def install_mhc_fusion(config: Any) -> bool:
@@ -368,7 +366,8 @@ def install_mhc_fusion(config: Any) -> bool:
         raise RuntimeError(refusal)
     from .glm53_interface import cached_install
 
-    return cached_install(_DECIDED, id(config), config, _install_mhc_fusion)
+    with _INSTALL_LOCK:
+        return cached_install(_DECIDED, id(config), config, _install_mhc_fusion)
 
 
 def _install_mhc_fusion(config: Any) -> bool:
@@ -382,11 +381,11 @@ def _install_mhc_fusion(config: Any) -> bool:
             reasons = [why]
         else:
             if dev_mode_enabled():
-                seal_check("recorded stock mHC source", tuple(i.digests for i in _interfaces()),
+                seal_check("recorded stock mHC source", tuple(i.digests for i in _INTERFACES),
                            NOT_COMPUTED, where=__name__)
                 interface_name = "development mode; source identity not checked"
             else:
-                interface, why = match_modules(modules, MODULES, _interfaces())
+                interface, why = match_modules(modules, MODULES, _INTERFACES)
                 if interface is None:
                     reasons = [why]
                 else:

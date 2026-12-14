@@ -14,7 +14,7 @@ import pytest
 from tessera import graph_receipt as gr
 
 from graph_receipt_population_support import (
-    _arm, _cases, _digest, _dispatch, _new_inputs, _produce, _serve, _valid, _write,
+    _arm, _cases, _digest, _dispatch, _new_inputs, _produce, _serve, _valid, _verifier_receipt, _write,
     inputs as inputs, ATTEMPT, RUNNER,
 )
 
@@ -162,6 +162,18 @@ def test_producer_refuses_the_previous_launchs_final_snapshot(inputs):
     _refused(inputs)
 
 
+@pytest.mark.parametrize("job", [{}, {"flux_job_id": ""}, {"flux_job_id": "   "}, {"flux_job_id": None},
+                                 {"flux_job_id": 7}])
+@pytest.mark.parametrize("arm", ["e1", "g"])
+def test_producer_requires_each_arm_to_name_its_flux_job(inputs, arm, job):
+    _valid(inputs)
+    manifest = json.loads(inputs[1].read_text())
+    del manifest[arm]["flux_job_id"]
+    manifest[arm].update(job)
+    _write(inputs[1], manifest)
+    _refused(inputs)
+
+
 def test_producer_requires_case_files_in_the_measured_arms_directory(inputs):
     _valid(inputs)
     case = next(iter(_cases()))
@@ -267,6 +279,13 @@ def test_producer_accepts_launch_option_aliases_without_changing_values(inputs, 
 @pytest.mark.parametrize("override", [
     "-tp 2", """-cc '{"mode":"NONE"}'""", "--compilation_config.cudagraph_mode=FULL",
     "--spec_tokens 1", "--max-num-seq 4", "--config launch.yaml",
+    # Another model config than the hashed one, and compilation settings outside the config.
+    "--hf-config-path /other", "--hf_config_path=/other", "--hf-config /other",
+    """--hf-overrides '{"indexer_budget": 4096}'""", "--hf_overrides.indexer_budget=4096",
+    "--cudagraph-capture-sizes 1 2", "--cudagraph_capture_sizes=1", "--max-cudagraph-capture-size 4",
+    "--decode-cudagraph-capture-request-sizes 1", "--decode_cudagraph_capture_request_sizes.0=1",
+    "--capture-sizes 1", "--capture_sizes=1",
+    "--optimization-level 3", "--optimization_level=0", "-O3", "-O=1", "-O 2",
 ])
 def test_producer_refuses_unverified_scope_overrides(inputs, override):
     _valid(inputs)
@@ -464,8 +483,6 @@ def test_producer_refuses_conflicting_equality_basenames_in_either_order(attack_
 def test_verify_rejects_forged_population_and_independence_claims(attack):
     # Keep this public test node, but not its former producer dependency. A
     # producer that misses its failure bound must not mask verifier policy.
-    from graph_receipt_population_support import _verifier_receipt
-
     positive = _verifier_receipt()
     assert gr.verify(positive, _serve(positive)) is None
     receipt = copy.deepcopy(positive)
@@ -518,3 +535,28 @@ def test_verify_rejects_forged_population_and_independence_claims(attack):
     assert isinstance(why, str) and why, f"verify accepted forged {attack} receipt"
     if attack == "extra-pass":
         assert "malformed population for arm g" in why, why
+
+
+@pytest.mark.parametrize("role", ["eager_pool", "arms"])
+@pytest.mark.parametrize("field,other", [
+    ("model_config_sha256", "e" * 64), ("fabric", "roce"), ("tessera_src_sha256", "f" * 64),
+])
+def test_arm_cannot_override_header_scope(role, field, other):
+    receipt = _verifier_receipt()
+    serve = _serve(receipt)
+    arm = receipt[role][0]
+    arm[field] = serve[field]
+    assert gr.verify(receipt, serve) is None
+    arm[field] = other
+    why = gr.verify(receipt, serve)
+    assert (gr.finish(receipt)["verdict"], why and field in why) == ("not_equal", True)
+
+
+@pytest.mark.parametrize("block,key", [("model", "config_sha256"), ("runtime", "fabric")])
+def test_v2_requires_model_and_fabric_at_finish_and_verify(block, key):
+    receipt = _verifier_receipt()
+    serve = _serve(receipt)
+    assert gr.verify(receipt, serve) is None
+    receipt[block][key] = None
+    assert gr.finish(copy.deepcopy(receipt))["verdict"] == "not_equal"
+    assert key in gr.verify(receipt, serve)

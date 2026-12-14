@@ -147,16 +147,17 @@ def test_short_last_batch_keeps_its_column_offset(monkeypatch, graph):
     low = 1 << (window_bits - rate)
     monkeypatch.setattr(wv, "_L2_BUDGET", 48 * 2 * low * 4)
     observed = []
-    layout = wv._layout
+    load = wv._WindowPlan.load_ctl
 
-    def record_batches(*args):
-        nmax, width, batches = layout(*args)
-        observed.extend(batches)
-        return nmax, width, batches
+    def record_batches(plan, b, m):
+        observed.append((*plan.descs[b][:2], m))
+        load(plan, b, m)
 
-    monkeypatch.setattr(wv, "_layout", record_batches)
+    # The batches the call launches. A captured plan may hold more columns than the call
+    # (tessera#2957); its warm launch runs the call's first batch first.
+    monkeypatch.setattr(wv._WindowPlan, "load_ctl", record_batches)
     states, sse = _run(monkeypatch, targets, table, window_bits, rate, weights, 113, graph)
-    assert observed == [(0, 0, 48), (48, 48, 48), (96, 96, 17), (113, 0, 17)]
+    assert observed == [(0, 0, 48)] * graph + [(0, 0, 48), (48, 48, 48), (96, 96, 17), (113, 0, 17)]
     ref, ref_sse = viterbi_window(targets, table, window_bits, rate, weights,
                                   chunk=113, impl="reference")
     assert torch.equal(states, ref)

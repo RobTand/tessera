@@ -191,7 +191,7 @@ def _target_device(layer, fallback):
     return roles[0].words.device if roles else fallback
 
 
-def _wire_weights(wire, plan, device):
+def _wire_weights(wire, plan, device, *, shared_tables=None):
     """Decode the rank-local roles of a route-validated wire with the core codec, by name."""
     from ..decode import reconstruct_unit
     from ..fused_frame import parse_fused
@@ -199,7 +199,8 @@ def _wire_weights(wire, plan, device):
 
     weights = {}
     for member in parse_fused(wire.cpu().numpy().tobytes()):
-        parsed, cut = parse_unit_artifact(member.blob), plan.role(member.name)
+        parsed = parse_unit_artifact(member.blob, shared_tables=shared_tables)
+        cut = plan.role(member.name)
         weight = reconstruct_unit(parsed.unit, parsed.forests, parsed.code)
         if plan.axis is not None:
             weight = weight.narrow(0 if plan.axis == "row" else 1, cut.lo, cut.hi - cut.lo)
@@ -292,6 +293,8 @@ def adapt_method(method, scheme, prefix, layer):
     original = method.process_weights_after_loading
 
     def prepare(_method, loaded_layer):
+        from ..shared_alphabet import checkpoint_shared_tables
+
         # The NVFP4 route keeps no decodable bundle, so the wire it validates and drops is decoded here.
         nvfp4 = scheme["family"] == metadata.TESSERA_NVFP4
         wire = getattr(loaded_layer, "wire_bytes", None) if nvfp4 else None
@@ -301,7 +304,8 @@ def adapt_method(method, scheme, prefix, layer):
         original(loaded_layer)
         if wire is not None:
             wire = _wire_weights(wire.detach(), loaded_layer.tessera_shard_plan,
-                                 _target_device(loaded_layer, wire.device))
+                                 _target_device(loaded_layer, wire.device),
+                                 shared_tables=checkpoint_shared_tables())
         _prepare_direct_weight(loaded_layer, prefix, consumer, roles, wire)
 
     method.process_weights_after_loading = MethodType(prepare, method)

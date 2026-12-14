@@ -12,7 +12,8 @@ torch = pytest.importorskip("torch")
 from _gated_transport import GatedTransport  # noqa: E402
 from tessera.serving.host_topology import HostMemoryTopology  # noqa: E402
 from tessera.serving.tier_store import (  # noqa: E402
-    LoopbackRdmaTransport, PinnedHostTier, RdmaRemoteRamdiskTier, TierStore, rank_slice)
+    LoopbackRdmaTransport, PinnedHostTier, RdmaRemoteRamdiskTier, TierStore, fetch_shared_tables,
+    rank_slice)
 
 UMA = {
     "gb10": HostMemoryTopology("cuda:0", "cuda", True, None, False, "unified memory GPU (is_integrated=1): host spill frees 0 B"),
@@ -197,7 +198,9 @@ def test_rdma_generation_read_is_atomic_and_refuses_transport_without_read_gener
     class _UncheckedReadTransport:
         def unit_bytes(self, unit_id): return len(v1_bytes) if unit_id == "u" else None
         def unit_generation(self, unit_id): return gen_v1 if unit_id == "u" else None
-        def read(self, unit_id, offset, into): into[:] = v2_bytes[offset:offset + into.nbytes]
+        def read(self, unit_id, offset, into):
+            into[:] = v2_bytes[offset:offset + into.nbytes]
+            return into.nbytes
 
     unchecked = RdmaRemoteRamdiskTier(_UncheckedReadTransport(), memoryview(bytearray(8)),
                                       bandwidth_bytes_per_s=2.0, name="unchecked")
@@ -234,6 +237,68 @@ def test_rdma_generation_read_is_atomic_and_refuses_transport_without_read_gener
                                             bandwidth_bytes_per_s=2.0, name="refreshing_zero")
     with pytest.raises(ValueError, match=f"generation is {gen_v2.hex()[:16]}; requested {gen_v1.hex()[:16]}"):
         TierStore([refreshing_zero]).read_into(zero_span, torch.empty(0, dtype=torch.uint8))
+
+
+_GEN = b"gen-v1-digest-00"
+
+
+@pytest.mark.parametrize("generation, length, completed", [
+    (generation, length, completed) for generation in (None, _GEN)
+    for length, completed in ((8, 7), (8, 9), (8, None), (8, 8.0), (1, True))] + [(_GEN, 0, False)])
+def test_a_transport_count_that_is_not_the_slice_length_is_refused_before_the_copy_out(generation, length, completed):
+    from tessera.serving import tier_store
+
+    class _Counting(LoopbackRdmaTransport):
+        """Lands every byte in staging, then reports ``completed``."""
+
+        def read(self, unit_id, offset, into):
+            super().read(unit_id, offset, into)
+            return completed
+
+        def read_generation(self, unit_id, generation, offset, into):
+            super().read_generation(unit_id, generation, offset, into)
+            return completed
+
+    def tier(transport):
+        return RdmaRemoteRamdiskTier(transport({"u": b"01234567"}, generations=generation and {"u": generation}),
+                                     memoryview(bytearray(8)), bandwidth_bytes_per_s=1.0)
+
+    span = tier_store.ByteSlice("u", "row", 0, 1, 0, length, generation=generation)
+    out = torch.full((length,), 0xEE, dtype=torch.uint8)
+    assert TierStore([tier(LoopbackRdmaTransport)]).read_into(span, out) == "rdma_ramdisk"
+    assert bytes(out.tolist()) == b"01234567"[:length]
+    for read_into in (TierStore([tier(_Counting)]).read_into, tier(_Counting).read_into):
+        out.fill_(0xEE)
+        with pytest.raises(OSError, match=re.escape(f"rdma_ramdisk: read of u completed {completed!r} of {length} B")):
+            read_into(span, out)
+        assert out.tolist() == [0xEE] * length
+
+
+def test_a_destination_that_overlaps_staging_is_refused_before_the_transport_reads():
+    from tessera.serving import tier_store
+
+    class _Short(LoopbackRdmaTransport):
+        """Lands seven of the eight bytes and reports seven."""
+
+        calls = 0
+
+        def read(self, unit_id, offset, into):
+            self.calls += 1
+            into[:7] = b"0123456"
+            return 7
+
+    staging = bytearray(b"ABCDEFGHIJKLMNOP")
+    transport = _Short({"u": b"01234567"})
+    tier = RdmaRemoteRamdiskTier(transport, memoryview(staging), bandwidth_bytes_per_s=1.0)
+    span = tier_store.ByteSlice("u", "row", 0, 1, 0, 8)
+    for out in (torch.frombuffer(staging, dtype=torch.uint8)[:8], torch.frombuffer(staging, dtype=torch.uint8)[7:15]):
+        for read_into in (TierStore([tier]).read_into, tier.read_into):
+            with pytest.raises(ValueError, match="rdma_ramdisk: destination for u overlaps the staging buffer"):
+                read_into(span, out)
+    assert staging == bytearray(b"ABCDEFGHIJKLMNOP") and transport.calls == 0
+    with pytest.raises(OSError, match="rdma_ramdisk: read of u completed 7 of 8 B"):
+        tier.read_into(span, torch.frombuffer(staging, dtype=torch.uint8)[8:16])
+    assert staging == bytearray(b"0123456HIJKLMNOP") and transport.calls == 1
 
 
 def test_a_concurrent_read_cannot_overwrite_staging_before_the_first_read_copies_out():
@@ -337,3 +402,50 @@ def test_cuda_live_tier1_and_tier2_serve_bit_exact_rank_slices_into_device_buffe
                 assert served == ("pinned_host" if unit_id in ("expert.0", "expert.1") else "rdma_ramdisk")
                 parts.append(out)
             assert torch.equal(torch.cat(parts).cpu(), tensors[unit_id])
+
+
+def test_each_shared_table_is_read_once_whatever_number_of_units_names_it():
+    """tessera#2934: 31,488 routed units name a few tables; the store reads each table once.
+
+    ``fetch_shared_tables`` takes the distinct digests (a mapping), so twelve
+    units that name two tables cost two reads, each the whole table.  It moves
+    bytes and checks none: each reader checks the table against the unit that
+    names it (``shared_alphabet.verify_table``, ``tests/test_tp_byte_slices.py``).
+    """
+    import hashlib
+
+    tables = {hashlib.sha256(table).hexdigest(): table for table in (b"\x01" * 4096, b"\x02" * 4096)}
+    reads = []
+
+    class Counting(LoopbackRdmaTransport):
+        def read(self, unit_id, offset, into):
+            reads.append((unit_id, offset, into.nbytes))
+            return super().read(unit_id, offset, into)
+
+    store = TierStore([RdmaRemoteRamdiskTier(
+        Counting({f"alphabet.{key}": table for key, table in tables.items()}),
+        memoryview(bytearray(4096)), bandwidth_bytes_per_s=12.5e9)])
+    named = [key for key in tables for _unit in range(6)]
+    assert fetch_shared_tables(store, {key: 4096 for key in named}) == tables
+    assert sorted(reads) == [(f"alphabet.{key}", 0, 4096) for key in sorted(tables)]
+    absent = hashlib.sha256(b"absent").hexdigest()
+    with pytest.raises(KeyError, match=f"alphabet.{absent}"):
+        fetch_shared_tables(store, {absent: 4096})
+
+
+def test_shared_tables_are_fetched_into_host_memory_whatever_the_default_device():
+    """Codex R1 P1-6 on #3086: ``fetch_shared_tables`` returns host bytes, so its transfer
+    buffer is host memory even when the process's default device is not the CPU."""
+    import hashlib
+
+    table = b"\x03" * 4096
+    key = hashlib.sha256(table).hexdigest()
+    store = TierStore([RdmaRemoteRamdiskTier(
+        LoopbackRdmaTransport({f"alphabet.{key}": table}), memoryview(bytearray(4096)),
+        bandwidth_bytes_per_s=12.5e9)])
+    previous = torch.get_default_device()
+    torch.set_default_device("meta")
+    try:
+        assert fetch_shared_tables(store, {key: len(table)}) == {key: table}
+    finally:
+        torch.set_default_device(previous)

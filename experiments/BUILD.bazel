@@ -184,6 +184,7 @@ ts_py_library(
         "//src/tessera:serving/residency",
         "//src/tessera:serving/scheme",
         "//src/tessera:serving_parts",
+        "//src/tessera:shared_alphabet",
         "//src/tessera:slicing",
         "//src/tessera:sm86_regdirect",
         "//src/tessera:stock",
@@ -1579,18 +1580,6 @@ ts_py_library(
 )
 
 ts_py_library(
-    name = "glm53_nope_check",
-    srcs = [
-        "glm53_nope_check.py",
-    ],
-    deps = [
-        "//src/tessera:__init__",
-        "//src/tessera:serving/__init__",
-        "//src/tessera:serving/glm53_nope",
-    ],
-)
-
-ts_py_library(
     name = "glm_control_pytest_python",
     srcs = [
         "glm_control_pytest_python.py",
@@ -1753,6 +1742,20 @@ ts_py_library(
 )
 
 ts_py_library(
+    name = "graph_attest_702/qwen4_arm_driver",
+    srcs = [
+        "graph_attest_702/qwen4_arm_driver.py",
+    ],
+    deps = [
+        "//src/tessera:__init__",
+        "//src/tessera:graph_equality",
+        "//src/tessera:graph_receipt",
+        "//src/tessera:serving/__init__",
+        "//src/tessera:serving/source_identity",
+    ],
+)
+
+ts_py_library(
     name = "graph_attest_702/receipt",
     srcs = [
         "graph_attest_702/receipt.py",
@@ -1805,13 +1808,6 @@ ts_py_library(
         "//src/tessera:cached_unit",
         "//src/tessera:export",
         "//src/tessera:unit_codec",
-    ],
-)
-
-ts_py_library(
-    name = "hybrid_prefix_cache_probe",
-    srcs = [
-        "hybrid_prefix_cache_probe.py",
     ],
 )
 
@@ -2167,29 +2163,10 @@ ts_py_library(
         "mhc/mhc_probe.py",
     ],
     deps = [
-        "//src/tessera:__init__",
-        "//src/tessera:serving/__init__",
-        "//src/tessera:serving/glm53_prefill",
         ":box_power_window",
         ":kda/conv_gate",
         ":kda/conv_progress",
         ":profile_torch",
-        ":routed_pair_oracle",
-    ],
-)
-
-ts_py_library(
-    name = "mhc/sp_tile_probe",
-    srcs = [
-        "mhc/sp_tile_probe.py",
-    ],
-    deps = [
-        "//src/tessera:__init__",
-        "//src/tessera:serving/__init__",
-        "//src/tessera:serving/glm53_prefill",
-        "//src/tessera:serving/sp_tile_overlap",
-        ":bench_native_moe_operator",
-        ":mhc/mhc_probe",
         ":routed_pair_oracle",
     ],
 )
@@ -3422,6 +3399,7 @@ ts_py_library(
     ],
     data = [
         "//src/tessera:serving/csrc/dense_schedule.cuh",
+        "//src/tessera:serving/csrc/nvfp4_quant.cuh",
         "//src/tessera:serving/csrc/routed_fused_window.cu",
         "//src/tessera:serving/csrc/two_term_fp8_quant.cuh",
     ],
@@ -3572,6 +3550,7 @@ ts_py_library(
     ],
     data = [
         "//src/tessera:serving/csrc/dense_schedule.cuh",
+        "//src/tessera:serving/csrc/nvfp4_quant.cuh",
         "//src/tessera:serving/csrc/routed_fused_window.cu",
         "//src/tessera:serving/csrc/two_term_fp8_quant.cuh",
     ],
@@ -3692,6 +3671,7 @@ ts_py_library(
     ],
     data = [
         "//src/tessera:serving/csrc/dense_schedule.cuh",
+        "//src/tessera:serving/csrc/nvfp4_quant.cuh",
         "//src/tessera:serving/csrc/routed_fused_window.cu",
         "//src/tessera:serving/csrc/two_term_fp8_quant.cuh",
     ],
@@ -3823,6 +3803,7 @@ ts_py_library(
     ],
     data = [
         "//src/tessera:serving/csrc/dense_schedule.cuh",
+        "//src/tessera:serving/csrc/nvfp4_quant.cuh",
         "//src/tessera:serving/csrc/routed_fused_window.cu",
         "//src/tessera:serving/csrc/two_term_fp8_quant.cuh",
     ],
@@ -3864,6 +3845,7 @@ ts_py_library(
     ],
     data = [
         "//src/tessera:serving/csrc/dense_schedule.cuh",
+        "//src/tessera:serving/csrc/nvfp4_quant.cuh",
         "//src/tessera:serving/csrc/routed_fused_window.cu",
         "//src/tessera:serving/csrc/two_term_fp8_quant.cuh",
     ],
@@ -3871,8 +3853,6 @@ ts_py_library(
         "//src/tessera:__init__",
         "//src/tessera:native_window_moe",
         "//src/tessera:routed_fused",
-        "//src/tessera:serving/__init__",
-        "//src/tessera:serving/glm53_shared_fold",
         "//src/tessera:window_gemm_grouped",
         ":t8r_speed/bench_rates",
         ":t8r_speed/bench_t8r",
@@ -3903,18 +3883,6 @@ ts_py_library(
         "//src/tessera:__init__",
         "//src/tessera:fused_frame",
         "//src/tessera:native_identity",
-    ],
-)
-
-ts_py_library(
-    name = "t8r_speed/empty_rope_cat_check",
-    srcs = [
-        "t8r_speed/empty_rope_cat_check.py",
-    ],
-    deps = [
-        "//src/tessera:__init__",
-        "//src/tessera:serving/__init__",
-        "//src/tessera:serving/glm53_empty_rope",
     ],
 )
 
@@ -3972,6 +3940,7 @@ ts_py_library(
     ],
     data = [
         "//src/tessera:serving/csrc/dense_schedule.cuh",
+        "//src/tessera:serving/csrc/nvfp4_quant.cuh",
         "//src/tessera:serving/csrc/routed_fused_window.cu",
         "//src/tessera:serving/csrc/two_term_fp8_quant.cuh",
         "t8r_speed/bench_t8r.sh",
@@ -4022,6 +3991,7 @@ ts_py_library(
     ],
     data = [
         "//src/tessera:serving/csrc/dense_schedule.cuh",
+        "//src/tessera:serving/csrc/nvfp4_quant.cuh",
         "//src/tessera:serving/csrc/routed_fused_window.cu",
         "//src/tessera:serving/csrc/two_term_fp8_quant.cuh",
         "t8r_speed/bench_t8r.py",
@@ -4082,24 +4052,6 @@ ts_py_library(
 )
 
 ts_py_library(
-    name = "t8r_speed/shared_fold_check",
-    srcs = [
-        "t8r_speed/shared_fold_check.py",
-    ],
-    data = [
-        "//src/tessera:serving/csrc/dense_schedule.cuh",
-        "//src/tessera:serving/csrc/routed_fused_window.cu",
-        "//src/tessera:serving/csrc/two_term_fp8_quant.cuh",
-    ],
-    deps = [
-        "//src/tessera:__init__",
-        "//src/tessera:routed_fused",
-        "//tests:shared_fold_data",
-        ":t4_code/sass_dump",
-    ],
-)
-
-ts_py_library(
     name = "t8r_speed/stageprev_probe",
     srcs = [
         "t8r_speed/stageprev_probe.py",
@@ -4124,6 +4076,7 @@ ts_py_library(
     ],
     data = [
         "//src/tessera:serving/csrc/dense_schedule.cuh",
+        "//src/tessera:serving/csrc/nvfp4_quant.cuh",
         "//src/tessera:serving/csrc/routed_fused_window.cu",
         "//src/tessera:serving/csrc/two_term_fp8_quant.cuh",
     ],
@@ -5061,8 +5014,10 @@ ts_py_library(
         "//:docs/measurements/construction/lfm25-8b-a1b-eugr-0281rc1.json",
         "//:docs/measurements/construction/lfm25-8b-a1b-vllm-rocm714-gfx1201.json",
         "//:docs/measurements/construction/qwen3-0.6b.json",
+        "//:docs/measurements/construction/qwen4-35b-a3b-008bfe7b.json",
         "//:docs/measurements/construction/qwen4-35b-a3b-a9f987fd.json",
         "//:docs/measurements/construction/qwen4-35b-a3b-bb9a79c4.json",
+        "//:docs/measurements/construction/qwen4-35b-a3b-mtp-008bfe7b.json",
         "//:docs/measurements/construction/qwen4-35b-a3b-mtp-8bcb.json",
         "//:docs/measurements/construction/qwen4-35b-a3b-mtp-a9f987fd.json",
         "//:docs/measurements/construction/qwen4-35b-a3b-mtp-bb9a79c4.json",

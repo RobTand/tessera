@@ -5,12 +5,10 @@ SUPPORTED ENTRY POINT (tessera#687): ``python -m tessera.export_serving``.
 The historical ``experiments/export_tessera_serving.py`` path is a shim that
 imports this module.
 
-THREE FAMILIES, ONE PLUGIN.  ``tessera.serving.scheme`` names a family by the
-stock tile a module decodes to: ``TESSERA_NVFP4`` (an E2M1-based grid over the
-LUT plane, span-2 TCQ body -> the NVFP4 tile, W4A4), ``TESSERA_FP8`` (the
-E4M3 grid over the CHANNEL plane, window body -> the per-channel FP8 pair,
-W8A8), or ``TESSERA_BF16`` (the BF16 grid over the CHANNEL plane, window body
--> a plain bfloat16 tile, W16A16).  ``--grid``/``--q256`` set the default per
+THREE FAMILIES, ONE PLUGIN.  ``tessera.serving.scheme`` names each family by
+its stock tile. ``TESSERA_NVFP4`` uses E2M1x2 with WINDOW L=14 over the LUT
+scale plane (W4A4). ``TESSERA_FP8`` and ``TESSERA_BF16`` use WINDOW over CHANNEL
+for E4M3 (W8A8) and BF16 (W16A16). ``--grid`` and ``--q256`` set the default per
 Linear and ``--plan-json`` overrides it per tensor, so one checkpoint may
 carry all three and a single serve executes each on its own path: that is the
 product an allocator targets.  The 16-bit route exists because the E4M3
@@ -84,8 +82,8 @@ make the bytes a function of the machine they were built for, and a unit cut
 for 4 ranks could not be re-cut for 8.  Pricing is the one place the rank
 enters: a routed FP8/BF16 stack's ``resident_bytes_resident_mode`` is what
 the sole native class dispatcher retains for the WHOLE stack: packed words,
-weight scales, init, selected composed tables, launch descriptors, inverse
-and class counters. Class aliases are counted once; load-only compact planes
+weight scales, init, selected composed tables, launch descriptors and
+inverse. Class aliases are counted once; load-only compact planes
 are retired.
 ``totals.per_rank`` (``--fit-tp-size``) prices
 each rank's routed stacks, replicated dense activation scales, and MTP
@@ -171,13 +169,13 @@ from tessera.cached_unit import (CachedUnitIdentity, HESSIAN_IDENTITY_MODES, den
 from tessera.alphabet import (  # noqa: E402
     BF16_GRID, E2M1_GRID, E4M3_GRID, tuple_grid)
 from tessera.bf16_route import BF16_FAMILY  # noqa: E402
-from tessera.container import SCHEMA_MINOR  # noqa: E402
+from tessera.container import SHARED_ALPHABET_SCHEMA_MINOR  # noqa: E402
 from tessera.e2m1_scales import static_global_ratio
 from tessera.slicing import tp_agnostic_at_minor  # noqa: E402
 from tessera.export import (  # noqa: E402
     DEFAULT_CODE, DEFAULT_LDLQ_BLOCK, DEFAULT_LDLQ_SIGMA,
     ActivationSource, ShardDigests, encode_linear_planes, encode_linears_planes, served_recipe)
-from tessera.fused import pack_fused, parse_fused, shared_input_global_scale  # noqa: E402
+from tessera.fused import pack_fused, shared_input_global_scale  # noqa: E402
 from tessera.serving.backend import validate_platform_token
 from tessera.serving.contract import (  # noqa: E402
     PAYLOAD_FAMILY_BY_ROUTE, cell_covers_rung,
@@ -200,12 +198,13 @@ from tessera.serving.scheme import (  # noqa: E402
 from tessera.stock import (  # noqa: E402
     FLOAT_QUANTIZED, MIXED_PRECISION, NVFP4_PACK_QUANTIZED, materialize_stock,
     _po2, require_untransformed, share_global, stock_bytes, vllm_fp4_predicate)
+from tessera.shared_alphabet import SIDECAR_NAME, checkpoint_sidecar, stored_unit  # noqa: E402
 from tessera.unit_artifact import parse_unit_artifact  # noqa: E402
 from tessera.unit_codec import parse_unit_metadata, served_table_sha256  # noqa: E402
 from tessera.checkpoint_identity import read_serving_manifest, sha256_files, unique_json_pairs  # noqa: E402
-from tessera.resident_pricing import pricing_backend  # noqa: E402
+from tessera.resident_pricing import dense_fused_roles_eligible, pricing_backend  # noqa: E402
 from tessera.serving_parts import (  # noqa: E402
-    BODY_LAYER, RDNA_TILE_ROWS, SCHEMA as PART_SCHEMA, dense_resident_bytes_resident_mode,
+    _leaf, BODY_LAYER, RDNA_TILE_ROWS, SCHEMA as PART_SCHEMA, dense_resident_bytes_resident_mode,
     canonical_required_lanes, export_identity, checkpoint_quant_method, dense_static_scale_bytes, exporter_code_root, git_hash,
     is_rdna_pricing_backend, mtp_draft_duplicates_vocabulary, mtp_draft_embed_head_duplicate_bytes,
     mtp_draft_layers, parse_partition,
@@ -215,8 +214,10 @@ from tessera.serving_parts import (  # noqa: E402
     routed_window_part_resident_bytes, routed_window_unit_resident_bytes, sha256_file,
     source_input_scale_key, static_input_scale_bytes, summarize_modules, validate_explicit_plan,
     wire_input_scale_key, write_serving_manifest)
+from tessera.structure import MOE_TP_AXES, declared_tp_axis
 from tessera.serving_plan import (  # noqa: E402
-    SERVING_PLAN_SCHEMA, family_for, module_scheme_key, split_serving_plan, validate_serving_plan)
+    SERVING_PLAN_SCHEMA, TP_AXES, dense_rank_shape, dense_tp_axis, family_for, module_scheme_key, split_serving_plan,
+    validate_serving_plan)
 
 WIRE_MANIFEST_NAME = "tessera_serving_manifest.json"
 STOCK_TWIN_MANIFEST_NAME = "tessera_stock_twin_manifest.json"
@@ -1099,7 +1100,7 @@ def module_of(tensor_name: str) -> str:
 
 
 def serving_quantization_config(config_groups, ignore):
-    """Declare the plugin, wire slicing and owners of one exported checkpoint."""
+    """Declare the highest serving wire minor in every part, including stock-only parts."""
     return {
         # The field that selects Tessera's own vLLM plugin (entry point
         # ``tessera = tessera.serving:register``).  No serve flag enables it.
@@ -1122,8 +1123,8 @@ def serving_quantization_config(config_groups, ignore):
         # separate question with a separate answer (tessera#330: nothing about
         # the replication rule, deliberately); this is the artifact's own
         # statement about its own bytes.
-        "schema_minor": SCHEMA_MINOR,
-        "tp_agnostic": tp_agnostic_at_minor(SCHEMA_MINOR),
+        "schema_minor": SHARED_ALPHABET_SCHEMA_MINOR,
+        "tp_agnostic": tp_agnostic_at_minor(SHARED_ALPHABET_SCHEMA_MINOR),
         "config_groups": config_groups, "ignore": ignore,
     }
 
@@ -1245,7 +1246,7 @@ def quantizable(src: Path, *, selected=(), config=None, snapshot=None, inspected
         weight_map = read_serving_manifest(index)["weight_map"]
         shards: dict[str, list[str]] = {}
         for tensor, shard in weight_map.items():
-            shards.setdefault(shard, []).append(tensor)
+            shards.setdefault(_leaf(shard), []).append(tensor)
         if snapshot is not None:
             for shard in shards:
                 snapshot.watch(src / shard)
@@ -1784,6 +1785,23 @@ def _pricing_backend(target_platform: str | None) -> str:
         raise SystemExit(str(exc)) from exc
 
 
+def dense_library_for(family, roles, target_platform=None, *, axis=None, tp_size=1):
+    """The ``(native_library, lane)`` a dense module is priced and bound at.
+
+    A library binds only when the CUDA price includes a fused table. A module cut
+    ``tp_size`` ways on ``axis`` binds one only when each rank tile meets the fused
+    shape too; else it is priced, and each rank serves, ``LANE_TRITON``.
+    """
+    if is_rdna_pricing_backend(target_platform) or not dense_fused_roles_eligible(family, roles):
+        return None, None
+    from tessera.serving.dispatch_spec import fused_dense_shape_reason
+    if axis is not None and any(fused_dense_shape_reason(*dense_rank_shape(r["rows"], r["cols"], axis, tp_size))
+                                for r in roles):
+        return None, "triton"
+    from tessera.routed_fused import library_for
+    return library_for("value" if family == BF16 else "e4m3", token=target_platform), None
+
+
 def priced_platforms(target_platform: str | None, contract=None) -> frozenset[str]:
     """The contract platforms an export priced for ``target_platform`` serves on.
 
@@ -1822,8 +1840,7 @@ def routed_stack_resident_bytes(family: str, experts: int, layouts, *,
 
     CUDA FP8/BF16: class views alias the global words, scales, init and
     composed tables. Raw compact planes and run offsets have no retained
-    owner after cutover. The one inverse and per-class counters are the only
-    stack-wide tensors. CUDA E2M1 is priced by :func:`_e2m1_stack_resident_bytes`.
+    owner after cutover. The one inverse is the only stack-wide tensor. CUDA E2M1 is priced by :func:`_e2m1_stack_resident_bytes`.
     RDNA (``gfx1151``/``gfx1201``): priced directly from ``rdna_routed_stack_resident_bytes``
     over rank-local cuts, holding the tables ``table_plan.rdna_routed_table_plan`` keeps,
     without vendor-locking portable ``native_library`` metadata.  On every backend the
@@ -1852,7 +1869,7 @@ def routed_stack_resident_bytes(family: str, experts: int, layouts, *,
                                           activation_contract=activation_contract, tp_size=tp_size, tp_rank=tp_rank)
     from tessera.expert_classes import normalize_expert_classes
 
-    classes = normalize_expert_classes(expert_classes, experts)
+    normalize_expert_classes(expert_classes, experts)
     if not layouts:
         return 0, 0
     if native_library is None:
@@ -1863,12 +1880,12 @@ def routed_stack_resident_bytes(family: str, experts: int, layouts, *,
     from tessera.window_geometry import TILE_ROWS
 
     cuts = (routed_unit_rank_cut(layout, tp_size, tp_rank) for layout in layouts)
-    return lut_stack_resident_bytes(family, experts, cuts, class_count=len(classes), tile_rows=TILE_ROWS,
+    return lut_stack_resident_bytes(family, experts, cuts, tile_rows=TILE_ROWS,
                                     table_element_bytes=1 if library_mma8(native_library) else 2,
                                     table_plan=routed_table_plan, backend=backend)
 
 
-def reprice_routed_tables(manifest: dict, read_wire) -> dict:
+def reprice_routed_tables(manifest: dict, read_wire, *, shared_tables=None) -> dict:
     """A copy of ``manifest`` with each routed stack priced by its held tables.
 
     A manifest written before tessera#2560 charges one decode table per expert
@@ -1955,7 +1972,7 @@ def reprice_routed_tables(manifest: dict, read_wire) -> dict:
             }
             # The serving reader's full check: stride, framing, role name, rows, columns, grid, body, plane, rung, span.
             ((_, wire),) = parse_compact_tessera_expert_blob(
-                read_wire(role["wire"]), declared_role, f"{name} {role['wire']}", device="cpu")
+                read_wire(role["wire"]), declared_role, f"{name} {role['wire']}", device="cpu", shared_tables=shared_tables)
             meta = wire.metadata
             if meta.has_diagonals or meta.rotation or meta.release_positions:
                 raise ValueError(f"{name} {role['wire']}: routed WINDOW wires cannot carry post-decode transforms")
@@ -1980,7 +1997,8 @@ def reprice_routed_tables(manifest: dict, read_wire) -> dict:
         prices.append(price)
     totals = out["totals"]
     out["totals"] = {**totals, **summarize_modules(out["modules"], totals["passthrough_bytes"],
-                                                     totals["checkpoint_bytes"])}
+                                                     totals["checkpoint_bytes"],
+                                                     totals.get("shared_alphabet_bytes", 0))}
     fit = totals["per_rank"]
     tp_size, ranks = fit["tp_size"], [row.get("rank") for row in fit["ranks"]]
     if (type(tp_size) is not int or tp_size < 1 or any(type(rank) is not int for rank in ranks)
@@ -2049,6 +2067,71 @@ def _e2m1_stack_resident_bytes(experts: int, layouts, *, expert_classes, tp_size
     inverse = 4 * experts if len(classes) > 1 else 0
     return units_total, (stack_total + codes + fused_total + inverse
                          + 2 * static_input_scale_bytes(NVFP4, activation_contract))
+
+
+def require_vocab_parallel_axis(name, axis):
+    """A vocabulary owner (LM head, embedding) is cut on its vocab rows: a stated ``tp_axis`` is ``column``."""
+    if axis is not None:
+        try:
+            declared_tp_axis({"tp_axis": axis}, name, vocab=True)
+        except ValueError as exc:
+            raise SystemExit(str(exc)) from exc
+
+
+def require_dense_rank_fit(module, parts, plan, operator, axis, tp_size, *, target_platform=None,
+                           required_lanes=()):
+    """Refuse a dense module that one of ``tp_size`` ranks cannot serve on its ``tp_axis`` (#2406).
+
+    Each role's rank tile is held to the native launch geometry of its operator
+    (``dense_rank_shape_reason``, as for the LM head) and to each required lane
+    on that tile, and a K-sharded (``row``) module to the loader's
+    full-logical-K activation rule. The encoded wire's cut is
+    ``require_wire_rank_cut``.
+    """
+    from tessera.serving.dispatch_spec import dense_rank_shape_reason
+    from tessera.serving.scheme import require_full_activation_k
+
+    where = f"{module} (tp_axis {axis!r}, --fit-tp-size {tp_size})"
+    try:
+        require_full_activation_k(where, operator, axis == "row")
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from exc
+    for part in parts:
+        grid, q256, _rows, cols = plan[part.tensor]
+        try:
+            rows, cols = dense_rank_shape(part.rows, cols, axis, tp_size)
+        except ValueError as exc:
+            raise SystemExit(f"{where} role {part.role}: {exc}") from exc
+        tile = f"{where} role {part.role}: rank tile [{rows}, {cols}]"
+        reason = dense_rank_shape_reason(family_for(grid), rows, cols, activation_contract=operator,
+                                         platform=target_platform)
+        if reason is not None:
+            raise SystemExit(f"{tile}: {reason}")
+        recipe = served_recipe(grid, q256)
+        for lane in required_lanes:
+            try:
+                require_lane_compatibility(
+                    lane, grid, q256, family=family_for(grid), structure=STRUCTURE_DENSE, body=recipe.body,
+                    plane=recipe.scale_plane, window_bits=recipe.window_bits, target=tile,
+                    target_platform=target_platform, activation_contract=operator, dense_shape=(rows, cols))
+            except ValueError as exc:
+                raise SystemExit(f"--require-lane {lane}: {exc}") from exc
+
+
+def require_wire_rank_cut(target, manifest, axis, tp_size):
+    """Refuse a dense wire the loader cannot cut ``tp_size`` ways on ``tp_axis`` (``slicing.can_shard``).
+
+    ``TP_AXES`` and the loader's ``AXES`` list the output axis first, so a
+    ``column`` Linear cuts the wire's rows and a ``row`` Linear its columns.
+    """
+    from tessera.serving.dispatch_spec import AXES
+    from tessera.slicing import can_shard, shard_granularity
+
+    cut = AXES[TP_AXES.index(axis)]
+    if not can_shard(manifest, tp_size, cut):
+        raise SystemExit(f"{target} (tp_axis {axis!r}, --fit-tp-size {tp_size}): the wire grammar refuses a "
+                         f"TP{tp_size} {cut} cut (granularity {shard_granularity(manifest)}); "
+                         "refusing before the shard write")
 
 
 def check_native_class_geometry(record, *, fit_tp_size=1, allow_unserveable=False, overrides=None,
@@ -2544,10 +2627,11 @@ def split_by_shared_schedule(prepared, shared=None):
     return list(groups.values())
 
 
-def _frame_expert(unit, exported):
+def _frame_expert(unit, exported, shared_tables):
     """Price the table and layout from the same verified wire."""
     metadata = parse_unit_metadata(exported.blob)
-    blob = pack_fused([(unit["projection"], exported.rows, exported.blob)])
+    member = stored_unit(exported.blob, metadata.manifest.body, shared_tables)
+    blob = pack_fused([(unit["projection"], exported.rows, member)])
     payload = torch.frombuffer(bytearray(blob), dtype=torch.uint8)
     manifest = metadata.manifest
     return (exported, blob, payload, float(manifest.scale_plane.global_scale),
@@ -2555,7 +2639,7 @@ def _frame_expert(unit, exported):
 
 
 def fresh_joined_encode(members, *, stack_plan, activation, device, no_verify,
-                        batch_observed) -> list:
+                        batch_observed, shared_tables=None) -> list:
     """One join key's fresh routed-expert encodes, the exporter's own finish.
 
     ``members`` is ``[(unit, source tensor)]`` of ONE join key; the return is
@@ -2603,7 +2687,7 @@ def fresh_joined_encode(members, *, stack_plan, activation, device, no_verify,
             window_sigma=unit_recipe.window_sigma, channel_sigma=unit_recipe.channel_sigma,
             verify=not no_verify)
         for (unit, _, _), (exported, _, _) in zip(subset, encoded):
-            by_unit[unit["tensor"]] = _frame_expert(unit, exported)
+            by_unit[unit["tensor"]] = _frame_expert(unit, exported, shared_tables)
     # Commit in the members' own order, whatever the schedule splits did.
     return [by_unit[unit["tensor"]] for unit, _weight, _mapping in prepared]
 
@@ -2932,6 +3016,17 @@ def sync_directory(path):
         os.close(fd)
 
 
+def _replaceable_sidecar(folder, index, shards):
+    """A single-shard export owns its index and the sidecar that its manifest binds."""
+    manifest = folder / WIRE_MANIFEST_NAME
+    sidecar = folder / SIDECAR_NAME
+    if not all(path.is_file() and not path.is_symlink() for path in (index, manifest, sidecar)):
+        return False
+    record = read_serving_manifest(manifest).get("shared_alphabets", {})
+    return (record.get("file") == SIDECAR_NAME and record.get("sha256") == sha256_file(sidecar)
+            and set(read_serving_manifest(index)["weight_map"].values()) == shards)
+
+
 def claim_export_outputs(resources, output, twin=None, *, fresh):
     paths = (output,) if twin is None else sorted((output, twin))
     with ExitStack() as directories, ExitStack() as locks:
@@ -3139,6 +3234,12 @@ def _main(resources):
                          "requires whole source tensors for dense roles, with no re-encode fallback")
     cache_options.add_argument("--encode-dense-only", action="store_true",
                     help="write a dense role cache to a fresh output directory, then exit")
+    trust = ap.add_mutually_exclusive_group()
+    trust.add_argument("--cached-units-sha256", metavar="SHA256",
+                       help="verify the exact cache manifest bytes against this trusted SHA-256 "
+                            "before loading any producer packages it names")
+    trust.add_argument("--allow-manifest-producers", action="store_true",
+                       help="temporarily allow an unpinned cache manifest to select Python packages to run")
     ap.add_argument("--dense-cache", type=Path,
                     help="pack a completed dense role cache on CPU, with --cached-expert-units "
                          "for any planned experts")
@@ -3262,7 +3363,13 @@ def _main(resources):
         # and pricing requires them for every NVFP4 module: refuse before any output exists.
         raise SystemExit("--shared-candidate-pricing is unsupported: no export lane emits replay groups")
     dense_phase = args.encode_dense_only or args.dense_cache is not None
-    cached_export = dense_phase or args.cached_units is not None or args.cached_expert_units is not None
+    cache_path = args.cached_units or args.cached_expert_units
+    cached_export = dense_phase or cache_path is not None
+    if args.cached_units_sha256 is not None and not re.fullmatch(r"[0-9a-f]{64}", args.cached_units_sha256):
+        ap.error("--cached-units-sha256 requires 64 lowercase hexadecimal digits")
+    if cache_path is None and (args.cached_units_sha256 or args.allow_manifest_producers):
+        flag = "--cached-units-sha256" if args.cached_units_sha256 else "--allow-manifest-producers"
+        ap.error(f"{flag} requires --cached-units or --cached-expert-units")
     if args.stock_twin is not None:
         output, twin = args.out.resolve(), args.stock_twin.resolve()
         if output == twin:
@@ -3277,11 +3384,11 @@ def _main(resources):
         ap.error("--dense-cache requires --device cpu and excludes --cached-units")
     if bool(args.cached_producer_package) != bool(args.cached_producer_source_sha256):
         ap.error("historical cached producer package and source SHA256 must be paired")
-    if args.cached_producer_package is not None and not (args.cached_units or args.cached_expert_units):
+    if args.cached_producer_package is not None and cache_path is None:
         ap.error("historical cached producer requires cached unit intake")
     if args.encode_batch < 1:
         ap.error(f"--encode-batch is at least one unit, got {args.encode_batch}")
-    if args.encode_batch > 1 and (args.cached_units or args.cached_expert_units):
+    if args.encode_batch > 1 and cache_path is not None:
         ap.error("--encode-batch joins fresh expert encodes; cached unit intake encodes nothing")
     # The selected producer is authenticated BEFORE any source or output
     # operation: a refusal must cost nothing, and the receipt below seals
@@ -3388,7 +3495,7 @@ def _main(resources):
     )
     source_argument = args.src
     source_snapshot = None
-    if not args.partition and (dense_phase or args.cached_units or args.cached_expert_units):
+    if not args.partition and cached_export:
         from tessera.serving_parts import SourceSnapshot
         from tessera.source_digest_cache import SourceDigestCache
         args.src = args.src.resolve(strict=True)
@@ -3413,6 +3520,13 @@ def _main(resources):
     shards, shapes, expert_shapes, routed_shapes = quantizable(
         args.src, selected=selected_names - stock_heads, config=src_config, snapshot=source_snapshot,
         inspected_shapes=inspected_shapes, head_owners=selected_heads)
+    if SIDECAR_NAME in shards:
+        # An exported shard keeps its source name, and the loader reads this
+        # name as the shared-table sidecar
+        # (``scheme.checkpoint_shared_tables``).
+        raise SystemExit(f"source shard {SIDECAR_NAME}: that file name is reserved for a Tessera "
+                         "checkpoint's shared WINDOW tables (tessera#2934), and an exported shard "
+                         "keeps its source name; rename the source shard")
     source_tensor_names = {name for names in shards.values() for name in names}
     embedding = None
     selected_embeddings = [name for name in sorted(selected_names) if is_embedding_weight(name)]
@@ -3429,9 +3543,9 @@ def _main(resources):
                                            platform=args.target_platform, weight_name=embedding_weight)
             except (ValueError, GrammarError) as exc:
                 raise SystemExit(f"{embedding_weight}: {exc}") from exc
-            if embedding.structure == "tied_vocab" and (args.partition or args.cached_units or required_lanes):
+            if embedding.structure == "tied_vocab" and (args.partition or cached_export or required_lanes):
                 raise SystemExit(f"{embedding_weight}: tied_vocab does not support --partition, "
-                                 "--cached-units or --require-lane")
+                                 "--cached-units, --cached-expert-units or --require-lane")
             if embedding.structure != "tied_vocab" and required_lanes:
                 raise SystemExit(f"{embedding_weight}: embedding_gather does not support --require-lane")
     if not (shapes or expert_shapes or routed_shapes or selected_names):
@@ -3572,7 +3686,7 @@ def _main(resources):
                 f"stops before {'the MTP draft' if layer is None else f'its layer {layer}'}. "
                 "One of the two is wrong and guessing which "
                 "would either skip a stack the plan asked for or encode past the smoke bound.")
-        placement_may_vary = bool(args.hessian or args.cached_units or args.cached_expert_units)
+        placement_may_vary = bool(args.hessian or cache_path)
         if stack in packed_stacks:
             record = plan_packed_expert_stack(
                 stack, packed_stacks[stack], grid, q256,
@@ -3850,8 +3964,16 @@ def _main(resources):
     direct_consumer_costs = {}
     geometry_unattested: list[str] = []
     geometry_passthrough: list[str] = []
+    module_axes = {}
+    cut_axes: dict[str, str] = {}
     owner_of = construction_owner(src_config)
     for module, members in list(modules.items()):
+        axes = {plan_snapshot.entries[m].get("tp_axis") if m in explicit else None for m in members}
+        if len(axes) > 1:
+            raise SystemExit(f"{module}: members {members} state tp_axis {sorted(map(str, axes))}; one "
+                             "vLLM Linear cuts one axis, so every member states the same tp_axis or none does")
+        axis, = axes
+        module_axes[module] = "column" if module in head_modules else dense_tp_axis(module, axis)
         sizes = attested_partitions(owner_of(module), module, members)
         if sizes is None:
             geometry_unattested.append(module)
@@ -3868,6 +3990,7 @@ def _main(resources):
             if len(parts) != 1:
                 raise SystemExit(f"{name}: the LM head requires one whole-weight role")
             part, = parts
+            require_vocab_parallel_axis(name, axis)
             grid, q256, rows, cols = plan[name]
             recipe = served_recipe(grid, q256)
             scheme = {"family": family_for(grid), "q256": q256, "rows": part.rows, "columns": cols,
@@ -3890,6 +4013,11 @@ def _main(resources):
                 reason = e2m1_shape_reason(part.rows, part_cols)
                 if reason is not None:
                     raise SystemExit(f"{module} role {part.role}: {reason}")
+        if axis is not None and args.fit_tp_size > 1:
+            require_dense_rank_fit(module, parts, plan, operators[members[0]], axis, args.fit_tp_size,
+                                   target_platform=args.target_platform, required_lanes=required_lanes)
+            if axis != "none":
+                cut_axes[module] = axis
         unfit = [part for part in parts
                  if family_for(plan[part.tensor][0]) != NVFP4
                  and part.rows % (plan[part.tensor][0].arity * 32)]
@@ -4007,7 +4135,6 @@ def _main(resources):
                 optional_units.add(embedding.owner)
             else:
                 cache_unit_names.add(embedding.owner)
-    cache_path = args.cached_units or args.cached_expert_units
     cache_scope = "cached_units" if args.cached_units is not None else "cached_expert_units"
     if cache_path is not None and not cache_unit_names:
         raise SystemExit("cached export requires a nonempty planned unit roster")
@@ -4053,12 +4180,16 @@ def _main(resources):
     cached_manifest = cached_manifest_sha256 = None
     if cache_path is not None:
         from tessera.cached_unit import read_manifest_snapshot
-        cached_manifest, cached_manifest_sha256 = read_manifest_snapshot(cache_path)
+        cached_manifest, cached_manifest_sha256 = read_manifest_snapshot(
+            cache_path, expected_sha256=args.cached_units_sha256)
+        manifest_trust = ("pinned" if args.cached_units_sha256 else
+                          "allow_manifest_producers" if args.allow_manifest_producers else "unpinned")
     if args.partition:
         options = {key: value for key, value in vars(args).items()
                    if key not in {"src", "out", "partition", "partition_runtime_image",
                                   "device", "stock_twin", "plan_json", "hessian", "hout_diags", "input_scales",
                                   "cached_expert_units", "cached_units", "priced_inputs", "priced_inputs_sha256",
+                                  "cached_units_sha256", "allow_manifest_producers",
                                   "encode_dense_only", "dense_cache",
                                   "research_selected_moe_json", "cached_producer_package",
                                   # How fast the intake ran and where H identity came
@@ -4094,6 +4225,7 @@ def _main(resources):
         options["input_scales_sha256"] = input_scales_sha256
         if cache_path is not None:
             options[cache_scope + "_sha256"] = cached_manifest_sha256
+            options[cache_scope + "_trust"] = manifest_trust
         # The manifest write at the end of the run serializes these; check
         # them now, before the source shards hash or one unit encodes.
         try:
@@ -4227,33 +4359,27 @@ def _main(resources):
                                         cache_path.parent, cache_unit_names, source, optional_units=optional_units,
                                         encoder_source_proof_mode=args.cached_encoder_source_proof_mode,
                                         authority=producer_authority)
-        if cached_units.producer_packages and args.cached_producer_package is not None:
-            raise SystemExit("rooted cached units bind their exact producers; omit global cached-producer flags")
-        if args.cached_producer_package is not None:
-            from tessera.historical_producer import load_historical_producer
-            historical_producer = load_historical_producer(
-                args.cached_producer_package, args.cached_producer_source_sha256)
-        # ONE deriver for every cached unit, dense or expert: the producer's
-        # own identity factory, with the calibration H identity established
-        # the way ``--cached-hessian-identity`` says and recorded below.
-        cached_identity = CachedUnitIdentity(
-            lambda weight, unit_name, unit, grid, q256, *, activation, row_slice=None, parent_rows=None:
-                cached_input_identity(historical_producer, weight, unit_name, unit, grid, q256,
-                                      activation=activation, row_slice=row_slice, parent_rows=parent_rows),
-            activation, mode=args.cached_hessian_identity)
         if cached_units.producer_packages:
+            if not (args.cached_units_sha256 or args.allow_manifest_producers):
+                raise SystemExit("To run producers from the cache manifest, supply --cached-units-sha256 "
+                                 "or explicitly trust the manifest with --allow-manifest-producers")
+            if args.cached_producer_package is not None:
+                raise SystemExit("rooted cached units bind their exact producers; omit global cached-producer flags")
             from tessera.cached_unit import ProducerCachedUnitIdentities
             from tessera.historical_producer import load_historical_producer
-            # Hash and load each exact historical producer; never relabel a
-            # receipt.  Loading a package by path lives here, with the
-            # exporter's other dynamic load, and not in ``tessera.cached_unit``:
-            # a src module that imports the path loader puts an unresolvable
-            # read in ``tests/conftest.py``'s import closure, which every test
-            # loads.
+            # Keep dynamic package reads out of cached_unit and the conftest import graph.
             producers = {seal: load_historical_producer(Path(bound["path"]), bound["sha256"])
                          for seal, bound in cached_units.producer_packages.items()}
             cached_identity = ProducerCachedUnitIdentities(
                 cached_units, producers, cached_input_identity,
+                activation, mode=args.cached_hessian_identity)
+        else:
+            if args.cached_producer_package is not None:
+                from tessera.historical_producer import load_historical_producer
+                historical_producer = load_historical_producer(
+                    args.cached_producer_package, args.cached_producer_source_sha256)
+            cached_identity = CachedUnitIdentity(
+                functools.partial(cached_input_identity, historical_producer),
                 activation, mode=args.cached_hessian_identity)
 
     # Check the donor values from the same snapshot as the partition digest.
@@ -4283,7 +4409,11 @@ def _main(resources):
             # A single shard can replace its own file by atomic rename.
             replaceable = set(shards) if not sharded_source and not args.partition else set()
             index = folder / "model.safetensors.index.json"
-            if (folder.samefile(args.src) or index.exists() or index.is_symlink()
+            if (folder == args.out and replaceable and (modules or stack_plan or embedding)
+                    and _replaceable_sidecar(folder, index, replaceable)):
+                replaceable.add(SIDECAR_NAME)
+            if (folder.samefile(args.src) or index.is_symlink()
+                    or (index.exists() and SIDECAR_NAME not in replaceable)
                     or any(path.name not in replaceable for path in checkpoint_files(folder, "*.safetensors"))):
                 raise SystemExit(f"existing checkpoint in {folder}; use a fresh output directory")
         verified = None
@@ -4383,15 +4513,11 @@ def _main(resources):
             source_weight = packed_expert_weight(handle.get_tensor(name), unit)
             expected = cached_identity(source_weight, unit["tensor"], unit, unit_grid, unit_q256)
             cached_blob, cache_record, observed = cached_units.read_observed(expected["unit"])
-            accepted, blob = pack_cached_expert_unit(cached_blob, cache_record, expected,
-                                                   producer=producer_for(expected["unit"]), observed_wire=observed)
+            accepted = _accept_cached_unit(cached_blob, cache_record, expected, producer_for(expected["unit"]), observed)
             exported = ExportedUnit(unit["tensor"], accepted.blob, unit["rows"], unit["cols"],
                                     unit_q256, accepted.wire_bytes)
-            payload = torch.frombuffer(bytearray(blob), dtype=torch.uint8).clone()
-            # The layout's table digest, taken here so the shard loop parses no wire twice.
-            return (exported, blob, cache_record, payload,
-                    float(accepted.manifest.scale_plane.global_scale), accepted.manifest,
-                    served_table_sha256(parse_unit_metadata(accepted.blob)))
+            tables = {}
+            return _frame_expert(unit, exported, tables), cache_record, tables
 
         def intake_estimate(unit):
             if isinstance(unit, str):
@@ -4429,7 +4555,7 @@ def _main(resources):
         return fresh_joined_encode(
             members, stack_plan=stack_plan, activation=activation,
             device=args.device, no_verify=args.no_verify,
-            batch_observed=encode_batch_observed)
+            batch_observed=encode_batch_observed, shared_tables=shared_tables)
 
     if args.encode_batch > 1:
         print(f"joined expert encode: {args.encode_batch} units per trellis call", flush=True)
@@ -4439,6 +4565,8 @@ def _main(resources):
     # what actually ran; a width-16 throughput claim cites these, never the
     # requested knob alone.
     encode_batch_observed: list[int] = []
+    # sha256 hex -> table, one entry per distinct table the stripped wires name.
+    shared_tables = {}
     for shard, names in sorted(shards.items()):
         shard_payload: dict[str, torch.Tensor] = {}
         twin_payload: dict[str, torch.Tensor] = {}
@@ -4474,12 +4602,14 @@ def _main(resources):
                             exported = ExportedUnit(name, raw, *tensor.shape, embedding.q256, accepted.wire_bytes)
                             blob, scheme, record, reference = pack_embedding(
                                 exported, embedding, verify_decode=not args.no_verify,
-                                fit_tp=args.fit_tp_size, stock_twin=twin is not None)
+                                fit_tp=args.fit_tp_size, stock_twin=twin is not None, shared_tables=shared_tables)
+                            record["roles"][0]["cached_blob_sha256"] = receipt["blob_sha256"]
                             del accepted, raw, exported, observed
                         else:
                             blob, scheme, record, reference = encode_embedding(
                                 tensor.to(args.device), embedding, verify=not args.no_verify,
-                                fit_tp=args.fit_tp_size, stock_twin=twin is not None, input_global_scale=embedding_scale)
+                                fit_tp=args.fit_tp_size, stock_twin=twin is not None, input_global_scale=embedding_scale,
+                                shared_tables=shared_tables)
                     except GrammarError as exc:
                         raise SystemExit(f"{embedding.weight_name}: {exc}") from exc
                     shard_payload[module + ".wire_bytes"] = blob
@@ -4505,8 +4635,9 @@ def _main(resources):
                                                       STRUCTURE_ROUTED_MOE)
                         source_weight = None
                         if intake is not None:
-                            (exported, blob, cache_record, payload, own_global,
-                             unit_manifest, table_sha256) = intake.take(shard, name, unit)
+                            framed, cache_record, tables = intake.take(shard, name, unit)
+                            shared_tables.update(tables)
+                            exported, blob, payload, own_global, unit_manifest, table_sha256 = framed
                         elif joined is not None:
                             (exported, blob, payload, own_global,
                              unit_manifest, table_sha256) = joined.take(name, unit, tensor)
@@ -4527,7 +4658,7 @@ def _main(resources):
                                 name=unit["tensor"], verify=not args.no_verify, **extra)
                             extra.clear()
                             (exported, blob, payload, own_global,
-                             unit_manifest, table_sha256) = _frame_expert(unit, exported)
+                             unit_manifest, table_sha256) = _frame_expert(unit, exported, shared_tables)
                             del weight, unit_artifact_, _forests
                         # ONE container per expert PROJECTION -- the granularity of
                         # the runtime's shard ids and of
@@ -4661,13 +4792,16 @@ def _main(resources):
                         del accepted, observed
                     unit, forests, stock_code = parsed.unit, parsed.forests, parsed.code
                 role = part.role
+                if module in cut_axes:
+                    require_wire_rank_cut(f"{module} role {role}", parsed.manifest, cut_axes[module], args.fit_tp_size)
                 if module in head_modules and module in dense_input_scales:
                     try:
                         static_global_ratio(parsed.manifest.scale_plane.global_scale,
                                             dense_input_scales[module], f"{module} role {role!r}")
                     except GrammarError as exc:
                         raise SystemExit(str(exc)) from exc
-                roles.append((role, exported.rows, exported.blob))
+                stored = stored_unit(exported.blob, parsed.body, shared_tables)
+                roles.append((role, exported.rows, stored))
                 if family == NVFP4:
                     native_a4_roles.append({"rows": exported.rows, "cols": exported.columns,
                                             "rates": unit.rates, "arity": parsed.grid.arity,
@@ -4687,7 +4821,7 @@ def _main(resources):
                     "row_offset": part.row_offset, "source_rows": source_rows,
                     "padding_rows": part.padding_rows,
                     "grid": member_grid.name, "q256": q256, "family": family,
-                    "wire_bytes": exported.exact_bytes, "blob_bytes": len(exported.blob),
+                    "wire_bytes": exported.exact_bytes, "blob_bytes": len(stored),
                     "wire_bpp": float(exported.bpp), "own_global": float(unit.scale_global),
                     "resident_bytes_stock": stock_size,
                     **({"cached_blob_sha256": cache_record["blob_sha256"]}
@@ -4715,40 +4849,25 @@ def _main(resources):
             }
             shard_payload[f"{module}.wire_bytes"] = torch.frombuffer(bytearray(blob), dtype=torch.uint8).clone()
             pricing_backend = _pricing_backend(args.target_platform)
-            native_roles = None
-            dense_library = None
-            if family != NVFP4:
+            if family == NVFP4:
+                native_roles = native_a4_roles
+                if module in dense_input_scales:
+                    a_scale = dense_input_scales[module]
+                    shard_payload[wire_input_scale_key(module + ".wire_bytes")] = torch.tensor([a_scale], dtype=torch.float32)
+                    record["input_global_scale"] = a_scale
+            else:
                 from tessera.window_geometry import TILE_ROWS
                 use_rdna_tile = (is_rdna_pricing_backend(pricing_backend)
                                  and (operator == FP8_T2 or rdna_roles_eligible(raw_roles)))
                 role_tile = RDNA_TILE_ROWS if use_rdna_tile else TILE_ROWS
                 native_roles = [{**role, "tile_rows": role_tile} for role in raw_roles]
-                if not is_rdna_pricing_backend(pricing_backend):
-                    from tessera.routed_fused import library_for
-                    try:
-                        dense_library = library_for(
-                            "value" if family == BF16 else "e4m3", token=args.target_platform)
-                    except (ValueError, GrammarError) as exc:
-                        raise SystemExit(f"{module}: {exc}") from exc
             try:
-                if family == NVFP4:
-                    if module in dense_input_scales:
-                        a_scale = dense_input_scales[module]
-                        shard_payload[wire_input_scale_key(module + ".wire_bytes")] = torch.tensor([a_scale], dtype=torch.float32)
-                        record["input_global_scale"] = a_scale
-                    record["resident_bytes_resident_mode"] = dense_resident_bytes_resident_mode(
-                        family, rows_total, cols, native_roles=native_a4_roles,
-                        backend=pricing_backend, activation_contract=operator)
-                elif family == BF16:
-                    record["resident_bytes_resident_mode"] = dense_resident_bytes_resident_mode(
-                        family, rows_total, cols, native_roles=native_roles,
-                        backend=pricing_backend, native_library=dense_library)
-                else:
-                    record["resident_bytes_resident_mode"] = dense_resident_bytes_resident_mode(
-                        family, rows_total, cols, native_roles=native_roles,
-                        backend=pricing_backend, activation_contract=operator,
-                        native_library=dense_library)
-            except ValueError as exc:
+                dense_library, dense_lane = dense_library_for(family, native_roles, args.target_platform,
+                                                              axis=cut_axes.get(module), tp_size=args.fit_tp_size)
+                record["resident_bytes_resident_mode"] = dense_resident_bytes_resident_mode(
+                    family, rows_total, cols, native_roles=native_roles, backend=pricing_backend,
+                    activation_contract=operator, native_library=dense_library, lane=dense_lane)
+            except (ValueError, GrammarError) as exc:
                 raise SystemExit(f"{module}: cannot price native retained planes from its wire ({exc})") from exc
             if family == NVFP4:
                 if twin is not None:
@@ -4799,6 +4918,9 @@ def _main(resources):
                 "q256": module_q256, "rows": rows_total, "columns": cols, "wire_bytes": len(blob),
                 "roles": [[r, rows] for r, rows, *_ in roles],
             }
+            record["tp_axis"] = scheme["tp_axis"] = module_axes[module]
+            if dense_library is not None:
+                record["native_library"] = scheme["native_library"] = dense_library
             config_groups[f"tessera_{module.replace('.', '_')}"] = {"format": "TESSERA", "targets": [module], "scheme": scheme}
             module_records[module] = record
             for r in role_records:
@@ -4843,6 +4965,7 @@ def _main(resources):
                     "(experts x projections). A group whose rows are not all there would be "
                     "served with zero rows for the rest.")
             groups[group] = {
+                "tp_axis": MOE_TP_AXES[group],
                 "q256": expert_group_q256(spec, group), "rows": spec["groups"][group]["rows"],
                 "columns": spec["groups"][group]["columns"],
                 "roles": spec["groups"][group]["roles"], "wire_stride": max(lengths)}
@@ -4860,12 +4983,13 @@ def _main(resources):
         config_groups[f"tessera_{stack.replace('.', '_')}"] = {
             "format": "TESSERA", "targets": [stack], "scheme": scheme}
         stack_record["structure"] = STRUCTURE_ROUTED_MOE
+        stack_record["groups"] = {g: {"tp_axis": groups[g]["tp_axis"]} for g in MOE_GROUPS}
         stack_record["wire_stride"] = {g: groups[g]["wire_stride"] for g in MOE_GROUPS}
         stack_record.pop("group_blob_bytes")
         routed_layouts[stack] = stack_record.pop("unit_layouts")
         # FP8/BF16: selected composed tables and launch descriptors are
-        # aliases across class views, charged once per unit; the inverse and
-        # class counters are the only stack-wide persistent tensors. E2M1 adds
+        # aliases across class views, charged once per unit; the inverse is
+        # the only stack-wide persistent tensor. E2M1 adds
         # per-part offsets and its native launch tables once per stack.
         pricing_backend = _pricing_backend(args.target_platform)
         try:
@@ -4939,7 +5063,9 @@ def _main(resources):
     config_name = "tessera_part_config.json" if args.partition else "config.json"
     output_shards = sorted(set(new_weight_map.values()))
     size = sum((args.out / s).stat().st_size for s in output_shards)
-    if sharded_source or args.partition:
+    # A sidecar needs the index: without one, vLLM loads every *.safetensors
+    # file in the folder as weights (``filter_duplicate_safetensors_files``).
+    if sharded_source or args.partition or shared_tables:
         (args.out / "model.safetensors.index.json").write_text(
             json.dumps({"metadata": {"total_size": size}, "weight_map": new_weight_map}, indent=2))
     aux_patterns = () if args.partition else ("*.json", "*.txt", "*.jinja", "*.model")
@@ -4959,9 +5085,15 @@ def _main(resources):
         source_snapshot.require_unchanged()
     if fresh_shards is not None:
         fresh_shards.require_unchanged()
+    sidecar, shared_record = checkpoint_sidecar(shared_tables)
+    if sidecar:
+        (args.out / SIDECAR_NAME).write_bytes(sidecar)
     (args.out / config_name).write_text(json.dumps(config, indent=2))
 
-    totals = summarize_modules(module_records, passthrough_bytes, size)
+    # The sidecar is a checkpoint file the weight index does not name: its
+    # bytes are charged to checkpoint_bytes and once to on_disk_bytes, and
+    # the index's total_size stays the weight shards it names.
+    totals = summarize_modules(module_records, passthrough_bytes, size + len(sidecar), len(sidecar))
     # THE PER-RANK FIT BLOCK (tessera#624, #645): what one rank retains of
     # the routed stacks at ``--fit-tp-size`` -- each unit's rank-local cut,
     # so the per-expert tables and bookkeeping a cut does not shrink are
@@ -4997,6 +5129,8 @@ def _main(resources):
            if research_execution is not None else {}),
         **({cache_scope: {"manifest_sha256": cached_units.manifest_sha256,
                                     "manifest_encoding": "canonical_json.sorted_compact.v1",
+                                    "manifest_raw_sha256": cached_manifest_sha256,
+                                    "manifest_trust": manifest_trust,
                                     "planned_units": len(cached_units.units),
                                     "encoder_source_proof_mode": cached_units.encoder_source_proof_mode,
                                     "warnings": cached_units.warnings,
@@ -5124,6 +5258,7 @@ def _main(resources):
         "stock_twin": str(twin) if twin is not None else None,
         "vllm_fp4_predicate": tessera_fp4_predicate,
         "totals": totals, "modules": module_records,
+        **({"shared_alphabets": shared_record} if shared_record is not None else {}),
     }
     if args.target_platform is not None:
         manifest["target_platform"] = args.target_platform

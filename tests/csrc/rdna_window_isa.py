@@ -6,6 +6,7 @@ import subprocess
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from _rdna_hipcc_version import require_serve_hipcc
 from _rdna_sum_routes_isa import sum_routes_failures
 from rdna_route_isa import ROUTE_KERNELS, route_kernel_failures
 
@@ -29,8 +30,6 @@ def audit(assembly, arch, family, lds_bytes):
             kind = ["single", "pair"][int(strategy)]
         elif "reduce_kernel<" in decoded:
             bits, kind, mt, fold = "0", "reduce", re.search(r"reduce_kernel<(\d+)>", decoded)[1], "false"
-        elif "::sum_kernel(" in decoded:
-            bits, kind, mt, fold = "0", "sum", "0", "false"
         else:
             raise ValueError(f"unexpected kernel {decoded}")
         folded = fold == "true"
@@ -54,7 +53,7 @@ def audit(assembly, arch, family, lds_bytes):
         found.add(key)
         print(arch, family, bits, kind, mt, fold, lds, fields["vgpr_count"], fields["sgpr_count"], spills,
               ",".join(sorted(ops)) or "-", sep="\t")
-    required = {(0, "sum", 0, False), (0, "reduce", 1, False), (0, "reduce", 2, False)}
+    required = {(0, "reduce", 1, False), (0, "reduce", 2, False)}
     for fold in ([False, True] if family == 2 else [False]):
         for kind, tiles in (("single", (1, 2, 4)), ("pair", (1, 2))):
             required.update((14, kind, mt, fold) for mt in tiles)
@@ -71,6 +70,7 @@ def main():
     parser.add_argument("out", type=Path)
     parser.add_argument("--run", action="store_true", help="also run the standalone tests on the named device")
     args = parser.parse_args()
+    require_serve_hipcc(args.arch)
     root = Path(__file__).resolve().parents[2]
     args.out.mkdir(exist_ok=True, parents=True)
     print("arch\tfamily\tL\tkernel\tMT\tfolded\tLDS_B\tVGPR\tSGPR\tspills\tWMMA")

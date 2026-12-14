@@ -10,6 +10,7 @@ if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from _rdna_gather_isa import gather_failures
+from _rdna_hipcc_version import require_serve_hipcc
 from _rdna_sum_routes_isa import sum_routes_failures
 from rdna_route_isa import route_kernel_failures
 
@@ -66,6 +67,7 @@ def main():
     parser.add_argument("--target", required=True, choices=("gfx1151", "gfx1201"))
     parser.add_argument("--compile-only", action="store_true")
     args = parser.parse_args()
+    require_serve_hipcc(args.target)
     here = Path(__file__).resolve().parent
     flags = ["hipcc", "--offload-arch=" + args.target, "-std=c++17", "-O2", "-fno-fast-math", "-ffp-contract=off",
              "-I" + str(here.parents[1] / "src/tessera/serving/csrc"), str(here / "test_rdna_regdirect_bf16.hip")]

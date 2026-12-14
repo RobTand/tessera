@@ -24,9 +24,11 @@ Bazel and hosted xdist keep consumers of a module fixture or an `xdist_group` ma
 A test that uses two fixtures or marks joins their consumers into one component.
 
 The generator requests one shard per 40 seconds of file time, rounded up, with a maximum of eight.
-It caps this count when the source gives an upper bound on independent components.
-It counts test methods and functions, literal parameter lists, shared fixture requests and group marks.
-Dynamic collection and node quarantine keep the duration-based count when the generator cannot prove a bound.
+It caps this count at each upper bound on independent components that it has.
+The source gives one bound. The generator counts test methods and functions, literal parameter lists, shared fixture requests and group marks. Dynamic collection gives no source bound.
+The collector gives the other bound. `component_count` in `gate_durations.json` holds the number of components that the collector counted for that lane and file ([ci_gate.md](ci_gate.md#timing-tables)). Only a positive integer is a bound.
+This bound prevents empty shards for a file that is one component and whose source does not show it, such as a file that imports its module fixture.
+Node quarantine removes the two bounds, because the removal of a node can divide a component.
 
 Each sharded target receives its own scheduling data with its budget argument.
 The collector sums node estimates for each component and assigns the longest component to the least loaded shard first.
@@ -36,15 +38,18 @@ Unmeasured nodes use the median of the available times for that file.
 If only slow-node budgets are available, the collector uses the node limits and the default limit as cost estimates.
 Without node estimates, it assigns components in turn. The runner checks each node against its original budget.
 
-The generator sets the Bazel timeout class of a target from three times the largest of these values: the file time for each shard, the default budget, each slow-node budget of the file, and each measured node time of the file in that lane.
-A node stays in one shard, so more shards do not decrease the largest node time.
+The generator sets the Bazel timeout class of a target from three times the largest of these values: the file time, the default budget, each slow-node budget of the file, and each measured node time of the file in that lane.
+The generator does not divide the file time by the shard count. A Bazel timeout stops one shard. A component stays in one shard, and each shard pays the start cost of the file again, so one shard can take most of the file time.
+A measured `worst_shard_seconds` never lowers a class. It applies only when three times the largest value above is more than 3600 s, and all of these are true: the target has more than one shard, no node of the file is quarantined, the `component_count` is an integer of at least the shard count, and the measurement had at most the target's shards. Its time must be finite nonnegative seconds. Then the target gets `eternal` if three times the largest of the worst shard sum, the budgets and the node times is at most 3600 s. In all other cases, a largest value above 1200 s stops the generator.
+The file time is the bound on a shard that does not change with the layout. A file time above 100 seconds gives `long` (900 seconds), and a file time above 300 seconds gives `eternal` (3600 seconds).
+The runner still stops each node at its own limit.
 
 ## Running tests
 
-Run Bazel through the approved shared `bbrun.py` client. It keeps credentials in request headers and routes amd64 actions to `selfhosted-amd64` and arm64 actions to BuildBuddy hosted executors, with no fallback. Use a pushed commit on an approved scratch ref that triggers no workflow; delete the ref after the run is terminal.
+Run Bazel through the approved shared `bbrun.py` client. It keeps credentials in request headers and adds the pool headers itself: the `selfhosted-amd64` or `selfhosted-arm64` pool by `--arch`, or BuildBuddy Cloud with `--cloud`, with no fallback. It refuses a command that carries its own routing flag. Use a pushed commit on an approved scratch ref that triggers no workflow; delete the ref after the run is terminal.
 
 ```sh
-python3 -I /home/rob/tmp/bazel-wave2/tools/bbrun.py test \
+python3 -I /home/rob/prismaquant/tools/ci/bbrun.py test \
   --repo https://github.com/RobTand/tessera \
   --commit FULL_COMMIT_SHA --branch bbrun/tessera-tests \
   --arch amd64 --full-history --timeout 15 -- \
@@ -54,7 +59,8 @@ python3 -I /home/rob/tmp/bazel-wave2/tools/bbrun.py test \
 ```
 
 - Prefer targeted tests. Keep development runs at one Tessera invocation in flight with `--jobs=16` after all configs. Full sweeps require the migration lead's slot.
-- For arm64, use `--arch arm64` and `--config=remote-arm64` together. Never use `--cloud`.
+- For arm64, use `--arch arm64` and `--config=remote-arm64` together. Without `--cloud`, BuildBuddy refuses each action while the `selfhosted-arm64` pool has no executor.
+- For BuildBuddy Cloud, which keeps the actions off dl380g10, put `--cloud` before the `--`; this needs coordinator approval. The client then adds `--remote_exec_header=x-buildbuddy-platform.use-self-hosted-executors=false` and `--remote_exec_header=x-buildbuddy-platform.Pool=default`. Do not write these headers in the command. A Cloud test log shows paths below `/buildbuddy-execroot/`; a path below `/bbs/r/` shows the dl380g10 executor.
 - Read the invocation's terminal verdict, logs and final required-key scan. An uncached proof also requires TestRunner execution metadata on dl380g10 for amd64 or sparky/sparklina for arm64. Target summaries alone do not establish execution.
 - Use local Bazel only for short queries, with `--max_idle_secs=300`. Development tests use the approved BuildBuddy route above, admitted Flux jobs or GitHub-hosted CI. Under the recorded migration exception, new Tessera work must not start using PrismaBuild again.
 

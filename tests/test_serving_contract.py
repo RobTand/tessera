@@ -16,6 +16,7 @@ Tessera bytes, so the table travels inside it and a producer reads it through
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 from pathlib import Path
 import re
@@ -25,6 +26,7 @@ import pytest
 from glm_nightly_cells import NIGHTLY_RUNGS, NIGHTLY_RUNTIME, nightly_id
 from withdrawn_cells import withdrawn_cells, withdrawn_v38_cells, withdrawn_v39_cells
 
+from tessera.serving import contract as owner
 from tessera.serving.contract import (
     CENSUS_PHASE_REGIMES,
     CONTRACT_SCHEMA,
@@ -1615,11 +1617,8 @@ def test_an_unmeasured_world_size_is_refused(contract):
 # --- world-size receipts (v29, tessera#506, tessera#514) ----------------------
 #
 # ``max_world_size`` above 1 names an entry of ``tensor_parallel
-# .world_size_receipts``.  The validator checks every value's grammar and the
-# joins inside the document; the tests below also hold the entry to the files
-# it names -- which the wheel does not ship -- by DERIVING what the entry
-# states from them: the executed units from the committed route traces, the
-# KL arms from the committed table.
+# .world_size_receipts``. Check the retained traces and KL table separately
+# from the grammar that the wheel validates.
 
 _REPO = Path(__file__).resolve().parent.parent
 
@@ -1667,7 +1666,7 @@ def test_a_serve_record_at_another_world_is_refused(contract):
 def test_a_serve_needs_one_route_trace_per_rank(contract):
     bad = _mutated(contract, lambda c: c["tensor_parallel"]["world_size_receipts"][0]
                    ["serves"][1]["route_traces"].pop())
-    with pytest.raises(ValueError, match="one route trace per rank"):
+    with pytest.raises(ValueError, match=owner.TRACE_COUNT):
         validate_serving_contract(bad)
 
 
@@ -1703,39 +1702,127 @@ def test_a_receipt_no_unit_names_is_refused(contract):
         validate_serving_contract(_mutated(contract, orphan))
 
 
-def test_every_file_a_world_size_receipt_names_is_in_the_tree(contract):
-    for receipt in _world_size_receipts(contract).values():
-        named = [receipt["receipt"], receipt["single_rank_kl"]["table"]]
-        named += [t for serve in receipt["serves"] for t in serve["route_traces"]]
-        missing = [path for path in named if not (_REPO / path).is_file()]
-        assert missing == [], f"{receipt['id']} names files that are not here: {missing}"
-
-
 def test_executed_units_are_what_every_rank_of_every_serve_traced(contract):
-    """Each attested unit appears in every trace of its named receipt."""
-    import hashlib
-
-    from tessera.serving.contract import PAYLOAD_FAMILY_BY_ROUTE
-
-    units = contract["tensor_parallel"]["units"]
+    owner.verify_world_size_receipt_evidence(contract, _REPO)
     for name, receipt in _world_size_receipts(contract).items():
-        receipt_text = (_REPO / receipt["receipt"]).read_text(encoding="utf-8")
-        per_rank = []
-        for serve in receipt["serves"]:
-            for path in serve["route_traces"]:
-                raw = (_REPO / path).read_bytes()
-                trace = json.loads(raw)
-                assert trace["schema"] == "tessera.route_trace/1", path
-                per_rank.append({PAYLOAD_FAMILY_BY_ROUTE[e["policy"].partition(":")[0]]
-                                 for e in trace["entries"]})
-                assert hashlib.sha256(raw).hexdigest() in receipt_text, (
-                    f"{receipt['receipt']} does not quote the sha256 of {path}")
-        on_every_rank = set.intersection(*per_rank)
-        assert set(receipt["executed_units"]) == on_every_rank, (name, per_rank)
-        raised = {u["unit"] for u in units if u.get("world_size_receipt") == name}
-        # Old TCQ bytes remain in the historical receipt, not current T4 qualification.
-        assert raised <= on_every_rank
-        assert on_every_rank - raised <= {"TESSERA_E2M1_K2", "TESSERA_BF16_K1"}
+        raised = {u["unit"] for u in contract["tensor_parallel"]["units"]
+                  if u.get("world_size_receipt") == name}
+        # Historical TCQ evidence does not qualify current T4 launches.
+        assert raised <= set(receipt["executed_units"])
+        assert set(receipt["executed_units"]) - raised <= {"TESSERA_E2M1_K2", "TESSERA_BF16_K1"}
+
+
+def test_packaged_world_size_grammar_needs_no_evidence(contract, tmp_path):
+    doc = copy.deepcopy(contract)
+    row = doc["tensor_parallel"]["world_size_receipts"][0]
+    row["receipt"] = owner.EVIDENCE_RECEIPT_ROOT + "absent.md"
+    validate_serving_contract(doc)
+    file = tmp_path / "file"
+    file.touch()
+    for root in (tmp_path / "missing", file):
+        with pytest.raises(ValueError, match="evidence_root"):
+            owner.verify_world_size_receipt_evidence(doc, root)
+    with pytest.raises(ValueError, match=re.escape(row["receipt"])):
+        owner.verify_world_size_receipt_evidence(doc, tmp_path)
+
+
+@pytest.fixture
+def retained(contract, tmp_path):
+    doc = copy.deepcopy(contract)
+    row = doc["tensor_parallel"]["world_size_receipts"][0]
+    root = tmp_path / "evidence"
+    table = root / row["single_rank_kl"]["table"]
+    table.parent.mkdir(parents=True)
+    table.write_text("{}")
+    note = root / row["receipt"]
+    note.parent.mkdir(parents=True)
+    entries = [{"policy": route + ":resident"} for route, unit in owner.PAYLOAD_FAMILY_BY_ROUTE.items()
+               if unit in row["executed_units"]]
+    bindings = {}
+    for serve in row["serves"]:
+        for path in serve["route_traces"]:
+            raw = json.dumps({"schema": "tessera.route_trace/1", "pid": len(bindings), "entries": entries}).encode()
+            (root / path).write_bytes(raw)
+            bindings[path] = {"sha256": hashlib.sha256(raw).hexdigest(), "size_bytes": len(raw)}
+    note.write_text("".join(f"- `{path}`, sha256 `{b['sha256']}`\n" for path, b in bindings.items()))
+    return doc, row, root, bindings
+
+
+@pytest.mark.parametrize("case", ["empty", "within", "across", "traversal", "missing", "directory",
+                                  "escape", "receipt", "table", "digest", "unbound", "alias"])
+def test_world_size_trace_evidence(retained, case):
+    doc, row, root, _ = retained
+    owner.verify_world_size_receipt_evidence(doc, root)
+    first, second = (s["route_traces"] for s in row["serves"][:2])
+    path = first[0]
+    target = root / path
+    if case == "empty":
+        first.clear()
+        path, reason = "route_traces", owner.TRACE_COUNT
+    elif case in ("within", "across"):
+        (first if case == "within" else second)[1] = path
+        reason = owner.TRACE_DUPLICATE
+    elif case == "traversal":
+        first[0] = path = owner.WORLD_SIZE_DATA_ROOT + "../outside"
+        reason = owner.WORLD_SIZE_DATA_ROOT
+    elif case in ("missing", "directory"):
+        target.unlink()
+        if case == "directory":
+            target.mkdir()
+        reason = owner.TRACE_MISSING if case == "missing" else owner.TRACE_NOT_FILE
+    elif case in ("escape", "receipt", "table"):
+        path = {"receipt": row["receipt"], "table": row["single_rank_kl"]["table"]}.get(case, path)
+        target = root / path
+        target.symlink_to(target.rename(root.parent / "outside"))
+        reason = owner.TRACE_ESCAPE
+    elif case == "alias":
+        path = second[0]
+        (root / path).unlink()
+        (root / path).hardlink_to(target)
+        reason = owner.TRACE_DUPLICATE
+    elif case == "digest":
+        # The replacement hash still appears in the next bullet.
+        target.write_bytes((root / first[1]).read_bytes())
+        reason = owner.TRACE_DIGEST
+    else:
+        note = root / row["receipt"]
+        note.write_text(note.read_text().replace(f"`{path}`", "`other.json`"))
+        reason = owner.TRACE_BINDING
+    with pytest.raises(ValueError, match=re.escape(reason)) as error:
+        owner.verify_world_size_receipt_evidence(doc, root)
+    assert path in str(error.value)
+
+
+@pytest.mark.parametrize("case", ["size_bytes", "sha256", "path", "schema", "json", "executed_units"])
+def test_structured_trace_bindings(retained, case):
+    doc, row, root, bindings = retained
+    row["route_trace_digests"] = bindings
+    (root / row["receipt"]).write_text("See route_trace_digests.")
+    owner.verify_world_size_receipt_evidence(doc, root)
+    path = row["serves"][-1]["route_traces"][-1]
+    binding = bindings[path]
+    if case == "size_bytes":
+        binding[case] += 1
+        reason = owner.TRACE_SIZE
+    elif case == "sha256":
+        binding[case] = "0" * 64
+        reason = owner.TRACE_DIGEST
+    elif case == "path":
+        del bindings[path]
+        reason = "route_trace_digests"
+    else:
+        trace = json.loads((root / path).read_bytes())
+        if case == "schema":
+            trace["schema"] = "wrong"
+        if case == "executed_units":
+            trace["entries"].pop()
+        raw = b"{" if case == "json" else json.dumps(trace).encode()
+        (root / path).write_bytes(raw)
+        binding.update(sha256=hashlib.sha256(raw).hexdigest(), size_bytes=len(raw))
+        reason = "executed_units" if case == "executed_units" else owner.TRACE_INVALID
+    with pytest.raises(ValueError, match=re.escape(reason)) as error:
+        owner.verify_world_size_receipt_evidence(doc, root)
+    assert path in str(error.value)
 
 
 def test_the_single_rank_kl_block_is_the_committed_table(contract):
@@ -2059,6 +2146,32 @@ def test_v79_to_v84_documents_keep_the_routed_rows_they_published(contract):
         historical["native_extensions"] = NATIVE_EXTENSIONS
         with pytest.raises(ValueError, match="is not what this build loads"):
             validate_serving_contract(historical)
+
+
+def test_routed_refusal_keeps_the_dense_triton_launch(contract, monkeypatch):
+    from tessera.serving import dispatch_spec as spec, ext
+
+    doc = copy.deepcopy(contract)
+    rows = {e["module_name_prefix"]: e for e in doc["native_extensions"]}
+    assert set(ext._ROUTED_FUSED_LIBRARIES.values()) == set(ext.ROUTED_WINDOW_CLASS_DECODERS)
+    monkeypatch.setattr(ext, "NATIVE_EXTENSIONS", doc["native_extensions"])
+    for prefix, library in ext._ROUTED_FUSED_LIBRARIES.items():
+        row = rows[prefix]
+        launch = spec.WINDOW_CLASS_LAUNCHES[library]
+        assert row["lane"]["decoder"] == launch["decoder"] == ext.ROUTED_WINDOW_CLASS_DECODERS[library]
+        assert launch["structures"] == (spec.STRUCTURE_ROUTED_MOE,)
+        assert row["when_unavailable"] == {
+            mode: {"status": ext.FALLBACK_REFUSED, "decoder": None} for mode in spec.MODES}
+        for route in row["routes"]:
+            launches = spec.ROUTE_LAUNCHES[route]
+            assert launch in launches
+            dense = [item for item in launches if item["symbol"] == spec.WINDOW_GEMM_SYMBOL]
+            assert dense and all(item["structures"] == (spec.STRUCTURE_DENSE,) and item["lane"] is None
+                                 and item["when_lane_absent"] is False for item in dense)
+            with monkeypatch.context() as patch:
+                patch.setitem(row["when_unavailable"]["resident"], "decoder", dense[0]["decoder"])
+                with pytest.raises(ValueError, match=launch["decoder"]):
+                    validate_serving_contract(doc)
 
 
 def test_a_scoped_routed_lane_check_finds_the_class_launch_it_names(contract):

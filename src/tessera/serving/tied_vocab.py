@@ -17,7 +17,7 @@ from .embedding import check_global_ids
 from . import rdna_target
 from .short_conv_profile import install_short_conv_profile_output
 from .storage import storage_identity
-from .scheme import parse_compact_blob_for_scheme
+from .scheme import checkpoint_shared_tables, parse_compact_blob_for_scheme
 from .telemetry import emit_route
 
 FUSED_GATHER_SYMBOL = "tessera::fused_window_gather"
@@ -151,8 +151,8 @@ def _fused_gather_e2m1(ids: torch.Tensor, words: torch.Tensor, codes: torch.Tens
                        runs: torch.Tensor, desc: torch.Tensor, rows: int, tile_words: int) -> torch.Tensor:
     """BF16 rows ``ids`` of one dense E2M1 role from the planes ``routed_fused_e2m1.dense_forward`` reads.
 
-    Each value is e2m1 times (UE4M3 group scale times ``weight_global``), rounded once to BF16; an
-    ID outside ``[0, rows)`` gives a zero row and reads no plane.
+    Apply the global last if the scale product overflows. Round once to BF16.
+    An ID outside ``[0, rows)`` gives a zero row and reads no plane.
     """
     from ..alphabet import E2M1_VALUES
 
@@ -167,9 +167,10 @@ def _fused_gather_e2m1(ids: torch.Tensor, words: torch.Tensor, codes: torch.Tens
         odd = (index % 2 == 1)[:, None]
         code = codes.reshape(-1)[fused_window_states(words, init, has_init, runs, desc, tile_words, index // 2)].long()
         group = plane.reshape(-1)[(torch.arange(cols) // 16) * (rows // 2) + index[:, None] // 2].long()
-        scale = lut.reshape(-1).view(torch.float8_e4m3fn).float() * weight_global.reshape(())
-        nibble = torch.where(odd, code & 15, code >> 4)
-        return torch.tensor(E2M1_VALUES)[nibble] * scale[torch.where(odd, group & 15, group >> 4)]
+        group = lut.reshape(-1).view(torch.float8_e4m3fn).float()[torch.where(odd, group & 15, group >> 4)]
+        value = torch.tensor(E2M1_VALUES)[torch.where(odd, code & 15, code >> 4)]
+        scale = group * weight_global
+        return torch.where(scale.isinf(), (value * group) * weight_global, value * scale)
 
     return gather_rows(ids, rows, cols, native, reference)
 
@@ -304,7 +305,7 @@ def _require_gather_entry(lib, entry, library):
                          "rebuild it from this source (a TESSERA_LOAD_BUILT binary predates tessera#2434)")
 
 
-def prepare_tied_vocab(blob, scheme, cut, device, scale):
+def prepare_tied_vocab(blob, scheme, cut, device, scale, *, shared_tables=None):
     on_rdna = rdna_target.is_rdna_device(device)
     priced = scheme.get("native_library")
     if on_rdna == (priced is not None):
@@ -312,7 +313,8 @@ def prepare_tied_vocab(blob, scheme, cut, device, scale):
                          f"but the device is {'RDNA' if on_rdna else 'not RDNA'}; re-export for this platform")
     if on_rdna:
         rdna_target.require_rdna_device(device, VOCAB_OWNER)
-    (name, wire), = parse_compact_blob_for_scheme(blob, scheme, VOCAB_OWNER, device=device)
+    (name, wire), = parse_compact_blob_for_scheme(blob, scheme, VOCAB_OWNER, device=device,
+                                                shared_tables=shared_tables)
     meta = wire.metadata
     require_no_post_decode_transforms(release_positions=meta.release_positions,
                                       diagonals=meta.has_diagonals, rotation=meta.rotation)
@@ -434,7 +436,8 @@ def build_tied_method(scheme, head, model):
             wire = layer.wire_bytes
             scale = getattr(layer, "trellis_input_global_scale", None)
             layer.prepared = prepare_tied_vocab(wire.detach().cpu().numpy().tobytes(), scheme,
-                                                partition(layer), wire.device, None if scale is None else scale.item())
+                                                partition(layer), wire.device, None if scale is None else scale.item(),
+                                                shared_tables=checkpoint_shared_tables())
             layer.tied_storage_id = storage_identity(layer.prepared.named_tensors())
             for field in fields:
                 delattr(layer, field)

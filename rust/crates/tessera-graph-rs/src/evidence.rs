@@ -583,6 +583,16 @@ pub struct Evidence {
     pub scripts: BTreeMap<String, (Set, Set)>,
 }
 
+/// Map `items` in parallel. The error is that of the first failing item in the
+/// order of `items`, as Python's loop gives it, not of the first in time.
+pub fn ordered<T: Sync, R: Send, C: FromIterator<R>>(
+    items: &[T],
+    map: impl Fn(&T) -> Result<R> + Sync + Send,
+) -> Result<C> {
+    let results: Vec<Result<R>> = items.par_iter().map(map).collect();
+    results.into_iter().collect()
+}
+
 /// One module scan's private state (`self._weak`).
 struct Read<'e> {
     evidence: &'e Evidence,
@@ -639,11 +649,9 @@ impl Evidence {
             facts: FxHashMap::default(),
             scripts: BTreeMap::new(),
         };
-        let facts: Vec<Facts> = evidence
-            .modules
-            .par_iter()
-            .map(|path| evidence.read(path, &evidence.aliases))
-            .collect::<Result<_>>()?;
+        let facts: Vec<Facts> = ordered(&evidence.modules, |path| {
+            evidence.read(path, &evidence.aliases)
+        })?;
         evidence.facts = evidence.modules.iter().cloned().zip(facts).collect();
         let scripts: Vec<String> = evidence
             .files
@@ -651,10 +659,7 @@ impl Evidence {
             .filter(|p| p.ends_with(".sh"))
             .cloned()
             .collect();
-        let read: Vec<(Set, Set)> = scripts
-            .par_iter()
-            .map(|path| evidence.read_script(path))
-            .collect::<Result<_>>()?;
+        let read: Vec<(Set, Set)> = ordered(&scripts, |path| evidence.read_script(path))?;
         evidence.scripts = scripts.into_iter().zip(read).collect();
         evidence.contract()?;
         Ok(evidence)
@@ -916,15 +921,14 @@ impl Evidence {
         path: &str,
         aliases: &FxHashMap<String, Vec<String>>,
         all: &FxHashMap<String, Facts>,
-    ) -> Set {
+    ) -> Result<Set> {
         let facts = &all[path];
         let mut modules = Set::default();
         for name in facts.names.iter().filter(|n| !facts.deferred.contains(*n)) {
             let found = self.imported(name, aliases, all, &[]);
-            assert!(
-                !name.starts_with('.') || !found.is_empty(),
-                "{path} imports {name:?}, and no repository module name ends in it (#2591)"
-            );
+            if name.starts_with('.') && found.is_empty() {
+                bail!("{path} imports {name:?}, and no repository module name ends in it (#2591)");
+            }
             modules.extend(found);
         }
         if facts.dynamic {
@@ -951,10 +955,10 @@ impl Evidence {
             }
         }
         modules.remove(path);
-        modules
+        Ok(modules)
     }
 
-    pub fn edges(&self, path: &str) -> Set {
+    pub fn edges(&self, path: &str) -> Result<Set> {
         self.edges_with(path, &self.aliases, &self.facts)
     }
 
@@ -1022,7 +1026,7 @@ impl Evidence {
 
     pub fn data(&self, path: &str) -> Result<Set> {
         let facts = &self.facts[path];
-        let mut imports = self.edges(path);
+        let mut imports = self.edges(path)?;
         imports.extend(self.programs(path));
         let mut files: Set = facts
             .paths
@@ -1054,7 +1058,7 @@ impl Evidence {
 
     pub fn tree_reads(&self, path: &str) -> Result<Set> {
         let facts = &self.facts[path];
-        let mut imports = self.edges(path);
+        let mut imports = self.edges(path)?;
         imports.extend(self.programs(path));
         let mut found: Set = facts
             .patterns
@@ -1087,16 +1091,13 @@ impl Evidence {
             .iter()
             .filter(|p| !self.facts.contains_key(*p))
             .collect();
-        let read: Vec<Facts> = extra
-            .par_iter()
-            .map(|path| self.read(path, &aliases))
-            .collect::<Result<_>>()?;
+        let read: Vec<Facts> = ordered(&extra, |path| self.read(path, &aliases))?;
         let mut facts = self.facts.clone();
         facts.extend(extra.into_iter().cloned().zip(read));
-        Ok(modules
+        modules
             .iter()
-            .map(|path| (path.clone(), self.edges_with(path, &aliases, &facts)))
-            .collect())
+            .map(|path| Ok((path.clone(), self.edges_with(path, &aliases, &facts)?)))
+            .collect()
     }
 }
 
@@ -1932,6 +1933,41 @@ mod tests {
                 .contains("not a regular file")
         );
         assert!(read_text(directory.path(), false).is_err());
+    }
+
+    #[test]
+    fn a_relative_importer_name_that_ends_no_module_is_an_error_not_a_panic() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join("src/tessera")).unwrap();
+        std::fs::write(root.path().join("pyproject.toml"), "").unwrap();
+        let source = "from importlib import import_module\nimport_module('.absent', __name__)\n";
+        std::fs::write(root.path().join("src/tessera/a.py"), source).unwrap();
+        let files = vec!["pyproject.toml".to_string(), "src/tessera/a.py".to_string()];
+        let evidence = Evidence::new(root.path(), files).unwrap();
+        assert_eq!(
+            evidence.edges("src/tessera/a.py").unwrap_err().to_string(),
+            "src/tessera/a.py imports \".absent\", and no repository module name ends in it (#2591)"
+        );
+    }
+
+    #[test]
+    fn the_error_is_that_of_the_first_failing_item_not_of_the_first_in_time() {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .unwrap();
+        let both = std::sync::Barrier::new(2);
+        let failed: Result<Vec<()>> = pool.install(|| {
+            ordered(&["first", "last"], |name| {
+                both.wait();
+                if *name == "first" {
+                    // Only a collect that keeps the first error in time needs this pause.
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+                bail!("{name}")
+            })
+        });
+        assert_eq!(failed.unwrap_err().to_string(), "first");
     }
 
     #[test]

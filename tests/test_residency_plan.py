@@ -518,6 +518,25 @@ print(json.dumps(report))
     assert json.loads(res.stdout)["fits"] is True
 
 
+@pytest.mark.parametrize("cols,field", [(128, "native_library"), (64, "lane")])
+def test_dense_refusal_field_survives_message_change(planner, monkeypatch, cols, field):
+    price = planner.dense_resident_bytes_resident_mode
+
+    def reworded(*args, **kwargs):
+        try:
+            return price(*args, **kwargs)
+        except ValueError as exc:
+            exc.args = ("cannot price this role",)
+            raise
+
+    monkeypatch.setattr(planner, "dense_resident_bytes_resident_mode", reworded)
+    storage = dict(kind="dense_window", family="TESSERA_FP8", lane="fused", rates=[4] * cols,
+                   window_bits=14, tile_rows=512)
+    with pytest.raises(planner.ResidencyRefusal) as caught:
+        planner.plan_residency(spec(dense=([128, cols], "bfloat16")), plan(allocation("dense", storage=storage)))
+    assert caught.value.report["reasons"][0]["field"].endswith("." + field)
+
+
 @pytest.mark.parametrize("family,native_library,elem_bytes", [
     ("TESSERA_FP8", "e4m3mma", 1),
     ("TESSERA_FP8", "e4m3", 2),

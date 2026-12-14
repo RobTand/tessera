@@ -61,7 +61,7 @@ among the families those traces executed, and the KL against a single-rank arm
 -- and a unit above 1 without one is refused by name
 (``_validate_tensor_parallel``). Contract v29 raised all three families to two
 ranks. Contract v62 withdraws the BF16 claim after the epilogue cutover.
-The E2M1 and E4M3 claims keep their historical ``route_only`` receipts.
+Only E4M3 still claims two ranks. The receipt retains the historical traces for all three families.
 Read the receipt's ``excess_over_control`` as a DIVERGENCE, not as added error:
 on a quantized checkpoint a TP2-vs-TP1 comparison re-draws quantization noise
 that the reference KL does not see move (tessera#514's resolution,
@@ -100,10 +100,14 @@ on a machine with no GPU.
 """
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
+import os
 import re
+import threading
 from functools import lru_cache
+from operator import is_not
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Mapping
@@ -227,6 +231,7 @@ __all__ = [
     "stock_kernel_override_refusal",
     "route_wire_spelling",
     "validate_serving_contract",
+    "verify_world_size_receipt_evidence",
     "ALLOWABLE_RULES",
     "cell_covers_rung",
     "derived_cell_run_tables",
@@ -763,6 +768,15 @@ def cell_runtime_id_suffix(cell: Mapping[str, Any]) -> str:
 #: single-rank KL table.  A repository path, never a box path, for the reason
 #: ``EVIDENCE_RECEIPT_ROOT`` is one (tests/test_contract_is_portable.py).
 WORLD_SIZE_DATA_ROOT = "experiments/results/"
+TRACE_COUNT = "must name one route trace per rank"
+TRACE_DUPLICATE = "is named twice"
+TRACE_MISSING = "missing evidence file"
+TRACE_NOT_FILE = "expected a regular file"
+TRACE_ESCAPE = "path escapes evidence_root"
+TRACE_BINDING = "expected one path-bound sha256 in the receipt"
+TRACE_SIZE = "size_bytes mismatch"
+TRACE_DIGEST = "sha256 mismatch"
+TRACE_INVALID = "invalid tessera.route_trace/1 JSON or route policy"
 
 #: The one grade a world-size receipt carries.  Its KL compares a checkpoint
 #: with ITSELF at another world size, never with its reference, so it attests
@@ -799,14 +813,9 @@ SINGLE_RANK_KL_EXCESS = ("abs_dlogprob_p50", "abs_dlogprob_p99")
 
 
 def _require_data_path(value: Any, where: str) -> str:
-    """A repository path under :data:`WORLD_SIZE_DATA_ROOT`, or raise.
-
-    The grammar only, as :func:`_require_receipt_path`: the wheel ships no
-    ``experiments/``, so the file's existence and content are a tree test's
-    business (``tests/test_serving_contract.py``).
-    """
+    """Check path grammar without reading retained evidence."""
     if (not isinstance(value, str) or not value.startswith(WORLD_SIZE_DATA_ROOT)
-            or len(value) == len(WORLD_SIZE_DATA_ROOT)
+            or "\\" in value or "\0" in value or any(c.isspace() for c in value)
             or any(part in ("", ".", "..") for part in value.split("/"))):
         raise ValueError(
             f"{where} must be a repository path under {WORLD_SIZE_DATA_ROOT!r}, got {value!r}")
@@ -890,16 +899,11 @@ def _validate_single_rank_kl(block: Any, where: str) -> None:
 
 def _validate_world_size_receipt(receipt: Any, where: str, platforms: Mapping[str, Any],
                                  declared_units: set) -> None:
-    """One two-rank (or wider) receipt: the serves, their traces, the KL.
-
-    Every value a consumer could gate on is checked for its grammar here; that
-    the named files exist and that ``executed_units`` is what the traces in
-    them actually executed is a tree test's business, because the wheel ships
-    neither ``docs/`` nor ``experiments/``.
-    """
+    """Check the receipt grammar and joins without access to the evidence tree."""
     _require_keys(receipt, where,
                   required={"id", "world_size", "platform", "receipt", "serves",
-                            "executed_units", "single_rank_kl", "grade"})
+                            "executed_units", "single_rank_kl", "grade"},
+                  optional={"route_trace_digests"})
     if not isinstance(receipt["id"], str) or not re.fullmatch(r"[a-z0-9_]+", receipt["id"]):
         raise ValueError(f"{where}.id must be a lower-case identifier, got {receipt['id']!r}")
     world = _require_count(receipt["world_size"], f"{where}.world_size", 2)
@@ -937,14 +941,24 @@ def _validate_world_size_receipt(receipt: Any, where: str, platforms: Mapping[st
         traces = serve["route_traces"]
         if not isinstance(traces, list) or len(traces) != world:
             raise ValueError(
-                f"{at}.route_traces must name one route trace per rank, {world} of them, "
+                f"{at}.route_traces {TRACE_COUNT}, {world} of them, "
                 f"got {traces!r}")
         for k, trace in enumerate(traces):
             _require_data_path(trace, f"{at}.route_traces[{k}]")
             if trace in traces_seen:
-                raise ValueError(f"{at}.route_traces[{k}] {trace!r} is named twice; each rank of "
+                raise ValueError(f"{at}.route_traces[{k}] {trace!r} {TRACE_DUPLICATE}; each rank of "
                                  "each serve writes its own trace")
             traces_seen.add(trace)
+    if "route_trace_digests" in receipt:
+        bindings = receipt["route_trace_digests"]
+        at = f"{where}.route_trace_digests"
+        _require_keys(bindings, at, required=traces_seen)
+        for path, binding in bindings.items():
+            spot = f"{at}[{path!r}]"
+            _require_keys(binding, spot, required={"sha256", "size_bytes"})
+            if not isinstance(binding["sha256"], str) or not _SHA256.fullmatch(binding["sha256"]):
+                raise ValueError(f"{spot}.sha256 must be 64 lowercase hex digits")
+            _require_count(binding["size_bytes"], f"{spot}.size_bytes", 0)
     executed = _require_distinct_strings(receipt["executed_units"], f"{where}.executed_units")
     undeclared = sorted(set(executed) - declared_units)
     if undeclared:
@@ -957,6 +971,87 @@ def _validate_world_size_receipt(receipt: Any, where: str, platforms: Mapping[st
             f"{WORLD_SIZE_RECEIPT_GRADE!r} only: its KL compares the checkpoint with itself at "
             "another world size, not with its reference, so it attests execution and publishes "
             "a divergence. A quality grade is a lane_eligibility cell's evidence.")
+
+
+def _evidence_file(root: Path, name: str) -> Path:
+    path = root
+    try:
+        for part in name.split("/"):
+            path = (path / part).resolve(strict=True)
+            if not path.is_relative_to(root):
+                raise ValueError(f"{name}: {TRACE_ESCAPE} via {part!r}")
+    except FileNotFoundError as exc:
+        raise ValueError(f"{name}: {TRACE_MISSING}") from exc
+    except (OSError, RuntimeError) as exc:
+        raise ValueError(f"{name}: {exc}") from exc
+    if not path.is_file():
+        raise ValueError(f"{name}: {TRACE_NOT_FILE}")
+    return path
+
+
+def _trace_units(raw: bytes, path: str) -> set[str]:
+    from .dispatch_spec import MODES
+
+    try:
+        trace = json.loads(raw)
+        if trace["schema"] != "tessera.route_trace/1" or not isinstance(trace["entries"], list):
+            raise ValueError
+        units = set()
+        for entry in trace["entries"]:
+            route, _, mode = entry["policy"].partition(":")
+            if mode not in MODES:
+                raise ValueError
+            units.add(PAYLOAD_FAMILY_BY_ROUTE[route])
+        return units
+    except (ValueError, KeyError, TypeError, AttributeError) as exc:
+        raise ValueError(f"{path}: {TRACE_INVALID}") from exc
+
+
+def _markdown_binding(note: str, path: str) -> dict:
+    # The historical bullet can wrap at the digest or inside the worker note.
+    gap = r"(?:[ \t]+|\n[ \t]+)"
+    matches = re.findall(
+        rf"^[ \t]*- `{re.escape(path)}`(?: \(worker pid \d+, \d+{gap}flushes\))?, sha256{gap}"
+        r"`([0-9a-f]{64})`(?:, size_bytes (\d+))?[ \t]*$", note, re.MULTILINE)
+    if len(matches) != 1:
+        raise ValueError(f"{path}: {TRACE_BINDING}")
+    digest, size = matches[0]
+    return {"sha256": digest, "size_bytes": int(size) if size else None}
+
+
+def verify_world_size_receipt_evidence(contract: Mapping[str, Any], evidence_root: Path) -> None:
+    """Verify retained rank traces under the evidence directory the caller supplies."""
+    validate_serving_contract(contract)
+    if not isinstance(evidence_root, Path) or not evidence_root.is_dir():
+        raise ValueError(f"evidence_root must be an existing directory, got {evidence_root!r}")
+    root = evidence_root.resolve(strict=True)
+    for receipt in contract["tensor_parallel"].get("world_size_receipts", ()):
+        note = _evidence_file(root, receipt["receipt"]).read_text(encoding="utf-8")
+        _evidence_file(root, receipt["single_rank_kl"]["table"])
+        bindings = receipt.get("route_trace_digests")
+        seen = {}
+        expected = set(receipt["executed_units"])
+        common = set(PAYLOAD_FAMILY_BY_ROUTE.values())
+        for serve in receipt["serves"]:
+            for path in serve["route_traces"]:
+                file = _evidence_file(root, path)
+                stat = file.stat()
+                key = stat.st_dev, stat.st_ino
+                if key in seen:
+                    raise ValueError(f"{path} {TRACE_DUPLICATE} via {seen[key]}")
+                seen[key] = path
+                binding = bindings[path] if bindings is not None else _markdown_binding(note, path)
+                raw = file.read_bytes()
+                if binding["size_bytes"] is not None and len(raw) != binding["size_bytes"]:
+                    raise ValueError(f"{path}: {TRACE_SIZE}, expected {binding['size_bytes']}, got {len(raw)}")
+                if hashlib.sha256(raw).hexdigest() != binding["sha256"]:
+                    raise ValueError(f"{path}: {TRACE_DIGEST}")
+                units = _trace_units(raw, path)
+                if missing := expected - units:
+                    raise ValueError(f"{path}: missing executed_units {sorted(missing)}")
+                common.intersection_update(units)
+        if extra := common - expected:
+            raise ValueError(f"{list(seen.values())}: executed_units omits {sorted(extra)}")
 
 
 def _validate_kv_head_replication(rule: Any, where: str) -> None:
@@ -1327,17 +1422,8 @@ def _validate_native_extensions(entries: Any, where: str, version: int) -> None:
     can produce -- the JIT module name carries a build-identity hash, so no
     exact basename exists to publish.
 
-    ``when_unavailable`` is per RESIDENCY and not an ``optional`` boolean on
-    purpose: "this build may not have compiled it" and "the route runs without
-    it" are two facts, and the second differs by mode (resident substitutes a
-    named decoder, streamed refuses).  A fingerprint that exists to tell those
-    serves apart needs the substitute's name, and needs to know that an absent
-    extension with a streamed route record is an impossible pair.
-
-    Imported here rather than at module scope for the reason ``loader_axes``
-    gives: this module is read by a producer with no torch, and ``ext`` and
-    ``lane`` are torch-free, but keeping the contract reader's module-level
-    dependencies to ``json`` is the property that keeps that true.
+    ``when_unavailable`` gives the substitute for this lane per residency.
+    A refusal applies only to the structure that ``lane.decoder`` serves.
     """
     from .ext import FALLBACK_REFUSED, FALLBACK_STATUSES, LANE_FIELDS, \
         LANE_REQUIREMENT_FIELDS, native_extensions_for_version
@@ -1466,8 +1552,7 @@ def _validate_native_extensions(entries: Any, where: str, version: int) -> None:
         if not isinstance(behaviours, Mapping) or sorted(behaviours) != sorted(MODES):
             raise ValueError(
                 f"{at}.when_unavailable must answer for exactly the residencies "
-                f"{sorted(MODES)}: what a serve does without this library is a different answer "
-                "per mode, which is why this is not an 'optional' boolean")
+                f"{sorted(MODES)} for lane {lane['decoder']!r}")
         for mode in MODES:
             spot = f"{at}.when_unavailable[{mode!r}]"
             _require_keys(behaviours[mode], spot, required={"status", "decoder"})
@@ -1477,8 +1562,8 @@ def _validate_native_extensions(entries: Any, where: str, version: int) -> None:
                     f"{spot}.status {status!r} is not one of {list(FALLBACK_STATUSES)}")
             if status == FALLBACK_REFUSED and decoder is not None:
                 raise ValueError(
-                    f"{spot} refuses and still names a decoder {decoder!r}; a refused serve does "
-                    "not exist, so there is nothing for a census to have recorded")
+                    f"{spot} refuses and still names a decoder {decoder!r}. "
+                    f"Lane {lane['decoder']!r} has no substitute for its structure.")
             if status != FALLBACK_REFUSED and not (isinstance(decoder, str) and decoder):
                 raise ValueError(
                     f"{spot} substitutes and names no decoder; the substitute's name is the "
@@ -1650,6 +1735,9 @@ def stock_kernel_override_refusal(enabled_by: str, *, kind: str, overrides: Mapp
 def validate_serving_contract(contract: Mapping[str, Any], *,
                               require_arithmetic: bool = False) -> None:
     """Refuse a contract this package would not itself honour.
+
+    This checks world-size receipt grammar only. Call
+    :func:`verify_world_size_receipt_evidence` to verify the retained traces.
 
     The point is not schema hygiene: it is that the packaged table and the code
     that serves are one artifact.  A cell naming a family no route serves, a
@@ -2703,13 +2791,9 @@ def refuse_unevaluated_predicates(cell: Mapping[str, Any],
 
 
 def _require_receipt_path(value: Any, where: str) -> str:
-    """A repository path under :data:`EVIDENCE_RECEIPT_ROOT`, or raise.
-
-    The grammar only: the wheel does not ship docs, so whether the file exists
-    is a tree test's business (``tests/test_cell_evidence.py``).
-    """
+    """Check receipt path grammar without reading unpackaged files."""
     if (not isinstance(value, str) or not value.startswith(EVIDENCE_RECEIPT_ROOT)
-            or len(value) == len(EVIDENCE_RECEIPT_ROOT)
+            or "\\" in value or "\0" in value
             or any(part in ("", ".", "..") for part in value.split("/"))):
         raise ValueError(
             f"{where}.receipt must be a repository path under {EVIDENCE_RECEIPT_ROOT!r} "
@@ -3301,8 +3385,9 @@ _SCOPED_EXECUTION_RECEIPTS = _HISTORICAL_EXECUTION_RECEIPTS + tuple({
     (83, "8bcb14650818f5daccea56b97d8d25193f1d7ecd2d4acbd3b79fb9be39ae5799"),
     (87, "a9f987fdbd3e4493973ca4715eeb707620ef7d4fb3c8c391a0a9b7d730fbb70d"),
     (88, "bb9a79c4709c1d2aed234b486b17175bac662764ac40e210b53794b63532259d"),
+    (89, "008bfe7b637722ea22255f2149c19755faee6a14bac58c1e2f9f9d9c1db8e61e"),
 ) for arm, family, operator, structure, regimes, rungs, symbol, decoder in (
-    _QWEN4_TP1_V83_LAUNCHES + (_QWEN4_TP1_V88_EXTRA_LAUNCHES if version == 88 else ())
+    _QWEN4_TP1_V83_LAUNCHES + (_QWEN4_TP1_V88_EXTRA_LAUNCHES if version >= 88 else ())
 ))
 
 
@@ -3908,15 +3993,42 @@ def _validate_construction_disagreements(entry: Mapping[str, Any], where: str) -
             "regenerate the block with tools/tessera_update_construction_block.py")
 
 
+_PACKAGED_LOADERS = (load_serving_contract, contract_path, validate_serving_contract)
+
+
+_packaged_lock = threading.Lock()
+_packaged = [None, None]  # SHA-256 of the packaged bytes last validated, and their construction block
+
+
 def _construction_entries(architectures, contract=None):
-    payload = contract if contract is not None else load_serving_contract()
-    block = payload.get("construction")
+    """Entries of ``contract``, else of the packaged file, validated once per byte content.
+
+    The packaged bytes are read and hashed on every call, so a rewrite that
+    keeps size and mtime, or a resource with no file behind it, is never
+    served stale.  The lock makes concurrent first callers validate once.
+    A replaced loader, path or validator (a test, a producer) reads uncached.
+    The cached block is shared, so its entries are yielded as deep copies.
+    """
+    loaders = (load_serving_contract, contract_path, validate_serving_contract)
+    if contract is not None or any(map(is_not, loaders, _PACKAGED_LOADERS)):
+        payload = contract if contract is not None else load_serving_contract()
+        block, fresh = payload.get("construction"), lambda entry: entry
+    else:
+        raw = contract_path().read_bytes()
+        digest = hashlib.sha256(raw).digest()
+        with _packaged_lock:
+            if _packaged[0] != digest:
+                parsed = json.loads(raw.decode("utf-8"))
+                validate_serving_contract(parsed)
+                _packaged[:] = digest, parsed.get("construction")
+            block = _packaged[1]
+        fresh = copy.deepcopy
     if not block:
         return
     wanted = [architectures] if isinstance(architectures, str) else list(architectures or ())
     for entry in block["architectures"]:
         if entry["architecture"] in wanted:
-            yield entry
+            yield fresh(entry)
 
 
 def construction_entry(architectures, contract: Mapping[str, Any] | None = None):

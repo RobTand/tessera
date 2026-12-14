@@ -37,13 +37,23 @@ from .tier_store import ByteSliceDescriptor, TierStore, rank_slice
 __all__ = ["ExpertCache", "ExpertLru", "PrepackedSplit", "SpanAssembly"]
 
 
-def _require_integer_ids(ids, nested: bool = False) -> None:
-    """Refuse a bool or non-integer router ID (in nested lists when ``nested``) before a tensor promotes it."""
+def _require_integer_ids(ids) -> None:
+    """Refuse a bool or non-integer router ID before a tensor promotes it."""
     for e in ids:
-        if nested and isinstance(e, (list, tuple)):
-            _require_integer_ids(e, nested)
-        elif isinstance(e, bool) or not isinstance(e, numbers.Integral):
+        if isinstance(e, bool) or not isinstance(e, numbers.Integral):
             raise TypeError(f"router expert IDs must be integers, got {type(e).__name__}")
+
+
+def _id_rows(ids) -> tuple[tuple | int, tuple[int, ...]]:
+    """Read nested router IDs once into tuples of ints and their shape; refuse a bool, a non-integer or a ragged row."""
+    if isinstance(ids, (str, bytes, bytearray)) or not isinstance(ids, Sequence):
+        _require_integer_ids((ids,))
+        return int(ids), ()
+    rows = [_id_rows(e) for e in tuple(ids)]
+    shapes = {shape for _, shape in rows}
+    if len(shapes) > 1:
+        raise ValueError(f"router expert IDs must be rectangular, got rows of shapes {sorted(shapes)}")
+    return tuple(row for row, _ in rows), (len(rows), *(shapes.pop() if shapes else ()))
 
 
 class ExpertLru:
@@ -162,9 +172,8 @@ class ExpertCache:
     def _step(self, topk_ids) -> torch.Tensor:
         if self.failed is not None:
             raise RuntimeError(f"expert cache rank {self.tp_rank}: an earlier fetch failed ({self.failed})")
-        if isinstance(topk_ids, (list, tuple)):
-            _require_integer_ids(topk_ids, nested=True)
-            ids = torch.tensor(topk_ids, dtype=torch.int64, device="cpu")
+        if isinstance(topk_ids, Sequence):
+            ids = torch.tensor(_id_rows(topk_ids)[0], dtype=torch.int64, device="cpu")
         else:
             ids = torch.as_tensor(topk_ids, device="cpu")
         if ids.dtype.is_floating_point or ids.dtype.is_complex or ids.dtype == torch.bool:

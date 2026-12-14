@@ -886,9 +886,7 @@ _EAGER_WRAPPERS = [
     Path(__file__).resolve().parents[1] / "experiments" / name
     for name in (
         "decode_regime_kl.sh",
-        "gridbook_lane_served.sh",
         "tessera_plugin_served.sh",
-        "window_gemv_latency.sh",
     )
 ]
 

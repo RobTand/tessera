@@ -296,6 +296,8 @@ def test_free(shadow, indirect): pass
             nodes.extend(run_bazel_probe(tmp_path, private, path, TEST_TOTAL_SHARDS='2',
                          TEST_SHARD_INDEX=str(i), TEST_SHARD_STATUS_FILE=str(private / 'status')))
             assert (private / 'status').exists()
+            # Each shard counts the components of the whole file: two fixture groups and two free tests.
+            assert json.loads((private / 'inventory.json').read_text())['component_count'] == 4
         assert sorted(nodes) == sorted(path + '::' + n for n in expected if n.startswith('test_'))
     else:
         env = dict(os.environ, PYTHONPATH=str(ROOT / 'tools/ci'), GATE_ASSIGNED_FILES=json.dumps([path]),
@@ -327,6 +329,21 @@ def test_plugins(pytestconfig):
     path = probe_project.relative_to(tmp_path).as_posix()
     nodes = run_bazel_probe(tmp_path, tmp_path / 'action', path, PYTEST_ADDOPTS='--strict-markers')
     assert nodes == {path + '::test_plugins': 'passed'}
+    assert json.loads((tmp_path / 'action/inventory.json').read_text())['component_count'] == 1
+
+
+def test_a_nested_collection_keeps_the_component_count_of_the_runner(tmp_path, probe_project):
+    """A test can start its own gate collection, as this file does. The inventory holds the runner's count."""
+    probe_project.write_text("""import os, subprocess, sys
+
+def test_outer(tmp_path):
+    (tmp_path / 'test_inner.py').write_text('def test_a(): pass\\ndef test_b(): pass\\n')
+    env = dict(os.environ, GATE_ASSIGNED_FILES='["test_inner.py"]', GATE_DESELECT='[]', GATE_TEST_TIMEOUTS='{}')
+    subprocess.run([sys.executable, '-m', 'pytest', '-q', '-p', 'gate_collect', '--rootdir', str(tmp_path),
+                    str(tmp_path)], cwd=tmp_path, env=env, check=True)
+""")
+    run_bazel_probe(tmp_path, tmp_path / 'action', probe_project.relative_to(tmp_path).as_posix())
+    assert json.loads((tmp_path / 'action/inventory.json').read_text())['component_count'] == 1
 
 
 def test_bazel_runner_gives_each_slow_node_its_allowance_above_the_default_kill_line(tmp_path, probe_project):

@@ -2,7 +2,7 @@
 
 ``token_sum_shared`` must store, bit for bit, what the stock path stores:
 ``token_sum`` and then ATen's bf16 ``shared_output + fused_output``
-(``MoERunner.forward``; ``tessera.serving.glm53_shared_fold``). Both round
+(``MoERunner.forward``). Both round
 twice, in the same order, with the same intrinsic, so the comparison is
 ``torch.equal`` on int16 views, not a tolerance.
 

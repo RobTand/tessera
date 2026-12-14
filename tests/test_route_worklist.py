@@ -43,6 +43,30 @@ def test_a_claim_slot_serves_one_launch():
             routing.claim(slot)
 
 
+zero_routes = pytest.mark.parametrize("tokens,top_k", [(0, 4), (4, 0)])   # tessera#2551
+
+
+def _no_routes(tokens, top_k, device):
+    """An empty [tokens, top_k] route set in each ID and weight dtype."""
+    for id_dtype in (torch.int32, torch.int64):
+        for w_dtype in (torch.float32, torch.bfloat16, torch.float16):
+            yield (torch.empty((tokens, top_k), dtype=id_dtype, device=device),
+                   torch.empty((tokens, top_k), dtype=w_dtype, device=device))
+
+
+@zero_routes
+@pytest.mark.parametrize("experts", [1, 32])
+def test_zero_routes_give_zero_prefixes_and_empty_planes(tokens, top_k, experts):
+    widths = (64, 128, 8, 1, 7)
+    for ids, rw in _no_routes(tokens, top_k, "cpu"):
+        routing = rcd._routing_tables(ids, rw, experts, ids.device, widths, _never)
+        for plane in (routing.offsets, *map(routing.superblocks, widths)):
+            assert plane.dtype == torch.int32 and plane.tolist() == [0] * (experts + 1)
+        assert routing.flat_sorted.dtype == torch.int32 and routing.flat_sorted.shape == (0,)
+        assert routing.rw_sorted.dtype == torch.float32 and routing.rw_sorted.view(torch.int32).shape == (0,)
+        assert routing.claims is None and (routing.tokens, routing.top_k) == (tokens, top_k)
+
+
 # --- CUDA parity ---------------------------------------------------------------
 
 def _native():
@@ -113,6 +137,17 @@ def test_native_worklist_equals_the_reference_past_one_chunk(tokens, top_k, expe
                               (torch.int32, torch.float16)):
         ids = _population(tokens, top_k, experts, shape, gen).to(id_dtype).cuda()
         rw = _weights(ids.shape, w_dtype, gen).cuda()
+        ref = rcd._routing_tables(ids, rw, experts, ids.device, widths)
+        native = rcd._routing_tables(ids, rw, experts, ids.device, widths, _native)
+        _assert_same(native, ref, widths)
+
+
+@cuda
+@zero_routes
+@pytest.mark.parametrize("experts", [1, 32])
+def test_native_worklist_equals_the_reference_with_zero_routes(tokens, top_k, experts):
+    widths = (64, 128, 8, 1, 7)
+    for ids, rw in _no_routes(tokens, top_k, "cuda"):
         ref = rcd._routing_tables(ids, rw, experts, ids.device, widths)
         native = rcd._routing_tables(ids, rw, experts, ids.device, widths, _native)
         _assert_same(native, ref, widths)

@@ -20,7 +20,7 @@ sampled while it ran (CLAUDE.md principle 15: utilisation is non-diagnostic
 on GB10; power against the envelope is the load).  ``bench_group`` interleaves
 arms and reports min-of-rounds, for the reasons its docstring gives.
 
-Usage (on the GPU box, inside ``experiments/run_gemv_bench.sh`` for the lock)::
+Usage (on the GPU box, under the serve lock)::
 
     PYTHONPATH=src TMPDIR=/home/rob/tmp TORCH_EXTENSIONS_DIR=/home/rob/tmp/torch-ext-gemv \\
     python experiments/bench_kernel_window_gemv.py --arm all --out /mnt/shared/tessera-runs/gemv

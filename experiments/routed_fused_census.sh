@@ -75,7 +75,6 @@ python3 "$CHECKOUT/tools/_flux_gpu_jobspec.py" run --out "$OUT" --scratch-root "
   -e HOST_NAME="$(hostname)" \
   -e PYTHONUNBUFFERED=1 \
   -e TESSERA_SERVE_MODE="${TESSERA_SERVE_MODE:-resident}" \
-  -e TESSERA_RESEARCH_GLM53_NOPE="${TESSERA_RESEARCH_GLM53_NOPE:-1}" \
   -e TESSERA_ROUTED_FUSED_VERBOSE="${TESSERA_ROUTED_FUSED_VERBOSE:-}" \
   -e FLUX_JOB_ID="${FLUX_JOB_ID:-}" \
   "${IMAGE_ENV[@]}" ${TESSERA_ROUTED_ENV:+-e "$TESSERA_ROUTED_ENV"} \

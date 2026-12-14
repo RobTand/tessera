@@ -21,6 +21,7 @@ from gate_junit import test_name
 def pytest_addoption(parser):
     parser.addoption('--gate-shard', nargs=2, type=int, metavar=('INDEX', 'COUNT'))
     parser.addoption('--gate-shard-costs', type=lambda value: json.loads(value, parse_float=Decimal))
+    parser.addoption('--gate-component-count', type=Path, metavar='FILE')
 
 
 def _module_fixtures(item):
@@ -69,8 +70,8 @@ def _fixture_components(items):
         yield False, [item]
 
 
-def _shard_groups(items, count, costs):
-    groups = (group for _, group in _fixture_components(items))
+def _shard_groups(items, components, count, costs):
+    groups = (group for _, group in components)
     if not costs or not any(item.nodeid in costs[1] for item in items):
         for i, group in enumerate(groups):
             yield i % count, group
@@ -88,17 +89,23 @@ def _shard_groups(items, count, costs):
 
 
 def _schedule(config, items):
+    components = list(_fixture_components(items))
+    # Each shard counts the whole file. The Bazel runner publishes the count in its inventory.
+    # The file is an option, not a variable: a test that starts its own collection must not inherit it.
+    if published := config.getoption('--gate-component-count'):
+        published.write_text(str(len(components)))
     shard = config.getoption('--gate-shard')
     if shard:
         index, count = shard
         if not 0 <= index < count:
             raise pytest.UsageError('--gate-shard needs 0 <= INDEX < COUNT')
-        removed = {item for owner, group in _shard_groups(items, count, config.getoption('--gate-shard-costs'))
+        costs = config.getoption('--gate-shard-costs')
+        removed = {item for owner, group in _shard_groups(items, components, count, costs)
                    if owner != index for item in group}
         config.hook.pytest_deselected(items=[item for item in items if item in removed])
         items[:] = [item for item in items if item not in removed]
     elif getattr(config.option, 'loadgroup', False):
-        for i, (shared, group) in enumerate(_fixture_components(items)):
+        for i, (shared, group) in enumerate(components):
             if not shared:
                 break
             # xdist joins every mark on an item. Give all consumers the same set.

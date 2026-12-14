@@ -1540,3 +1540,63 @@ def test_e2m1_builds_for_the_activation_device(monkeypatch, tmp_path):
         flags = fe.quantize_t2(SimpleNamespace(device=torch.device("cuda", index)))
         assert f"arch=compute_12{index}a,code=sm_12{index}a" in flags
     assert len(builds) == 2
+
+
+def _call_args(text, name):
+    """The balanced argument text of each ``name(`` call in ``text``."""
+    found, start = [], 0
+    while (start := text.find(name + "(", start)) >= 0:
+        end, depth = start + len(name), 0
+        while True:
+            depth += (text[end] == "(") - (text[end] == ")")
+            end += 1
+            if not depth:
+                break
+        found.append(text[start + len(name) + 1:end - 1])
+        start = end
+    return found
+
+
+def test_t2_quantizer_is_the_shared_single_pass_launch():
+    """tessera#3092: the E2M1 T2 quantizer is one launch of the shared register-resident quantizer.
+
+    The E2M1 library builds without ``--fmad=false``, so no product in the shared header may feed a
+    division or a subtraction except through an explicit round-to-nearest intrinsic."""
+    csrc = Path(fe.__file__).parent / "serving/csrc"
+    fused = (csrc / "routed_fused_window.cu").read_text()
+    assert "quantize_term" not in fused and "residual" not in fused[fused.index("namespace fp4"):]
+    body = fused[fused.index("quantize_t2(torch::Tensor x) {"):]
+    body = body[:body.index("\n}\n")]
+    assert "<<<" not in body and "k % BK == 0" in body and "resolve_neg().contiguous()" in body
+    assert "if (m)" in body and "launch_quantize<false>(" in body and ", 2, x.get_device()," in body
+    header = (csrc / "nvfp4_quant.cuh").read_text()
+    for owner in (fused, (csrc / "multi_term_nvfp4.cu").read_text()):
+        assert owner.count('#include "nvfp4_quant.cuh"') == 1
+        assert "__global__ void quantize_" not in owner
+    divisions = _call_args(header, "__fdiv_rn")
+    for arg in divisions:
+        for product in _call_args(arg, "__fmul_rn"):
+            arg = arg.replace(f"__fmul_rn({product})", "")
+        assert " * " not in arg, arg
+    assert divisions
+    assert "-=" not in header and "- decode(" not in header and "6.f) *" not in header
+    # A width past opt-in shared memory takes the zero-shared-memory arm, never a refusal, and the
+    # header is C++17: PyTorch builds both libraries with -std=c++17.
+    assert "residual capacity" not in header and "[&]<" not in header and "operator()<" not in header
+    assert "quantize_row<SwiGLU, false><<<rows, THREADS, 0, stream>>>(" in header
+
+
+@gpu
+@pytest.mark.parametrize("k", [32768, 65536])
+def test_window_t2_wide_row_bits(k):
+    # 2688 = 6 * 448. The first term rounds its neighbor 1 to zero.
+    # The second term recovers that 1 with a multiplier of 2688.
+    x = torch.zeros(3, k, dtype=torch.bfloat16, device="cuda")
+    x[0, :2] = x[1, -2:] = x.new_tensor([2688, 1])
+    q, sf, a = fe.quantize_t2(x)
+    codes = x.new_zeros((2, 3, k // 2), dtype=torch.uint8)
+    scales = x.new_zeros((2, 3, k // 16), dtype=torch.uint8)
+    codes[:, 0, 0] = codes[:, 1, -1] = codes.new_tensor([0x07, 0x70])
+    scales[:, 0, 0] = scales[:, 1, -1] = 0x7e
+    assert torch.equal(q, codes) and torch.equal(sf, scales)
+    assert torch.equal(a, a.new_tensor([[1, 1, 1], [2688, 2688, 1]]))

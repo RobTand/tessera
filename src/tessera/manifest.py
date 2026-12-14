@@ -50,6 +50,7 @@ from .planes import (
 __all__ = [
     "SCHEMA_ID",
     "RotationState",
+    "rotation_block_for",
     "ContainerClass",
     "ArrangementMode",
     "BranchIdentity",
@@ -89,6 +90,17 @@ class RotationState(IntEnum):
 
     NONE = 0
     R_IN_ONLY = 1
+
+
+def rotation_block_for(state: RotationState, columns: int) -> int:
+    """The wire derives the rotation block from the state and column count.
+
+    The lowest set bit gives the largest power of two that divides the width.
+    The Hadamard block has a maximum width of 128 columns.
+    """
+    if state is RotationState.NONE:
+        return 1
+    return min(128, columns & -columns) if columns else 128
 
 
 class ContainerClass(IntEnum):
@@ -780,6 +792,15 @@ class Manifest:
     # is LADDER; LEGACY is what a minor 0-6 artifact decodes to, and what a
     # test that builds one asks for.
     layout: PlaneLayout = PlaneLayout.LADDER
+    # Schema minor 9 (2026-12-13, tessera#2934).  ``shared_alphabet_sha256`` is
+    # the sha256 of a WINDOW body's ``2^L`` table when the table is NOT in this
+    # artifact: the ALPHABET plane then declares zero elements, and the reader
+    # takes the table from a store keyed by this digest (a checkpoint keeps
+    # one copy per distinct table in ``shared_alphabet.SIDECAR_NAME``).  Every
+    # other plane, and the payload digests, cover the bytes this artifact
+    # holds.  ``None`` is the self-contained unit every writer emits by
+    # default, at the minor it always had.
+    shared_alphabet_sha256: "bytes | None" = None
 
     @property
     def plane_order(self) -> "tuple[PlaneKind, ...]":
@@ -810,7 +831,12 @@ class Manifest:
         no field: it is the ``MX`` value of the scale-plane record, which a
         minor-7 reader cannot resolve, so a manifest carrying it declares
         the minor that can; every other manifest keeps the minor it had.
+        Minor 9 (2026-12-13, tessera#2934) appends the shared-alphabet
+        digest, without which a reader would take the empty ALPHABET plane
+        for the table, so a manifest carrying one declares the minor that can.
         """
+        if self.shared_alphabet_sha256 is not None:
+            return 9
         if self.scale_plane.kind is ScalePlaneKind.MX:
             return 8
         if self.layout is PlaneLayout.LADDER:
@@ -867,6 +893,18 @@ class Manifest:
             raise ManifestError("malformed payload_digest")
         if not self.terminals:
             raise ManifestError("a manifest declares at least one terminal")
+        if self.shared_alphabet_sha256 is not None:
+            if len(self.shared_alphabet_sha256) != DIGEST_BYTES:
+                raise ManifestError("malformed shared_alphabet_sha256")
+            if self.body is not BodyKind.WINDOW or self.layout is not PlaneLayout.LADDER:
+                raise ManifestError(
+                    "only a WINDOW body's table, in the LADDER layout, is a shared ALPHABET; "
+                    f"this manifest is a {self.body.name} body in the {self.layout.name} layout")
+            alphabet = self.plane(PlaneKind.ALPHABET)
+            if alphabet is None or alphabet.element_count:
+                raise ManifestError(
+                    "a unit whose ALPHABET table is shared keeps an empty ALPHABET plane; "
+                    f"this one declares {'none' if alphabet is None else alphabet.element_count}")
         # K32 is the plane, not a parameter of it: the E8M0 word scales the
         # 32 weights OCP MXFP8 names, and a reader that accepted another
         # group would decode a tile no block-scaled kernel reads.  Bound at
@@ -1208,6 +1246,13 @@ class Manifest:
             writer.bool(self.encoder_fixture_id is not None)
             if self.encoder_fixture_id is not None:
                 writer.digest32(self.encoder_fixture_id)
+        if minor >= 9:
+            # Unflagged: the digest is minor 9's only reason to exist, so a
+            # minor-9 manifest without one cannot be written or read.
+            if self.shared_alphabet_sha256 is None:
+                raise ManifestError(
+                    f"schema minor {minor} carries a shared_alphabet_sha256; this manifest has none")
+            writer.digest32(self.shared_alphabet_sha256)
         return writer.bytes
 
     @classmethod
@@ -1281,6 +1326,7 @@ class Manifest:
         # descriptor order and COMPLETION granularity are held to it in
         # ``__post_init__``.
         layout = PlaneLayout.LADDER if schema_minor >= 7 else PlaneLayout.LEGACY
+        shared_alphabet_sha256 = reader.digest32() if schema_minor >= 9 else None
         reader.finish()
         return cls(
             encoder_profile_id=profile_id,
@@ -1299,6 +1345,7 @@ class Manifest:
             reach=reach,
             encoder_fixture_id=encoder_fixture_id,
             layout=layout,
+            shared_alphabet_sha256=shared_alphabet_sha256,
         )
 
     def manifest_digest(self) -> bytes:

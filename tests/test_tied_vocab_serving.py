@@ -4,6 +4,8 @@ import sys
 from types import SimpleNamespace
 
 import pytest
+
+from _serving_wire import inline_unit
 import torch
 from safetensors.torch import load_file, save_file
 
@@ -67,8 +69,15 @@ def export_checkpoint(tmp_path, monkeypatch, spec, platform, scale=1.0, weight_s
     ("--require-lane", "unused"),
 ])
 def test_tied_vocab_refuses_split_and_cached_exports(tmp_path, monkeypatch, options):
-    with pytest.raises(SystemExit, match="tied_vocab does not support --partition, --cached-units or --require-lane"):
+    with pytest.raises(SystemExit, match=f"tied_vocab does not support .*{options[0]}"):
         export_checkpoint(tmp_path, monkeypatch, CHOICES[0], "gfx1201", options=options)
+    assert not (tmp_path / "out").exists()
+
+
+def test_tied_vocab_refuses_cached_expert_units(tmp_path, monkeypatch):
+    with pytest.raises(SystemExit, match="tied_vocab does not support .*--cached-expert-units"):
+        export_checkpoint(tmp_path, monkeypatch, CHOICES[0], "gfx1201",
+                          options=("--cached-expert-units", "unused/manifest.json"))
     assert not (tmp_path / "out").exists()
 
 
@@ -106,8 +115,8 @@ def test_lfm_tie_and_load(exported, runtime_modules, monkeypatch):
         assert row["items"]["dense_static_input_scale_bytes"] == 0
     expected_disk = sum(t.nbytes for k, t in payload.items() if k.startswith(OWNER + "."))
     assert manifest["modules"][OWNER]["checkpoint_tensor_bytes"] == expected_disk
-    assert manifest["totals"]["on_disk_bytes"] == expected_disk
-    unit_blob = parse_fused(payload[WIRE].numpy().tobytes())[0].blob
+    assert manifest["totals"]["on_disk_bytes"] == expected_disk + (exported / export_serving.SIDECAR_NAME).stat().st_size
+    unit_blob = inline_unit(exported, parse_fused(payload[WIRE].numpy().tobytes())[0])
     decoded = read_unit_artifact(unit_blob)
     ref = decoded.bfloat16()
     hf = SimpleNamespace(**dict(CONFIG, hidden_size=cols))
@@ -307,14 +316,19 @@ def test_swap_preserves_body_and_index(exported, tmp_path, stock_body):
     if stock_body:
         del cfg["quantization_config"]
     else:
-        cfg["quantization_config"].update(config_groups={}, ignore=[OWNER, "model.layers.0.self_attn.qkv_proj"])
+        cfg["quantization_config"].update(schema_minor=7, config_groups={}, ignore=[OWNER, "model.layers.0.self_attn.qkv_proj"])
     (exported / "config.json").write_text(json.dumps(cfg))
     manifest = json.loads((exported / "tessera_serving_manifest.json").read_text())
     manifest.update(modules={}, plan={KEY: "PASSTHROUGH"})
+    manifest.pop("shared_alphabets", None)
+    (exported / export_serving.SIDECAR_NAME).unlink(missing_ok=True)
     manifest["totals"]["passthrough_bytes"] = sum(t.nbytes for t in p.values())
     (exported / "tessera_serving_manifest.json").write_text(json.dumps(manifest))
-    (exported / "model.safetensors.index.json").write_text(json.dumps(
-        {"weight_map": {key: "model.safetensors" for key in p}}))
+    index_path = exported / "model.safetensors.index.json"
+    if stock_body:
+        index_path.unlink(missing_ok=True)
+    else:
+        index_path.write_text(json.dumps({"weight_map": dict.fromkeys(p, "model.safetensors")}))
     out = tmp_path / "swap"
     swap_vocab(exported, src / "model.safetensors", out, CHOICES[1], device="cpu")
     actual = load_file(out / "model.safetensors")
@@ -327,7 +341,9 @@ def test_swap_preserves_body_and_index(exported, tmp_path, stock_body):
                          metadata=dict(total_size=(out / "model.safetensors").stat().st_size))
     quant = json.loads((out / "config.json").read_text())["quantization_config"]
     assert quant["ignore"] == ["model.layers.0.self_attn.qkv_proj"]
-    assert quant["schema_minor"] > 0 and quant["tp_agnostic"]
+    assert quant["schema_minor"] == 9 and quant["tp_agnostic"]
+    assert (out / export_serving.SIDECAR_NAME).is_file()
+    assert parse_fused(actual[WIRE].numpy().tobytes())[0].blob[10] == 9
     assert quant["quant_method"] != "tessera"
 
 
@@ -338,6 +354,9 @@ def test_tied_scheme_refuses_conflicting_bindings(runtime_modules, monkeypatch):
                   body="WINDOW", rows=128, columns=64, q256=1024, wire_bytes=512,
                   roles=[["embed_tokens", 128]], activation_contract="bf16_unquantized")
     assert validate_tessera_scheme(scheme, OWNER)["structure"] == "tied_vocab"
+    for invalid in ("row", "none", "columns", None):
+        with pytest.raises(ValueError, match="tp_axis"):
+            validate_tessera_scheme(dict(scheme, tp_axis=invalid), OWNER)
     with pytest.raises(ValueError, match="model.embed_tokens"):
         validate_tessera_scheme(scheme, "lm_head")
     with pytest.raises(ValueError, match="embed_tokens"):
@@ -597,6 +616,42 @@ def test_fused_vocabulary_apply_normalizes_noncontiguous_and_negative_activation
     assert seen == [(4, 8), (2, 8)]
 
 
+def test_swap_shared_vocab_replaces_only_its_table(tmp_path, monkeypatch):
+    from tessera.serving.tied_vocab import prepare_tied_vocab
+    from tessera.shared_alphabet import SIDECAR_NAME, read_shared_tables
+    from tessera.vocab_swap import swap_vocab
+
+    src, out = export_checkpoint(tmp_path, monkeypatch, CHOICES[0], "sm_121", options=("--fit-tp-size", "1"))
+    swapped = tmp_path / "swapped"
+    swap_vocab(out, src / "model.safetensors", swapped, CHOICES[1], device="cpu")
+    with pytest.raises(ValueError, match="tp_axis"):
+        swap_vocab(out, src / "model.safetensors", tmp_path / "wrong", dict(CHOICES[1], tp_axis="row"), device="cpu")
+    assert (out / SIDECAR_NAME).is_file()
+    assert read_shared_tables(out / SIDECAR_NAME).keys().isdisjoint(read_shared_tables(swapped / SIDECAR_NAME))
+    cpu_repack(monkeypatch, "sm_121")
+    for path in (out, swapped):
+        wire = load_file(path / "model.safetensors")[WIRE]
+        member, = parse_fused(wire.numpy().tobytes())
+        assert member.blob[10] == 9
+        tables = read_shared_tables(path / SIDECAR_NAME)
+        assert len(tables) == 1
+        reference = read_unit_artifact(member.blob, shared_tables=tables).bfloat16()
+        group, = json.loads((path / "config.json").read_text())["quantization_config"]["config_groups"].values()
+        prepared = prepare_tied_vocab(wire.numpy().tobytes(), group["scheme"], (0, 128), wire.device, None,
+                                      shared_tables=tables)
+        assert torch.equal(prepared.gather(torch.arange(128)), reference)
+        manifest = json.loads((path / "tessera_serving_manifest.json").read_text())
+        assert group["scheme"]["tp_axis"] == manifest["modules"][OWNER]["tp_axis"] == "column"
+        assert manifest["shared_alphabets"]["tables"] == {k: len(v) for k, v in tables.items()}
+        assert manifest["totals"]["on_disk_bytes"] == wire.nbytes + (path / SIDECAR_NAME).stat().st_size
+    (out / SIDECAR_NAME).unlink()
+    manifest = json.loads((out / "tessera_serving_manifest.json").read_text())
+    del manifest["shared_alphabets"]
+    (out / "tessera_serving_manifest.json").write_text(json.dumps(manifest))
+    with pytest.raises(ValueError, match="missing"):
+        swap_vocab(out, src / "model.safetensors", tmp_path / "bad", CHOICES[1], device="cpu")
+
+
 def test_swap_vocab_accepts_default_cuda_export_without_target_platform(tmp_path, monkeypatch):
     from tessera.vocab_swap import swap_vocab
 
@@ -622,6 +677,58 @@ def test_swap_vocab_accepts_default_cuda_export_without_target_platform(tmp_path
     (out / "tessera_serving_manifest.json").write_text(json.dumps(bad_manifest))
     with pytest.raises(ValueError, match="platform token"):
         swap_vocab(out, src / "model.safetensors", tmp_path / "swapped_bad", CHOICES[1], device="cpu")
+
+    # The new vocabulary uses the same E4M3 table as the expert. The sidecar stays byte-identical.
+    import hashlib
+
+    from safetensors import safe_open
+    from tessera.fused import pack_fused
+    from tessera.shared_alphabet import SIDECAR_NAME, strip_shared_alphabet, write_shared_tables
+
+    blob, key, table = strip_shared_alphabet(embedding_export.encode_linear(
+        torch.randn(32, 32, generator=torch.Generator().manual_seed(0)), grid=export_serving.E4M3_GRID,
+        q256=1024, scale_refit=0).blob)
+    wire = torch.frombuffer(bytearray(pack_fused([("gate_proj", 32, blob)])), dtype=torch.uint8)
+    with safe_open(str(out / "model.safetensors"), framework="pt") as body:
+        metadata = body.metadata()
+    save_file(dict(load_file(str(out / "model.safetensors")), **{"model.layers.0.mlp.experts.0.gate_proj.wire": wire}),
+              str(out / "model.safetensors"), metadata=metadata)
+    (out / "model.safetensors.index.json").write_text(json.dumps({"weight_map": dict.fromkeys(
+        load_file(str(out / "model.safetensors")), "model.safetensors")}))
+    modules = dict(manifest["modules"], **{"model.layers.0.mlp.experts": {
+        "structure": "routed_moe", "family": "TESSERA_FP8", "roles": [{
+            "tensor": "model.layers.0.mlp.experts.0.gate_proj.weight", "rows": 32, "cols": 32}],
+        "wire_bytes": len(wire), "container_bytes": len(wire), "resident_bytes_resident_mode": len(wire)}})
+
+    def with_tables(tables):
+        write_shared_tables(out / SIDECAR_NAME, tables)
+        sidecar = (out / SIDECAR_NAME).read_bytes()
+        (out / "tessera_serving_manifest.json").write_text(json.dumps(dict(manifest, modules=modules, shared_alphabets={
+            "file": SIDECAR_NAME, "sha256": hashlib.sha256(sidecar).hexdigest(),
+            "tables": {name: len(held) for name, held in sorted(tables.items())}})))
+        return sidecar
+
+    from tessera.shared_alphabet import checkpoint_tables, shared_tables_bytes
+    original = dict(checkpoint_tables(out))
+    with_tables({**original, key: table})
+    sidecar = shared_tables_bytes({key: table})
+    swap_vocab(out, src / "model.safetensors", tmp_path / "carried", CHOICES[1], device="cpu")
+    assert (tmp_path / "carried" / SIDECAR_NAME).read_bytes() == sidecar
+    totals = json.loads((tmp_path / "carried" / "tessera_serving_manifest.json").read_text())["totals"]
+    assert totals["shared_alphabet_bytes"] == len(sidecar)
+    assert totals["checkpoint_bytes"] == len(sidecar) + (tmp_path / "carried" / "model.safetensors").stat().st_size
+    (out / SIDECAR_NAME).write_bytes(sidecar + b"\0")
+    with pytest.raises(ValueError, match="is not the file .*shared_alphabets record names"):
+        swap_vocab(out, src / "model.safetensors", tmp_path / "carried_bad", CHOICES[1], device="cpu")
+    (out / SIDECAR_NAME).unlink()
+    del manifest["shared_alphabets"]
+    (out / "tessera_serving_manifest.json").write_text(json.dumps(dict(manifest, modules=modules)))
+    with pytest.raises(ValueError, match=f"source: .* must hold exactly .*missing .*{key}"):
+        swap_vocab(out, src / "model.safetensors", tmp_path / "carried_none", CHOICES[1], device="cpu")
+    assert not (tmp_path / "carried_none").exists()
+    with_tables({**original, key: table, hashlib.sha256(b"z").hexdigest(): b"z"})
+    with pytest.raises(ValueError, match=r"source: .* must hold exactly .*missing \[\], unnamed \['"):
+        swap_vocab(out, src / "model.safetensors", tmp_path / "carried_extra", CHOICES[1], device="cpu")
 
 
 def test_cuda_fp4_registration_runs_before_vllm_stubs(_register_cuda_fp4_op, runtime_modules):

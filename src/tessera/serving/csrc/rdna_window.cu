@@ -342,17 +342,6 @@ template<int P> __global__ __launch_bounds__(threads) void reduce_kernel(Project
     }
 }
 
-__global__ __launch_bounds__(threads) void sum_kernel(const uint16_t* routed, const uint16_t* shared,
-                                                       uint16_t* out, int64_t count, int width, int top_k) {
-    for (int64_t i = int64_t(blockIdx.x) * threads + threadIdx.x; i < count; i += int64_t(gridDim.x) * threads) {
-        int64_t start = i / width * top_k * width + i % width;
-        float sum = 0;
-        for (int j = 0; j < top_k; ++j) sum += widen(routed[start + int64_t(j) * width]);
-        uint16_t bits = round_bf16(sum);
-        out[i] = shared ? round_bf16(widen(shared[i]) + widen(bits)) : bits;
-    }
-}
-
 template<Tables T, int MT, bool Fold> void launch_tiles(Projection p, Work work, int wgps, hipStream_t stream) {
     constexpr int P = T == Tables::single ? 1 : 2;
     size_t table_bytes = work.table_capacity * sizeof(Code);
@@ -547,22 +536,17 @@ Tensor project(const Tensor& x, const Prepared* dense, const Stack* stack, Maybe
 Tensor sum(const Tensor& routed, int top_k, Maybe shared) {
     require_wave32(routed);
     const c10::DeviceGuard guard(routed.device());
-    TORCH_CHECK(routed.dim() == 2 && top_k > 0 && routed.size(0) % top_k == 0 && routed.size(1) <= INT_MAX,
-                "routed must have shape [tokens * top_k, width]");
+    TORCH_CHECK(routed.dim() == 2 && top_k > 0 && routed.size(0) % top_k == 0 && routed.size(0) / top_k <= INT_MAX &&
+                routed.size(1) <= INT_MAX, "routed must be [tokens * top_k, width] with tokens and width <= INT_MAX");
     plane(routed, routed, at::kBFloat16, routed.numel(), "routed");
     auto out = at::empty({routed.size(0) / top_k, routed.size(1)}, routed.options());
     if (shared) {
         TORCH_CHECK(shared->sizes() == out.sizes(), "shared must have shape [tokens,width]");
         plane(*shared, routed, at::kBFloat16, out.numel(), "shared");
     }
-    if (out.numel()) {
-        unsigned grid = sum_grid_x(out.numel(), attribute(routed, hipDeviceAttributeMaxGridDimX));
-        TORCH_CHECK(grid > 0, "token_sum grid X must be positive");
-        hipStream_t stream = c10::hip::getCurrentHIPStream();
-        sum_kernel<<<grid, threads, 0, stream>>>(data<uint16_t>(routed), data<uint16_t>(shared),
-            static_cast<uint16_t*>(out.data_ptr()), out.numel(), int(routed.size(1)), top_k);
-        C10_HIP_CHECK(hipGetLastError());
-    }
+    C10_HIP_CHECK(tessera::rdna::sum_routes(
+        data<uint16_t>(routed), data<uint16_t>(shared), static_cast<uint16_t*>(out.data_ptr()), int(out.size(0)), top_k,
+        int(out.size(1)), c10::hip::getCurrentHIPStream()));
     return out;
 }
 }  // namespace

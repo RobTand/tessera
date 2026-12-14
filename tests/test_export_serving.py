@@ -37,6 +37,8 @@ from pathlib import Path
 
 import pytest
 
+from _serving_wire import inline_unit
+
 torch = pytest.importorskip("torch")
 safetensors_torch = pytest.importorskip("safetensors.torch")
 
@@ -191,9 +193,7 @@ def test_a_foreign_loaded_submodule_refuses_with_installed_init(tmp_path, monkey
     module, before anything else in the authentication can pass."""
     site = _fixture_install(tmp_path / "site")
     installed_pkg = site / "tessera"
-    payload = {p.relative_to(installed_pkg).as_posix(): p.read_bytes()
-               for p in installed_pkg.rglob("*")
-               if p.is_file() and "__pycache__" not in p.parts}
+    payload = {name: (installed_pkg / name).read_bytes() for name in ("__init__.py", "export_serving.py")}
     fake = types.ModuleType("tessera")
     fake.__file__ = str(installed_pkg / "__init__.py")
     fake.__path__ = [str(installed_pkg)]
@@ -548,6 +548,23 @@ def test_an_encode_batch_the_exporter_cannot_honour_is_refused(tmp_path, monkeyp
                 *extra, config=_config(1))
 
 
+@pytest.mark.parametrize("options,reason", [
+    (["--cached-units", "cache", "--cached-units-sha256", digest], "64 lowercase hexadecimal")
+    for digest in ("a" * 63, "A" * 64, "g" * 64, "a" * 64 + "\n")
+] + [
+    (["--cached-units-sha256", "0" * 64], "requires --cached-units or --cached-expert-units"),
+    (["--allow-manifest-producers"], "requires --cached-units or --cached-expert-units"),
+    (["--cached-expert-units", "cache", "--cached-units-sha256", "0" * 64,
+      "--allow-manifest-producers"], "not allowed with argument --cached-units-sha256"),
+])
+def test_cached_manifest_options_refuse_before_export(monkeypatch, capsys, options, reason):
+    monkeypatch.setattr(sys, "argv", ["export", "src", "out", *options])
+    with pytest.raises(SystemExit) as error:
+        export.main()
+    assert error.value.code == 2
+    assert reason in capsys.readouterr().err.split("error: ")[-1]
+
+
 # --------------------------------------------------------------------------
 # The packaging projection: what a wheel ships of a tracked tree
 # --------------------------------------------------------------------------
@@ -612,12 +629,13 @@ def dense_slice_baseline(tmp_path_factory):
         stop = start + member.rows
         key = f"{tensor}[{start}:{stop}]"
         filename = f"unit-{start}.wire"
-        (tmp_path / filename).write_bytes(member.blob)
+        blob = inline_unit(tmp_path / "fresh", member)
+        (tmp_path / filename).write_bytes(blob)
         inputs = cached_unit.encoding_input_identity(weight[start:stop], tensor, grid, rung, activation=activation)
         role = dict(tensor=tensor, row_offset=start, source_rows=member.rows, rows=member.rows,
                     padding_rows=0)
         identity = dict(inputs, unit=key, dense_slice=role, input_global_scale=2.)
-        records[key] = cached_unit.make_unit_record(member.blob, identity, filename=filename)
+        records[key] = cached_unit.make_unit_record(blob, identity, filename=filename)
     source = parts.source_identity(src)
     manifest = dict(schema=cached_unit.CACHE_SCHEMA, source=source, units=records)
 
@@ -666,7 +684,9 @@ def cached_slice(dense_slice_baseline, tmp_path, monkeypatch):
     root, run, fresh = dense_slice_baseline
     monkeypatch.setattr(export, "encode_dense_role", lambda *a, **kw: pytest.fail("cache encoded a role"))
 
-    def adopt(bundle, *options):
+    def adopt(bundle, *options, pin=True):
+        if pin:
+            options += ("--cached-units-sha256", hashlib.sha256((root / bundle).read_bytes()).hexdigest())
         return run(tmp_path / "cached", "--cached-units", root / bundle,
                    "--producer-authority", authority.PATH, *options)
 
@@ -677,6 +697,39 @@ def cached_slice(dense_slice_baseline, tmp_path, monkeypatch):
 def test_cached_dense_slice_export(cached_slice, schema):
     root, adopt, fresh = cached_slice
     assert adopt(schema, "--input-scales", root / "scales.safetensors") == fresh
+
+
+@pytest.mark.parametrize("schema", ["rooted", "composed"])
+def test_unpinned_manifest_cannot_load_producers(cached_slice, monkeypatch, schema):
+    root, adopt, _ = cached_slice
+    monkeypatch.setattr("tessera.historical_producer.load_historical_producer",
+                        lambda *a, **kw: pytest.fail("loaded an untrusted manifest producer"))
+    with pytest.raises(SystemExit, match="--cached-units-sha256.*--allow-manifest-producers"):
+        adopt(schema, "--input-scales", root / "scales.safetensors", pin=False)
+
+
+@pytest.mark.parametrize("schema", ["flat", "composed"])
+def test_manifest_digest_mismatch_precedes_bundle(cached_slice, monkeypatch, schema):
+    root, adopt, _ = cached_slice
+    path = root / schema
+    raw = path.read_bytes()
+    expected, actual = (hashlib.sha256(data).hexdigest() for data in (raw + b"\n", raw))
+    monkeypatch.setattr("tessera.cached_unit.CachedUnitBundle",
+                        lambda *a, **kw: pytest.fail("constructed a bundle before authentication"))
+    monkeypatch.setattr("tessera.historical_producer.load_historical_producer",
+                        lambda *a, **kw: pytest.fail("loaded a producer before authentication"))
+    with pytest.raises(ValueError, match="--cached-units-sha256") as error:
+        adopt(schema, "--input-scales", root / "scales.safetensors", "--cached-units-sha256", expected, pin=False)
+    assert all(field in str(error.value) for field in (str(path), expected, actual))
+
+
+def test_explicit_manifest_producer_opt_in(cached_slice, tmp_path):
+    root, adopt, fresh = cached_slice
+    assert adopt("composed", "--input-scales", root / "scales.safetensors",
+                 "--allow-manifest-producers", pin=False) == fresh
+    receipt = _part_manifest(tmp_path / "cached")["cached_units"]
+    assert receipt["manifest_trust"] == "allow_manifest_producers"
+    assert receipt["manifest_raw_sha256"] == hashlib.sha256((root / "composed").read_bytes()).hexdigest()
 
 
 def _produce_dense_slice(root, window):
@@ -788,7 +841,7 @@ def test_sliced_donor_policy(scale):
 
 
 def test_cached_mixed_dense_partitions(tmp_path, monkeypatch):
-    from export_serving_support import mixed_dense_checkpoint
+    from export_serving_support import mixed_dense_checkpoint, written_scheme
     from tessera import cached_unit
     from tessera.fused import parse_fused
     from tessera.serving.dense_ownership import Member
@@ -796,6 +849,9 @@ def test_cached_mixed_dense_partitions(tmp_path, monkeypatch):
     out, module, tensors = mixed_dense_checkpoint(tmp_path, monkeypatch)
     monkeypatch.setattr(export, "encode_linear_planes", partial(export.encode_linear_planes, scale_refit=0))
     export.main()
+    for record in (_part_manifest(out)["modules"][module], written_scheme(out, module)):
+        assert record["tp_axis"] == "column"
+        assert "native_library" not in record  # 32 columns require Triton.
     key = module + ".wire_bytes"
     fresh = safetensors_torch.load_file(out / "model.safetensors")[key]
     members = parse_fused(fresh.numpy().tobytes())
@@ -811,8 +867,9 @@ def test_cached_mixed_dense_partitions(tmp_path, monkeypatch):
                                                      1024 if index else 896)
         identity = cached_unit.dense_role_input_identity(inputs, part, len(weight), input_global_scale=None)
         filename = member.name + ".wire"
-        (tmp_path / filename).write_bytes(member.blob)
-        records[identity["unit"]] = cached_unit.make_unit_record(member.blob, identity, filename=filename)
+        blob = inline_unit(out, member)
+        (tmp_path / filename).write_bytes(blob)
+        records[identity["unit"]] = cached_unit.make_unit_record(blob, identity, filename=filename)
     path = tmp_path / "bundle.json"
     path.write_text(json.dumps(dict(schema=cached_unit.CACHE_SCHEMA, units=records,
                                     source=parts.source_identity(tmp_path / "src"))))
@@ -912,6 +969,14 @@ def test_whole_export_claims_both_destinations(tmp_path, monkeypatch, contender)
     monkeypatch.setattr(sys, "argv", owner)
     export.main()
     assert attempted == [wire / "model.safetensors"]
+    from tessera.serving.scheme import validate_tessera_scheme
+    from export_serving_support import written_scheme
+    name = tensor.removesuffix(".weight")
+    scheme = written_scheme(wire, name)
+    assert scheme["tp_axis"] == _part_manifest(wire)["modules"][name]["tp_axis"] == "row"
+    assert validate_tessera_scheme(scheme, name)["tp_axis"] == "row"
+    with pytest.raises(ValueError, match="tp_axis"):
+        validate_tessera_scheme(dict(scheme, tp_axis="rows"), name)
     assert note.read_text() == "keep"
     for dest in (wire, twin, other):
         assert not (dest / ".tessera-export.lock").exists()

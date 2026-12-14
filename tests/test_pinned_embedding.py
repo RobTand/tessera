@@ -718,6 +718,47 @@ def test_pinned_embedding_method_requires_device_loading_false_and_handles_v028_
         assert bool(moved) == (not honor_flag)
 
 
+@pytest.mark.parametrize("backend,library,symbol", [
+    ("hip", "libamdhip64.so", "hipHostGetDevicePointer"),
+    ("cuda", "libcudart.so", "cudaHostGetDevicePointer"),
+])
+def test_mapped_pointer_uses_only_the_loaded_runtime(monkeypatch, backend, library, symbol):
+    import ctypes
+    import os
+    from unittest.mock import Mock, call
+    from tessera.serving.host_topology import resolve_mapped_device_pointer
+
+    def resolve(out, host, flags):
+        assert (host.value, flags.value) == (0x1000, 0)
+        out._obj.value = 0x2000
+        return 0
+
+    runtime = SimpleNamespace(**{symbol: resolve})
+    mode = os.RTLD_NOLOAD | os.RTLD_LAZY
+    lookup = [call(None), call(library, mode=mode)]
+    cdll = Mock(side_effect=[SimpleNamespace(), runtime])
+    monkeypatch.setattr(ctypes, "CDLL", cdll)
+    assert resolve_mapped_device_pointer(0x1000, backend) == 0x2000
+    assert cdll.call_args_list == lookup
+    assert not cdll.call_args.kwargs["mode"] & os.RTLD_GLOBAL
+
+    for failure in (OSError("not loaded"), SimpleNamespace()):
+        cdll.reset_mock()
+        cdll.side_effect = [SimpleNamespace(), failure]
+        with pytest.raises(RuntimeError, match=symbol):
+            resolve_mapped_device_pointer(0x1000, backend)
+        assert cdll.call_args_list == lookup
+
+    monkeypatch.delattr(os, "RTLD_NOLOAD")
+    cdll.reset_mock()
+    cdll.side_effect = [runtime, SimpleNamespace(), OSError("no process handle")]
+    assert resolve_mapped_device_pointer(0x1000, backend) == 0x2000
+    for _ in range(2):
+        with pytest.raises(RuntimeError, match=symbol):
+            resolve_mapped_device_pointer(0x1000, backend)
+    assert cdll.call_args_list == [call(None)] * 3
+
+
 def test_resolve_mapped_device_pointer_and_probe_fail_closed_without_symbol_or_bad_readback(
     monkeypatch,
 ):
@@ -725,13 +766,7 @@ def test_resolve_mapped_device_pointer_and_probe_fail_closed_without_symbol_or_b
     import ctypes
     from tessera.serving import host_topology as ht
 
-    # 1. Missing cudaHostGetDevicePointer / hipHostGetDevicePointer in CDLL(None) MUST fail closed.
-    monkeypatch.setattr(ctypes, "CDLL", lambda *_a, **_kw: SimpleNamespace())
-    for backend in ("cuda", "hip"):
-        with pytest.raises(RuntimeError, match="unavailable|refusing"):
-            ht.resolve_mapped_device_pointer(0x100000, backend)
-
-    # 2. Nonzero runtime return code or NULL pointer MUST fail closed.
+    # Nonzero runtime return code or NULL pointer MUST fail closed.
     def bad_rc(out_ptr, _host_ptr, _flags):
         return 304
 
@@ -746,7 +781,7 @@ def test_resolve_mapped_device_pointer_and_probe_fail_closed_without_symbol_or_b
         with pytest.raises(RuntimeError, match="failed|refusing"):
             ht.resolve_mapped_device_pointer(0x100000, "cuda")
 
-    # 3. _probe_mapped_host_memory must execute a live 1-row device read and reject mismatches.
+    # _probe_mapped_host_memory must execute a live 1-row device read and reject mismatches.
     unregistered = []
     fake_cudart = SimpleNamespace(
         cudaHostRegister=lambda ptr, size, flags: 0,

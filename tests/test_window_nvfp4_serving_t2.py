@@ -8,6 +8,7 @@ from safetensors.torch import load_file
 
 from tessera import export_serving as export
 from tessera.metadata import NVFP4_T2
+from tessera.shared_alphabet import checkpoint_tables
 from tessera.serving import nvfp4_moe_route as route, nvfp4_route as dense, telemetry
 from tessera.serving.lane import build_tessera_method
 from tessera.serving.scheme import MODE_RESIDENT, TESSERA_NVFP4
@@ -217,6 +218,7 @@ def test_written_t2_checkpoint_serves_at_manifest_price(tmp_path, monkeypatch, r
 
     module, out = activation_checkpoint(tmp_path, monkeypatch, "E2M1x2", 896, NVFP4_T2, routed, True)
     export.main()
+    monkeypatch.setattr(route if routed else dense, "checkpoint_shared_tables", lambda: checkpoint_tables(out))
     config = json.loads((out / "config.json").read_text())["quantization_config"]
     assert config["quant_method"] == "tessera_activation_v1"
     group, = config["config_groups"].values()

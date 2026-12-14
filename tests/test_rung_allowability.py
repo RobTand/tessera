@@ -222,9 +222,6 @@ class GeometryHarvest(unittest.TestCase):
             self.harvest.job_identity({'meta_schema': 'tessera.geometry_meta.v3', 'flux_job_id': 'fJOB'})
 
     def test_increment_reader_findings_preserve_correctness_holds(self):
-        import importlib.util
-        if importlib.util.find_spec("torch") is not None and importlib.util.find_spec("jsonschema") is None:
-            self.fail("jsonschema is missing in this venv. Install it before running this test. The pool venv runs this test with CPU torch. PB x86 CPU actions also run it. Hosted pure has no torch and never covers it.")
         import tempfile
         from pathlib import Path
         from rung_performant_policy_support import v3_fixture
@@ -438,7 +435,7 @@ if __name__=='__main__': unittest.main()
 
 
 def _rd_widths(q):
-    """The run widths a k-step rung q256 mixes: one whole rate, or the two that bracket it."""
+    """The run widths a table rung q256 mixes: one whole rate, or the two that bracket it."""
     low, remainder = divmod(q, 256)
     return [low, low + 1] if remainder else [low]
 

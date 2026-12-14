@@ -503,15 +503,9 @@ def main():
                         # the split is read at capture; replay runs what was captured
                         model = rf.dense_k_split
                         # clamped to the launch's legality bound (tessera#805; an arm
-                        # older than the bound takes K / 32), and to the in-kernel
-                        # fixup's tighter bound when the module launch is on
-                        def _cap(cols_):
-                            cap = getattr(rf, "dense_split_max", lambda c: c // rf.BK)(cols_)
-                            if getattr(rf, "dense_module_launch_enabled", lambda: False)():
-                                cap = min(cap, rf.dense_fixup_split_max(cols_))
-                            return cap
-                        rf.dense_k_split = lambda m_, rows_, cols_, sms_, **kw: min(
-                            int(forced), _cap(cols_))
+                        # older than the bound takes K / 32)
+                        cap = getattr(rf, "dense_split_max", lambda c: c // rf.BK)
+                        rf.dense_k_split = lambda m_, rows_, cols_, sms_, **kw: min(int(forced), cap(cols_))
                         try:
                             fn()
                         finally:

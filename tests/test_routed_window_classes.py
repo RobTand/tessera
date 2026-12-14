@@ -112,11 +112,10 @@ def test_metadata_and_native_aliases_are_charged_once(monkeypatch):
     has_init = experts * 4
     pairs = experts * 8 * 4
     descriptors_bytes = experts * (cols // 32) * 12 * 4
-    counters = 2 * 2 * 4
-    assert owner.resident_bytes() == 3 * (words + scales + init + has_init + pairs + descriptors_bytes) + table + counters
-    names = dict(owner.named_tensors())
-    assert names["routed_classes.counters"] is adapter.counters
-    assert adapter.counters.numel() == 4
+    assert owner.resident_bytes() == 3 * (words + scales + init + has_init + pairs + descriptors_bytes) + table
+    # Each invocation takes private counters, so the adapter retains none (tessera#2587).
+    assert not hasattr(adapter, "counters")
+    assert not any("counters" in name for name, _ in owner.named_tensors())
     for cls in adapter.classes:
         assert cls.table_gate.untyped_storage().data_ptr() == owner.gate.table_all.untyped_storage().data_ptr()
 
@@ -158,14 +157,15 @@ def test_classes_launch_on_caller_stream_in_issue_order(monkeypatch, reverse):
     out = torch.empty(4, 128, dtype=torch.bfloat16)
     x = torch.empty(2, 128, dtype=torch.bfloat16)
     order = (1, 0) if reverse else (0, 1)
+    counters = torch.empty((len(adapter.classes), 2), dtype=torch.int32)
     monkeypatch.setattr(torch, "empty", no_side_stream)
     for prefix in ([0, 2, 3, 5, 5], [0, 0, 0, 1, 3], [0, 1, 6, 7, 8]):
         routing.superblocks(rf.BM).copy_(torch.tensor(prefix, dtype=torch.int32))
-        adapter.counters.fill_(-99)
+        counters.fill_(-99)
         for mode, n_blocks in ((0, 2), (2, 1)):
             dispatch_class_projection(mode, x if mode == 0 else out, None, routing,
                 parameters=adapter.operands, starts=adapter.operands["starts"],
-                ends=adapter.operands["ends"], issue_order=order, counters=adapter.counters,
+                ends=adapter.operands["ends"], issue_order=order, counters=counters,
                 resources=resources, mul_weight=False, limit=float("inf"),
                 a_row_mode=0 if mode == 0 else 1, out=out)
             for launch, c in zip(launches[-2:], order, strict=True):

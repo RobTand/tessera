@@ -18,7 +18,7 @@ from typing import Optional
 import torch
 
 from .short_conv_profile import install_short_conv_profile_output
-from .scheme import MODES
+from .scheme import MODES, checkpoint_shared_tables
 from .residency import layer_resident_tensors
 from ..kernel_a4 import a4_quantize_activation
 from ..kernel_buffers import require_resolved
@@ -228,7 +228,8 @@ def build_tessera_nvfp4_method(scheme, prefix: str, mode: str):
             from ..compact_prep import prepare_window_lut_compact
 
             members = parse_compact_blob_for_scheme(
-                blob.contiguous().numpy().tobytes(), scheme, prefix, device=device)
+                blob.contiguous().numpy().tobytes(), scheme, prefix, device=device,
+                shared_tables=checkpoint_shared_tables())
             plan = layer.tessera_shard_plan
             from . import rdna_a4_dispatch as rd_a4
             from . import rdna_target as rd_target

@@ -42,6 +42,7 @@ from tessera.container import SCHEMA_MINOR, parse, serialize
 from tessera.decode import decode_codes_mixed, reconstruct_unit, replay_window
 from tessera.encode import (
     encode_unit,
+    encode_units,
     grid_vector_table,
     viterbi_window,
     window_table,
@@ -257,6 +258,135 @@ def test_replay_lands_on_the_encoders_states_over_mixed_rates():
         which = torch.tensor([j for j, r in enumerate(rates) if r == rate])
         assert torch.equal(replay_window(unit.body_bits[:, which], 8, rate), unit.anchors[:, which])
     assert torch.equal(unit.codes, unit.window_codes.long()[unit.anchors])
+
+
+def test_a_window_encode_holds_five_bytes_a_position_into_its_first_viterbi(monkeypatch):
+    """tessera#2964: an int32 state and the body byte, and no int64 code plane.
+
+    The planes ``_encode_unit_steps`` gives its first trellis pass are what a
+    whole lm_head [248320, 2048] holds before it runs anything: 2.54 GB at 5
+    bytes a position, not 8.65 GB at 17.  COMPLETION is one shared int64 zero.
+
+    Pre-fix: ``AssertionError: 17.0 bytes a position``.
+    """
+    import tessera.encode as encode_mod
+
+    held = []
+    run_pass = encode_mod._run_pass
+
+    def first_planes(passes, nonfinite, **kw):
+        storages = {plane.untyped_storage().data_ptr(): plane.untyped_storage().nbytes()
+                    for p in passes for plane in p.planes if plane is not None}
+        held.append(sum(storages.values()))
+        return run_pass(passes, nonfinite, **kw)
+
+    monkeypatch.setattr(encode_mod, "_run_pass", first_planes)
+    w = _weights()
+    encode_unit(w, E4M3_GRID, (4,) * 512, CODE, body=WINDOW, window_bits=8,
+                scale_plane=ScalePlaneKind.CHANNEL, scale_refit=1)
+    per_position = (held[0] - torch.long.itemsize) / w.numel()
+    assert per_position == torch.int32.itemsize + torch.uint8.itemsize, f"{per_position} bytes a position"
+
+
+@pytest.mark.parametrize("released", [0, 96])
+def test_a_window_unit_stores_its_states_and_computes_its_codes(released):
+    """tessera#2964: a window unit stores no code plane unless a release moved codes.
+
+    ``codes`` is read off the table and the states.  The expectation is built
+    from the table, the states and the release planes, not from the encoder.
+    Pre-fix: ``AssertionError: ['anchors', 'codes']`` -- the two int64
+    ``[steps, cols]`` planes the unit held.
+    """
+    grid, rate = (E2M1_GRID, 3) if released else (E4M3_GRID, 4)
+    unit = encode_unit(_weights(), grid, (rate,) * 512, CODE, body=WINDOW, window_bits=8,
+                       scale_plane=ScalePlaneKind.LUT, scale_refit=1, released_positions=released)
+    stored = [name for name, value in vars(unit).items()
+              if isinstance(value, torch.Tensor) and value.dtype == torch.long
+              and value.untyped_storage().nbytes() >= 8 * unit.body_bits.numel()]
+    assert stored == (["codes"] if released else []), stored
+    assert unit.anchors.dtype == torch.int32 and unit.released_positions == released
+    want = unit.window_codes.long()[unit.anchors.long()].reshape(-1)
+    want[unit.release_index] = unit.release_code
+    codes = unit.codes
+    assert codes.dtype == torch.long and torch.equal(codes.reshape(-1), want)
+    assert (unit.codes is codes) == bool(released)      # computed on each read, never kept
+
+
+#: ``(grid, rate mixes, settings)`` per arity: the arity-2 case decodes two
+#: rows a step, so a slab boundary splits the output at ``2 * r0``.
+_SLAB_CASES = {
+    "e4m3": (E4M3_GRID, (4.3, 4.7),
+             dict(window_bits=8, scale_plane=ScalePlaneKind.CHANNEL, scale_refit=1)),
+    "e2m1x2": (K2, (6.3, 6.7),
+               dict(window_bits=10, scale_plane=ScalePlaneKind.LUT, scale_refit=0)),
+}
+
+
+@pytest.mark.parametrize("case", sorted(_SLAB_CASES))
+@pytest.mark.parametrize("per_unit", [False, True], ids=["uniform", "per-unit"])
+def test_the_window_epilogue_is_slab_invariant_and_holds_one_slab(monkeypatch, per_unit, case):
+    """tessera#2964: the epilogue writes a slab of steps at a time, and no slab moves a bit.
+
+    A batch of two at an irregular rate mix -- columns with no stride, so the
+    planes are written through an index tensor -- is encoded at the default
+    slab and at one that splits every rate group, some with a short last
+    slab, at arity 1 and 2.  Every pass's decoded units, every plane, the sse
+    and the wire agree bit for bit.  Then the largest int64 an index or a mask
+    makes must fit the slab; before, it was a whole state.
+
+    Pre-fix: ``AssertionError: 368640 > 20000`` (e4m3, uniform),
+    ``184320 > 20000`` (e4m3, per-unit), ``184320 > 20000`` (e2m1x2,
+    uniform) and ``92160 > 20000`` (e2m1x2, per-unit).
+    """
+    from torch.utils._python_dispatch import TorchDispatchMode
+
+    import tessera.encode as encode_mod
+
+    class LargestInt64(TorchDispatchMode):
+        nbytes = 0
+
+        def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+            out = func(*args, **(kwargs or {}))
+            if (func.overloadpacket in (torch.ops.aten.index, torch.ops.aten.bitwise_and)
+                    and out.dtype == torch.long):
+                self.nbytes = max(self.nbytes, out.numel() * out.element_size())
+            return out
+
+    decoded = []
+    run_pass = encode_mod._run_pass
+
+    def keep_units(passes, nonfinite, **kw):
+        answer = run_pass(passes, nonfinite, **kw)
+        decoded.append([units.clone() for units, _ in answer])
+        return answer
+
+    monkeypatch.setattr(encode_mod, "_run_pass", keep_units)
+    grid, mixes, settings = _SLAB_CASES[case]
+    weights = [_weights(seed=s) for s in (0, 1)]
+    q256 = [int(q * 256) for q in (mixes if per_unit else mixes[:1] * 2)]
+    rates = [bresenham_rate_schedule(root_from_q256(q), 512, cap=7) for q in q256]
+
+    def encode():
+        return encode_units(weights, grid, rates, CODE, body=WINDOW, **settings)
+
+    whole = encode()
+    # At least one step of the widest group a batch of two can make (2 x 512
+    # int64 columns), and less than every group's whole state.
+    slab = 20_000
+    monkeypatch.setattr(encode_mod, "_WINDOW_EPILOGUE_BYTES", slab, raising=False)
+    sliced = encode()
+    half = len(decoded) // 2
+    for at_whole, at_slab in zip(decoded[:half], decoded[half:]):
+        assert all(torch.equal(a, b) for a, b in zip(at_whole, at_slab))
+    for one, other, q in zip(whole, sliced, q256):
+        for plane in ("anchors", "body_bits", "codes"):
+            assert torch.equal(getattr(one, plane), getattr(other, plane)), plane
+        assert one.sse.hex() == other.sse.hex()
+        assert (build_unit_artifact(one, "u", grid, q, CODE)[2]
+                == build_unit_artifact(other, "u", grid, q, CODE)[2])
+    with LargestInt64() as mode:
+        encode()
+    assert mode.nbytes <= slab, f"{mode.nbytes} > {slab}"
 
 
 @pytest.mark.parametrize(

@@ -126,6 +126,14 @@ def _channel_value_case(module):
     raise AssertionError("no CHANNEL-plane value case to mutate")
 
 
+def test_one_group_matches_an_explicit_ldl_block_on_the_captured_slice():
+    audit = _load()
+    payload = audit.load_value_slice()
+    case = audit.ValueCase("one-group", audit.E4M3_GRID, 640, {}, cols=16)
+    control = case._replace(source={"ldlq_block": 16})
+    assert audit.encode_value_case(control, payload) == audit.encode_value_case(case, payload)
+
+
 def test_the_value_matrix_catches_the_channel_refit_mutation(monkeypatch):
     """Remove the ``B > 0`` hold; a value digest must move.
 
@@ -144,18 +152,15 @@ def test_the_value_matrix_catches_the_channel_refit_mutation(monkeypatch):
     kept = module.encode_value_case(case, payload)
 
     copy = _scale_channel_at(CHANNEL_HOLD)
-    # ``encode_unit`` imports ``refit_channel_scale`` inside its refit loop, so
-    # the module attribute is what a call resolves.
-    monkeypatch.setattr(tessera.scale_channel, "refit_channel_scale",
-                        copy.refit_channel_scale)
+    # Single and batched refits both apply the hold in _land_refit.
+    monkeypatch.setattr(tessera.scale_channel, "_land_refit", copy._land_refit)
     assert module.encode_value_case(case, payload) == kept, (
         "the recompiled copy of scale_channel does not reproduce the real "
         "function's bytes, so the mutation arm below proves nothing"
     )
 
     mutant = _scale_channel_at("valid = (A > 0)")
-    monkeypatch.setattr(tessera.scale_channel, "refit_channel_scale",
-                        mutant.refit_channel_scale)
+    monkeypatch.setattr(tessera.scale_channel, "_land_refit", mutant._land_refit)
     assert module.encode_value_case(case, payload) != kept, (
         f"value case {case.label!r} encodes the same bytes with and without the "
         f"CHANNEL refit's {CHANNEL_HOLD!r} hold, so the byte proof would report "
@@ -163,6 +168,11 @@ def test_the_value_matrix_catches_the_channel_refit_mutation(monkeypatch):
         f"case has stopped reaching the condition -- check the slice, the rung "
         f"and DEFAULT_REFIT_OBJECTIVE, not this test"
     )
+
+
+def test_channel_refuses_to_write_a_tiny_nonzero_tensor():
+    with pytest.raises(GrammarError, match="CHANNEL global scale.*denominator"):
+        encode_linear(torch.full((8, 64), 2.0 ** -80), grid=_load().BF16_GRID, q256=1024)
 
 
 def test_the_value_matrix_catches_the_initial_reach_floor(monkeypatch):
@@ -210,8 +220,7 @@ def test_the_shape_matrix_alone_is_blind_to_that_mutation(monkeypatch):
     kept = module.encode_shape_case(label, grid, q256, rows, cols, "scale")
 
     mutant = _scale_channel_at("valid = (A > 0)")
-    monkeypatch.setattr(tessera.scale_channel, "refit_channel_scale",
-                        mutant.refit_channel_scale)
+    monkeypatch.setattr(tessera.scale_channel, "_land_refit", mutant._land_refit)
     assert module.encode_shape_case(label, grid, q256, rows, cols, "scale") == kept, (
         "a randn shape case now moves under the CHANNEL hold mutation. That is "
         "better coverage, not a regression -- but the harness docstring and "
@@ -453,7 +462,6 @@ def test_rank_span_rows_build_the_shard_the_cutter_writes():
     from the whole blob, byte for byte.  The rows reach both axes, every world
     in ``RANK_SPAN_WORLDS`` and both bodies, read off ``BodyKind``.
     """
-    from tessera.container import parse_head
     from tessera.manifest import BodyKind
     from tessera.slicing import slice_unit
     from tessera.trellis import ConvCode
@@ -464,7 +472,6 @@ def test_rank_span_rows_build_the_shard_the_cutter_writes():
     for case in module._rank_span_cases():
         parts = module.encode_rank_span_case(case)
         parsed = parse_unit_artifact(parts["parent"])
-        bodies.add(parse_head(parts["parent"]).manifest.body)
         rows, cols = parsed.manifest.geometry.rows, parsed.manifest.geometry.columns
         for key, payload in parts.items():
             if not key.endswith("/shard") or isinstance(payload, str):
@@ -479,8 +486,79 @@ def test_rank_span_rows_build_the_shard_the_cutter_writes():
                                        fixture_id=None)[2]
             assert payload == want, f"{case.label} {key}: the rank built a different shard"
             reached.add((axis, tp))
+            bodies.add(parsed.manifest.body)
     assert reached == {(axis, tp) for axis in ("row", "column") for tp in module.RANK_SPAN_WORLDS}
     assert bodies == set(BodyKind)
+
+
+def test_shared_alphabet_rows_save_the_table_and_serve_the_same_weights_at_every_cut():
+    """Priced == written == served for schema minor 9 (tessera#2934).
+
+    One row per routed family (``dispatch_spec.MOE_BUILDERS``), each a WINDOW
+    unit at its served recipe, written whole (``v1``) and with its table
+    shared (``v2``).  ``v2`` saves exactly the table less the bytes its
+    manifest grows by, restores ``v1`` byte for byte, and decodes bit-exact;
+    at every rank of both axes, on an even and an odd world, the shard a rank
+    builds from ``v2``'s spans and the one table is the shard ``slice_unit``
+    cuts from ``v2`` and decodes to that rank's window of ``v1``'s weights.
+    """
+    import hashlib
+    import struct
+
+    from tessera.fused import pack_fused
+    from tessera.serving.scheme import parse_compact_blob_for_scheme, parse_tessera_blob_for_scheme
+    from tessera.manifest import BodyKind
+    from tessera.serving.dispatch_spec import MOE_BUILDERS
+    from tessera.serving_plan import family_for
+    from tessera.shared_alphabet import hydrate_shared_alphabet
+    from tessera.slicing import slice_unit
+    from tessera.trellis import ConvCode
+    from tessera.unit_artifact import build_unit_artifact, parse_unit_artifact, read_unit_artifact
+    from tessera.unit_codec import window_table_bytes
+
+    module = _load()
+    cases = module._shared_alphabet_cases()
+    assert {family_for(case.grid) for case in cases} == set(MOE_BUILDERS)
+    assert {tp % 2 for tp in module.SHARED_ALPHABET_WORLDS} == {0, 1}
+    for case in cases:
+        parts = module.encode_shared_alphabet_case(case)
+        v1, v2, table = parts["v1"], parts["v2"], parts["table"]
+        tables = {hashlib.sha256(table).hexdigest(): table}
+        growth = struct.unpack_from("<I", v2, 16)[0] - struct.unpack_from("<I", v1, 16)[0]
+        assert len(v1) - len(v2) == len(table) - growth and 0 < growth < len(table), case.label
+        assert hydrate_shared_alphabet(v2, tables, window_table_bytes) == v1, case.label
+        whole = read_unit_artifact(v1)
+        assert torch.equal(read_unit_artifact(v2, shared_tables=tables), whole), case.label
+        shared = parse_unit_artifact(v2, shared_tables=tables)
+        assert shared.manifest.body is BodyKind.WINDOW
+        rows, cols = shared.manifest.geometry.rows, shared.manifest.geometry.columns
+        for structure, role in (("dense", "down_proj"), ("embedding_gather", "embed_tokens")):
+            blob = pack_fused([(role, rows, v2)])
+            scheme = dict(structure=structure, family=family_for(case.grid), grid=case.grid.name,
+                          body="WINDOW", plane=shared.manifest.scale_plane.kind.name, q256=case.q256,
+                          rows=rows, columns=cols, roles=[[role, rows]], wire_bytes=len(blob))
+            for reader in (parse_compact_blob_for_scheme, parse_tessera_blob_for_scheme):
+                (name, parsed), = reader(blob, scheme, role, device="cpu", shared_tables=tables)
+                assert name == role and getattr(parsed, "metadata", parsed).manifest == shared.manifest
+        reached = set()
+        for key, payload in parts.items():
+            if not key.endswith("/shard"):
+                continue
+            assert not isinstance(payload, str), f"{case.label} {key}: {payload}"
+            axis, world, rank = key.split("/")[:3]
+            tp, rank = int(world[2:]), int(rank[4:])
+            extent = (rows if axis == "row" else cols) // tp
+            cut = (rank * extent, (rank + 1) * extent)
+            want = build_unit_artifact(
+                slice_unit(shared, **({"rows": cut} if axis == "row" else {"cols": cut})),
+                f"{case.label}.{key[:-len('/shard')]}", shared.forests,
+                case.q256 * case.grid.arity, shared.code or ConvCode(), fixture_id=None)[2]
+            assert payload == want, f"{case.label} {key}: the rank built a different shard"
+            window = whole[cut[0]:cut[1]] if axis == "row" else whole[:, cut[0]:cut[1]]
+            assert torch.equal(read_unit_artifact(payload), window), f"{case.label} {key}"
+            reached.add((axis, tp))
+        assert reached == {(axis, tp) for axis in ("row", "column")
+                           for tp in module.SHARED_ALPHABET_WORLDS}, case.label
 
 
 def _pack_scales_at(real, rule: str):
@@ -676,6 +754,8 @@ def test_cpu_class_export_read_roundtrip_preserves_source_wire_bytes(tmp_path, m
     assert record["expert_ids"] == declared["expert_ids"]
     assert record["expert_classes"] == declared["expert_classes"]
     validate_explicit_plan(plan, manifest["modules"], qconfig["config_groups"], source_tensors=set(tensors))
+    from tessera.shared_alphabet import checkpoint_tables, strip_shared_alphabet
+    tables = checkpoint_tables(out)
     served, loaded = set(), {}
     with safetensors_torch.safe_open(str(out / "model.safetensors"), framework="pt") as handle:
         for role in record["roles"]:
@@ -687,11 +767,11 @@ def test_cpu_class_export_read_roundtrip_preserves_source_wire_bytes(tmp_path, m
             group = declared["groups"][role["group"]]
             declaration = next(d for d in expert_role_declarations(group, expert=storage)
                                if d["roles"][0][0] == projection)
-            assert len(parse_tessera_expert_blob(blob, declaration, role["wire"])) == 1
+            assert len(parse_tessera_expert_blob(blob, declaration, role["wire"], shared_tables=tables)) == 1
             from tessera.compact_prep import parse_compact_expert
             from tessera.routed_fused import fused_routed_unit_shape_refusal
 
-            (wire,) = parse_compact_expert(blob, device="cpu")
+            (wire,) = parse_compact_expert(blob, device="cpu", shared_tables=tables)
             meta = wire.metadata
             from tessera.unit_codec import served_table_sha256
             served.add(served_table_sha256(meta))
@@ -706,10 +786,12 @@ def test_cpu_class_export_read_roundtrip_preserves_source_wire_bytes(tmp_path, m
             name = role["tensor"]
             reference = encode_linear(tensors[name].float().contiguous(), grid=export.grid_for("E4M3"),
                                       q256=role["q256"], name=name, verify=True)
-            assert blob == pack_fused([(projection, reference.rows, reference.blob)])
+            stripped, key, table = strip_shared_alphabet(reference.blob)
+            assert tables[key] == table
+            assert blob == pack_fused([(projection, reference.rows, stripped)])
             wrong = dict(declaration, q256=896, role_q256=[896])
             with pytest.raises(ValueError):
-                parse_tessera_expert_blob(blob, wrong, "wrong storage rung")
+                parse_tessera_expert_blob(blob, wrong, "wrong storage rung", shared_tables=tables)
     # Every expert and projection serves one WINDOW table, at both rungs of the
     # mixed stack: the runtime holds it once and the manifest prices it once
     # (tessera#2560).
@@ -795,13 +877,19 @@ def test_served_window_matrix_records_actual_bytes_and_detects_table_changes(mon
     assert torch.equal(decode_window_bytes(changed["bytes"]), decoded)
 
 
-def test_projection_matrix_reaches_padding_and_all_direct_buffer_dtypes():
+def test_projection_matrix_reaches_padding_and_all_direct_buffer_dtypes(monkeypatch):
     module = _load()
+    monkeypatch.setenv("TESSERA_FUSED_E4M3_MMA", "auto")
     cases = module._projection_cases()
     assert {case.condition for case in cases} == {"nope", "head", "mla"}
     assert {case.grid.name for case in cases} == {"E4M3", "BF16", "E2M1x2"}
     for case in cases:
         record = module.projection_record(case)
+        if case.grid.name == "E4M3" and case.condition == "head":
+            with monkeypatch.context() as patch:
+                patch.setenv("TESSERA_FUSED_E4M3_MMA", "f16")
+                wide = module.projection_record(case)
+            assert wide["native_resident_bytes"] - record["native_resident_bytes"] == 1 << 14
         assert record["encoded_rows"] == record["source_rows"] + record["padding_rows"]
         assert record["container_bytes"] >= record["wire_accounted_bytes"]
         assert record["resident_bytes"] == record["native_resident_bytes"] + record["direct_buffer_bytes"]
@@ -839,7 +927,9 @@ def test_mixed_dense_partitions_preserve_source_wire_bytes(tmp_path, monkeypatch
     scheme = written_scheme(out, target)
     with safetensors_torch.safe_open(out / "model.safetensors", framework="pt") as handle:
         blob = handle.get_tensor(target + ".wire_bytes").numpy().tobytes()
-    parsed = parse_tessera_blob_for_scheme(blob, scheme, target)
+    from tessera.shared_alphabet import checkpoint_tables, strip_shared_alphabet
+    tables = checkpoint_tables(out)
+    parsed = parse_tessera_blob_for_scheme(blob, scheme, target, shared_tables=tables)
     expected = []
     for name, weight in tensors.items():
         leaf = name.split(".")[-2]
@@ -848,7 +938,9 @@ def test_mixed_dense_partitions_preserve_source_wire_bytes(tmp_path, monkeypatch
             role = f"{leaf}.{index}" if sliced else leaf
             unit_name = f"{name}[{32 * index}:{32 * (index + 1)}]" if sliced else name
             unit = encode_linear(rows, name=unit_name, grid=export_serving.grid_for("BF16"), q256=1024 if sliced else 896)
-            expected.append((role, 32, unit.blob))
+            stripped, key, table = strip_shared_alphabet(unit.blob)
+            assert tables[key] == table
+            expected.append((role, 32, stripped))
     assert [role for role, _ in parsed] == [role for role, _, _ in expected]
     assert blob == pack_fused(expected)
 
@@ -1205,8 +1297,8 @@ def test_dense_fused_and_triton_written_and_resident_bytes(monkeypatch, case):
     monkeypatch.setattr(rdna_target, "is_rdna_device", lambda *a: on_rdna)
     monkeypatch.setattr(rf, "_ext", lambda _lib: None)
     monkeypatch.setattr(rf, "smem_reason", lambda *a: None)
-    if library is not None:
-        monkeypatch.setattr(rf, "library_for_device", lambda *_a, **_kw: library)
+    monkeypatch.setenv(rf.ENV_E4M3_MMA, "f16" if library == "e4m3" else "auto")
+    monkeypatch.setattr("tessera.serving.backend.probed_platform_token", lambda *a: "sm_121")
     real_supported = rf.fused_dense_window_supported
 
     def cpu_supported(bundle, **kw):
@@ -1223,7 +1315,10 @@ def test_dense_fused_and_triton_written_and_resident_bytes(monkeypatch, case):
         out_partitions=[r for _, r in roles_spec], in_size=cols,
         tp_rank=0, tp_size=1, input_size=cols, output_size=2 * rows,
     )
-    prepared = prepare_dense_native_module(compact, plan, family=family, device="cpu", two_term=two_term)
+    def prepare(**kw):
+        return prepare_dense_native_module(compact, plan, family=family, device="cpu", two_term=two_term, **kw)
+
+    prepared = prepare(native_library=library)
     assert prepared.lane == expected_lane
 
     named = dict(prepared.named_tensors())
@@ -1250,8 +1345,27 @@ def test_dense_fused_and_triton_written_and_resident_bytes(monkeypatch, case):
 
     # On fused-eligible one-term CUDA modules, also verify TESSERA_DENSE_FUSED=0 -> LANE_TRITON parity.
     if expected_lane == LANE_FUSED and not two_term:
+        if family == "TESSERA_FP8":
+            with monkeypatch.context() as patch:
+                patch.setenv(rf.ENV_E4M3_MMA, "auto" if library == "e4m3" else "f16")
+                with pytest.raises(ValueError, match="audit.dense.*native_library"):
+                    prepare(native_library=library)
+                assert prepare().lane == LANE_FUSED
+        with monkeypatch.context() as patch:
+            patch.setattr(rf, "smem_reason", lambda *a: "insufficient memory")
+            with pytest.raises(ValueError, match="audit.dense.*native_library.*insufficient memory"):
+                prepare(native_library=library)
+        with monkeypatch.context() as patch:
+            def unavailable(lib):
+                raise RuntimeError("compiler failure")
+            patch.setattr(rf, "_ext", unavailable)
+            with pytest.raises(RuntimeError, match="audit.dense.*native_library.*compiler failure"):
+                prepare(native_library=library)
+            assert prepare().lane == LANE_TRITON
         monkeypatch.setenv(rf.ENV_TOGGLE_DENSE, "0")
-        triton_mod = prepare_dense_native_module(compact, plan, family=family, device="cpu", two_term=False)
+        with pytest.raises(ValueError, match="audit.dense.*native_library.*TESSERA_DENSE_FUSED"):
+            prepare(native_library=library)
+        triton_mod = prepare()
         assert triton_mod.lane == LANE_TRITON
         triton_named = dict(triton_mod.named_tensors())
         assert not any(k.split(".")[-1].startswith("fused_") for k in triton_named)

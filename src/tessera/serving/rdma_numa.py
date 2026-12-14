@@ -14,7 +14,9 @@ free memory left. Its verdict records whether any byte crossed a socket.
 ``NumaSlab`` binds an anonymous mapping to one node with ``mbind(MPOL_BIND)``.
 It write-touches every page, because a read fault can map the shared zero page.
 Then it reads each page's node back with ``get_mempolicy(MPOL_F_NODE |
-MPOL_F_ADDR)``. On a host without these syscalls it refuses by name.
+MPOL_F_ADDR)`` and refuses a slab that has a page on another node. A failed
+bind, touch or check closes the mapping. On a host without these syscalls it
+refuses by name.
 """
 from __future__ import annotations
 
@@ -240,31 +242,37 @@ class NumaSlab:
         mbind, _ = _syscall_numbers()
         page = mmap.PAGESIZE
         self.node = int(node)
+        if self.node < 0:
+            raise ValueError(f"NumaSlab: node must be >= 0, got {self.node}")
         self.nbytes = max(page, -(-int(nbytes) // page) * page)
-        self._mm: mmap.mmap | None = mmap.mmap(-1, self.nbytes)
-        anchor = ctypes.c_char.from_buffer(self._mm)
-        self.address = ctypes.addressof(anchor)
-        del anchor
         mask = (ctypes.c_ulong * (self.node // _ULONG_BITS + 1))()
         mask[self.node // _ULONG_BITS] = 1 << (self.node % _ULONG_BITS)
-        # The kernel reads ``maxnode - 1`` bits, so pass one more than the mask holds.
-        if _libc().syscall(ctypes.c_long(mbind), ctypes.c_void_p(self.address), ctypes.c_ulong(self.nbytes),
-                           ctypes.c_long(MPOL_BIND), mask, ctypes.c_ulong(len(mask) * _ULONG_BITS + 1),
-                           ctypes.c_ulong(0)) != 0:
-            code = ctypes.get_errno()
-            self.close()
-            raise OSError(code, f"mbind(MPOL_BIND, node {self.node}): {os.strerror(code)}")
-        ctypes.memset(self.address, 0, self.nbytes)
         self.pages_by_node: dict[int, int] = {}
-        for offset in range(0, self.nbytes, page):
-            found = verify_memory_numa_node(self.address + offset)
-            self.pages_by_node[found] = self.pages_by_node.get(found, 0) + 1
+        self._mm: mmap.mmap | None = mmap.mmap(-1, self.nbytes)
+        try:
+            # The temporary c_char releases its buffer export at the end of this statement.
+            self.address = ctypes.addressof(ctypes.c_char.from_buffer(self._mm))
+            # The kernel reads ``maxnode - 1`` bits, so pass one more than the mask holds.
+            if _libc().syscall(ctypes.c_long(mbind), ctypes.c_void_p(self.address), ctypes.c_ulong(self.nbytes),
+                               ctypes.c_long(MPOL_BIND), mask, ctypes.c_ulong(len(mask) * _ULONG_BITS + 1),
+                               ctypes.c_ulong(0)) != 0:
+                code = ctypes.get_errno()
+                raise OSError(code, f"mbind(MPOL_BIND, node {self.node}): {os.strerror(code)}")
+            ctypes.memset(self.address, 0, self.nbytes)
+            for offset in range(0, self.nbytes, page):
+                found = verify_memory_numa_node(self.address + offset)
+                self.pages_by_node[found] = self.pages_by_node.get(found, 0) + 1
+            if set(self.pages_by_node) != {self.node}:
+                raise RuntimeError(f"NumaSlab: pages by node are {self.pages_by_node}; all must be on node {self.node}")
+        except BaseException:
+            self.close()
+            raise
 
     @property
     def view(self) -> memoryview:
         return memoryview(self._mm)
 
     def close(self) -> None:
-        mm, self._mm = self._mm, None
-        if mm is not None:
-            mm.close()
+        if self._mm is not None:
+            self._mm.close()
+            self._mm = None

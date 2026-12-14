@@ -129,11 +129,10 @@ WINDOW_GEMV_SOURCE = "csrc/window_gemv.cu"
 #: without knowing whether the string is a stem, a prefix or a pattern.
 MATCH_BASENAME_FNMATCH = "basename_fnmatch"
 
-#: What a serve does when a native extension cannot build.  ``substituted``
-#: means a named substitute decoder ran and the serve is a DIFFERENT numeric
-#: object than the native one; ``refused`` means no serve exists at all, so an
-#: absent ``.so`` and a route record in that mode is an impossible pair.
+#: A named substitute decoder ran in this residency.
 FALLBACK_SUBSTITUTED = "substituted"
+#: This row's lane has no substitute for the structure that ``lane.decoder``
+#: serves. Other structures can still run without the library.
 FALLBACK_REFUSED = "refused"
 FALLBACK_STATUSES = (FALLBACK_SUBSTITUTED, FALLBACK_REFUSED)
 
@@ -331,14 +330,8 @@ ROUTED_FUSED_E2M1_LANE_REQUIRES = {
 #: mirror the name in its own repository, which is principle 14 read backwards
 #: -- a claim about THIS runtime, maintained in another one.
 #:
-#: WHY NOT ``optional``.  "This build may not have compiled it" and "the route
-#: runs correctly without it" are two facts, and the second one differs by
-#: RESIDENCY: a lane that prepares at load may substitute its named torch
-#: decoder, while a lane that decodes inside a traced forward refuses.  A
-#: fingerprint whose job is to tell a native serve from a fallback serve needs
-#: the substitute's NAME -- the value the route stamps in ``telemetry``'s
-#: ``decoder`` field -- not a boolean that says only "absence is survivable
-#: somewhere".
+#: ``when_unavailable`` gives the outcome for each residency on this lane.
+#: A fingerprint needs the name of the decoder that ran as a substitute.
 #:
 #: WHAT BELONGS HERE.  An entry iff the ``.so`` can be resident in a SERVING
 #: process, i.e. some module reachable from ``tessera.serving`` loads it.
@@ -351,17 +344,8 @@ ROUTED_FUSED_E2M1_LANE_REQUIRES = {
 #: any more, and a table that kept it would publish a library no serve can
 #: map.
 #:
-#: THE GEMV ENTRY'S FALLBACK.  Both modes
-#: substitute the torch window decode (``torch_window``) without the library:
-#: streamed serves the same bytes through decode + ``_scaled_mm`` (slower, the
-#: bytes the load-time cross-check verified), and resident never needed the
-#: library at all (it decodes once at load through the same torch decoder).
-#: "Substituted" is therefore the honest status in both modes even though the
-#: resident serve is numerically untouched by the absence -- "refused" would
-#: claim no serve exists, which is false.  The fallback is VISIBLE anyway: a
-#: GEMV serve stamps ``window_gemv`` on its route record (``fp8_gemv``), so a
-#: census histogram tells a substituted serve from a native one without the
-#: decoder field having to.
+#: The GEMV row names ``torch_window`` in both modes. A streamed serve can
+#: use it in place of GEMV. A resident serve already uses it at load.
 _NATIVE_EXTENSIONS_V74 = [
     {
         # The window GEMV's module name is EXACT (no identity hash), so the
@@ -525,14 +509,10 @@ _NATIVE_EXTENSIONS_V79 = _NATIVE_EXTENSIONS_V76 + [
     )
 ]
 
-#: Contract v85 (tessera#1239): the three routed fused rows say what a routed
-#: stack does.  ``FusedRoutedWindowMoE.from_bundles`` builds the library at load
-#: and has no compact substitute, so a routed stack without it is refused in
-#: either residency, and a stack on it stamps its class launch's decoder.  The
-#: rows keep one gap the schema cannot state: a DENSE module the library's dense
-#: identity would take keeps the Triton GEMM when the build fails
-#: (``native_window._decide_lane``), so a dense-only serve exists without the
-#: library.  ``when_unavailable`` has no structure axis (tessera#2754).
+#: Since v85 the lane decoder names the routed MoE class launch (#1239).
+#: It has no substitute in either residency. Dense modules keep the lane-free
+#: Triton GEMM in ``ROUTE_LAUNCHES`` (``when_lane_absent: False``) if the
+#: build fails (#2754). The dense launch can also run when the library loads.
 _ROUTED_FUSED_LIBRARIES = {ROUTED_FUSED_E4M3_MODULE_NAME: "e4m3", ROUTED_FUSED_MMA_E4M3_MODULE_NAME: "e4m3mma",
                            ROUTED_FUSED_VALUE_MODULE_NAME: "value"}
 NATIVE_EXTENSIONS = [
@@ -665,7 +645,7 @@ STOCK_NVFP4_T2 = {
         "filename_glob": "tessera_multi_term_nvfp4*.so",
         "match": MATCH_BASENAME_FNMATCH,
         "source": "csrc/multi_term_nvfp4.cu",
-        "source_sha256": "3c345d38703fd8965d8bb98dd63dd1944c71307c26fe2856de831de319e38292"
+        "source_sha256": "2626f9bf94aef7fbce05be0f3a7b0b86c16a163f82b0c7d80c3b28fed9f645a2"
     }
 }
 STOCK_ACTIVATION_OVERRIDES = (STOCK_NVFP4_T2,)

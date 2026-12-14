@@ -19,6 +19,12 @@ import torch
 from tessera.checkpoint_identity import SourceSnapshot, sha256_file, source_inventory, unique_json_pairs
 
 
+# PrismaQuant's compact teacher window holds raw head logits. NumPy has no
+# BF16, so a BF16 window holds the raw bits as little-endian uint16.
+LOGIT_SCHEMA = "prismaquant.pact_teacher_logits.v2"
+WINDOW_STORAGE = {"bfloat16": "<u2", "float16": "<f2", "float32": "<f4", "float64": "<f8"}
+
+
 def require(condition, field):
     if not condition:
         raise ValueError(field)
@@ -171,10 +177,16 @@ def load_corpus(manifest_path, gate_path, gate_sha256=None):
     require(len(declared) == 3 and all(type(n) is int and n > 0 for n in declared), "teacher shape")
     count, positions, vocab = declared
     require(len(records) == count and manifest.get("vocab_size", vocab) == vocab, "teacher shape or vocab_size")
-    require(manifest.get("stored_dtype", "float64") == "float64", "teacher stored_dtype")
+    stored = manifest.get("stored_dtype", "float64")
+    # A legacy manifest without a schema holds only FP64 log-probabilities.
+    compact = manifest.get("schema") == LOGIT_SCHEMA
+    require(stored in WINDOW_STORAGE and compact == (stored != "float64") and (compact or "schema" not in manifest),
+            "teacher schema or stored_dtype")
+    require(all(r.get("dtype", "float64") == stored for r in records), "teacher window dtype differs from stored_dtype")
     gate_bytes = gate_path.read_bytes()
     digest = hashlib.sha256(gate_bytes).hexdigest()
-    teacher = {"manifest_path": str(manifest_path), "manifest_sha256": identity, "vocab_size": vocab, "windows": []}
+    teacher = {"manifest_path": str(manifest_path), "manifest_sha256": identity, "vocab_size": vocab,
+               "stored_dtype": stored, "windows": []}
     has_model, has_dtype = "model" in manifest, "model_dtype" in manifest
     require(has_model == has_dtype, "teacher manifest: partial model metadata")
     bindings = manifest
@@ -208,16 +220,22 @@ def load_corpus(manifest_path, gate_path, gate_sha256=None):
 
 
 def load_window(directory, record, shape):
-    """Hash and decode the same .npy bytes, including its header."""
+    """Hash and decode the same .npy bytes, including its header, to FP64 log-probabilities."""
     path = directory / record["path"]
     data = path.read_bytes()
     digest = hashlib.sha256(data).hexdigest()
     require(digest == record["sha256"], f"{path}: sha256")
     require(len(data) == record.get("byte_count", len(data)), f"{path}: byte_count")
     window = np.load(io.BytesIO(data), allow_pickle=False)
-    require(window.dtype == np.float64 and record.get("dtype", "float64") == "float64", f"{path}: dtype")
+    dtype = record.get("dtype", "float64")
+    require(window.dtype.str == WINDOW_STORAGE[dtype], f"{path}: dtype")
     require(window.shape == shape and tuple(record.get("shape", shape)) == shape, f"{path}: shape")
-    return torch.from_numpy(window), {"path": str(path), "sha256": digest, "dtype": "float64", "shape": list(shape)}
+    logp = torch.from_numpy(window.view("<i2") if dtype == "bfloat16" else window)
+    if dtype != "float64":
+        logits = logp.view(torch.bfloat16) if dtype == "bfloat16" else logp
+        require(torch.isfinite(logits).all(), f"{path}: nonfinite teacher logits")
+        logp = logits.double().log_softmax(-1)
+    return logp, {"path": str(path), "sha256": digest, "dtype": dtype, "shape": list(shape)}
 
 
 def sampler_anchor(logits, token, served_logp, position, vocab):

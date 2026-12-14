@@ -16,6 +16,8 @@ import hashlib
 
 import pytest
 
+from _serving_wire import legacy_export
+
 torch = pytest.importorskip("torch")
 
 from tessera import kernel_window_gemv as kg
@@ -144,7 +146,7 @@ def _native_reference_bytes(units, experts, metadata, library):
     held = sum(rows for p, (rows, owner) in enumerate(routed_fused.routed_table_plan(keys.values())) if owner == p)
     return (sum(_retained_unit_bytes(unit) + 4 * 8 + 4 * routed_fused.BDESC_INTS * (unit.cols // routed_fused.BK)
                 for unit in units.values()) + held * (1 << WINDOW_BITS) * element_bytes
-            + 4 * experts + 8 * len(metadata["expert_classes"]))
+            + 4 * experts)
 
 
 def _unit(family, rows, rates, bits=WINDOW_BITS, row=None):
@@ -249,7 +251,7 @@ def test_different_expert_class_schedules_retain_all_native_storage(monkeypatch,
         unit = _unit(FAMILY_OF[family], cut["rows"], cut["rates"])
         planes += _retained_unit_bytes(unit)
         tables += 4 * 8 + 4 * routed_fused.BDESC_INTS * (cut["cols"] // routed_fused.BK)
-    assert priced == (planes, tables + 4 * 2 + 8 * 2)
+    assert priced == (planes, tables + 4 * 2)
 
 
 def _distinct_storage_bytes(tensors):
@@ -429,7 +431,7 @@ def test_a_mixed_rate_stack_is_priced_with_the_fused_lane_tables(monkeypatch):
         table = (1 << WINDOW_BITS) * (1 if routed_fused.library_mma8(library) else 2)
         tables = sum(routed_fused_unit_bytes(WINDOW_BITS, layout["cols"], table_element_bytes=table >> WINDOW_BITS)
                      for layout in layouts) - (len(layouts) - 1) * table
-        assert priced[1] == tables + 4 * EXPERTS + 8 * len(metadata["expert_classes"])
+        assert priced[1] == tables + 4 * EXPERTS
     record = {"family": family, "stack": STACK, "expert_classes": metadata["expert_classes"],
               "groups": {"w13": {"rows_each": INTER, "columns": HIDDEN},
                          "w2": {"rows_each": HIDDEN, "columns": INTER}}}
@@ -442,7 +444,13 @@ def test_a_mixed_rate_stack_is_priced_with_the_fused_lane_tables(monkeypatch):
         family, EXPERTS, layouts, expert_classes=metadata["expert_classes"], native_library=library) == priced
 
 
-def _export(tmp_path_factory, request, target, library):
+@pytest.fixture(scope="module")
+def trellis_solves():
+    """``exported`` and ``exported_rdna`` request this memo, so one fixture component and one shard hold both."""
+    return _identical_trellis_solves()
+
+
+def _export(tmp_path_factory, request, solves, target, library):
     """Export real E4M3 wires for two experts with native-valid TP2 cuts."""
     base = tmp_path_factory.getbasetemp()
     out = (base.parent if hasattr(request.config, "workerinput") else base) / f"routed-pricing-{target}"
@@ -452,7 +460,9 @@ def _export(tmp_path_factory, request, target, library):
     with out.with_suffix(".lock").open("a") as lock, pytest.MonkeyPatch.context() as monkeypatch:
         fcntl.flock(lock, fcntl.LOCK_EX)
         if not out.exists():
-            monkeypatch.setattr(*_identical_trellis_solves())
+            # Exercise historical v88 repricing. The shared and distinct table cases below use v89.
+            legacy_export(monkeypatch)
+            monkeypatch.setattr(*solves)
             monkeypatch.delenv(routed_fused.ENV_E4M3_MMA, raising=False)
             monkeypatch.setattr(export, "encode_linear_planes", partial(export.encode_linear_planes, scale_refit=0))
             moe_write._export(tmp_path_factory.mktemp("routed-pricing"), monkeypatch,
@@ -473,13 +483,13 @@ def _export(tmp_path_factory, request, target, library):
 
 
 @pytest.fixture(scope="module", params=[("sm_86", "e4m3"), ("sm_121", "e4m3mma")])
-def exported(tmp_path_factory, request):
-    return _export(tmp_path_factory, request, *request.param)
+def exported(tmp_path_factory, request, trellis_solves):
+    return _export(tmp_path_factory, request, trellis_solves, *request.param)
 
 
 @pytest.fixture(scope="module")
-def exported_rdna(tmp_path_factory, request):
-    return _export(tmp_path_factory, request, "gfx1201", "e4m3mma")
+def exported_rdna(tmp_path_factory, request, trellis_solves):
+    return _export(tmp_path_factory, request, trellis_solves, "gfx1201", "e4m3mma")
 
 
 def _served_rows(wires: dict) -> dict:
@@ -601,7 +611,7 @@ def test_glm_per_rank_pricing_matches_the_measured_load_bench():
 
     The old TP2 load retained raw grid, run, permutation and offset planes.
     Add those retired inputs to the current unit price to recover both measured figures.
-    Native tables, inverse maps and class counters have separate owner proofs above.
+    Native tables and inverse maps have separate owner proofs above.
     """
     experts, hidden, inter, tp = 288, 4096, 2048, 2
 
@@ -1017,18 +1027,25 @@ def _export_two_experts(tmp_path, monkeypatch, grid, q256, target, hidden, inter
     with safetensors_torch.safe_open(str(out / "model.safetensors"), framework="pt") as handle:
         wires = {key: handle.get_tensor(key).numpy().tobytes()
                  for key in handle.keys() if key.startswith(STACK) and key.endswith(".wire")}
+    from tessera.shared_alphabet import checkpoint_tables
+    shared = checkpoint_tables(out)
     parsed = {(role["group"], role["role"], role["storage_expert"]): parse_compact_expert(
-                  wires[role["wire"]], device="cpu")[0]
+                  wires[role["wire"]], device="cpu", shared_tables=shared)[0]
               for role in record["roles"]}
-    return manifest, record, wires, parsed
+    return manifest, record, wires, parsed, shared
 
 
-@pytest.mark.parametrize("grid,q256,target,library,element_bytes,hidden,inter", [
+def _one_shard(*rows):
+    """Rows with the same grid, q256, hidden and inter export the same weights: one shard group shares their solves."""
+    return [pytest.param(*r, marks=pytest.mark.xdist_group(name="two-experts-{}-{}-{}x{}".format(*r[:2], *r[-2:]))) for r in rows]
+
+
+@pytest.mark.parametrize("grid,q256,target,library,element_bytes,hidden,inter", _one_shard(
     ("BF16", 1024, "sm_121", "value", 2, 128, 128),
     ("E4M3", 1024, "sm_86", "e4m3", 2, 128, 128),
     ("E4M3", 1024, "sm_121", "e4m3mma", 1, 128, 128),
     ("E2M1x2", 896, "sm_121", "e2m1", 1, 256, 256),
-])
+))
 @pytest.mark.parametrize("tables", ["shared", "distinct"])
 def test_written_wires_match_native_owner_across_all_libraries_shared_and_distinct(
         tmp_path, monkeypatch, native_cpu_control, grid, q256, target, library, element_bytes, hidden, inter, tables):
@@ -1042,7 +1059,7 @@ def test_written_wires_match_native_owner_across_all_libraries_shared_and_distin
     from tessera.unit_codec import served_table_sha256
 
     experts = 2
-    manifest, record, wires, parsed = _export_two_experts(tmp_path, monkeypatch, grid, q256, target, hidden, inter,
+    manifest, record, wires, parsed, sidecar = _export_two_experts(tmp_path, monkeypatch, grid, q256, target, hidden, inter,
                                                           tables)
     digests = {served_table_sha256(wire.metadata) for wire in parsed.values()}
     assert len(digests) == (1 if tables == "shared" else 3)
@@ -1079,14 +1096,14 @@ def test_written_wires_match_native_owner_across_all_libraries_shared_and_distin
         assert tuple(int(t.shape[0]) for t in held) == (1, 2, 1)
         assert held[0] is held[2] and held[1] is not held[0] and held[1].data_ptr() != held[0].data_ptr()
     assert record["resident_bytes_resident_mode"] == actual
-    assert export.reprice_routed_tables(manifest, wires.__getitem__) == manifest
+    assert export.reprice_routed_tables(manifest, wires.__getitem__, shared_tables=sidecar) == manifest
 
 
-@pytest.mark.parametrize("grid,q256,family,hidden,inter", [
+@pytest.mark.parametrize("grid,q256,family,hidden,inter", _one_shard(
     ("BF16", 1024, "value", 128, 128),
     ("E4M3", 1024, "e4m3", 128, 128),
     ("E2M1x2", 896, "e2m1", 256, 256),
-])
+))
 @pytest.mark.parametrize("tables", ["shared", "distinct"])
 def test_written_wires_match_the_rdna_owner_shared_and_distinct(tmp_path, monkeypatch, grid, q256, family, hidden,
                                                                 inter, tables):
@@ -1098,7 +1115,7 @@ def test_written_wires_match_the_rdna_owner_shared_and_distinct(tmp_path, monkey
     from tessera.serving import rdna_a4_dispatch, rdna_target, rdna_window_dispatch
 
     experts = 2
-    manifest, record, wires, parsed = _export_two_experts(tmp_path, monkeypatch, grid, q256, "gfx1201", hidden, inter,
+    manifest, record, wires, parsed, sidecar = _export_two_experts(tmp_path, monkeypatch, grid, q256, "gfx1201", hidden, inter,
                                                           tables)
     monkeypatch.setattr(kernel_wire, "window_repack_stream_cuda", lambda plane, *, out, **_kw: out)
     monkeypatch.setattr(rdna_target, "require_rdna_device", lambda device, context="": "gfx1201")
@@ -1117,7 +1134,7 @@ def test_written_wires_match_the_rdna_owner_shared_and_distinct(tmp_path, monkey
     assert tuple(owner.w2.tables.shape) == (1, 1, 1 << WINDOW_BITS)
     assert (owner.w2.tables is owner.w13.tables) == shared
     assert record["resident_bytes_resident_mode"] == owner.resident_bytes() + (0 if family == "e2m1" else 4 * experts)
-    assert export.reprice_routed_tables(manifest, wires.__getitem__) == manifest
+    assert export.reprice_routed_tables(manifest, wires.__getitem__, shared_tables=sidecar) == manifest
 
 
 @pytest.mark.parametrize("text, layers", [

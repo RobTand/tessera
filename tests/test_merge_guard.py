@@ -613,7 +613,8 @@ def test_a_set_trailing_leg_reaches_the_encoder_kwargs():
         refit_objective_trailing="hessian", refit_gauss_seidel=True)
     kwargs = source.for_unit("u.weight", 32,
                              scale_plane=ScalePlaneKind.CHANNEL)
-    assert torch.equal(kwargs["refit_metric_trailing"], H)
+    expected = H + H.diagonal().mean() * torch.eye(32)
+    assert torch.equal(kwargs["refit_metric_trailing"], expected)
     assert kwargs["refit_gauss_seidel"] is True
     # A diagonal trailing power is the same spelling as the base leg's.
     diagonal = ActivationSource(
@@ -621,7 +622,7 @@ def test_a_set_trailing_leg_reaches_the_encoder_kwargs():
         refit_objective_trailing={"channel": "h^2.0"})
     kw = diagonal.for_unit("u.weight", 32,
                            scale_plane=ScalePlaneKind.CHANNEL)
-    h = H.diagonal()
+    h = expected.diagonal()
     assert torch.equal(kw["refit_metric_trailing"], (h / h.mean()).pow(2.0))
 
 
@@ -836,7 +837,8 @@ def test_an_in_place_hessian_edit_after_the_seal_refuses_at_for_unit():
     the seal it already published."""
     source, hessians, seal, plane = _sealed_source()
     before = source.for_unit("u.weight", 8, scale_plane=plane)["refit_metric"]
-    assert torch.equal(before, hessians["u"])
+    H = hessians["u"]
+    assert torch.equal(before, H + H.diagonal().mean() * torch.eye(8))
     hessians["u"][0, 0] = 9.0
     with pytest.raises(GrammarError, match=r"'u'.*sealed") as caught:
         source.for_unit("u.weight", 8, scale_plane=plane)
@@ -845,7 +847,8 @@ def test_an_in_place_hessian_edit_after_the_seal_refuses_at_for_unit():
     fresh = ActivationSource(hessians=hessians, provenance=_provenance(),
                              ldlq_sigma=None, refit_objective="hessian")
     assert fresh.capture_sha256() != seal
-    assert fresh.for_unit("u.weight", 8, scale_plane=plane)["refit_metric"][0, 0] == 9.0
+    assert torch.equal(fresh.for_unit("u.weight", 8, scale_plane=plane)["refit_metric"],
+                       H + H.diagonal().mean() * torch.eye(8))
 
 
 def test_a_replaced_hessian_entry_after_the_seal_refuses_at_for_unit():

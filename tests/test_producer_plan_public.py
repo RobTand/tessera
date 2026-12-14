@@ -78,6 +78,7 @@ def test_substack_projection_keeps_uniform_plan_and_prices_units(packed, tmp_pat
     with pytest.raises(ValueError, match="routed_units"):
         validate_serving_contract(missing)
     from tessera.fused import parse_fused
+    from tessera.shared_alphabet import checkpoint_tables
     from tessera.unit_artifact import read_unit_artifact
     source = tmp_path / "source"
     source.mkdir()
@@ -91,7 +92,7 @@ def test_substack_projection_keeps_uniform_plan_and_prices_units(packed, tmp_pat
                         partial(export_serving.encode_linear_planes, scale_refit=0))
     monkeypatch.setattr(export_serving, "encode_linears_planes",
                         partial(export_serving.encode_linears_planes, scale_refit=0))
-    artifacts = {}
+    artifacts, tables = {}, {}
     for label, spec in [("r1024", choice), ("r1088", dict(choice, q256=1088)),
                         ("mixed", dict(choice, unit_q256=assignments))]:
         plan = tmp_path / (label + ".json")
@@ -107,8 +108,8 @@ def test_substack_projection_keeps_uniform_plan_and_prices_units(packed, tmp_pat
         else:
             monkeypatch.setattr(sys, "argv", ["tessera.export_serving", *args])
             main()
-        artifacts[label] = {key: value for shard in out.glob("*.safetensors")
-                            for key, value in load_file(str(shard)).items()}
+        artifacts[label] = load_file(str(out / "model.safetensors"))
+        tables[label] = checkpoint_tables(out)
     for unit in units:
         label = "r1088" if unit["tensor"].removesuffix(".weight") in assignments else "r1024"
         emitted = next(u for u in work if u["tensor"] == unit["tensor"])
@@ -117,8 +118,8 @@ def test_substack_projection_keeps_uniform_plan_and_prices_units(packed, tmp_pat
         assert mixed_blob == uniform_blob
         mixed_unit = parse_fused(mixed_blob)[0]
         uniform_unit = parse_fused(uniform_blob)[0]
-        assert torch.equal(read_unit_artifact(mixed_unit.blob),
-                           read_unit_artifact(uniform_unit.blob))
+        assert torch.equal(read_unit_artifact(mixed_unit.blob, shared_tables=tables["mixed"]),
+                           read_unit_artifact(uniform_unit.blob, shared_tables=tables[label]))
 
 
 def test_mixed_rank_layout_refuses_unpredictable_cut_before_write():
