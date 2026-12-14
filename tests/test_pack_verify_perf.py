@@ -32,7 +32,7 @@ import torch
 
 from tessera import decode, kernel_wire, lane_planes, linear_encoding, unit_codec, wire
 from tessera._encode_tables import EncodedUnit
-from tessera.alphabet import AnchorForest, E2M1_GRID, E4M3_GRID, tuple_grid
+from tessera.alphabet import AnchorForest, BF16_GRID, E2M1_GRID, E4M3_GRID, tuple_grid
 from tessera.errors import GrammarError
 from tessera.manifest import BodyKind, ScalePlaneKind
 from tessera.trellis import ConvCode
@@ -715,3 +715,58 @@ def test_verify_reuses_window_and_scale_wire_checks(monkeypatch, grid, plane):
         assert [e.blob for e, _, _ in batch] == [e.blob for e, _, _ in singles[:size]]
         observed[size] = tuple(reads)
     assert observed == {1: (0, 0), 8: (0, 0)}
+
+
+@pytest.mark.parametrize("grid", [E4M3_GRID, BF16_GRID], ids=["byte", "wide"])
+def test_verify_gathers_compact_window_codes(monkeypatch, grid):
+    reconstruct = linear_encoding._weights_from_codes
+    seen = []
+
+    def check(unit, grid, codes, scale):
+        seen.append(codes.dtype)
+        assert torch.equal(codes, unit.codes)
+        return reconstruct(unit, grid, codes, scale)
+
+    monkeypatch.setattr(linear_encoding, "_weights_from_codes", check)
+    weight = torch.randn(8, 32, generator=torch.Generator().manual_seed(34))
+    linear_encoding.encode_linear_planes(weight, grid=grid, stamp=lambda: None, q256=768,
+                                         window_bits=6, scale_refit=0, verify=True)
+    assert seen == [torch.uint8 if grid.size <= 256 else torch.int32]
+
+
+def test_cpu_verify_shares_the_batch_memo_on_framing_workers(monkeypatch):
+    import threading
+
+    caller = threading.get_ident()
+    monkeypatch.setattr(linear_encoding.os, "sched_getaffinity", lambda _: {0, 1}, raising=False)
+    decode_artifact = linear_encoding._read_container_artifact
+    window_table = unit_codec._window_table
+    calls, tables = [], []
+    overlap = threading.Barrier(2, timeout=60)
+
+    def checked_table(*args):
+        table = window_table(*args)
+        tables.append(table)
+        return table
+
+    def record(art, device, memo):
+        assert threading.get_ident() != caller
+        calls.append(memo)
+        overlap.wait()
+        return decode_artifact(art, device=device, memo=memo).double()
+
+    monkeypatch.setattr(unit_codec, "_window_table", checked_table)
+    monkeypatch.setattr(linear_encoding, "_read_container_artifact", record)
+    weights = torch.randn(4, 8, 32, generator=torch.Generator().manual_seed(35))
+    opts = dict(grid=K2, stamp=lambda: None, q256=768, window_bits=6,
+                scale_plane=ScalePlaneKind.LUT, scale_refit=0)
+    unverified = linear_encoding.encode_linears_planes(weights, verify=False, **opts)
+    assert not calls
+    for _ in range(2):
+        verified = linear_encoding.encode_linears_planes(weights, verify=True, **opts)
+        assert [e.blob for e, _, _ in verified] == [e.blob for e, _, _ in unverified]
+    assert len(calls) == 2 * len(weights)
+    assert len(tables) == 2
+    assert calls[0] is not calls[-1]
+    for batch in (calls[:4], calls[4:]):
+        assert all(memo is batch[0] for memo in batch)

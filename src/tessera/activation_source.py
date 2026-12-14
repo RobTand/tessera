@@ -7,6 +7,7 @@ import hashlib
 import json
 import math
 import threading
+import weakref
 from types import MappingProxyType
 from typing import Mapping, NamedTuple
 
@@ -15,7 +16,7 @@ import torch
 from .diagonals import checked_ldl_for_encode, rotation_block_for, transport_metric
 from .errors import GrammarError
 from .row_weight import check_row_weight
-from .hessian_capture import CAPTURE_CONTEXT, HESSIAN_IDENTITY
+from .hessian_capture import CAPTURE_CONTEXT, HESSIAN_IDENTITY, REFERENCE_OWNER_TYPES
 from .manifest import RotationState, ScalePlaneKind
 from .wire_recipes import _PLANE_NAMES, _plane_name
 
@@ -84,6 +85,76 @@ DEFAULT_REFIT_OBJECTIVE = MappingProxyType({
     "lut16": "h^1.0",
     "s6b": "plain",
 })
+
+
+# Keep up to two batches of eight small metrics. Eight 5120-column FP32
+# matrices with LDL factors and diagonals fit in 2 GiB. Reserve at most
+# one eighth of CUDA memory for this cache. Caller copies have separate owners.
+DEFAULT_METRIC_CACHE_ENTRIES = 16
+DEFAULT_METRIC_CACHE_BYTES = 2 * 1024**3
+
+
+class _UnitMetric(NamedTuple):
+    regularized: torch.Tensor | None
+    ldl: torch.Tensor | None
+    diagonal: torch.Tensor | None
+    block: int | None
+    held: bool
+    zero_hessian: bool | None
+    captured: torch.Tensor | None
+
+    def tensors(self):
+        return (t for t in (self.regularized, self.ldl, self.diagonal) if t is not None)
+
+
+class _MetricCache:
+    """Share private disk metrics by content. Serialize only identical misses."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        # The last reader releases the lock for this key. Keep no history of misses.
+        self.loads = weakref.WeakValueDictionary()
+        self.entries = collections.OrderedDict()
+        self.nbytes = 0
+
+    def load_lock(self, slot):
+        with self.lock:
+            return self.loads.setdefault(slot, threading.Lock())
+
+    def clear(self):
+        with self.lock:
+            self.entries.clear()
+            self.nbytes = 0
+
+    def get(self, slot):
+        with self.lock:
+            entry = self.entries.get(slot)
+            if entry is None:
+                return None
+            self.entries.move_to_end(slot)
+        _, metric, ready = entry
+        if ready is not None:
+            stream = torch.cuda.current_stream(metric.regularized.device)
+            stream.wait_event(ready)
+            for tensor in metric.tensors():
+                tensor.record_stream(stream)
+        return metric
+
+    def put(self, slot, metric):
+        H_reg = metric.regularized
+        size = sum(t.nbytes for t in metric.tensors())
+        limit = DEFAULT_METRIC_CACHE_BYTES
+        if H_reg.is_cuda:
+            limit = min(limit, torch.cuda.get_device_properties(H_reg.device).total_memory // 8)
+        if DEFAULT_METRIC_CACHE_ENTRIES <= 0 or limit <= 0 or size > limit:
+            return
+        ready = torch.cuda.current_stream(H_reg.device).record_event() if H_reg.is_cuda else None
+        with self.lock:
+            while len(self.entries) >= DEFAULT_METRIC_CACHE_ENTRIES or self.nbytes + size > limit:
+                _, (removed, _, _) = self.entries.popitem(last=False)
+                self.nbytes -= removed
+            self.entries[slot] = size, metric, ready
+            self.nbytes += size
 
 
 class _CaptureSeal(NamedTuple):
@@ -473,6 +544,8 @@ class ActivationSource:
     hout_diags: "Mapping[str, torch.Tensor] | None" = None
 
     def __post_init__(self) -> None:
+        if isinstance(self.hessians, REFERENCE_OWNER_TYPES):
+            object.__setattr__(self, "_metrics", _MetricCache())
         if not isinstance(self.provenance, dict):
             raise GrammarError(
                 "an ActivationSource needs the capture's provenance dict: without "
@@ -776,45 +849,42 @@ class ActivationSource:
         return kwargs
 
     def _unit_metric(self, key, in_features, device, rotation, with_diagonals,
-                     weight, scale_plane) -> tuple:
-        """Share the regularised metric across refits and LDLQ in the working basis.
+                     weight, scale_plane) -> _UnitMetric:
+        """Use the sealed digest before opening a payload. Membership checks owner freshness.
 
-        Keep the original diagonal for rate allocation. Only a verified
-        private disk read can occupy the slot. A hit reuses that snapshot
-        across planes and rates. Clone each exposed tensor on a held unit.
+        Only private verified reads can supply other names, planes or rates.
+        Weight-dependent metrics bypass the cache. A resident binding invalidates it.
         """
+        rotation = RotationState(rotation)
         seal = self._seal()
-        from .hessian_capture import REFERENCE_OWNER_TYPES
+        if not isinstance(self.hessians, REFERENCE_OWNER_TYPES):
+            return self._read_metric(seal, key, in_features, device, rotation,
+                                     with_diagonals, weight, scale_plane)
+        device = torch.empty(0, device=device).device
+        block = self.ldlq_block
+        slot = (seal.units.get(key), in_features, device, rotation, self.ldlq_sigma,
+                block if isinstance(block, int) else tuple(sorted(block.items())))
+        with self._metrics.load_lock(slot):
+            if self.hessians.resident_mapping() is not None:
+                self._metrics.clear()
+            elif not with_diagonals:
+                metric = self._metrics.get(slot)
+                if metric is not None:
+                    return metric
+            metric = self._read_metric(seal, key, in_features, device, rotation,
+                                       with_diagonals, weight, scale_plane)
+            if metric.held:
+                self._metrics.put(slot, metric)
+            return metric
 
-        slot = None
+    def _read_metric(self, seal, key, in_features, device, rotation, with_diagonals,
+                     weight, scale_plane) -> _UnitMetric:
         if isinstance(self.hessians, REFERENCE_OWNER_TYPES):
-            if not with_diagonals and self.hessians.resident_mapping() is None:
-                slot = (key, in_features, torch.empty(0, device=device).device,
-                        rotation)
-                held = getattr(self, "_held_unit", None)
-                if held is not None and held[0] == slot:
-                    H_reg, ldl, hessian_diag, block, ready, zero_hessian = held[1]
-                    if ready is not None:
-                        stream = torch.cuda.current_stream(H_reg.device)
-                        stream.wait_event(ready)
-                        H_reg.record_stream(stream)
-                        hessian_diag.record_stream(stream)
-                        if ldl is not None:
-                            ldl.record_stream(stream)
-                    return H_reg, ldl, hessian_diag, block, True, zero_hessian, None
-            object.__setattr__(self, "_held_unit", None)
-            # ``_read_and_verify`` returns a fresh private clone and the sha256
-            # it just verified from disk; when seal prefetch is enabled the
-            # tensor has never been exposed to external code, so
-            # ``_require_sealed_unit`` need not re-hash it.
             H, verified_sha256 = self.hessians._read_and_verify(key)
         else:
             H, verified_sha256 = self.hessians[key], None
-        use_verified = (
-            verified_sha256
-            if getattr(self, "_seal_memo", None) is not None
-            else None
-        )
+        # With prefetch disabled, prove the seal inline even on a private disk read.
+        use_verified = verified_sha256 if getattr(self, "_seal_memo", None) is not None else None
         self._require_sealed_unit(seal, key, H, _verified_sha256=use_verified)
         captured = H
         H = H.to(device=device, dtype=torch.float32)
@@ -822,7 +892,6 @@ class ActivationSource:
             raise GrammarError(
                 f"{key}: H is {tuple(H.shape)} for {in_features} input features"
             )
-        rotation = RotationState(rotation)
         rotate = rotation is not RotationState.NONE
         H = _check_metric(H, f"{key}: Hessian", captured=True, symmetrize=rotate)
         if rotate:
@@ -846,10 +915,10 @@ class ActivationSource:
             _check_metric(H, f"{key}: transported Hessian")
         from .compensate import _block_ldl, block_ldl, regularize_hessian
 
-        held = slot is not None and verified_sha256 is not None
+        held = not with_diagonals and verified_sha256 is not None
         if (not held and self.ldlq_sigma is None and self.objective_for(scale_plane) == "plain"
                 and self.trailing_objective_for(scale_plane) in (None, "plain")):
-            return None, None, None, None, False, None, None
+            return _UnitMetric(None, None, None, None, False, None, None)
         hessian_diag = H.diagonal().contiguous()
         H_reg = regularize_hessian(H, sigma_reg=float(self.ldlq_sigma or DEFAULT_LDLQ_SIGMA))
         if not bool(H_reg.diagonal().isfinite().all()):
@@ -865,13 +934,8 @@ class ActivationSource:
                 raise GrammarError(f"{key}: block_ldl must return a contiguous {H_reg.dtype} "
                                    f"factor of shape {tuple(H_reg.shape)} on {H_reg.device}")
             ldl = checked_ldl_for_encode(ldl, block)
-        if not held:
-            return H_reg, ldl, hessian_diag, block, False, None, captured
-        zero_hessian = _is_zero_hessian(captured)
-        ready = torch.cuda.current_stream(H_reg.device).record_event() if H_reg.is_cuda else None
-        state = H_reg, ldl, hessian_diag, block, ready, zero_hessian
-        object.__setattr__(self, "_held_unit", (slot, state))
-        return H_reg, ldl, hessian_diag, block, True, zero_hessian, None
+        return _UnitMetric(H_reg, ldl, hessian_diag, block, held,
+                           _is_zero_hessian(captured) if held else None, None if held else captured)
 
     @classmethod
     def from_capture(cls, path, *, resident_hessians=None, canonical_capture=None,
@@ -988,7 +1052,7 @@ class ActivationSource:
         from .tensor_digest import tensor_identity
 
         identity = self._sealed_identity()
-        from .hessian_capture import REFERENCE_OWNER_TYPES, v1_seal_header
+        from .hessian_capture import v1_seal_header
         if isinstance(self.hessians, REFERENCE_OWNER_TYPES):
             self.hessians.require_provenance(self.provenance)
         prefetch = _resolve_seal_prefetch()
@@ -1041,9 +1105,6 @@ class ActivationSource:
         ``TESSERA_SEAL_PREFETCH=0`` keeps the inline digest, which is the
         control an A/B measures against.
         """
-        import weakref
-
-        from .hessian_capture import REFERENCE_OWNER_TYPES
 
         lock = threading.Lock()
         stop = threading.Event()
@@ -1118,7 +1179,6 @@ class ActivationSource:
         publication path can afford it per unit.  Content is NOT re-digested
         here: that is paid once per unit, where the unit is consumed.
         """
-        from .hessian_capture import REFERENCE_OWNER_TYPES
         if isinstance(self.hessians, REFERENCE_OWNER_TYPES):
             self.hessians.require_provenance(self.provenance)
         identity = self._sealed_identity()
@@ -1208,7 +1268,6 @@ class ActivationSource:
 
     def reference_binding(self) -> "dict | None":
         """The canonical source commitment for opt-in indexed H inputs."""
-        from .hessian_capture import REFERENCE_OWNER_TYPES
         return self.hessians.binding() if isinstance(self.hessians, REFERENCE_OWNER_TYPES) else None
 
     def config_block(self) -> dict:

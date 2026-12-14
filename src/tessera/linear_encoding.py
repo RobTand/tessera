@@ -32,7 +32,9 @@ from .wire_recipes import (DEFAULT_CHANNEL_SIGMA, DEFAULT_WINDOW_SIGMA, E2M1X2_S
                            _resolve_recipe, rung_ceiling, tcq_cap_q256)
 from .manifest import BodyKind, RotationState, ScalePlaneKind, body_rate_cap, scale_group_weights
 from .trellis import ConvCode
-from .unit_codec import _BatchBodies, _frame_and_parse, _read_container_artifact, prepare_unit
+from .unit_codec import (
+    _BatchBodies, _frame_and_parse, _metadata_from_container, _read_container_artifact, prepare_unit,
+)
 
 
 DEFAULT_CODE = ConvCode(memory=6)
@@ -611,83 +613,77 @@ def encode_linears_planes(
         refit_coupled_landing=refit_coupled_landing,
         row_weight=row_weight,
     )
-    # Packing reads the tensors, so it runs here, on the thread that owns them.
-    # Framing, hashing and the byte parse are bytes alone and run on a bounded
-    # sliding-window pool sized by the CPUs this process may run on; the decode
-    # and the comparison read tensors again and come back here.  Results and
-    # preparation errors surface strictly in unit order, so the first failing
-    # unit wins across prepare, frame, parse and verify alike.
-    #
-    # ``q256`` is the rung's PER-POSITION rate (the R-number in a rung name, and
-    # what ``artifact_bpp`` prices).  ``build_unit_artifact`` declares the
-    # per-CODE rate, and a code spans ``arity`` positions.  Passing the
-    # per-position number straight through produces a legal artifact whose
-    # manifest states half the rate it carries -- silent, and exactly the
-    # confusion ``build_unit_artifact``'s own comment flags.
+    # The manifest declares bits per code. The rung prices each of its arity positions.
+    device = weights[0].device
+    cpu = device.type == "cpu"
     framing_units = _stage_framing_planes(units) if count > 1 and units[0].body_bits.is_cuda else units
     bodies = _BatchBodies(units) if count > 1 else None
+    verify_memo: dict = {}
+    metadata_memo: dict = {}
+    host_tables = verify_memo if cpu else metadata_memo
+    memo_lock = threading.Lock()
+    pending_checks: list[tuple[str, torch.Tensor]] = []
 
     def prepare_one(i):
-        return prepare_unit(framing_units[i], names[i], forests, q256 * grid.arity, code,
-                            stamp=batch_stamp, _body_batch=bodies)
+        return i, prepare_unit(framing_units[i], names[i], forests, q256 * grid.arity, code,
+                               stamp=batch_stamp, _body_batch=bodies)
 
-    def finish_one(frame):
-        return _frame_and_parse(frame, verify)
-
-    verify_memo: dict = {}
-    pending_checks: list[tuple[str, torch.Tensor | bool]] = []
-
-    def _mismatch(unit_name: str) -> GrammarError:
+    def mismatch(name):
         return GrammarError(
-            f"{unit_name}: the bytes do not decode to the encoder's own "
+            f"{name}: the bytes do not decode to the encoder's own "
             "reconstruction -- refusing to write a unit whose surrogate "
             "and payload disagree"
         )
 
-    def _flush_checks(*, suppress_context: bool = False) -> None:
-        if not pending_checks:
-            return
-        tensor_idx = [i for i, (_, ok) in enumerate(pending_checks) if isinstance(ok, torch.Tensor)]
-        results = [ok for _, ok in pending_checks]
-        if tensor_idx:
-            resolved = torch.stack([pending_checks[i][1] for i in tensor_idx]).tolist()
-            for i, val in zip(tensor_idx, resolved):
-                results[i] = bool(val)
-        names_checked = [n for n, _ in pending_checks]
-        pending_checks.clear()
-        for unit_name, ok in zip(names_checked, results):
-            if not ok:
-                err = _mismatch(unit_name)
-                if suppress_context:
-                    raise err from None
-                raise err
+    def check(i, metadata):
+        recovered = _read_container_artifact(metadata, device=device, memo=verify_memo)
+        unit = units[i]
+        scale, repeat = verification_scales[i]
+        if repeat > 1:
+            scale = scale.repeat_interleave(repeat, dim=1)
+        # An unreleased WINDOW stores states. Gather with the table's own
+        # dtype. Dequantization uses int32 indices for both code widths.
+        codes = (unit.window_codes[unit.anchors]
+                 if unit.body is BodyKind.WINDOW and not unit.release_index.numel() else unit.codes)
+        reference = _weights_from_codes(unit, grid, codes, scale)
+        if (count > 1 and recovered.is_cuda and recovered.device == reference.device
+                and recovered.dtype == reference.dtype and recovered.shape == reference.shape):
+            pending_checks.append((names[i], (recovered == reference).all()))
+        elif not torch.equal(recovered, reference):
+            raise mismatch(names[i])
+
+    def finish_one(prepared):
+        i, frame = prepared
+        region, blob, parsed = _frame_and_parse(frame, verify)
+        if verify:
+            # Publish the checked CPU table once. CPU workers share it.
+            # Only the caller expands CUDA planes and owns the device memo.
+            with memo_lock:
+                parsed = _metadata_from_container(parsed, "cpu", memo=metadata_memo,
+                                                  window_memo=host_tables)
+            if cpu:
+                check(i, parsed)
+                parsed = None
+        return len(region), blob, parsed
+
+    def flush_checks():
+        if pending_checks:
+            checked, flags = zip(*pending_checks)
+            for name, ok in zip(checked, torch.stack(flags).tolist()):
+                if not ok:
+                    raise mismatch(name) from None
 
     out = []
     try:
-        for i, (region, blob, parsed) in _pipeline(prepare_one, finish_one, range(count)):
-            name, weight, unit = names[i], weights[i], units[i]
-            if verify:
-                recovered = _read_container_artifact(parsed, device=weight.device, memo=verify_memo)
-                scale, repeat = verification_scales[i]
-                if repeat > 1:
-                    scale = scale.repeat_interleave(repeat, dim=1)
-                reference = _weights_from_codes(unit, grid, unit.codes, scale)
-                if (count > 1 and recovered.is_cuda and reference.is_cuda
-                        and recovered.device == reference.device
-                        and recovered.dtype == reference.dtype
-                        and recovered.shape == reference.shape):
-                    pending_checks.append((name, (recovered == reference).all()))
-                elif not torch.equal(recovered, reference):
-                    _flush_checks()
-                    raise _mismatch(name)
-            out.append((ExportedUnit(
-                name=name, blob=blob, rows=int(weight.shape[0]), columns=columns,
-                q256=q256, exact_bytes=len(region),
-            ), unit, forests))
+        for i, (size, blob, parsed) in _pipeline(prepare_one, finish_one, range(count)):
+            if parsed is not None:
+                check(i, parsed)
+            out.append((ExportedUnit(names[i], blob, rows, columns, q256, size), units[i], forests))
     except BaseException:
-        _flush_checks(suppress_context=True)
+        # An earlier device mismatch takes precedence over a later pipeline error.
+        flush_checks()
         raise
-    _flush_checks()
+    flush_checks()
     return out
 
 

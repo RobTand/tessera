@@ -2212,11 +2212,17 @@ Only a full stack must attain that stride. NVFP4 T1 reduces the owned input scal
 Only tensor parallelism within an expert cuts K. Both T2 operators require full K.
 
 vLLM owns routing, shared experts and reduction across ranks.
-The eager EP path checks global IDs and removes remote routes and padding (`-1`) before native execution.
-It passes all-local batches directly and returns zeros when no route is local.
-For mixed batches it runs one route per gathered row, adds the results by token in FP32 and restores the input dtype.
-FP8 T2 uses a separate top-k-one dispatch over the same weight planes.
-This data-dependent path requires eager execution. CPU checks do not qualify a GPU serving cell.
+For EP or an explicit map, the plugin checks global IDs and map bounds before it applies the row padding mask.
+The map must be an int32 or int64 vector on the input device.
+CUDA checks the bounds asynchronously in eager execution and graph capture. CPU raises `ValueError` for invalid entries.
+EP1 uses global IDs for the storage inverse even when vLLM supplies a map.
+
+Each rank keeps the input rows and the original top-k slot order, including for FP8 T2.
+Remote and padded slots take zero weight and reuse the smallest local ID selected for that token.
+If no slot is local, the rank uses local ID zero and sets the output row to positive zero after dispatch.
+The plugin maps these IDs to storage once. The native owner sums the slots.
+The EP step reads no route counts on the host. Backend execution still follows its own routing policy.
+CPU checks do not qualify a GPU serving cell.
 
 `routed_stack_resident_bytes` prices the same local slots and shared tables.
 Pass `expert_ids` for class-sorted storage and `expert_map` for custom placement.
@@ -5670,56 +5676,34 @@ two claims. `close()` drops the owner's references to the population as well as
 its descriptors, so its hold ends with its lifetime; `resident_bound` survives
 as the historical claim, and the caller's own mapping is not touched.
 
-Re-stamped 2026-12-05 for one read of a unit across all planes and rates.
-When a caller invokes `ActivationSource.for_unit` repeatedly for the same unit
-across multiple planes or rates, `(H_reg, ldl, ldl_block)` depend only on the unit,
-its width, the device and the rotation -- never on the plane, the grid or the
-rate. Thus `ActivationSource._unit_metric` holds one unit in a single slot. It
-holds a unit only when the owner is an unbound `REFERENCE_OWNER_TYPES` instance
-and `_read_and_verify` returned a private clone verified against the
-commitment; this is decoupled from `TESSERA_SEAL_PREFETCH` (when prefetch is
-disabled via `TESSERA_SEAL_PREFETCH=0`, the miss still runs the inline seal
-digest before holding the verified metric). It never holds a plain mapping's
-tensor, a resident binding's tensor (including a binding made after a disk
-read) or a `with_diagonals` metric: the caller owns those tensors, or the
-weight changes the metric. A call for a different unit, width, device or
-rotation clears the slot before reading. The slot holds one regularised
-matrix, the original working diagonal and, with LDLQ on, one LDL factor.
-It records whether the capture is all zero. It checks the full matrix only
-if every diagonal entry has zero magnitude bits. `for_unit` copies each
-tensor it exposes, so a caller cannot change the held values. On
-CUDA hits, the current stream waits on the producer event and records itself on
-the held tensors before reading or cloning. The body refusals of `for_unit` run
-on a hit, and the key check still refuses a closed owner or a replaced metadata
-file; the miss already checked the seal digest and tensor shape for that slot
-key. One contract changes: a hit does not re-read the unit file on disk. The
-held bytes are the committed bytes verified at read time, so they are the bytes
-that shape the wire; a unit file edited on disk under a held unit is refused at
-the next real read of that unit. `loaded_entries` counts physical reads, so a
-held unit adds one read rather than one per call; `verified_units` names the
-unit as before. The wire bytes do not change.
-`tests/test_activation_source_multirate_cache.py` checks this contract on CPU
-against a plain-mapping oracle with `torch.equal`. BuildBuddy receipts (amd64
-CPU, `torch 2.11.0+cpu`, no CUDA device, `--nocache_test_results
---noremote_accept_cached`, `artifact scan: PASS`): pre-fix RED `5fe6e1a1`
-(outer `a6f6c6d6`) on `ec4eaef37` fails 17/17 cases; at fix `a56222b2f`,
-`757bfe79` (outer `1e14b6a3`) passes 17/17 with 0 skipped and 0 GPU
-allocations, and `267c1f90` (outer `2b9f70ff`) passes 18/18 uncached targets
-(`test_activation_source_multirate_cache`, `test_hessian_reference_capture`,
-`test_hessian_reference_collection`, `test_hessian_reference_fifo`,
-`test_hessian_resident_binding`, `test_hessian_digest_once`,
-`test_seal_prefetch`, `test_export_serving_activation`,
-`test_cached_producer`, `test_reuse_authority_boundary`,
-`test_producer_authority_drivers`, `test_compensate`, `test_encoder_identity`,
-`test_refit_trailing`, `test_bazel_gate`, `test_audit_byte_baseline.bytes`,
-`test_directory_read_census`, `test_graph_impact`; other `for_unit` callers
-outside that list, the generated no-torch `.bytes` target, and CUDA tests did
-not run here).
-The claim here is a count of reads and factorizations; wall time, peak memory
-and GPU execution are not measured here (while a disk-backed encode runs, the
-held slot plus returned clones retain up to `4 * 4 * n^2` bytes with a
-`"hessian"` objective versus `2 * 4 * n^2` on base). The cached-input identity
-path holds its own verified unit; see the next paragraph.
+**Reuse of verified Hessians across units, planes and rates (tessera#3119).**
+`ActivationSource.for_unit` rejects a closed owner or replaced metadata before
+lookup. The key contains the sealed Hessian SHA-256, input width, resolved
+device, rotation, LDLQ sigma and block setting. A lock serializes loads for
+each key. Siblings that hit the cache skip the payload read, hash, device
+copy and factorization. With `TESSERA_SEAL_PREFETCH=0`, a miss checks the
+seal inline.
+
+Only a private, verified disk read can populate the cache. Plain mappings
+and `with_diagonals` fits bypass it. A resident binding clears the cache on
+the next request. A changed file fails verification on its next physical
+read. `loaded_entries` counts physical reads. `verified_units` names only
+the units whose payloads the owner read and verified.
+
+Each source's LRU cache holds at most 16 entries and 2 GiB of tensors. For CUDA
+insertions the byte limit is `min(2 GiB, total_memory // 8)`. Each entry
+counts the sum of `numel() * element_size()` for `H_reg`, `hessian_diag`
+and the optional `ldl`. The cache skips oversized entries and evicts the
+least recently used entries until both limits hold. Each call checks its
+objectives and returns private clones. These clones use additional memory
+outside the cache limits. On a CUDA hit, the consuming stream waits for the
+producer event and calls `record_stream` on each cached tensor.
+
+On BuildBuddy Cloud, the [staging test](https://app.buildbuddy.io/invocation/355b64fe-0023-438e-a985-d8e948e9cdf1)
+read both sibling files. The [D3 test](https://app.buildbuddy.io/invocation/9e843bad-1a0a-4e1a-a507-ca5e3dd4e725)
+at `391917dd4` verified one read and one factorization for the pair,
+even with an intervening expert. The CPU tests compared tensors and encoded
+bytes against a plain mapping. They did not measure peak memory or GPU execution.
 
 The cached-input identity holds one verified unit (2026-12-05, tessera#2576).
 PrismaQuant's `wire-shard` loop asks `export_serving.cached_input_identity` for
@@ -5865,17 +5849,27 @@ used by `kernel` and `lane_planes` CUDA consumers) with CUDA event and
 `record_stream` tracking, shares super-symbol geometry validation through
 `trellis.require_body_super_symbols`, and runs `memory <= 8` span-L replay
 select registers in `uint8` (a span-1 `memory >= 9` code takes the sequential
-`long` walk, tessera#2840); `unit_codec._read_container_artifact` accepts an
-optional per-batch `memo` caching profile/grid resolution and immutable copies
-of verified ALPHABET/DESCENDANT forests; and
-`linear_encoding.encode_linears_planes` shares that memo and coalesces
-same-dtype CUDA round-trip checks into one host sync while preserving strict
-unit-order error precedence. On GB10 interleaved ABBA (`db5908b48` vs
+`long` walk, tessera#2840). The GB10 measurements below predate D3.
+On GB10 interleaved ABBA (`db5908b48` vs
 `28a591b43`, Flux `ƒ6VVSqsKjT5`, `sparky`, bit-exact SHA-256 across all 7 MoE
 shapes), `E2M1x2_896` `moe_down` drops `514.54 → 442.44 ms` (`1.163×`) at
 `B=16` and `934.31 → 782.62 ms` (`1.194×`) at `B=32`, and `moe_up` drops
 `385.98 → 336.56 ms` (`1.147×`) at `B=16`. Wire bytes and serving gates do not
 move.
+
+**Batch verification (tessera#3119).** With `verify=True`,
+`linear_encoding.encode_linears_planes` checks each blob before returning.
+Framing workers parse the bytes and share a batch memo for profiles, grids,
+verified WINDOW tables and immutable ALPHABET/DESCENDANT forests.
+On CPU, they overlap decode, reference reconstruction and
+comparison with preparation of later units. For WINDOW units without
+releases, the reference gathers `uint8` or `int32` codes directly from the
+table. This avoids a full `int64` code plane.
+
+CUDA decode and verification stay on the caller's stream. For matching
+devices, shapes and dtypes in a multi-unit batch, `pending_checks` collects comparison
+flags. One host synchronization reads those flags in unit order before
+return or before a later error. Other comparisons use `torch.equal`.
 
 Re-stamped 2026-09-07 for the complete original-unit export intake (#401):
 `--cached-units` extends the existing closed bundle to dense and routed units;
@@ -7837,7 +7831,7 @@ placement with deterministic 2D Kronecker-Fisher importance placement
   Sylvester `R^T H R / size` and clamping only fp64 cancellation dust
   `[-size * eps_fp64 * max_abs, 0)` so genuinely indefinite Hessians still fail
   closed) and caches working-basis `H.diagonal()` as `hessian_diag` beside
-  `ldl` in `_held_unit`, avoiding a second Cholesky pass.
+  `ldl` in the metric cache. A hit avoids a second Cholesky pass.
   Each column `j` is scored in float64 (widening `W_eff` before squaring) by
   `H[j, j] * sum_i (row_weight[i] / max(row_weight)) * W_eff[i, j]^2` when
   a non-constant output-channel Fisher `row_weight` (`hout_diag`, #2909) is
