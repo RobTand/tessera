@@ -263,6 +263,14 @@ constexpr int projection_count(int op) { return op == GateUp || op == GateQuant 
                 int r = prefix[s + 1] - prefix[s], stop = run_end(prefix, s, last, r); \
                 const uint32_t* first = plane + int64_t(prefix[s]) * 16; \
                 ReadPosition pos = run_position<L>(r, pair, quartet); \
+                const bool skip_hist = (r == 8 && weights.identity_table); \
+                const bool use_tile_seed = (tile == 0 || weights.seed_tiles > 1); \
+                const bool read_seeds = !skip_hist && pos.use_seed && use_tile_seed; \
+                const bool read_prev = !skip_hist && (pos.use_seed ? !use_tile_seed : pos.need_before); \
+                const int64_t prev_off = (pos.use_seed && !use_tile_seed) \
+                    ? (int64_t(16 * (r - 1)) - P * stride) \
+                    : ((pos.need_before && !pos.use_seed) ? int64_t(-16) : int64_t(0)); \
+                const int64_t seed_base = int64_t(e) * weights.seed_tiles + (weights.seed_tiles > 1 ? int64_t(tile) : int64_t(0)); \
                 for (int step = s; step < stop; ++step, first += 16 * r) { \
                     int original = weights.kperm[int64_t(e) * weights.groups + step]; \
                     Quad words[P], before[P]{}; \
@@ -274,7 +282,19 @@ constexpr int projection_count(int op) { return op == GateUp || op == GateQuant 
                         words[proj] = load_words<MT == 1 && !Dump>(src); \
                         if constexpr (!Dump) scale_index[proj] = weights.scale_plane[slot * 32 + pair]; \
                     } \
-                    load_history(before, weights, pos, first, stride, r, quartet, e, tile, step); \
+                    if (read_seeds) { \
+                        _Pragma("unroll") \
+                        for (int proj = 0; proj < P; ++proj) { \
+                            const int64_t slot = (seed_base * P + proj) * weights.groups + step; \
+                            Vec<uint16_t, 4> incoming; \
+                            __builtin_memcpy(&incoming, __builtin_assume_aligned(weights.seeds + slot * 16 + 4 * quartet, 8), sizeof(incoming)); \
+                            before[proj] = __builtin_convertvector(incoming, Quad); \
+                        } \
+                    } else if (read_prev) { \
+                        _Pragma("unroll") \
+                        for (int proj = 0; proj < P; ++proj) \
+                            before[proj] = load_words<false>(first + proj * stride + pos.word + prev_off); \
+                    } \
                     auto activation = [&](int m) { \
                         int64_t index = int64_t(a_rows[m]) * weights.groups + original; \
                         uint64_t bytes; \
