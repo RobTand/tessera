@@ -36,6 +36,8 @@ struct Params {
     int experts, table_experts, rows, groups, window, routes, top_k, a_row_mode;
     float limit, input_global;
     int split_capacity, wgps, lds_bytes, parts;
+    int seed_tiles = 1;
+    bool identity_table = false;
     float* partials;
     float* carry;
 };
@@ -113,30 +115,6 @@ __device__ __forceinline__ void write_quant(QuantOutput out, int64_t at, Vec<uin
     }
 }
 
-// Each lane reads four adjacent column histories. The lane for the other row
-// of the pair reads the other K quartet. Two DPP moves give both rows eight codes.
-struct ReadPosition {
-    int word, shift;
-    bool need_before, use_seed;
-};
-
-template<int L, int R>
-__device__ __forceinline__ ReadPosition position(int pair, int quartet) {
-    const int bit = (pair + 1) * R - 1, available = 1 + (bit & 31);
-    return {4 * (quartet * R + bit / 32), 32 - available,
-            available < L, available < L && bit < 32};
-}
-
-template<int L>
-__device__ __forceinline__ ReadPosition run_position(int r, int pair, int quartet) {
-    #define POSITION(R) case R: return position<L, R>(pair, quartet)
-    switch (r) {
-        POSITION(1); POSITION(2); POSITION(3); POSITION(4);
-        POSITION(5); POSITION(6); POSITION(7); default: return position<L, 8>(pair, quartet);
-    }
-    #undef POSITION
-}
-
 template<bool Stream>
 __device__ __forceinline__ Quad load_words(const uint32_t* src) {
     auto words = static_cast<const Quad*>(__builtin_assume_aligned(src, sizeof(Quad)));
@@ -146,6 +124,35 @@ __device__ __forceinline__ Quad load_words(const uint32_t* src) {
     Quad value;
     __builtin_memcpy(&value, words, sizeof(value));
     return value;
+}
+
+// lookup masks the aligned state, so the last raw word supplies all required history.
+template<int P, class Args>
+__device__ __forceinline__ void load_history(Quad (&before)[P], const Args& weights, ReadPosition pos,
+                                            const uint32_t* first, int64_t stride, int r, int quartet,
+                                            int e, int tile, int step) {
+    if (r == 8 && weights.identity_table) return;
+    if (pos.use_seed) {
+        if (tile == 0 || weights.seed_tiles > 1) {
+            const int64_t at = int64_t(e) * weights.seed_tiles + tile;
+            #pragma unroll
+            for (int proj = 0; proj < P; ++proj) {
+                const int64_t slot = (at * P + proj) * weights.groups + step;
+                Vec<uint16_t, 4> incoming;
+                __builtin_memcpy(&incoming, __builtin_assume_aligned(weights.seeds + slot * 16 + 4 * quartet, 8),
+                                 sizeof(incoming));
+                before[proj] = __builtin_convertvector(incoming, Quad);
+            }
+        } else {
+            #pragma unroll
+            for (int proj = 0; proj < P; ++proj)
+                before[proj] = load_words<false>(first + proj * stride - P * stride + 16 * (r - 1) + 4 * quartet);
+        }
+    } else if (pos.need_before) {
+        #pragma unroll
+        for (int proj = 0; proj < P; ++proj)
+            before[proj] = load_words<false>(first + proj * stride + pos.word - 16);
+    }
 }
 
 template<int L>
@@ -206,15 +213,9 @@ __global__ __launch_bounds__(gather_threads) void gather_rows_kernel(Params p, G
                             + (int64_t(row >> 6) * s.total_rate + s.p0) * 16;
         const ReadPosition pos = run_position<L>(s.rate, pair, lane);
         const int64_t at = gather_tile_slot(row, p.groups, slot);
-        Quad words = load_words<false>(first + pos.word), before{};
-        if (pos.use_seed) {
-            Vec<uint16_t, 4> incoming;
-            __builtin_memcpy(&incoming, __builtin_assume_aligned(p.seeds + at * 16 + 4 * lane, 8), sizeof(incoming));
-            before = __builtin_convertvector(incoming, Quad);
-        } else if (pos.need_before) {
-            before = load_words<false>(first + pos.word - 4);
-        }
-        const uint32_t codes = lookup<L>(words, before, pos.shift, p.tables) >> (odd ? 0 : 4);
+        Quad words = load_words<false>(first + pos.word), before[1]{};
+        load_history(before, p, pos, first, int64_t(s.total_rate) * 16, s.rate, lane, 0, row >> 6, slot);
+        const uint32_t codes = lookup<L>(words, before[0], pos.shift, p.tables) >> (odd ? 0 : 4);
         const int index = (p.scale_plane[at * 32 + pair] >> (odd ? 0 : 4)) & 15;
         const float scale = __fmul_rn(e4m3fn_byte_to_f32(p.scale_lut[index]), p.weight_global[0]);
         Vec<uint16_t, 4> values;
@@ -273,19 +274,7 @@ constexpr int projection_count(int op) { return op == GateUp || op == GateQuant 
                         words[proj] = load_words<MT == 1 && !Dump>(src); \
                         if constexpr (!Dump) scale_index[proj] = weights.scale_plane[slot * 32 + pair]; \
                     } \
-                    if (pos.use_seed) { \
-                        _Pragma("unroll") \
-                        for (int proj = 0; proj < P; ++proj) { \
-                            int64_t slot = tile_group + int64_t(proj) * weights.groups + step; \
-                            Vec<uint16_t, 4> incoming; \
-                            __builtin_memcpy(&incoming, weights.seeds + slot * 16 + 4 * quartet, sizeof(incoming)); \
-                            before[proj] = __builtin_convertvector(incoming, Quad); \
-                        } \
-                    } else if (pos.need_before) { \
-                        _Pragma("unroll") \
-                        for (int proj = 0; proj < P; ++proj) \
-                            before[proj] = load_words<false>(first + proj * stride + pos.word - 4); \
-                    } \
+                    load_history(before, weights, pos, first, stride, r, quartet, e, tile, step); \
                     auto activation = [&](int m) { \
                         int64_t index = int64_t(a_rows[m]) * weights.groups + original; \
                         uint64_t bytes; \
@@ -815,7 +804,7 @@ using tessera::rdna::require_planes;
 void run(const Tensors& wire, const Tensors& inputs, const Tensors& routing, at::Tensor out,
          int rows, int window, int top_k, float limit, float input_global, int routed_bm,
          const std::optional<at::Tensor>& out_scales, float output_global, bool sum_tokens,
-         const std::optional<at::Tensor>& shared) {
+         const std::optional<at::Tensor>& shared, bool identity_table) {
     const bool plain = !inputs.empty() && !out_scales && !sum_tokens;
     TORCH_CHECK(out.is_cuda() && (out.is_contiguous() || (plain && out.dim() == 2 && out.stride(1) == 1 &&
                                                           out.stride(0) >= out.size(1))),
@@ -828,7 +817,8 @@ void run(const Tensors& wire, const Tensors& inputs, const Tensors& routing, at:
     const auto& seeds = wire[1];
     const auto tables = aligned(wire[5], 16);
     int e = seeds.size(0), proj = seeds.size(2), groups = seeds.size(3), nt = tables.size(1);
-    TORCH_CHECK(wire[6].sizes() == at::IntArrayRef({e, seeds.size(1), proj, groups, 32}) &&
+    const int64_t tiles = (rows - 1) / 64 + 1;
+    TORCH_CHECK(wire[6].sizes() == at::IntArrayRef({e, tiles, proj, groups, 32}) &&
                 wire[7].sizes() == at::IntArrayRef({e, proj, 16}) && wire[8].sizes() == at::IntArrayRef({e, proj}),
                 "invalid W4A4 scale shape");
     if (out_scales) {
@@ -842,7 +832,9 @@ void run(const Tensors& wire, const Tensors& inputs, const Tensors& routing, at:
     TORCH_CHECK(std::isfinite(input_global) && input_global > 0, "input_global must be finite and positive in FP32");
     TORCH_CHECK(rows % 2 == 0 && top_k > 0 && (proj == 1 || proj == 2), "invalid W4A4 dimensions");
     Params p{};
+    p.seed_tiles = seeds.size(1); p.identity_table = identity_table;
     TORCH_CHECK(uintptr_t(wire[0].const_data_ptr()) % 16 == 0, "words must be 16-byte aligned");
+    TORCH_CHECK(uintptr_t(seeds.const_data_ptr()) % 8 == 0, "seeds must be 8-byte aligned");
     p.words = wire[0].mutable_data_ptr<int32_t>(); p.seeds = seeds.mutable_data_ptr<int16_t>();
     p.kperm = wire[2].mutable_data_ptr<int32_t>(); p.rate_offsets = wire[3].mutable_data_ptr<int32_t>();
     p.expert_offsets = wire[4].mutable_data_ptr<int64_t>(); p.tables = tables.mutable_data_ptr<uint8_t>();
@@ -934,13 +926,15 @@ void run(const Tensors& wire, const Tensors& inputs, const Tensors& routing, at:
 }
 
 // Read rows of a dense E = P = 1 stack with its own planes: no decoded copy and no extra bytes.
-void gather(const Tensors& wire, const at::Tensor& ids, at::Tensor out, int rows, int window) {
+void gather(const Tensors& wire, const at::Tensor& ids, at::Tensor out, int rows, int window, bool identity_table) {
     const c10::DeviceGuard guard(out.device());
     TORCH_CHECK(wire.size() == 9 && wire[1].dim() == 5, "invalid W4A4 weights");
     const int64_t groups = wire[1].size(3), tiles = rows > 0 ? (int64_t(rows) + 63) / 64 : 0;
+    const int64_t seed_tiles = wire[1].size(1);
+    TORCH_CHECK(seed_tiles == 1 || seed_tiles == tiles, "invalid W4A4 gather seed_tiles");
     TORCH_CHECK(rows > 0 && rows % 2 == 0 && groups > 0 && groups <= INT32_MAX / 16 && window >= 10 && window <= 14 &&
                 wire[0].dim() == 1 && wire[0].scalar_type() == at::kInt && wire[0].numel() >= tiles * groups * 16 &&
-                wire[1].sizes() == at::IntArrayRef({1, tiles, 1, groups, 16}) && wire[1].scalar_type() == at::kShort &&
+                wire[1].sizes() == at::IntArrayRef({1, seed_tiles, 1, groups, 16}) && wire[1].scalar_type() == at::kShort &&
                 reinterpret_cast<uintptr_t>(wire[0].const_data_ptr()) % 16 == 0 &&
                 reinterpret_cast<uintptr_t>(wire[1].const_data_ptr()) % 8 == 0 &&
                 wire[2].sizes() == at::IntArrayRef({1, groups}) && wire[2].scalar_type() == at::kInt &&
@@ -956,6 +950,7 @@ void gather(const Tensors& wire, const at::Tensor& ids, at::Tensor out, int rows
                                         {wire[0], wire[1], wire[2], wire[3], wire[4],
                                          wire[5], wire[6], wire[7], wire[8]});
     Params p{};
+    p.seed_tiles = seed_tiles; p.identity_table = identity_table;
     p.words = wire[0].mutable_data_ptr<int32_t>(); p.seeds = wire[1].mutable_data_ptr<int16_t>();
     p.kperm = wire[2].mutable_data_ptr<int32_t>(); p.rate_offsets = wire[3].mutable_data_ptr<int32_t>();
     p.expert_offsets = wire[4].mutable_data_ptr<int64_t>(); p.tables = wire[5].mutable_data_ptr<uint8_t>();
@@ -970,9 +965,11 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     using pybind11::arg;
     m.def("run", &run, arg("wire"), arg("inputs"), arg("routing"), arg("out"), arg("rows"), arg("window"),
           arg("top_k"), arg("limit"), arg("input_global"), arg("routed_bm"), arg("out_scales") = pybind11::none(),
-          arg("output_global") = 1.f, arg("sum_tokens") = false, arg("shared") = pybind11::none());
+          arg("output_global") = 1.f, arg("sum_tokens") = false, arg("shared") = pybind11::none(),
+          arg("identity_table") = false);
     m.def("reduce", &tessera::rdna::reduce);
-    m.def("gather", &gather);
+    m.def("gather", &gather, arg("wire"), arg("ids"), arg("out"), arg("rows"), arg("window"),
+          arg("identity_table") = false);
     tessera::rdna::def_route_pack(m);
 }
 #endif

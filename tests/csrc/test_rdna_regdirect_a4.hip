@@ -39,6 +39,10 @@ int main() {
     for (float g : {0.f, -1.f, INFINITY, NAN})
         assert(std::strstr(quant_error(2, 16, g), "output_global"));
     static_assert(owns_quant_groups<11>() && owns_quant_groups<12>());
+    for (int r = 1; r <= 8; ++r) for (int pair = 0; pair < 32; ++pair) for (int q = 0; q < 4; ++q) {
+        auto pos = run_position<14>(r, pair, q);
+        check_eq("word line", pos.word, 16 * (((pair + 1) * r - 1) / 32) + 4 * q);
+    }
 
     const auto max_x = unsigned(hip_max_x);
     for (unsigned d : {2u, 3u, 4u, 5u, 7u, 8u, 31u, 64u, 88u, 128u, 132u, 65521u, 65536u,
@@ -572,10 +576,12 @@ static void gather_rows_check(const Params& a, int64_t words_numel, const Gather
     gather_ids_check(a, words_numel, h, N, K, std::vector<int32_t>{});
 }
 
+enum class History { Compact, Sliced, Identity, HighBits };
+
 static void exercise(int L, int E, int P, int NT, int M, int a_mode, bool dump_only = false, bool global_table = false, float limit = 2.117f, int G = 8, int N = 70,
                      int live_slices = 0, int guard = 0, int partial_offset = 0, bool expect_collapse = false,
                      int bpw_override = 0, int expected_planned = 0, int expected_live = 0,
-                     Fusion fusion = {}, LaunchShape forced = {}, bool compare_dense = false) {
+                     Fusion fusion = {}, LaunchShape forced = {}, bool compare_dense = false, History history = History::Compact) {
     const int T = (N + 63) / 64;
     const int K = 16 * G;
     const int top = fusion.top ? fusion.top : (E == 1 ? 1 : 3), routes = M * top, size = 1 << L;
@@ -601,7 +607,8 @@ static void exercise(int L, int E, int P, int NT, int M, int a_mode, bool dump_o
     std::mt19937 gen(1049 + L);
     std::vector<int32_t> words, perm, sums;
     std::vector<int64_t> expert_offsets{0};
-    std::vector<int16_t> seeds(E * T * P * G * 16);
+    const int seed_tiles = history == History::Sliced ? T : 1;
+    std::vector<int16_t> seeds(E * seed_tiles * P * G * 16);
     int table_experts = global_table ? 1 : E;
     std::vector<uint8_t> tables(table_experts * NT * size), decoded(E * P * N * K);
     std::vector<uint8_t> scale_plane(E*T*P*G*32), lut(E*P*16), ws(E*P*N*G);
@@ -611,6 +618,9 @@ static void exercise(int L, int E, int P, int NT, int M, int a_mode, bool dump_o
     for (auto& x : scale_plane) x = uint8_t(gen());
     const bool positive_splits = expect_collapse || (rdna3 && shape.splits > 1 && !forced.mt && !fusion.top);
     for (auto& x : tables) x = uint8_t(gen()) & (positive_splits ? 0x77 : 0xff);
+    if (history == History::Identity) std::iota(tables.begin(), tables.end(), 0);
+    if (history == History::HighBits)
+        for (size_t i = 0; i < tables.size(); ++i) tables[i] = uint8_t((i % size) >> 8);
     for (auto& x : scales) x = (int(gen() % 23) + 3) * .0713f;
     bool ordered = P == 1 && fusion.top == 4;
     if (ordered) {
@@ -659,12 +669,15 @@ static void exercise(int L, int E, int P, int NT, int M, int a_mode, bool dump_o
                 for (int pair = 0; pair < T * 32; ++pair) {
                     int t = pair / 32, local = pair % 32;
                     int slot = ((e*T + t)*P + p)*G + s;
-                    if (!local) seeds[slot*16+c] = state;
+                    if (!local && t < seed_tiles) {
+                        if (t) state = 1 + gen() % (size - 1);  // A slice can start after any preceding tile.
+                        seeds[(((e*seed_tiles + t)*P + p)*G + s)*16+c] = state;
+                    }
                     unsigned code = gen() % (1u << r);
                     for (int bit = 0; bit < r; ++bit) {
                         int i = local * r + bit;
                         int64_t base = expert_offsets.back() + (t*P + p)*stride + 16*sums[e*(G+1)+s];
-                        words[base + (c/4 * r + i/32)*4 + c%4] |= ((code >> (r-1-bit)) & 1u) << (31-i%32);
+                        words[base + 16*(i/32) + c] |= ((code >> (r-1-bit)) & 1u) << (31-i%32);
                     }
                     state = ((state << r) | code) & (size - 1);
                     auto val = tables[((global_table ? 0 : e)*NT + (NT == 1 ? 0 : p))*size + state];
@@ -687,6 +700,7 @@ static void exercise(int L, int E, int P, int NT, int M, int a_mode, bool dump_o
     Params a{};
     a.words = w.ptr; a.expert_offsets = eo.ptr; a.kperm = kp.ptr; a.rate_offsets = rs.ptr;
     a.seeds = sd.ptr; a.tables = tab.ptr; a.dump = bytes.ptr;
+    a.seed_tiles = seed_tiles; a.identity_table = history == History::Identity;
     a.experts = E; a.table_experts = table_experts; a.rows = N; a.groups = G; a.window = L;
     a.routes = routes; a.top_k = top; a.a_row_mode = a_mode; a.limit = limit;
     if (dump_only) {
@@ -1348,6 +1362,17 @@ int main() {
     for (int L : {10, 11, 12, 13, 14}) for (int N : {130, 134})
         exercise(L, 1, 1, 1, 0, 0, true, false, INFINITY, 8, N);
     exercise(14, 1, 1, 1, 0, 0, true, false, INFINITY, 8, 128000);
+    for (int l : {10, 11, 12, 13, 14}) {
+        for (auto history : {History::Compact, History::Sliced, History::Identity, History::HighBits}) {
+            auto check_history = [&](int e, int p, bool dump) {
+                exercise(l, e, p, p, dump ? 0 : 5, 0, dump, false, INFINITY, 8, 134,
+                         0, 0, 0, false, 0, 0, 0, {}, {}, false, history);
+            };
+            check_history(1, 1, true);  // DUMP and gather
+            check_history(1, 1, false);
+            check_history(4, 2, false);
+        }
+    }
     for (int M : {0, 1, 5, 16, 17, 33}) {
         exercise(12, 1, 1, 1, M, 0);
         exercise(14, 4, 1, 1, M, 1);

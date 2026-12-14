@@ -5,7 +5,7 @@ from math import inf
 from .errors import GrammarError
 from .rdna_index_check import check_rdna_indices
 from .rdna_fragment_wire_a4 import (
-    _geometry, _integer, _positive_fp32, decode_a4_fragment, physical_table_counts, prepared_bytes, repack_a4_stack,
+    _integer, _is_identity_table, _positive_fp32, decode_a4_fragment, physical_table_counts, prepared_bytes, repack_a4_stack,
     repack_a4_unit, resident_bytes,
 )
 from .lazy_neg import resolve_neg_float as _resolve_neg
@@ -42,16 +42,16 @@ def _resolve_all(tensors):
 def _wire(w):
     import torch
 
-    t = _geometry(w.rows, w.window_bits)
-    if w.seeds.ndim != 5 or w.tables.ndim != 3:
-        raise GrammarError("invalid seed or code table dimensions")
-    e, _, p, g, _ = w.seeds.shape
+    t = w.tile_count()
+    if w.tables.ndim != 3:
+        raise GrammarError("invalid code table dimensions")
+    e, seed_tiles, p, g, _ = w.seeds.shape
     te, nt = w.tables.shape[:2]
     if min(e, g) <= 0 or p not in (1, 2) or te not in (1, e) or nt not in (1, p):
         raise GrammarError("invalid expert, group, projection or table dimensions")
     device = w.words.device
     for name, shape, dtype in (
-        ("words", (w.words.numel(),), torch.int32), ("seeds", (e, t, p, g, 16), torch.int16),
+        ("words", (w.words.numel(),), torch.int32), ("seeds", (e, seed_tiles, p, g, 16), torch.int16),
         ("kperm", (e, g), torch.int32), ("rate_offsets", (e, g+1), torch.int32),
         ("expert_offsets", (e+1,), torch.int64), ("tables", (te, nt, 1 << w.window_bits), torch.uint8),
         ("scale_plane", (e, t, p, g, 32), torch.uint8), ("scale_lut", (e, p, 16), torch.uint8),
@@ -60,6 +60,8 @@ def _wire(w):
         _tensor(getattr(w, name), shape, dtype, device, name)
     if w.words.data_ptr() % 16:
         raise GrammarError("words must be 16-byte aligned")
+    if w.seeds.data_ptr() % 8:
+        raise GrammarError("seeds must be 8-byte aligned")
     check_rdna_indices(w, experts=e, tiles=t, projections=p, groups=g, words_per_slot_rate=16)
     return e, p, g
 
@@ -87,7 +89,8 @@ def dump(wire):
 
     e, p, g = _wire(wire)
     out = wire.words.new_empty((e, p, wire.rows, 16*g), dtype=torch.uint8)
-    _extension(wire.words).run(_resolve_all(wire.planes()), (), (), out, wire.rows, wire.window_bits, 1, inf, 1., 0)
+    _extension(wire.words).run(_resolve_all(wire.planes()), (), (), out, wire.rows, wire.window_bits, 1, inf, 1., 0,
+                               identity_table=_is_identity_table(wire.tables, wire.window_bits))
     return out
 
 
@@ -105,7 +108,8 @@ def gather(ids, wire):
     check_rdna_indices(wire, experts=1, tiles=tiles, projections=1, groups=g, words_per_slot_rate=16)
 
     def native(flat, out):
-        _extension(flat).gather(_resolve_all(wire.planes()), flat, out, wire.rows, wire.window_bits)
+        _extension(flat).gather(_resolve_all(wire.planes()), flat, out, wire.rows, wire.window_bits,
+                                identity_table=_is_identity_table(wire.tables, wire.window_bits))
 
     def reference(tile_list, rows):
         sub = wire.tile_rows(tile_list)
@@ -179,7 +183,8 @@ def _forward(wire, a_codes, a_scales, projections, routing, input_global, limit,
         a_scales = _resolve_neg(a_scales).view(torch.uint8)
     _extension(a_codes).run(_resolve_all(wire.planes()), _resolve_all((a_codes, a_scales)), _resolve_all(args),
                             out, wire.rows, wire.window_bits, top, inf if limit is None else limit, gs, bm, scales,
-                            1. if output_global is None else output_global, sum_tokens, shared)
+                            1. if output_global is None else output_global, sum_tokens, shared,
+                            identity_table=_is_identity_table(wire.tables, wire.window_bits))
     return out if scales is None else (out, scales)
 
 

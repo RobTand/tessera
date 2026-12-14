@@ -27,6 +27,29 @@ using tessera::rdna::valid_canonical_parts;
 using tessera::rdna::valid_producer_grid;
 using tessera::rdna::work_range;
 
+// Each word holds all four quartets in one 64-byte line.
+struct ReadPosition {
+    int word, shift;
+    bool need_before, use_seed;
+};
+
+template<int L, int R>
+TESSERA_RDNA_HD constexpr ReadPosition position(int pair, int quartet) {
+    const int bit = (pair + 1) * R - 1, available = 1 + (bit & 31);
+    return {16 * (bit / 32) + 4 * quartet, 32 - available,
+            available < L, available < L && bit < 32};
+}
+
+template<int L>
+TESSERA_RDNA_HD constexpr ReadPosition run_position(int r, int pair, int quartet) {
+    #define POSITION(R) case R: return position<L, R>(pair, quartet)
+    switch (r) {
+        POSITION(1); POSITION(2); POSITION(3); POSITION(4);
+        POSITION(5); POSITION(6); POSITION(7); default: return position<L, 8>(pair, quartet);
+    }
+    #undef POSITION
+}
+
 // V_PERM_B32 for selector bytes 0..7: byte i of the result is byte sel[i] of {hi, lo}.
 TESSERA_RDNA_HD inline uint32_t byte_perm(uint32_t hi, uint32_t lo, uint32_t sel) {
 #if defined(__HIP_DEVICE_COMPILE__)

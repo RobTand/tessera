@@ -1424,20 +1424,30 @@ It reports exact and bounded comparisons separately and uses the native two-term
 
 ## Standalone RDNA register-direct W4A4
 
-The entry points in `tessera.rdna_regdirect_a4` run both standalone and via
-`tessera.serving.rdna_a4_dispatch` on probed `gfx1151`/`gfx1201` devices (dense and
-routed T1 W4A4; two-term W4A4 refuses on RDNA, and `runtime_contract.json` `v79`
-still keeps `TESSERA_E4M3_K1` and `TESSERA_E2M1_K2` unbacked at the platform gate until served ROCm
-censuses qualify them). The module prepares `TESSERA_E2M1_K2` from one
+The entry points in `tessera.rdna_regdirect_a4` run standalone and through
+`tessera.serving.rdna_a4_dispatch` on probed `gfx1151` and `gfx1201` devices.
+They support dense and routed T1 W4A4. RDNA refuses two-term W4A4.
+The module prepares `TESSERA_E2M1_K2` from one
 `WindowLutUnit` or an expert-by-projection stack. Each original K=16 group
 has one rate in 1..8. Both projections of a gate/up expert use the same
 schedule. A stable sort moves complete groups. All 16 columns retain their
 original positions within the group.
 
 A 64-row tile holds 32 pairs. At rate R, each column has exactly R dwords
-of MSB-first pair codes. The resident order within a group is
-`[four-column quartet, dword, column in quartet]`. An incoming int16 state
-per column supplies history across tile boundaries. Each wave owns 16 rows.
+of MSB-first pair codes. Each `A4Fragment` group uses
+`[word, quartet, column in quartet]` order. The 16 columns of one word fill
+one 64-byte cache line. Only tile zero stores an int16 seed for each column
+in `[E, 1, P, G, 16]`. Other tiles read the low L bits of the previous
+tile's last word. A prefix keeps the compact seeds. Other selections store
+the input state of each selected tile in `[E, T, P, G, 16]`.
+
+For `identity-v1` at R=8, each pair supplies the full table result.
+Projection, dump and gather skip history loads within and between tiles.
+Preparation checks that every physical table maps each state `s` to `s & 255`.
+The result applies only to that tensor and version. A device cache miss
+uses the full history path without a host read.
+
+Each wave owns 16 rows.
 Adjacent lanes look up complementary K quartets for the same row pair and
 exchange the results in registers. The even weight row uses the high nibble.
 On the activation side the even K column uses the low nibble.
@@ -1559,8 +1569,10 @@ Because the canonical K-partition boundaries and balanced binary FP32 reduction 
 
 For E experts, P projections, G groups, T = ceil(rows/64), and physical table
 axes Et and Pt, `resident_bytes` charges
-`64*T*P*(sum(R[e,g])+E*G) + 4*E*(2*G+1) + 8*(E+1) + Et*Pt*2**L + 20*E*P`.
-The first term covers words, seeds and packed scale indices. The last term
+`64*T*P*sum(R[e,g]) + 32*(T+1)*P*E*G + 4*E*(2*G+1) + 8*(E+1) + Et*Pt*2**L + 20*E*P`.
+The first term covers words. The second covers one seed plane and T packed
+scale planes. Compact seeds save `32*(T-1)*P*E*G` bytes per stack.
+The saving approaches 0.25 bits per weight as T increases. The last term
 covers each projection's 16 scale bytes and FP32 global. Pricing and packing
 default to one table per expert and projection. To share identical tables, pass
 the Et and Pt from `physical_table_counts(source_tables)` as `table_experts`

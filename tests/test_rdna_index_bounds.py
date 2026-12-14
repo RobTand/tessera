@@ -38,6 +38,27 @@ def _stack(family, inference=False):
     return wire, lambda planes=wire: rdna_regdirect_bf16._weight_shape(rdna_regdirect_bf16.BF16Stack(planes, tables, scales))
 
 
+def test_w4a4_seed_tiles_do_not_set_the_scale_or_word_extent():
+    from tessera import rdna_regdirect_a4 as rd
+
+    base, validate = _stack("W4A4")
+    wire = replace(base, rows=3 * ROWS, words=base.words.repeat(3), expert_offsets=base.expert_offsets * 3,
+                   scale_plane=base.scale_plane.repeat(1, 3, 1, 1, 1))
+    ids = torch.tensor([128, 0])
+    for count in (1, 3, 2):
+        frag = replace(wire, seeds=wire.seeds.repeat(1, count, 1, 1, 1))
+        for check in (validate, rd.decode_a4_fragment, lambda w: rd.gather(ids, w), lambda w: w.tile_rows([1])):
+            if count == 2:
+                with pytest.raises((GrammarError, ValueError), match="seed"):
+                    check(frag)
+            else:
+                check(frag)
+    with pytest.raises(GrammarError, match="scale_plane"):
+        validate(replace(wire, scale_plane=base.scale_plane))
+    with pytest.raises(GrammarError, match="expert_offsets"):
+        validate(replace(wire, words=base.words))
+
+
 @pytest.fixture
 def host_reads(monkeypatch):
     """Count each host read of a tensor's values."""
