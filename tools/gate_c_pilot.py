@@ -2,7 +2,8 @@
 """Screen refits or scale grids for explicit units. Compare two completed screens.
 
 Use --config with a JSON object. Keys use underscores in place of CLI hyphens.
-Supply rates in q256 and either units (tensor names) or experts, for example
+Supply body rates in q256 or scale-grid targets in bits per weight.
+Select units (tensor names) or experts, for example
 [{"expert":"E1","projections":{"w1":"a.weight","w3":"b.weight","w2":"c.weight"}}].
 A screen owns its process while it counts calls at encoder boundaries.
 """
@@ -27,6 +28,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from tessera import checkpoint_files as files, producer_authority, source_descriptor as stock
+from tessera import resident_pricing as price, table_plan
 from tessera.errors import TesseraError
 
 SCHEMA = "tessera.gate_c_pilot.v1"
@@ -37,6 +39,12 @@ EVIDENCE = (*HASHES, "h_sha256", "factor_sha256", "scales", "codes_sha256", "bod
 PHASES = ("h_verify", "factor_build", "initial_lut", "importance", "feedback", "viterbi",
           "swap", "encode", "framing", "decode_verify", "hash", "quality", "write")
 PILOT_NS = 300 * 10**9
+FAMILY = "TESSERA_NVFP4"
+GIB = 1 << 30
+
+
+def _scale_q256(k):
+    return 4 * 256 // k
 
 
 def ratio(value, base):
@@ -89,12 +97,26 @@ def _index(receipt):
             or not isinstance(receipt.get("settings"), dict)
             or receipt.get("exactness_passed") is False or receipt["settings"].get("verify") is False):
         raise ValueError("expected a complete Gate C screen")
+    settings = receipt["settings"]
+    if receipt["command"] == GRID and bool(settings.get("rates")) == bool(settings.get("target_bpps")):
+        raise ValueError("expected one set of rates or target_bpps")
     result = {}
     for r in receipt["rows"]:
         if (not isinstance(r, dict) or type(r.get("q256")) is not int
                 or any(not isinstance(r.get(k), str) or not r[k] for k in ("expert", "projection", "unit", "arm"))):
             raise ValueError("invalid screen row")
-        key = (r["expert"], r["projection"], r["unit"], r["q256"], r["arm"])
+        key = (r["unit"], r.get("target_q256"), r["q256"], r["arm"])
+        if receipt["command"] == GRID:
+            k, target = r.get("half_weights"), r.get("target_q256")
+            recipe = r["identity"]["recipe"]
+            if (type(k) is not int or k not in price.SCALE_GROUP_KS or k not in (settings.get("scale_group_ks") or ())
+                    or k != recipe.get("scale_group_k") or r.get("scale_grid") != recipe.get("scale_grid")
+                    or r["arm"] != f"k{k}-{r['scale_grid']}"
+                    or type(target) is not int or target != r["q256"] + _scale_q256(k)
+                    or r.get("target_bpp") != target / 256
+                    or (r["q256"] not in settings["rates"] if settings.get("rates")
+                        else target / 256 not in settings["target_bpps"])):
+                raise ValueError(f"inconsistent scale grid or target for {key}")
         if key in result or r["verified"] is not True:
             raise ValueError(f"duplicate or unverified row {key}")
         ident = r["identity"]
@@ -121,10 +143,12 @@ def compare(a, b):
     rows, mismatches = [], []
     for key, x in left.items():
         y = right[key]
-        if (x["source_planes_sha256"] != y["source_planes_sha256"] or
+        if (any(x[f] != y[f] for f in ("expert", "projection", "source_planes_sha256")) or
                 any(x["identity"][f] != y["identity"][f] for f in ("source", "calibration", "recipe"))):
             raise ValueError(f"different source, calibration or recipe for {key}")
         labels = {k: x[k] for k in ("expert", "projection", "unit", "q256", "arm")}
+        if "target_q256" in x:
+            labels["target_q256"] = x["target_q256"]
         different = [k for k in HASHES if x[k] != y[k]]
         if different:
             mismatches.append(dict(labels, fields=different))
@@ -314,7 +338,7 @@ def decode_wire(accepted, device):
     return decode.reconstruct_unit(parsed.unit, parsed.forests, parsed.code).float().contiguous()
 
 
-def _observe(encoded, ident, reuse, device, profile):
+def _observe(encoded, ident, reuse, device, profile, grid_screen):
     import torch
     from tessera import cached_unit, shared_alphabet
     wire, unit, _ = encoded
@@ -337,6 +361,15 @@ def _observe(encoded, ident, reuse, device, profile):
                         codes_sha256=_sha(unit.codes), body_sha256=_sha(unit.body_bits),
                         framed_sha256=record["blob_sha256"], stripped_sha256=hashlib.sha256(stripped).hexdigest(),
                         decoded_sha256=_sha(host.view(torch.int32)), verified=True)
+    if grid_screen:
+        g = m.geometry
+        resident = price.routed_window_unit_resident_bytes(
+            FAMILY, g.rows, g.columns, m.rates, window_bits=m.window_bits,
+            tile_rows=price.NATIVE_TILE_ROWS, half=g.half_weights)
+        q = ident["recipe"]["q256"]
+        target = q + _scale_q256(g.half_weights)
+        evidence.update(target_q256=target, target_bpp=target / 256, body_bpp=q / 256,
+                        scale_bpp=4 / g.half_weights, resident_bytes=resident)
     return host, dict(evidence, exact_bytes=wire.exact_bytes, bpp=float(wire.bpp),
                       framed_bytes=len(blob), stripped_bytes=len(stripped), schema_minor=m.schema_minor,
                       half_weights=m.geometry.half_weights, scale_grid=m.scale_grid, max_span=m.max_span)
@@ -379,6 +412,10 @@ def _derive(weight, name, unit, grid, q256, **options):
     return encoding_input_identity(weight, name, grid, q256, **options)
 
 
+def _rates(cfg, k):
+    return cfg.rates or [target - _scale_q256(k) for target in cfg.target_q256]
+
+
 def _encode_arm(cfg, units, base, grid, scales, counts, fresh, full, deadline):
     from tessera import cached_unit, export
     from tessera.hessian_capture import REFERENCE_OWNER_TYPES
@@ -388,6 +425,7 @@ def _encode_arm(cfg, units, base, grid, scales, counts, fresh, full, deadline):
     identity = cached_unit.CachedUnitIdentity(_derive, source)
     reference = isinstance(source.hessians, REFERENCE_OWNER_TYPES)
     verify = cfg.verify
+    rates = _rates(cfg, scales.get("scale_group_k"))
     pending = []
     with _measure(source, counts) as meter:
         for batch in _groups(units, 1 if fresh else cfg.batch_size):
@@ -395,7 +433,7 @@ def _encode_arm(cfg, units, base, grid, scales, counts, fresh, full, deadline):
             names = [u.name + ".weight" for u in batch]
             device = weights[0].device
             prepared = None
-            for q in cfg.rates:
+            for q in rates:
                 recipe = export.served_recipe(grid, q)
                 profile = meter.profile = Profile(device, len(batch))
                 if fresh or prepared is None:
@@ -416,7 +454,7 @@ def _encode_arm(cfg, units, base, grid, scales, counts, fresh, full, deadline):
                                 weights, grid=grid, scale_group_k=scales.get("scale_group_k"),
                                 scale_grid=scales.get("scale_grid"))
                         prepared = dict(initial_lut_scales=starts)
-                        if any(q256 * grid.arity % 256 for q256 in cfg.rates):
+                        if any(q256 * grid.arity % 256 for q256 in rates):
                             with profile.phase("importance"):
                                 prepared["column_importance"] = export.prepare_column_importance_scores(
                                     weights, per_unit=per_unit)
@@ -431,7 +469,7 @@ def _encode_arm(cfg, units, base, grid, scales, counts, fresh, full, deadline):
                         encoded = export.encode_linears_planes(weights, names=names, per_unit=per_unit,
                                                                **prepared, **options)
                 for u, ident, factor, item, output in zip(batch, ids, factors, per_unit, encoded, strict=True):
-                    host, row = _observe(output, ident, verify and not fresh, device, profile)
+                    host, row = _observe(output, ident, verify and not fresh, device, profile, cfg.command == GRID)
                     row.update(unit=u.name, expert=u.expert, projection=u.projection, q256=q, identity=ident,
                                scale_refit=scales["scale_refit"], source_planes_sha256=u.planes, factor_sha256=factor)
                     h = None if fresh else (meter.raw[row["h_sha256"]] if reference else source.hessians[u.name])
@@ -522,7 +560,94 @@ def _arms(cfg, i):
             yield f"k{k}-{g}", dict(scale_refit=cfg.scale_refit, scale_grid=g, scale_group_k=k)
 
 
-def _summary(cfg, rows, complete, exact):
+def _projection(spec):
+    if isinstance(spec, str):
+        spec = (json.loads(spec, object_pairs_hook=files.unique_json_pairs)
+                if spec.lstrip().startswith("{") else files.read_serving_manifest(spec))
+    defaults = dict(fixed_resident_bytes=0, budget_gib=None, backend="cuda", projections=None, table_classes=1)
+    if not isinstance(spec, dict) or spec.keys() - defaults.keys() - {"routed_layers", "experts_per_layer"}:
+        raise ValueError("invalid resident_projection object or fields")
+    spec = defaults | spec
+    for key in ("routed_layers", "experts_per_layer", "table_classes", "fixed_resident_bytes"):
+        if type(spec.get(key)) is not int or spec[key] < (0 if key == "fixed_resident_bytes" else 1):
+            raise ValueError(f"invalid resident_projection {key}")
+    if spec["table_classes"] > spec["experts_per_layer"]:
+        raise ValueError("table_classes exceeds experts_per_layer")
+    budget = spec["budget_gib"]
+    if budget is not None and (type(budget) not in (float, int) or not math.isfinite(budget) or budget <= 0):
+        raise ValueError("budget_gib must be positive and finite")
+    price.require_resident_pricing_backend(spec["backend"], allow_rdna=True)
+    shapes = spec["projections"]
+    if shapes is not None and (not isinstance(shapes, dict) or shapes.keys() != set(price.ROUTED_LUT_PROJECTIONS)
+                               or any(not isinstance(s, list) or len(s) != 2 or any(type(d) is not int or d < 1 for d in s)
+                                      for s in shapes.values())):
+        raise ValueError("projections must give [rows, cols] for gate_proj, up_proj and down_proj")
+    return spec
+
+
+def _shapes(units, expected):
+    aliases = dict(zip(("w1", "w3", "w2"), price.ROUTED_LUT_PROJECTIONS))
+    groups = {}
+    for unit in units:
+        prefix, _, label = unit.projection.removesuffix(".weight").rpartition(".")
+        shapes = groups.setdefault(prefix, {})
+        name = aliases.get(label, label)
+        if name in shapes:
+            raise ValueError(f"duplicate projection {name}")
+        shapes[name] = list(unit.weight.shape)
+    if any(s.keys() != set(price.ROUTED_LUT_PROJECTIONS) for s in groups.values()):
+        raise ValueError("each expert needs gate_proj, up_proj and down_proj for resident projection")
+    expected = expected or next(iter(groups.values()))
+    if any(s != expected for s in groups.values()):
+        raise ValueError("projection shapes disagree across experts")
+    return expected
+
+
+def _project(spec, q, k):
+    from tessera.grammar import bresenham_rate_schedule, root_from_q256
+
+    experts, count = spec["experts_per_layer"], spec["table_classes"]
+    # Each class holds a distinct table per projection. Only equality matters to the bank plan.
+    classes = [dict(start=i * experts // count, end=(i + 1) * experts // count) for i in range(count)]
+    layouts = []
+    for name, (rows, cols) in spec["projections"].items():
+        rates = bresenham_rate_schedule(root_from_q256(q * 2), cols, 8)
+        for i, span in enumerate(classes):
+            key = hashlib.sha256(f"{name}/{i}".encode()).hexdigest()
+            layouts.extend(dict(rows=rows, cols=cols, rates=rates, projection=name, expert=e,
+                                group="w2" if name == "down_proj" else "w13", table_sha256=key,
+                                window_bits=price.NATIVE_WINDOW_BITS, half=k)
+                           for e in range(span["start"], span["end"]))
+    backend = spec["backend"]
+    if backend == "cuda":
+        stack = price.lut_stack_resident_bytes(
+            FAMILY, experts, layouts, tile_rows=price.NATIVE_TILE_ROWS, table_element_bytes=1,
+            table_plan=table_plan.routed_table_plan, expert_classes=classes)
+    else:
+        stack = price.rdna_routed_stack_resident_bytes(
+            FAMILY, experts, layouts, backend=backend, table_plan=table_plan.rdna_table_bank_plan)
+    return sum(stack) * spec["routed_layers"]
+
+
+def _projection_points(cfg, spec):
+    points = {}
+    for k in cfg.scale_group_ks:
+        saved = None
+        for q in _rates(cfg, k):
+            routed = _project(spec, q, k)
+            total = routed + spec["fixed_resident_bytes"]
+            if saved is None:
+                # Change only K. Body bytes and table ownership cancel, including at mixed rates.
+                saved = 0 if k == 16 else _project(spec, q, 16) - routed
+            point = points[k, q] = dict(routed_resident_bytes=routed, routed_resident_gib=routed / GIB,
+                                        total_resident_bytes=total, total_resident_gib=total / GIB,
+                                        scale_bytes_saved_vs_k16=saved, scale_gib_saved_vs_k16=saved / GIB)
+            if (budget := spec["budget_gib"]) is not None:
+                point.update(budget_gib=budget, headroom_gib=budget - total / GIB, fits_budget=total <= budget * GIB)
+    return points
+
+
+def _summary(cfg, rows, complete, exact, projections):
     control = next(_arms(cfg, 0))[0]
     arms = {}
     for arm, _ in _arms(cfg, 0):
@@ -539,6 +664,14 @@ def _summary(cfg, rows, complete, exact):
                          exact_bytes=size, bpp=8 * size / params,
                          stripped_bytes=sum(r["stripped_bytes"] for r in selected),
                          wall_ms=sum(r["profile"]["wall_ms"] / r["profile"]["active_batch_size"] for r in selected))
+        if cfg.command == GRID:
+            points = {}
+            for r in selected:
+                q = r["q256"]
+                if q not in points:
+                    points[q] = {key: r[key] for key in ("q256", "target_q256", "target_bpp", "body_bpp", "scale_bpp")}
+                    points[q].update(projections.get((r["half_weights"], q), {}))
+            arms[arm]["points"] = list(points.values())
     if not complete:
         decision = "keep_4_incomplete"
     elif not cfg.verify or exact is False:
@@ -560,14 +693,12 @@ def screen(cfg):
     from tessera import export, tensor_digest
     from tessera.alphabet import grid_for_name
     from tessera.hessian_capture import REFERENCE_OWNER_TYPES
-    from tessera.manifest import BodyKind, ScalePlaneKind
 
     start = perf_counter_ns()
     grid = grid_for_name(cfg.grid)
-    for q in cfg.rates:
-        recipe = export.served_recipe(grid, q)
-        if recipe.body != BodyKind.WINDOW or recipe.scale_plane != ScalePlaneKind.LUT:
-            raise ValueError("Gate C requires a served WINDOW recipe with LUT scales")
+    point_key = "q256" if cfg.rates else "target_q256"
+    spec = cfg.resident_projection if cfg.command == GRID else None
+    projections = {}
     device = torch.device(cfg.device)
     if device.type not in ("cpu", "cuda"):
         raise ValueError("use cpu or cuda[:index] for CUDA or ROCm")
@@ -592,6 +723,11 @@ def screen(cfg):
             for projection, name in group:
                 w, planes = read(name + ".weight")
                 units.append(Unit(expert, projection, name, w.to(device), planes, tensor_digest.tensor_identity(w)))
+            if spec:
+                if cfg.resident_projection["projections"] is None:
+                    spec = dict(spec, projections=_shapes(units, spec["projections"]))
+                if not i:
+                    projections = _projection_points(cfg, spec)
             arms = list(_arms(cfg, i))
             order[expert] = [s["scale_refit"] if cfg.command == REFIT else arm for arm, s in arms]
             controls, oracle = {}, {}
@@ -608,7 +744,7 @@ def screen(cfg):
                 deadline = then + PILOT_NS - elapsed if cfg.command == REFIT else None
                 for r, decoded in _run_arm(cfg, units, base, grid, scales, counts.setdefault(arm, Counter()),
                                            deadline=deadline):
-                    key = r["unit"], r["q256"]
+                    key = r["unit"], r[point_key]
                     if not j:
                         controls[key] = r
                         if cfg.check_exactness:
@@ -625,11 +761,14 @@ def screen(cfg):
     if not complete and exact:
         exact = None
     settings.update(grid=cfg.grid, seed=cfg.seed, rotation=cfg.rotation, verify=cfg.verify, rates=cfg.rates)
+    if cfg.command == GRID:
+        settings.update(target_bpps=cfg.target_bpps, resident_projection=spec,
+                        scale_group_ks=cfg.scale_group_ks, scale_grids=cfg.scale_grids)
     return dict(schema=SCHEMA, command=cfg.command, settings=settings, order=order, producer=producer,
                 complete=complete, exactness_passed=exact, counters=counts, rows=rows,
                 screen_ms=elapsed / 1e6, uncached_ms=oracle_ns / 1e6,
                 preparation_ms=(perf_counter_ns() - start - elapsed - oracle_ns) / 1e6,
-                summary=_summary(cfg, rows, complete, exact))
+                summary=_summary(cfg, rows, complete, exact, projections))
 
 
 def _experts(data):
@@ -664,8 +803,18 @@ def _experts(data):
     return list(groups.items())
 
 
+def _target(value):
+    if type(value) not in (int, float) or not 0 < value * 256 < math.inf:
+        raise ValueError(f"invalid target_bpps value {value!r}")
+    scaled = value * 256
+    q = round(scaled)
+    if q < 1 or abs(scaled - q) > 1e-9:
+        raise ValueError("target_bpps must use positive multiples of 1/256")
+    return q
+
+
 def _config(command, cli):
-    from tessera import export
+    from tessera import export, manifest
     path = cli.pop("config", None)
     data = files.read_serving_manifest(path) if path else {}
     if not isinstance(data, dict):
@@ -681,12 +830,18 @@ def _config(command, cli):
                     refit_objective=dict(export.DEFAULT_REFIT_OBJECTIVE), canonical_capture=None,
                     producer_authority=None, hout_diags=None, hout_diags_sha256=None, hout_diags_index=None,
                     out_md=None, max_loss_regression=None)
+    required = {"checkpoint", "hessian", "out_json", "experts"}
     if command == REFIT:
+        required.add("rates")
         defaults.update(refits=[4, 3, 2], scale_group_k=None, scale_grid=None,
                         check_exactness=data.get("verify", True), require_exact=False)
     else:
-        defaults.update(scale_refit=4, scale_group_ks=[16, 32, 64], scale_grids=["ue4m3", "po2"])
-    required = {"checkpoint", "hessian", "rates", "out_json", "experts"}
+        if ("rates" in data) == ("target_bpps" in data):
+            raise ValueError("supply exactly one of rates or target_bpps")
+        if data.get("scale_refit") == 0:
+            defaults["refit_objective"] = "plain"
+        defaults.update(scale_refit=4, scale_group_ks=list(manifest.SCALE_GROUP_KS), scale_grids=["ue4m3", "po2"],
+                        rates=None, target_bpps=None, resident_projection=None)
     if missing := required - data.keys():
         raise ValueError(f"missing inputs {sorted(missing)}")
     if extra := data.keys() - defaults.keys() - required:
@@ -694,6 +849,13 @@ def _config(command, cli):
     cfg = SimpleNamespace(command=command, **(defaults | data))
     if command == GRID:
         cfg.check_exactness = cfg.require_exact = False
+        if "target_bpps" in data:
+            if not isinstance(cfg.target_bpps, list):
+                raise ValueError("target_bpps must be a list")
+            cfg.target_q256 = [_target(v) for v in cfg.target_bpps]
+            cfg.target_bpps = [q / 256 for q in cfg.target_q256]
+        if cfg.resident_projection is not None:
+            cfg.resident_projection = _projection(cfg.resident_projection)
     for key in ("verify", "check_exactness", "require_exact"):
         if type(getattr(cfg, key)) is not bool:
             raise ValueError(f"{key} must be boolean")
@@ -721,7 +883,8 @@ def _config(command, cli):
             continue
         if type(v) not in (int, float) or not math.isfinite(v) or v < 0 or (not v and key == "ldlq_sigma"):
             raise ValueError(f"invalid {key}")
-    for key in ("rates", "refits") if command == REFIT else ("rates", "scale_group_ks", "scale_grids"):
+    rate_key = "target_q256" if "target_bpps" in data else "rates"
+    for key in ("rates", "refits") if command == REFIT else (rate_key, "scale_group_ks", "scale_grids"):
         values = getattr(cfg, key)
         if not isinstance(values, list) or not values or len(values) != len(set(values)):
             raise ValueError(f"expected unique {key}")
@@ -734,6 +897,19 @@ def _config(command, cli):
         raise ValueError("scale sweep requires the (16, ue4m3) baseline")
     elif type(cfg.scale_refit) is not int or cfg.scale_refit < 0:
         raise ValueError("scale_refit must be a nonnegative integer")
+    elif set(cfg.scale_group_ks) - set(manifest.SCALE_GROUP_KS):
+        raise ValueError(f"scale_group_ks must be in {manifest.SCALE_GROUP_KS}")
+    grid = export.grid_for_name(cfg.grid)
+    for k in cfg.scale_group_ks if command == GRID else (cfg.scale_group_k,):
+        if command == GRID:
+            for spelling in cfg.scale_grids:
+                manifest.resolve_scale_grid(grid, spelling, k, export.DEFAULT_GROUP, export.DEFAULT_HALF)
+        for q in _rates(cfg, k):
+            if not 128 <= q <= 1024:
+                raise ValueError(f"body q256 {q} outside 128..1024 for K={k}")
+            recipe = export.served_recipe(grid, q)
+            if recipe.body != manifest.BodyKind.WINDOW or recipe.scale_plane != manifest.ScalePlaneKind.LUT:
+                raise ValueError("Gate C requires a served WINDOW recipe with LUT scales")
     return cfg
 
 
@@ -746,18 +922,34 @@ def _report(receipt, out_json, out_md):
     if out_md:
         summary = receipt["summary"]
         columns = ["expert", "projection", "unit", "q256", "arm"]
+        if "target_q256" in receipt["rows"][0]:
+            columns.insert(3, "target_q256")
         if receipt["command"] == "compare":
             decision = f"Silent reassignment allowed = {summary['silent_reassignment_allowed']}"
             columns += [k + "_match" for k in HASHES] + ["byte_delta", "h_error_delta", "output_loss_delta", "wall_ratio"]
         else:
             decision = summary["decision"]
+            if receipt["command"] == GRID:
+                columns += ["target_bpp", "body_bpp", "scale_bpp", "resident_bytes"]
             columns += ["exact_bytes", "stripped_bytes", "bpp", "scale_grid", "half_weights", "max_span",
-                        *LOSSES, "h_error_delta", "output_loss_delta", "wall_ms"]
-        lines = [f"# {receipt['command']}", "", decision, "", " | ".join(columns), " | ".join(["---"] * len(columns))]
+                        *LOSSES, "h_error_delta", "h_error_ratio", "output_loss_delta", "output_loss_ratio", "wall_ms"]
+        lines = [f"# {receipt['command']}", "", decision, ""]
+        if receipt["command"] == GRID:
+            lines += ["The screen reports normalized H-weighted MSE (`h_error`) and output-weighted MSE "
+                      "(`output_loss`).", ""]
+            if receipt["settings"]["resident_projection"]:
+                pricing = ("lut_stack_resident_bytes" if receipt["settings"]["resident_projection"]["backend"] == "cuda"
+                           else "rdna_routed_stack_resident_bytes")
+                lines += ["## Projected resident memory", "", f"Stack price from `{pricing}`.", ""]
+                points = [dict(arm=arm, **p) for arm, cell in summary["arms"].items() for p in cell["points"]]
+                lines += [" | ".join(points[0]), " | ".join(["---"] * len(points[0]))]
+                lines += [" | ".join(map(str, point.values())) for point in points]
+                lines += ["", "## Unit screens", ""]
+        lines += [" | ".join(columns), " | ".join(["---"] * len(columns))]
         for row in receipt["rows"]:
             values = row | row.get("profile", {})
             if "paired" in row:
-                values.update({k + "_delta": row["paired"][k]["delta"] for k in LOSSES})
+                values.update({f"{k}_{stat}": row["paired"][k][stat] for k in LOSSES for stat in ("delta", "ratio")})
             lines.append(" | ".join(str(values[k]) if values[k] is not None else "—" for k in columns))
         Path(out_md).write_text("\n".join(lines) + "\n")
 
@@ -792,6 +984,8 @@ def main(argv=None):
             p.add_argument("--require-exact", action=argparse.BooleanOptionalAction)
             p.add_argument("--max-loss-regression", type=float, help="Maximum relative increase in either loss")
         else:
+            p.add_argument("--target-bpps", nargs="+", type=float, help="Match body plus LUT index bits per weight")
+            p.add_argument("--resident-projection", help="Resident stack settings as JSON or a JSON file path")
             p.add_argument("--scale-refit", type=int)
             p.add_argument("--scale-grids", nargs="+")
             p.add_argument("--scale-group-ks", nargs="+", type=int)

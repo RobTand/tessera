@@ -10566,10 +10566,12 @@ exactly the shared tables that its units reference.
 The `TESSERA_E2M1_K2` family uses WINDOW L14 and LUT16. The encoder profile
 binds the recipe, grid and K. The `shaped-l14` table uses K as its half width.
 Select `scale_grid="ue4m3"` or `"po2"` and `scale_group_k` in `encode_linear`.
-K of 16, 32 or 64 selects geometry (32,16), (32,32) or (64,64).
+For minor 10 (tessera#3119), `scale_group_k` accepts 16, 32, 64, 128 or 256.
+The geometry is `(group_weights, half_weights) = (max(32, K), K)`.
 Each row uses one index nibble per K columns. Column cuts must align to K.
-The compact reader repeats each K32 or K64 index in two or four K16 kernel
-slots. The wire keeps the original index count.
+Rows and row offsets must cover whole pairs. The compact reader can keep the
+original indices or repeat each index in K/16 kernel slots. The wire keeps
+the original index count.
 
 **Reuse of the initial LUT (tessera#3119).** Call
 `export.prepare_initial_lut_scales(weights, grid=..., ...)` once for a batch.
@@ -10600,9 +10602,33 @@ The five-minute budget excludes preparation and the uncached control.
 An incomplete screen or a missing loss limit keeps four refits.
 The limit bounds the relative increase in each normalized loss against
 the captured H, with and without output weights when available.
-`scale-grid-screen` holds refits fixed and pairs each K and grid with
-K16 `ue4m3`. `compare` requires matching inputs and checks both wire
-digests and the decoded bits. These screens cannot establish served KL.
+
+`scale-grid-screen` holds refits fixed. It pairs all five widths on both
+grids with K16 `ue4m3`. Use either `--rates` for fixed body q256 or
+`--target-bpps 1 1.25 1.375 1.5 2.25` for equal body and scale index bytes.
+At each target, the body gets `256 × target_bpp − 1024 / K` in q256.
+The result must be an integer from 128 through 1024. The comparison uses
+the same unit and target, or the same unit and body rate for fixed rates.
+Framing, tables and resident padding can change the final size.
+Zero refits default to the `plain` refit objective. The encoder still uses
+the LDL factor, the Hessian diagonal and any output weights.
+The screen reports normalized H-weighted MSE (`h_error`) and output-weighted
+MSE (`output_loss`) when output diagonals are available. It cannot establish served KL.
+
+`--resident-projection` accepts a JSON object or file. Set `routed_layers`
+and `experts_per_layer`. Supply `projections` as [rows, columns] for each of
+`gate_proj`, `up_proj` and `down_proj`, or load all three for each sampled
+expert with consistent shapes. The labels `w1`, `w3` and `w2` also work.
+Each point prices one stack per layer with the exact column rate quota.
+Each projection holds one distinct table per class (`table_classes` defaults
+to one). CUDA uses `lut_stack_resident_bytes`. The fused E2M1 exporter
+counts different launch buffers. RDNA uses `rdna_routed_stack_resident_bytes`.
+`backend` defaults to `cuda`. RDNA platforms require constant rates within
+each 16-column group. The per-unit `resident_bytes` uses the CUDA layout
+and the encoded rates. Add `fixed_resident_bytes` for all other allocations
+(default zero). Set `budget_gib` to report headroom and fit. Scale savings
+hold the body rate fixed against K16. `compare` requires matching settings
+and checks both wire digests and the decoded bits.
 
 `max_span` measures the difference between the largest and smallest exponent
 fields in use. It excludes unused entries and padding. The po2 grid permits

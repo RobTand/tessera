@@ -43,7 +43,9 @@ def test_legacy_bytes_and_encoder_identity():
                    (inline, mx, strip_shared_alphabet(inline)[0]))
     for minor, data in enumerate(samples):
         assert Manifest.decode(data, minor).encode(minor) == data
-    print("encoder_fixture_id", encoder_fixture_id().hex(),
+    v89 = export.encode_linear(weight, grid=PAIR, q256=896, **export._recipe_kwargs(export.served_recipe(PAIR, 896)))
+    assert container.parse(v89.blob).manifest.geometry.half_weights == 16
+    print("encoder_fixture_id", encoder_fixture_id().hex(), "k16_sha256", hashlib.sha256(v89.blob).hexdigest(),
           "legacy_manifest_sha256", hashlib.sha256(b"".join(samples)).hexdigest())
     assert container.SCHEMA_MINOR == 7 and container.SCHEMA_MINORS_READ == tuple(range(11))
 
@@ -168,13 +170,20 @@ def test_span_refusal_padding_and_false_claims():
         serialize_unit(parsed.unit, "bad", PAIR, 2048, stamp=lambda: None)
 
 
-@pytest.mark.parametrize("k", [16, 32, 64])
+@pytest.mark.parametrize("k", [16, 32, 64, 128, 256])
 @pytest.mark.parametrize("scale_grid", ["ue4m3", "po2"])
-def test_shaped_refit_cut_and_kernel_slots(k, scale_grid):
-    weight = torch.randn(4, 128, generator=torch.Generator().manual_seed(3119))
-    blob = export.encode_linear(weight, grid=PAIR, q256=256, body=BodyKind.WINDOW,
-                                window_bits=14, scale_plane=ScalePlaneKind.LUT,
-                                scale_group_k=k, scale_grid=scale_grid, scale_refit=2).blob
+@pytest.mark.parametrize("refits", [0, 2, 4])
+def test_shaped_refit_cut_and_kernel_slots(k, scale_grid, refits):
+    weight = torch.randn(4, 256, generator=torch.Generator().manual_seed(3119))
+    opts = dict(grid=PAIR, scale_group_k=k, scale_grid=scale_grid)
+    scales, = export.prepare_initial_lut_scales([weight], **opts)
+    scores, = export.prepare_column_importance_scores([weight])
+    wire = export.encode_linear(weight, q256=256, scale_refit=refits, initial_lut_scales=scales,
+                                column_importance=scores, **opts)
+    blob, observed = wire.blob, wire.observed_wire
+    assert isinstance(observed, container.ObservedWire)
+    stripped, key, table = strip_shared_alphabet(blob, observed_wire=observed)
+    assert hydrate_shared_alphabet(stripped, {key: table}, window_table_bytes) == blob
     parsed = parse_unit_artifact(blob)
     m = parsed.manifest
     assert (m.geometry.group_weights, m.geometry.half_weights) == (max(32, k), k)

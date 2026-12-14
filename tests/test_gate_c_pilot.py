@@ -22,7 +22,7 @@ def write(path, value):
 
 
 @pytest.fixture
-def inputs(tmp_path):
+def inputs(tmp_path, request):
     torch = pytest.importorskip("torch")
     from safetensors.torch import save_file
     from hessian_reference_support import build_reference, CANONICAL_CAPTURE
@@ -35,7 +35,7 @@ def inputs(tmp_path):
         for p in ("w1", "w3", "w2"):
             name = f"layer.experts.{i}.{p}"
             projections[p] = name + ".weight"
-            rows, cols = (4, 32) if p == "w2" else (2, 64)
+            rows, cols = (4, 32) if p == "w2" else (2, getattr(request, "param", 64))
             weights[projections[p]] = torch.randn(rows, cols, generator=rng)
             hessians[name] = torch.diag(torch.arange(1., cols + 1) + i)
             hout[name] = torch.arange(1., rows + 1)
@@ -119,14 +119,15 @@ def test_quality_and_limit(pilot):
     assert not verdict["accepted"] and verdict["worst_regression"] == 0.25
 
 
+@pytest.mark.parametrize("inputs", [256], indirect=True)
 def test_grid_screen(pilot, inputs, tmp_path, monkeypatch):
-    from tessera.cached_unit import parse_accepted_unit
+    from tessera.unit_codec import parse_unit_artifact
 
     spans = []
     original = pilot.decode_wire
 
     def inspect(accepted, device):
-        unit = parse_accepted_unit(accepted).unit
+        unit = parse_unit_artifact(accepted.blob).unit
         exponents = unit.scale_lut[unit.scale_refine.long()] >> 3
         spans.append(int(exponents.max() - exponents.min()))
         return original(accepted, device)
@@ -136,11 +137,11 @@ def test_grid_screen(pilot, inputs, tmp_path, monkeypatch):
     del cfg["experts"]
     result = run(pilot, tmp_path, cfg, "scale-grid-screen")
     rows = result["rows"]
-    assert len(rows) == 6
+    assert len(rows) == 10
     assert [r["max_span"] for r in rows] == spans
     for grid in ("po2", "ue4m3"):
         cells = {r["half_weights"]: r for r in rows if r["scale_grid"] == grid}
-        assert cells.keys() == {16, 32, 64}
+        assert cells.keys() == {16, 32, 64, 128, 256}
         assert cells[16]["exact_bytes"] > cells[32]["exact_bytes"] > cells[64]["exact_bytes"]
         assert cells[16]["stripped_bytes"] > cells[32]["stripped_bytes"] > cells[64]["stripped_bytes"]
         for r in cells.values():
@@ -148,6 +149,87 @@ def test_grid_screen(pilot, inputs, tmp_path, monkeypatch):
             assert r["scale_refit"] == 4 and r["output_loss"] is not None
             assert r["paired"]["h_error"]["delta"] == r["h_error"] - rows[0]["h_error"]
     assert (rows[0]["half_weights"], rows[0]["scale_grid"]) == (16, "ue4m3")
+
+
+@pytest.mark.parametrize("inputs", [256], indirect=True)
+def test_target_bpps(pilot, inputs, tmp_path):
+    inputs.pop("rates")
+    inputs.pop("experts")
+    inputs.update(units=["layer.experts.0.w1"], scale_refit=0)
+    spec = dict(routed_layers=2, experts_per_layer=3, table_classes=2, fixed_resident_bytes=32,
+                budget_gib=1, projections=dict.fromkeys(("gate_proj", "up_proj", "down_proj"), [256, 256]))
+    targets = {256: [192, 224, 240, 248, 252], 320: [256, 288, 304, 312, 316],
+               352: [288, 320, 336, 344, 348], 384: [320, 352, 368, 376, 380],
+               576: [512, 544, 560, 568, 572]}
+    result = run(pilot, tmp_path, inputs, pilot.GRID, "--target-bpps", "1", "1.25", "1.375", "1.5", "2.25",
+                 "--resident-projection", write(tmp_path / "projection.json", spec))
+    rows = result["rows"]
+    assert len(rows) == 50
+    controls = {r["target_q256"]: r for r in rows if r["arm"] == "k16-ue4m3"}
+    assert controls.keys() == targets.keys()
+    assert controls[256]["resident_bytes"] == 8276
+    for row in rows:
+        target = row["target_q256"]
+        k = row["half_weights"]
+        assert row["q256"] == targets[target][[16, 32, 64, 128, 256].index(k)]
+        assert row["target_bpp"] == target / 256 == row["body_bpp"] + row["scale_bpp"]
+        assert row["body_bpp"] == row["q256"] / 256
+        for metric in ("h_error", "output_loss"):
+            base = controls[target][metric]
+            assert row["paired"][metric] == dict(delta=row[metric] - base, ratio=row[metric] / base)
+    points = result["summary"]["arms"]["k256-po2"]["points"]
+    assert [p["target_q256"] for p in points] == list(targets)
+    first = points[0]
+    assert first["routed_resident_bytes"] == 389664
+    assert first["total_resident_bytes"] == 389696
+    assert first["scale_bytes_saved_vs_k16"] == 34560
+    assert first["headroom_gib"] == 1 - 389696 / 2**30 and first["fits_budget"]
+    md = (tmp_path / "out.md").read_text()
+    assert all(key in md for key in ("total_resident_gib", "scale_gib_saved_vs_k16", "fits_budget", "h_error_ratio"))
+    assert pilot.compare(result, dict(result, rows=rows[::-1]))["summary"]["silent_reassignment_allowed"]
+    for key in ("target_bpps", "resident_projection", "scale_group_ks"):
+        b = deepcopy(result)
+        del b["settings"][key]
+        with pytest.raises(ValueError):
+            pilot.compare(result, b)
+    b = deepcopy(result)
+    b["rows"][0]["target_q256"] += 1
+    with pytest.raises(ValueError):
+        pilot.compare(result, b)
+
+
+def test_resident_projection(pilot, inputs, tmp_path):
+    spec = dict(routed_layers=1, experts_per_layer=2, backend="gfx1201")
+    inputs.update(rates=[384], scale_group_ks=[16, 32], scale_grids=["ue4m3"], scale_refit=0,
+                  resident_projection=spec)
+    result = run(pilot, tmp_path, inputs, pilot.GRID)
+    arms = result["summary"]["arms"]
+    assert arms["k16-ue4m3"]["points"][0]["routed_resident_bytes"] == 54552
+    point, = arms["k32-ue4m3"]["points"]
+    assert point["scale_bytes_saved_vs_k16"] == 320
+    assert point["total_resident_gib"] == 54232 / 2**30 and "fits_budget" not in point
+    for bad in (dict(table_classes=3), dict(routed_layers=True), dict(experts_per_layer=0),
+                dict(fixed_resident_bytes=-1), dict(budget_gib=0), dict(backend="cpu"), dict(projections={})):
+        with pytest.raises(ValueError):
+            pilot._config(pilot.GRID, dict(inputs, out_json="x", resident_projection=spec | bad))
+    projections = inputs["experts"][1]["projections"]
+    projections["w1"], projections["w2"] = projections["w2"], projections["w1"]
+    with pytest.raises(ValueError, match="projection"):
+        pilot.screen(pilot._config(pilot.GRID, dict(inputs, out_json="x")))
+    del projections["w2"]
+    with pytest.raises(ValueError, match="projection"):
+        pilot.screen(pilot._config(pilot.GRID, dict(inputs, out_json="x")))
+
+
+def test_grid_rates(pilot, inputs):
+    inputs.pop("rates")
+    inputs.update(out_json="x")
+    assert pilot._config(pilot.GRID, dict(inputs, target_bpps=[1.25])).target_bpps == [1.25]
+    for options in ({}, dict(rates=[384], target_bpps=[1]), dict(target_bpps=[1.1]), dict(target_bpps=[True]),
+                    dict(target_bpps=[0.5]), dict(target_bpps=[4.25]), dict(target_bpps=[1, 1.0]),
+                    dict(target_bpps=[float("inf")]), dict(rates=[384], scale_group_ks=[16, 512])):
+        with pytest.raises(ValueError):
+            pilot._config(pilot.GRID, inputs | options)
 
 
 @pytest.mark.parametrize("stock", ["mxfp4", "block_fp8", "bf16", "fp16"])

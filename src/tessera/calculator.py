@@ -29,7 +29,7 @@ from .grammar import (
     root_from_q256,
 )
 from .layout import TerminalSpec, build_plane_extents, build_terminal_extent
-from .manifest import Geometry
+from .manifest import SCALE_GROUP_KS, Geometry, scale_group_weights
 
 __all__ = [
     "Provenance",
@@ -245,10 +245,12 @@ def terminal_rate(
     this parameter exists to prevent -- the accountant and the wire must agree
     byte for byte, and ``rows`` here is always weight rows.
     """
+    if type(half_weights) is not int or half_weights not in SCALE_GROUP_KS:
+        raise ValueError(f"half_weights must be in {SCALE_GROUP_KS}, got {half_weights!r}")
+    expected = scale_group_weights(half_weights)
     if group_weights is None:
-        group_weights = 64 if half_weights == 64 else 32
-    if (type(half_weights) is not int or type(group_weights) is not int
-            or (group_weights, half_weights) not in ((32, 16), (32, 32), (64, 64))):
+        group_weights = expected
+    if type(group_weights) is not int or group_weights != expected:
         raise ValueError(f"unsupported (group_weights, half_weights) = ({group_weights!r}, {half_weights!r})")
     if with_scale_refine:
         try:

@@ -3,7 +3,7 @@ from dataclasses import replace
 
 import pytest
 
-from tessera import expert_classes as ec, resident_pricing as price
+from tessera import expert_classes as ec, manifest, resident_pricing as price
 from tessera.calculator import terminal_rate
 from tessera.table_plan import rdna_table_bank_plan, routed_table_plan
 
@@ -182,7 +182,9 @@ def _unit(rows, cols, **kwargs):
 def test_routed_scale_savings_and_wire_bytes():
     rows, cols = 5120, 2304
     base = _unit(rows, cols)
-    for half, saved in ((16, 0), (32, 8_493_465_600), (64, 12_740_198_400)):
+    savings = {16: 0, 32: 8_493_465_600, 64: 12_740_198_400, 128: 14_863_564_800, 256: 15_925_248_000}
+    assert tuple(savings) == price.SCALE_GROUP_KS == manifest.SCALE_GROUP_KS
+    for half, saved in savings.items():
         unit = _unit(rows, cols, half=half)
         assert (base - unit) * 40 * 384 * 3 == saved
         for n, k in ((rows, cols), (256, 3 * half)):
@@ -195,13 +197,14 @@ def test_routed_scale_savings_and_wire_bytes():
 
 
 def test_calculator_validates_the_wire_geometry():
-    for group, half in ((32, 16), (32, 32), (64, 64)):
-        rate = terminal_rate(512, 256, 192, group_weights=group, half_weights=half,
+    for group, half in ((32, 16), (32, 32), (64, 64), (128, 128), (256, 256)):
+        rate = terminal_rate(512, 256, 768, group_weights=group, half_weights=half,
                              with_scale_base=False, with_scale_refine=True)
         assert rate == 2 + 4 / half
-    for group, half in ((64, 16), (32, 64), (16, 16), (32, 8), (32., 32), (32, 16.)):
+    for group, half in ((64, 16), (32, 64), (16, 16), (32, 8), (32., 32), (32, 16.),
+                        (64, 128), (128, 64), (32, 128), (256, 128), (512, 512)):
         with pytest.raises(ValueError, match="group|half"):
-            terminal_rate(512, 256, 192, group_weights=group, half_weights=half)
+            terminal_rate(512, 256, 1024, group_weights=group, half_weights=half)
 
 
 def test_invalid_scale_width_and_partial_groups_refuse():
