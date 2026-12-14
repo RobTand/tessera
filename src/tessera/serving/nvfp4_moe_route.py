@@ -292,7 +292,7 @@ def build_tessera_nvfp4_moe_method(scheme: Mapping, prefix: str, mode: str, laye
             # NaN until loaded: the finalizer refuses any expert projection
             # whose scale never arrived rather than serving it at 1.0.
             self._input_global = {}
-            if not two_term:
+            if not two_term or scheme.get("load_input_global_scale", False):
                 for group, shape in (("w13", (experts, W13_PROJECTIONS)), ("w2", (experts,))):
                     param = torch.nn.Parameter(torch.full(shape, math.nan, dtype=torch.float32), requires_grad=False)
                     layer.register_parameter(f"{group}_input_global_scale", param)
@@ -449,7 +449,8 @@ def build_tessera_nvfp4_moe_method(scheme: Mapping, prefix: str, mode: str, laye
                         f"{group} carry no {INPUT_GLOBAL_SCALE_SUFFIX} (first {where[:8]}). W4A4 "
                         "needs a static A-side scale per expert projection; refusing rather "
                         "than quantising activations at 1.0.")
-                globals_[group] = _static_input_global(scales, self._decode_device())
+                if not two_term:
+                    globals_[group] = _static_input_global(scales, self._decode_device())
             from ..routed_fused_e2m1 import FusedRoutedE2M1MoE
             from ..native_window_moe import checked_swiglu_limit
 

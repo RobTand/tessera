@@ -16,6 +16,11 @@ import struct
 from types import MappingProxyType
 from typing import Mapping
 
+from .platform_token import (
+    GFX_ARCH_RE as GFX_ARCH_RE, PlatformTokenError as PlatformTokenError,
+    validate_platform_token as validate_platform_token,
+)
+
 INSTRUCTION = "mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::4X.m16n8k64.row.col.f32.e2m1.e2m1.f32.ue4m3"
 RDNA_WMMA_RECEIPT_SCHEMA = "tessera.rdna-wmma-arith-receipt.v1"
 PROPERTIES = (
@@ -59,7 +64,6 @@ _RDNA_SOURCE_FILES = frozenset(
     for stem, ext in (("rdna_wmma", "cuh"), ("rdna_quant", "cuh"), ("test_rdna_wmma_arith", "hip"))
 )
 _SHA256_RE = re.compile(r"[0-9a-f]{64}")
-GFX_ARCH_RE = re.compile(r"\Agfx[0-9a-f]+\Z")
 
 _RDNA_FOLDED_F16_PROBE_KEYS = frozenset({
     "nan_cases",
@@ -98,19 +102,6 @@ _RDNA_FP8_EXTRA_PROBE_KEYS = frozenset({
     "subnormal_controls_exact",
     "subnormal_pairs_exact",
 })
-
-
-class PlatformTokenError(ValueError):
-    """A platform token that no build may be keyed on."""
-
-
-def validate_platform_token(token: object, where: str = "target_platform") -> str:
-    if not isinstance(token, str) or not (re.fullmatch(r"sm_[0-9]+", token) or GFX_ARCH_RE.fullmatch(token)):
-        raise PlatformTokenError(
-            f"{where} must be a platform token -- 'sm_121' or 'gfx1201' -- got {token!r}. "
-            "A compute-capability tuple is not a token: gfx1201 and sm_120 both report "
-            "(12, 0), so a build keyed on one would be shared by two platforms.")
-    return token
 
 
 def cuda_capability_token(major: int, minor: int) -> str:
