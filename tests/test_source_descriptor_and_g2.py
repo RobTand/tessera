@@ -5,6 +5,7 @@ from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 
+import box_artifacts
 import pytest
 import torch
 from safetensors.torch import load_file, save_file
@@ -288,9 +289,7 @@ def test_identity_recipe():
 
 
 def test_live_header(source):
-    root = Path("/mnt/shared/models/DeepSeek-V4.1-Flash-1214")
-    if not root.is_dir():
-        pytest.skip("DeepSeek-V4.1-Flash-1214 checkpoint absent")
+    root = box_artifacts.skip_now("shared_models", "DeepSeek-V4.1-Flash-1214")
     from tessera.checkpoint_files import tensor_header
     config = json.loads((root / "config.json").read_text())
     names = json.loads((root / "model.safetensors.index.json").read_text())["weight_map"]

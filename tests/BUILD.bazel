@@ -27162,6 +27162,7 @@ ts_py_library(
         "//src/tessera:serving_parts",
         "//src/tessera:source_descriptor",
         "//src/tessera:wire_recipes",
+        ":box_artifacts",
         ":export_serving_support",
         ":serving_parts_support",
     ],
