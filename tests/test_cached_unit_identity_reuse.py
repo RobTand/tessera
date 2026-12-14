@@ -393,3 +393,72 @@ def test_row_slice_hout_diag_binds_exact_slice_in_digested_and_committed_modes(r
             committed_no_slice.activation.hessians.close()
     finally:
         committed.activation.hessians.close()
+
+
+def test_metric_hit_does_not_verify_a_sibling_archive(tmp_path):
+    h = torch.eye(4)
+    handoff, _, _, canonical, _ = build_reference(tmp_path, H={"w1": h, "w3": h.clone()})
+    source = ActivationSource.from_capture(handoff, canonical_capture=CANONICAL_CAPTURE, ldlq_block=2,
+                                            refit_objective="plain")
+    with source.hessians as owner:
+        source.for_unit("w1.weight", 4)
+        for q in (384, 512, 640, 768, 896, 960):
+            _identity(source, FORMATS[0][0], q, "w1")
+        assert _reads(source) == 1
+        source.for_unit("w3.weight", 4)
+        assert _reads(source) == 1
+        assert owner.receipt()["verified_units"] == ["w1"]
+        path = canonical.parent / "inputs" / "w3.pt"
+        _flip(path)
+        with pytest.raises(GrammarError, match="checksum"):
+            owner.verified_identity("w3")
+        _flip(path)
+        for q in (384, 512, 640, 768, 896, 960):
+            _identity(source, FORMATS[0][0], q, "w3")
+        assert _reads(source) == 2
+        assert owner.receipt()["verified_units"] == ["w1", "w3"]
+    assert owner._identity_unit is None
+
+
+def test_config_checks_only_mutable_rosters(reference, monkeypatch):
+    handoff, payload, H, _ = reference
+    source = _source(handoff)
+    with source.hessians as owner:
+        sealed = source.capture_sha256()
+        monkeypatch.setattr(type(owner), "__iter__", lambda self: pytest.fail("rescanned sealed roster"))
+        assert source.capture_sha256() == sealed
+        source.config_block()
+        source.provenance["fit_tokens"] += 1
+        with pytest.raises(GrammarError, match="provenance"):
+            source.config_block()
+    plain = ActivationSource(H, payload["provenance"])
+    plain.capture_sha256()
+    H["other"] = H.pop("a")
+    with pytest.raises(GrammarError, match="roster moved"):
+        plain.config_block()
+
+
+def test_source_identity_skips_only_the_weight_digest(reference, monkeypatch):
+    source = _source(reference[0])
+    original = tensor_digest.tensor_identity
+    digest = original(WEIGHT)
+    calls = []
+
+    def counted(value):
+        if value is WEIGHT:
+            calls.append(value)
+        return original(value)
+
+    def derive(w, name, unit, g, q, **kwargs):
+        return encoding_input_identity(w, name, g, q, **kwargs)
+
+    with source.hessians:
+        committed = CachedUnitIdentity(derive, source)
+        monkeypatch.setattr(tensor_digest, "tensor_identity", counted)
+        for grid, q256 in FORMATS:
+            want = _identity(source, grid, q256)
+            got = committed(WEIGHT, "a.weight", None, grid, q256, source_identity=digest)
+            assert json.dumps(got) == json.dumps(want)
+            got["source"]["shape"].clear()
+        assert len(calls) == len(FORMATS)
+        assert digest == original(WEIGHT)

@@ -352,6 +352,23 @@ def scale_group_weights(k: int) -> int:
     return max(32, k)
 
 
+def resolve_scale_grid(grid, scale_grid, scale_group_k, group, half):
+    """Resolve the optional minor-10 scale pair for the encoder and its receipts."""
+    if scale_group_k is None and scale_grid is None:
+        return group, half, None
+    if scale_group_k is not None:
+        group, half = scale_group_weights(scale_group_k), scale_group_k
+    if scale_grid is None:
+        scale_grid = "ue4m3"
+    if type(scale_grid) is not str or scale_grid not in ("po2", "ue4m3"):
+        raise GrammarError(f"unknown scale_grid {scale_grid!r}")
+    if grid.name != "E2M1x2" or grid.arity != 2:
+        raise GrammarError("scale_grid requires E2M1x2")
+    if group != scale_group_weights(half):
+        raise GrammarError("scale_group_k requires matching group_weights")
+    return group, half, scale_grid
+
+
 def lut_span(table: bytes, packed) -> int:
     """Exponent span of the indexed scales. Each E2M1 row pair has two whole nibbles per block."""
     indices = {i for byte in set(packed) for i in (byte >> 4, byte & 15)}

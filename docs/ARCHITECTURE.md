@@ -5713,28 +5713,26 @@ and then digested the returned H again in `encoding_input_identity`. Now, with
 no historical producer (`producer=None`), `encoding_input_identity` gets a
 reference owner's H identity from `ReferenceHessians.verified_identity(name)`;
 a `ReferenceHessianCollection` sends the call to the child that owns the unit.
-On an unbound owner, the first call for a unit reads and verifies it through
-`__getitem__` and returns the document's commitment, which that read proved
-equal to the `tensor_identity` of the bytes. The owner then holds the unit's
-name, not a tensor (and clears it under lock on `bind_resident()` or any miss). A later call
-for the same unit runs `require_current()`, so a closed owner or a replaced
-metadata file is refused, and returns the commitment with no read and no
-digest. The shape refusal in `encoding_input_identity` runs on every call. A
-call for another unit drops the hold before its read, so a refused read leaves
-nothing held. The check and the read run under the owner lock, so concurrent
-callers of one unit share one read. A resident binding holds nothing and a
-plain mapping has no owner: each call digests the caller's tensor, as before.
-The receipt names the unit under `verified_units`, `committed_units_served`
-does not move, and `loaded_entries` counts physical reads, so N formats of one
-unit add one read, not N. One contract changes, the same one as the `for_unit`
-hold: a held unit's file is not read again, and an edit to it is refused at the
-next real read of that unit. The identity bytes do not change:
-`tests/test_cached_unit_identity_reuse.py` compares each dense and routed
-identity with a plain-mapping oracle by its JSON bytes, and checks the
-refusals on a hit, the collection, the resident and plain cases and concurrent
-callers. The identity hold and the `for_unit` hold are separate, so a unit that
-a campaign both encodes and identifies costs two physical reads, one in each.
-The claim is a count of reads and digests; wall time is not measured.
+On an unbound owner, each successful disk read holds the verified unit name
+(tessera#3119). This includes a read for `ActivationSource.for_unit`.
+The first identity request after a metric read checks the archive file
+stamp. A changed stamp requires a new verified read. Later requests for
+that name check the owner and use the commitment until the next disk read.
+A sibling can share the factor but must verify its own archive before it
+can hold its name. The owner clears the name before a disk read, on resident
+binding and on close. Each resident or plain mapping lookup still hashes the supplied tensor.
+
+The capture seal stores the unit names once. Publication checks the current
+reference owner and provenance without scanning its immutable roster.
+For a caller's mutable mapping it compares the live keys with the sealed names.
+
+A caller can pass `source_identity` for an unchanged weight across formats.
+The caller owns the digest. The factory checks the SHA-256 spelling, dtype,
+shape and field set. It accepts the native `tensor_identity` result or the
+same fields without the fixed algorithm tag. Both produce the native receipt.
+An older producer that cannot accept this input hashes the weight itself.
+Its result must agree with the supplied identity.
+
 BuildBuddy receipts (amd64 CPU, `torch 2.11.0+cpu`, no CUDA device,
 `--nocache_test_results --noremote_accept_cached`, `artifact scan: PASS`):
 pre-fix RED `ecb494fa` (outer `cb707844`) on `346b244b7`, which is master
@@ -8753,14 +8751,21 @@ elided. CLI receipts deliberately remain separate from that projection.
 `tessera.cached_unit` seals original dtype/shape/weight bytes, the actual
 per-unit Hessian plus capture identity and full activation settings, resolved
 recipe, encoder behavior/source identities, and the whole blob digest.
-Its `encoding_input_identity` is shared by dense and projected campaign
-callers; `unit_input_identity` adds the producer's explicit expert projection.
-Both take the unit's serving `structure` and stamp
-`export.served_recipe(grid, q256, structure)`; without one they stamp the
-research `wire_recipe` spelling unchanged (tessera#662).
-Both use the same unit-record construction and wire verifier. Expert export
-requires the projected identity; dense export uses the common encoding identity.
-Both require exact field equality against freshly supplied source and capture.
+`encoding_input_identity` covers dense units. `unit_input_identity` adds the
+producer's expert projection. Both use `served_recipe` with the requested
+structure. The default structure is dense.
+
+**Scale settings in cached receipts (tessera#3119).** The `recipe` block
+omits the default four refits. It records any other nonnegative integer
+as `scale_refit`, including zero. The refit count belongs to the producer
+receipt. The wire alone cannot establish it. A request for either minor-10
+field records both `scale_grid` and `scale_group_k`. The missing field defaults
+to `ue4m3` or K16. Without either request, the legacy recipe stays unchanged.
+
+Record creation and intake check the manifest grid, group geometry and
+`shaped-l14` profile against the recipe. Intake also compares the complete
+receipt with the requested inputs. A historical producer must support
+and record all requested overrides.
 For immutable bytes, the verifier keeps the parsed container while its
 `AcceptedUnit` handle lives. The accepted-wire reader checks the handle and
 the bytes object against private verifier state. It isolates the checked
@@ -10513,6 +10518,21 @@ K of 16, 32 or 64 selects geometry (32,16), (32,32) or (64,64).
 Each row uses one index nibble per K columns. Column cuts must align to K.
 The compact reader repeats each K32 or K64 index in two or four K16 kernel
 slots. The wire keeps the original index count.
+
+**Reuse of the initial LUT (tessera#3119).** Call
+`export.prepare_initial_lut_scales(weights, grid=..., ...)` once for a batch.
+Pass the tuple as `initial_lut_scales` for each rate. For a single weight,
+prepare a one-element sequence and pass its first entry to the single encoder.
+Preparation and fresh encoding share the rotation, diagonal fit and initial
+scale calculation. Each encode copies the initial planes before refit.
+A CUDA consumer waits for the preparation event and records its stream.
+
+Each entry retains the source storage and binds its view, version, grid,
+peak, half width, headroom, scale grid, rotation, diagonal fit and LUT landing.
+Use unchanged weights with a PyTorch version counter. Inference tensors and
+external diagonal fits cannot use this option. Writes through raw storage,
+`.data` or NumPy can bypass PyTorch version tracking. Do not use those writes
+while a snapshot is live.
 
 `max_span` measures the difference between the largest and smallest exponent
 fields in use. It excludes unused entries and padding. The po2 grid permits
