@@ -2219,9 +2219,9 @@ def test_unattested_rdna_a4_bf16_pairs_are_experimental_and_refused(contract):
         if cell["platform"] == "gfx1201" and cell["family"] == "TESSERA_E2M1_K2":
             pair = (spec.RDNA_DENSE_A4_BF16_PAIR if cell["structure"] == spec.STRUCTURE_DENSE
                     else spec.RDNA_ROUTED_A4_BF16_PAIR)
-            gfx1151_cell = {**cell, "platform": "gfx1151", "runtime_image": unmeasured}
+            gfx1151_cell = {**cell, "platform": "gfx1151", "runtime": {**cell["runtime"], "image": unmeasured}}
             assert owner.derive_cell_executes(gfx1151_cell, spec.TESSERA_NVFP4, entry, contract) == set()
-            cell["runtime_image"] = unmeasured
+            cell["runtime"]["image"] = unmeasured
             cell["executes"] = [{"symbol": pair[0], "decoder": pair[1]}]
             mutated += 1
     assert mutated == 4
