@@ -100,6 +100,8 @@ def rust_engines(environ):
     that the manifest does not hold raises.
     """
     names = environ.get('TS_BAZEL_RUST', '').split()
+    if not names and 'TEST_SRCDIR' not in environ:
+        return {}
     runfiles = Path(environ['TEST_SRCDIR'])
     built = json.loads((runfiles / RUST_BINS).read_text()) if names else {}
     wire = runfiles / '_main/tools/bazel/wire_rust_bin.json'
