@@ -5646,7 +5646,7 @@ two claims. `close()` drops the owner's references to the population as well as
 its descriptors, so its hold ends with its lifetime; `resident_bound` survives
 as the historical claim, and the caller's own mapping is not touched.
 
-**Reuse of verified Hessians across units, planes and rates (PR #3130).**
+**Reuse of verified Hessians across units, planes and rates (tessera#3119).**
 `ActivationSource.for_unit` rejects a closed owner or replaced metadata before
 lookup. The key contains the sealed Hessian SHA-256, input width, resolved
 device, rotation, LDLQ sigma and block setting. A lock serializes loads for
@@ -5827,7 +5827,7 @@ shapes), `E2M1x2_896` `moe_down` drops `514.54 → 442.44 ms` (`1.163×`) at
 `385.98 → 336.56 ms` (`1.147×`) at `B=16`. Wire bytes and serving gates do not
 move.
 
-**Batch verification (PR #3130).** With `verify=True`,
+**Batch verification (tessera#3119).** With `verify=True`,
 `linear_encoding.encode_linears_planes` checks each blob before returning.
 Framing workers parse the bytes and share a batch memo for profiles, grids,
 verified WINDOW tables and immutable ALPHABET/DESCENDANT forests.
