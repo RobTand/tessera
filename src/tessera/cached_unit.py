@@ -35,10 +35,11 @@ from .activation_source import ActivationSource
 from .hessian_capture import (
     HESSIAN_IDENTITY, REFERENCE_OWNER_TYPES, ReferenceHessianCollection,
 )
-from .linear_encoding import DEFAULT_CODE, DEFAULT_GROUP, DEFAULT_HALF
-from .wire_recipes import WireRecipe, served_recipe
+from .linear_encoding import DEFAULT_CODE, DEFAULT_GROUP, DEFAULT_HALF, DEFAULT_SCALE_REFIT
+from .wire_recipes import E2M1X2_SERVED_RECIPE, WireRecipe, served_recipe
 from .grammar import bresenham_rate_schedule
-from .manifest import BodyKind, ContainerClass, RotationState, body_rate_cap
+from .errors import GrammarError
+from .manifest import BodyKind, ContainerClass, RotationState, body_rate_cap, resolve_scale_grid, scale_group_weights
 from .checkpoint_identity import unique_json_pairs
 from .structure import EMBEDDING_OWNERS, STRUCTURE_DENSE, STRUCTURES
 from . import tensor_digest
@@ -170,10 +171,38 @@ def checked_source_identity(weight, source_identity) -> dict:
     return dict(source, shape=list(shape))
 
 
+def scale_identity(grid, shape, scale_refit, scale_grid, scale_group_k) -> dict:
+    """Keep the four-pass default implicit. Bind both minor-10 fields together."""
+    settings = {}
+    if scale_refit is not None:
+        if type(scale_refit) is not int or scale_refit < 0:
+            raise ValueError("scale_refit must be a nonnegative integer")
+        if scale_refit != DEFAULT_SCALE_REFIT:
+            settings["scale_refit"] = scale_refit
+    if scale_grid is not None or scale_group_k is not None:
+        try:
+            _, k, spelling = resolve_scale_grid(grid, scale_grid, scale_group_k, DEFAULT_GROUP, DEFAULT_HALF)
+        except GrammarError as error:
+            raise ValueError(str(error)) from error
+        if len(shape) != 2 or shape[0] % grid.arity or shape[1] % k:
+            raise ValueError("scale_group_k requires whole K blocks and E2M1 row pairs")
+        settings.update(scale_grid=spelling, scale_group_k=k)
+    return settings
+
+
+def _recipe(grid, q256, structure, settings):
+    recipe = served_recipe(grid, q256, structure)
+    if "scale_grid" in settings and recipe != E2M1X2_SERVED_RECIPE:
+        raise ValueError("scale_grid requires WINDOW L14 and LUT scales")
+    return {"grid": grid.name, "q256": q256, **recipe.to_config(), **settings}
+
+
 def encoding_input_identity(weight, unit_name: str, grid, q256: int, *,
                             activation: ActivationSource | None = None,
                             structure: str = STRUCTURE_DENSE,
                             source_identity: dict | None = None,
+                            scale_refit: int | None = None, scale_grid: str | None = None,
+                            scale_group_k: int | None = None,
                             row_slice: "tuple[int, int] | None" = None,
                             parent_rows: "int | None" = None) -> dict:
     """Source/H/settings identity shared by dense and projected campaign units.
@@ -203,6 +232,8 @@ def encoding_input_identity(weight, unit_name: str, grid, q256: int, *,
             raise ValueError(f"{name}: invalid row_slice {row_slice!r}")
         if weight.shape[0] != row_slice[1]:
             raise ValueError(f"{name}: weight rows {weight.shape[0]} differ from row_slice {row_slice!r}")
+    scales = scale_identity(grid, weight.shape, scale_refit, scale_grid, scale_group_k)
+    recipe = _recipe(grid, q256, structure, scales)
     source = (tensor_digest.tensor_identity(weight) if source_identity is None
               else checked_source_identity(weight, source_identity))
     calibration = None
@@ -227,8 +258,7 @@ def encoding_input_identity(weight, unit_name: str, grid, q256: int, *,
                                    row_slice=row_slice, parent_rows=parent_rows)
     return _json_copy({"schema": ENCODING_INPUT_SCHEMA, "unit": name,
                        "source": source, "calibration": calibration,
-                       "recipe": {"grid": grid.name, "q256": q256,
-                                  **served_recipe(grid, q256, structure).to_config()},
+                       "recipe": recipe,
                        "encoder_source_sha256": encoder_source_sha256(),
                        "encoder_fixture_id": encoder_fixture_id().hex()})
 
@@ -289,7 +319,9 @@ def dense_role_input_identity(identity, part, total_rows, *, input_global_scale)
 def unit_input_identity(weight, projection: dict, grid, q256: int, *,
                         activation: ActivationSource | None = None,
                         structure: str = STRUCTURE_DENSE,
-                        source_identity: dict | None = None) -> dict:
+                        source_identity: dict | None = None,
+                        scale_refit: int | None = None, scale_grid: str | None = None,
+                        scale_group_k: int | None = None) -> dict:
     """Add an explicit producer projection to the common encoding inputs.
 
     ``projection.tensor`` is the logical producer tensor name WITH ``.weight``;
@@ -309,7 +341,8 @@ def unit_input_identity(weight, projection: dict, grid, q256: int, *,
         raise ValueError("cached unit source shape disagrees with producer projection")
     identity = encoding_input_identity(weight, projection["tensor"], grid, q256,
                                        activation=activation, structure=structure,
-                                       source_identity=source_identity)
+                                       source_identity=source_identity, scale_refit=scale_refit,
+                                       scale_grid=scale_grid, scale_group_k=scale_group_k)
     return _json_copy({**identity, "schema": INPUT_SCHEMA,
                        "projection": {key: projection[key] for key in sorted(required)}})
 
@@ -386,17 +419,19 @@ class CachedUnitIdentity:
             if "row_slice" in params or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()):
                 options.update(row_slice=row_slice, parent_rows=parent_rows)
             elif row_slice is not None and (activation is None or activation.hout_diags is not None):
-                from .errors import GrammarError
                 raise GrammarError(f"{unit_name}: producer identity factory does not support weighted row slices")
         return self._derive(weight, unit_name, unit, grid, q256, activation=activation, **options)
 
     def __call__(self, weight, unit_name: str, unit, grid, q256: int, *,
-                 row_slice=None, parent_rows=None, source_identity: dict | None = None) -> dict:
+                 row_slice=None, parent_rows=None, source_identity: dict | None = None,
+                 scale_refit: int | None = None, scale_grid: str | None = None,
+                 scale_group_k: int | None = None) -> dict:
         if row_slice is not None and weight.shape[0] != row_slice[1]:
             name = ActivationSource.unit_name(unit_name)
             raise ValueError(f"{name}: weight rows {weight.shape[0]} differ from row_slice {row_slice!r}")
         args = weight, unit_name, unit, grid, q256
-        options = dict(row_slice=row_slice, parent_rows=parent_rows)
+        options = scale_identity(grid, weight.shape, scale_refit, scale_grid, scale_group_k)
+        options.update(row_slice=row_slice, parent_rows=parent_rows)
         if source_identity is not None:
             options["source_identity"] = source_identity
         if self.established != "committed":
@@ -407,8 +442,6 @@ class CachedUnitIdentity:
         return self._committed(*args, **options)
 
     def _witness_unit(self, *args, **options):
-        from .errors import GrammarError
-
         full = self._call_derive(*args, activation=self.activation, **options)
         self._settings = _json_copy(full["calibration"]["settings"])
         spliced = self._committed(*args, **options)
@@ -537,9 +570,9 @@ def _check_wire(blob: bytes, identity: dict) -> ParsedArtifact:
     # (``verify_cached_unit``), so this is the bound a producer's record is
     # checked against, not a license at export.
     admissible = STRUCTURES if projected else (STRUCTURE_DENSE,)
-    stated = [{"grid": grid.name, "q256": q256, **served_recipe(grid, q256, s).to_config()}
-              for s in admissible]
-    if recipe_spec not in stated:
+    settings = scale_identity(grid, shape, recipe_spec.get("scale_refit"),
+                              recipe_spec.get("scale_grid"), recipe_spec.get("scale_group_k"))
+    if not any(recipe_spec == _recipe(grid, q256, s, settings) for s in admissible):
         raise ValueError("cached unit recipe differs from the producer recipe")
     recipe = WireRecipe.from_config(recipe_spec)
     geometry = manifest.geometry
@@ -553,9 +586,15 @@ def _check_wire(blob: bytes, identity: dict) -> ParsedArtifact:
             rows, columns, rows * columns):
         raise ValueError("cached unit wire geometry disagrees with source projection")
     superblock = inspect.signature(build_unit_artifact).parameters["superblock"].default
-    if (geometry.group_weights, geometry.half_weights, geometry.superblock_columns) != (
-            DEFAULT_GROUP, DEFAULT_HALF, superblock):
-        raise ValueError("cached unit wire group geometry differs from the encoder defaults")
+    scale_grid = settings.get("scale_grid")
+    half = settings.get("scale_group_k", DEFAULT_HALF)
+    group = DEFAULT_GROUP if scale_grid is None else scale_group_weights(half)
+    body_recipe = None if scale_grid is None else "shaped-l14"
+    if (manifest.scale_grid, manifest.body_recipe) != (scale_grid, body_recipe):
+        raise ValueError("cached unit wire scale_grid or body_recipe differs from recipe")
+    if (geometry.group_weights, geometry.half_weights, geometry.superblock_columns) != (group, half, superblock):
+        raise ValueError("cached unit wire scale_group_k or group geometry differs from recipe")
+    profile_scales = dict(scale_grid=scale_grid, scale_group_k=half, body_recipe=body_recipe)
     if manifest.branch.root_q256 != q256 * grid.arity:
         raise ValueError("cached unit wire rung differs from the requested rung")
     if manifest.branch.rotation != RotationState.NONE or manifest.branch.container != ContainerClass.GRIDBOOK:
@@ -565,7 +604,7 @@ def _check_wire(blob: bytes, identity: dict) -> ParsedArtifact:
     code = None if recipe.body is BodyKind.WINDOW else DEFAULT_CODE
     profile = encoder_profile_id(code, rates, grid, recipe.span, recipe.scale_plane,
                                  recipe.body, recipe.window_bits, recipe.window_seed,
-                                 recipe.window_sigma, recipe.channel_sigma)
+                                 recipe.window_sigma, recipe.channel_sigma, **profile_scales)
     calibration = identity.get("calibration")
     calibrated_ldlq = (
         isinstance(calibration, dict)
@@ -581,7 +620,7 @@ def _check_wire(blob: bytes, identity: dict) -> ParsedArtifact:
         raise ValueError("cached unit wire encoder profile/rate schedule differs from recipe")
     wire_profile = encoder_profile_id(
         code, manifest.rates, grid, manifest.span, manifest.scale_plane.kind,
-        manifest.body, manifest.window_bits, *_reach_attrs(manifest))
+        manifest.body, manifest.window_bits, *_reach_attrs(manifest), **profile_scales)
     if manifest.encoder_profile_id != wire_profile:
         raise ValueError("cached unit wire recipe/reach fields disagree with encoder profile")
     if (manifest.body, manifest.span, manifest.scale_plane.kind, manifest.window_bits) != (
@@ -658,7 +697,8 @@ def _verify_cached_wire(blob: bytes, record: dict, expected_identity: dict,
     if not isinstance(observed, dict) or set(observed) != set(expected_identity):
         raise ValueError(f"{expected_identity['unit']}: cached unit input identity fields differ")
     for key, value in expected_identity.items():
-        if observed[key] != value:
+        if observed[key] != value or (key == "recipe" and
+                                      json.dumps(observed[key], sort_keys=True) != json.dumps(value, sort_keys=True)):
             raise ValueError(f"{expected_identity['unit']}: cached unit {key} identity mismatch")
     return _check_wire(blob, expected_identity)
 

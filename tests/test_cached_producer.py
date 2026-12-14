@@ -1643,3 +1643,69 @@ def test_supplied_source_is_validated_and_matches_historical_hash(monkeypatch):
     assert derive(None, *args, source_identity=short) == expected
     for producer in (None, legacy):
         assert derive(producer, w, TENSOR, _projection(), E4M3_GRID, 1024, source_identity=source) == projected
+
+
+def test_scale_identity_preserves_defaults_and_binds_gate_c(tmp_path):
+    api, derive = _api(), _exporter().cached_input_identity
+    grid = api.grid_for_name("E2M1x2")
+    weight = torch.ones(DIM, DIM)
+    args = weight, TENSOR, grid, 896
+    base = api.encoding_input_identity(*args)
+    assert base["recipe"] == dict(grid=grid.name, q256=896, **api.served_recipe(grid, 896).to_config())
+    assert json.dumps(api.encoding_input_identity(*args, scale_refit=4)) == json.dumps(base)
+    for projection in (None, _projection()):
+        def identity(**kw):
+            return derive(None, weight, TENSOR, projection, grid, 896, **kw)
+
+        assert identity(scale_refit=4) == identity()
+        for refits in range(4):
+            result = identity(scale_refit=refits)
+            assert result["recipe"].pop("scale_refit") == refits
+            assert result == identity()
+        assert identity(scale_group_k=32) == identity(scale_grid="ue4m3", scale_group_k=32)
+        assert identity(scale_grid="po2") == identity(scale_grid="po2", scale_group_k=16)
+        for bad in (dict(scale_refit=True), dict(scale_refit=-1), dict(scale_refit=4.),
+                    dict(scale_group_k=16.), dict(scale_group_k=8), dict(scale_grid="")):
+            with pytest.raises(ValueError, match="scale_"):
+                identity(**bad)
+    with pytest.raises(ValueError, match="scale_grid"):
+        api.encoding_input_identity(weight, TENSOR, E4M3_GRID, 896, scale_grid="po2")
+    with pytest.raises(ValueError, match="scale_group_k"):
+        api.encoding_input_identity(weight[:, :-1], TENSOR, grid, 896, scale_group_k=32)
+    legacy = _legacy_inputs()
+    assert derive(legacy, weight, TENSOR, None, grid, 896, scale_refit=4) == base
+    for override in (dict(scale_refit=3), dict(scale_grid="po2"), dict(scale_group_k=32)):
+        with pytest.raises(ValueError, match="scale_"):
+            derive(legacy, weight, TENSOR, None, grid, 896, **override)
+
+    h = torch.eye(DIM)
+    path = build_reference(tmp_path, H={"w1": h, "w3": h})[0]
+    source = ActivationSource.from_capture(path, canonical_capture=CANONICAL_CAPTURE)
+    with source.hessians:
+        cached = api.CachedUnitIdentity(lambda *a, **kw: derive(None, *a, **kw), source)
+        for name, refits in (("w1", 3), ("w3", 0)):
+            options = dict(scale_refit=refits, scale_grid="po2", scale_group_k=32)
+            assert cached(weight, name, None, grid, 896, **options) == api.encoding_input_identity(
+                weight, name, grid, 896, activation=source, **options)
+
+
+@pytest.mark.parametrize("k, spelling", [(16, "ue4m3"), (32, "po2"), (64, "ue4m3")])
+def test_verify_cached_minor10_rechecks_wire_even_if_record_matches(k, spelling):
+    api = _api()
+    weight = torch.randn(4, 64, generator=torch.Generator().manual_seed(3119))
+    opts = dict(grid=api.grid_for_name("E2M1x2"), q256=896, scale_refit=3,
+                scale_grid=spelling, scale_group_k=k)
+    identity = api.encoding_input_identity(weight, TENSOR, **opts)
+    blob = encode_linear(weight, name=TENSOR, **opts).blob
+    record = api.make_unit_record(blob, identity, filename="unit.tessera")
+    accepted = api.verify_cached_unit(blob, record, identity)
+    assert accepted.blob == blob
+    assert accepted.manifest.geometry.half_weights == k and accepted.manifest.scale_grid == spelling
+    default = api.encoding_input_identity(weight, TENSOR, **dict(opts, scale_refit=4))
+    with pytest.raises(ValueError, match="recipe"):
+        api.verify_cached_unit(blob, record, default)
+    for change in (dict(scale_grid="ue4m3" if spelling == "po2" else "po2"),
+                   dict(scale_group_k=16 if k != 16 else 32), dict(scale_grid=None, scale_group_k=None)):
+        wrong = api.encoding_input_identity(weight, TENSOR, **{**opts, **change})
+        with pytest.raises(ValueError, match="scale_"):
+            api.verify_cached_unit(blob, dict(record, identity=wrong), wrong)

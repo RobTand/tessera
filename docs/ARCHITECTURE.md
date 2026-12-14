@@ -8720,14 +8720,21 @@ elided. CLI receipts deliberately remain separate from that projection.
 `tessera.cached_unit` seals original dtype/shape/weight bytes, the actual
 per-unit Hessian plus capture identity and full activation settings, resolved
 recipe, encoder behavior/source identities, and the whole blob digest.
-Its `encoding_input_identity` is shared by dense and projected campaign
-callers; `unit_input_identity` adds the producer's explicit expert projection.
-Both take the unit's serving `structure` and stamp
-`export.served_recipe(grid, q256, structure)`; without one they stamp the
-research `wire_recipe` spelling unchanged (tessera#662).
-Both use the same unit-record construction and wire verifier. Expert export
-requires the projected identity; dense export uses the common encoding identity.
-Both require exact field equality against freshly supplied source and capture.
+`encoding_input_identity` covers dense units. `unit_input_identity` adds the
+producer's expert projection. Both use `served_recipe` with the requested
+structure. The default structure is dense.
+
+**Scale settings in cached receipts (tessera#3119).** The `recipe` block
+omits the default four refits. It records any other nonnegative integer
+as `scale_refit`, including zero. The refit count belongs to the producer
+receipt. The wire alone cannot establish it. A request for either minor-10
+field records both `scale_grid` and `scale_group_k`. The missing field defaults
+to `ue4m3` or K16. Without either request, the legacy recipe stays unchanged.
+
+Record creation and intake check the manifest grid, group geometry and
+`shaped-l14` profile against the recipe. Intake also compares the complete
+receipt with the requested inputs. A historical producer must support
+and record all requested overrides.
 For immutable bytes, the verifier keeps the parsed container while its
 `AcceptedUnit` handle lives. The accepted-wire reader checks the handle and
 the bytes object against private verifier state. It isolates the checked

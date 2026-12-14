@@ -2500,7 +2500,8 @@ def pack_cached_expert_unit(blob: bytes, record: dict, expected_identity: dict, 
 
 def cached_input_identity(producer, weight, unit_name, unit, grid, q256, *,
                           activation=None, row_slice=None, parent_rows=None, source_plane_sha256=None,
-                          source_identity: dict | None = None):
+                          source_identity: dict | None = None, scale_refit: int | None = None,
+                          scale_grid: str | None = None, scale_group_k: int | None = None):
     """Derive original inputs under the exact producer that wrote the receipt.
 
     The structure is the one this exporter serves the unit AS: a projected
@@ -2530,11 +2531,19 @@ def cached_input_identity(producer, weight, unit_name, unit, grid, q256, *,
     kwargs = {"activation": activation}
     params = inspect.signature(derive).parameters
     if producer is None:
-        kwargs["source_identity"] = source_identity
-    elif source_identity is not None:
-        source_identity = cached_unit.checked_source_identity(weight, source_identity)
-        if "source_identity" in params or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()):
-            kwargs["source_identity"] = source_identity
+        kwargs.update(source_identity=source_identity, scale_refit=scale_refit,
+                      scale_grid=scale_grid, scale_group_k=scale_group_k)
+    else:
+        scales = cached_unit.scale_identity(grid, weight.shape, scale_refit, scale_grid, scale_group_k)
+        variadic = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+        for key, value in scales.items():
+            if key not in params and not variadic:
+                raise ValueError(f"{unit_name}: historical producer does not support {key}")
+            kwargs[key] = value
+        if source_identity is not None:
+            source_identity = cached_unit.checked_source_identity(weight, source_identity)
+            if "source_identity" in params or variadic:
+                kwargs["source_identity"] = source_identity
     if "structure" in params:
         kwargs["structure"] = structure
     elif served_recipe(grid, q256, structure) != served_recipe(grid, q256):
@@ -2551,8 +2560,12 @@ def cached_input_identity(producer, weight, unit_name, unit, grid, q256, *,
                 f"{unit_name}: the historical producer that wrote this receipt does not support "
                 "weighted dense row slices")
     identity = derive(weight, unit_name if unit is None else unit, original_grid, q256, **kwargs)
-    if producer is not None and source_identity is not None and identity["source"] != source_identity:
-        raise ValueError(f"{unit_name}: source_identity differs from the producer's digest")
+    if producer is not None:
+        if source_identity is not None and identity["source"] != source_identity:
+            raise ValueError(f"{unit_name}: source_identity differs from the producer's digest")
+        for key, value in scales.items():
+            if identity["recipe"].get(key) != value:
+                raise ValueError(f"{unit_name}: historical producer did not bind {key}")
     if source_plane_sha256 is not None:
         identity["source"]["plane_sha256"] = source_plane_sha256
     return identity

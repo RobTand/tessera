@@ -73,7 +73,7 @@ from .diagonals import (
     undo_diagonals,
 )
 from .manifest import (E2M1X2_SERVED_WINDOW_BITS, IDENTITY_V1, PO2_LUT, WINDOW_BITS_MAX,
-                       BodyKind, RotationState, ScalePlaneKind, scale_group_weights)
+                       BodyKind, RotationState, ScalePlaneKind, resolve_scale_grid)
 from .errors import GrammarError, NonFiniteWindowCost
 from .window_cost import WindowCost, require_window_chunk, traceback_dtype, traceback_row_bytes, window_chunk
 from .grammar import require_release_defined, require_scale_groups
@@ -3667,12 +3667,11 @@ def _encode_unit_steps(
     if scale_plane is ScalePlaneKind.MX:
         require_mx_grid(grid, purpose="the MX scale plane")
     if scale_grid is not None:
-        if scale_grid not in ("po2", "ue4m3"):
-            raise GrammarError(f"unknown scale_grid {scale_grid!r}")
-        if (grid.name != "E2M1x2" or scale_plane is not ScalePlaneKind.LUT or body is not BodyKind.WINDOW
+        resolve_scale_grid(grid, scale_grid, None, group, half)
+        if (scale_plane is not ScalePlaneKind.LUT or body is not BodyKind.WINDOW
                 or window_bits != E2M1X2_SERVED_WINDOW_BITS):
             raise GrammarError("scale_grid requires E2M1x2 with a WINDOW L14 body and LUT scales")
-        if group != scale_group_weights(half) or cols % half:
+        if cols % half:
             raise GrammarError("scale_group_k requires whole K blocks and matching group_weights")
         if scale_grid == "po2" and (refit_lut_exact or _LUT_LANDING != "table"):
             raise GrammarError("po2 has a fixed LUT and uses exact power-of-two refits")
