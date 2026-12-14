@@ -1,55 +1,27 @@
-"""The opt-in Rust engine behind :mod:`tessera.alphabet`.
+"""Opt-in Rust alphabet engine. Only producers and tests install it.
 
-Nothing in the package imports this module.  The dependency points down:
-this module imports ``alphabet`` and installs an :class:`Engine` through
-``alphabet.set_alphabet_engine``.  So no module that ``tessera.serving``
-reaches can map the library into a serving process, which is what
-``tests/test_serving_native_extensions.py`` checks.  A producer, a benchmark
-or a test opts in::
-
-    from tessera import _alphabet_rs
-    _alphabet_rs.enable()               # TESSERA_ALPHABET_RS + TESSERA_ALPHABET_RS_SHA256
-    with _alphabet_rs.use_alphabet_rs():
-        ...                             # engine for this thread or task, then the previous one
-
-**The load fails closed.**  The path and its SHA-256 pin are a pair: both are
-required, and both are validated before any file is opened.  The path must be
-absolute, with no NUL, ``.``, ``..``, empty or leading ``//`` component.  The
-walk opens every directory with ``O_DIRECTORY | O_NOFOLLOW`` and the leaf with
-``O_NOFOLLOW | O_NONBLOCK``, so a symlink anywhere on the path, or a FIFO at
-the leaf, is refused.  Each descriptor is closed by its own ``finally``, so an
-exception at any point, ``KeyboardInterrupt`` included, leaves none open.  The
-leaf must be a regular file.  It is read and hashed once from that descriptor.
-``dlopen`` reads exactly those bytes from a sealed ``memfd`` (no write, grow,
-shrink or further seal), which the engine keeps open; no file is written.  A
-library
-whose ABI version differs, or an interpreter whose ``sum()`` is not the
-compensated one the engine reproduces (CPython < 3.12), is refused.
-
-An :class:`Engine` method returns ``None`` for any input the engine cannot
-reproduce bit for bit: a sequence that is not a list or tuple of exact
-``float``, a non-finite value, or an intermediate where CPython raises.  The
-Python reference in ``alphabet`` then runs and raises or returns exactly as it
-always did.
+Use enable() for a process or use_alphabet_rs() for one context. The loader
+checks the path, digest, ABI and interpreter before it returns an engine.
+The Python alphabet handles inputs that the engine declines.
 """
 
 from __future__ import annotations
 
 import ctypes
 import hashlib
-import os
 import fcntl
-import re
+import os
 import stat
+import sys
 import threading
 from array import array
 from contextlib import contextmanager
 
-from . import alphabet
+from . import _rust_library as rust, alphabet
 
 PATH_ENV, PIN_ENV = "TESSERA_ALPHABET_RS", "TESSERA_ALPHABET_RS_SHA256"
 ABI_VERSION = 1
-_PIN = re.compile(r"[0-9a-f]{64}")
+SOURCE_SHA256 = "0975b8b6ab5beaea3b3debf7a56da22c351f5550be7ef0b9da057da40d0e61f8"
 _OK, _REFUSED = 0, 1
 _SIZE, _PTR, _F64, _I32 = ctypes.c_size_t, ctypes.c_void_p, ctypes.c_double, ctypes.c_int32
 #: The largest value each integer ABI type carries.  A larger Python int would wrap at the boundary.
@@ -87,7 +59,7 @@ def _request(path, pin) -> "tuple[list[str], str]":
             f"{PATH_ENV} names no library" + (f" although {PIN_ENV} is set" if pin else ""))
     if not pin.strip():
         raise AlphabetEngineError(f"{PIN_ENV} is required with {PATH_ENV}: a library is loaded only by digest")
-    if not _PIN.fullmatch(pin):
+    if not rust.PIN.fullmatch(pin):
         raise AlphabetEngineError(f"{PIN_ENV} must be 64 lowercase hex digits, got {pin!r}")
     if path != path.strip() or not path.startswith("/") or path.startswith("//"):
         raise AlphabetEngineError(f"{PATH_ENV} must be an absolute path without leading '//' or whitespace: {path!r}")
@@ -185,10 +157,12 @@ def _check(lib: ctypes.CDLL, path: str) -> ctypes.CDLL:
 
 
 def load(path: "str | None" = None, sha256: "str | None" = None) -> "Engine":
-    """The engine at ``path`` (default ``$TESSERA_ALPHABET_RS``) whose bytes hash to ``sha256``.
-
-    ``sha256`` defaults to ``$TESSERA_ALPHABET_RS_SHA256``.  Nothing is installed.
-    """
+    """Explicit arguments select a library. Otherwise try the package, checkout and environment."""
+    if path is None and sha256 is None:
+        selected = rust.locate(__file__, "tessera-alphabet-rs", SOURCE_SHA256, ABI_VERSION,
+                               lambda name: _read(name.split("/")[1:], name), AlphabetEngineError)
+        if selected:
+            path, sha256 = selected
     parts, pin = _request(path, sha256)
     shown = "/" + "/".join(parts)
     with _LOCK:
@@ -197,17 +171,20 @@ def load(path: "str | None" = None, sha256: "str | None" = None) -> "Engine":
         if digest != pin:
             raise AlphabetEngineError(f"{shown} hashes to {digest}, not the pinned {PIN_ENV}={pin}")
         if digest not in _LOADED:
-            memfd = _sealed(data, digest)
+            memfd = None
             try:
-                try:
-                    lib = ctypes.CDLL(f"/proc/self/fd/{memfd}")
-                except OSError as error:
-                    raise AlphabetEngineError(f"{shown} (sha256 {digest}) does not load: {error}") from None
-                engine = Engine(_check(lib, shown), digest, memfd)
-            except BaseException:
-                os.close(memfd)
-                raise
-            _LOADED[digest] = engine
+                if sys.platform == "darwin":
+                    lib = rust.load_dylib(data, shown, _check)
+                else:
+                    memfd = _sealed(data, digest)
+                    try:
+                        lib = _check(ctypes.CDLL(f"/proc/self/fd/{memfd}"), shown)
+                    except BaseException:
+                        os.close(memfd)
+                        raise
+            except (OSError, AttributeError) as error:
+                raise AlphabetEngineError(f"{shown} (sha256 {digest}) does not load: {error}") from error
+            _LOADED[digest] = Engine(lib, digest, memfd)
         return _LOADED[digest]
 
 
@@ -269,7 +246,7 @@ def _depth(depth) -> bool:
 class Engine:
     """The loaded library, behind the call shapes ``alphabet`` dispatches to."""
 
-    def __init__(self, lib: ctypes.CDLL, sha256: str, memfd: int):
+    def __init__(self, lib: ctypes.CDLL, sha256: str, memfd: int | None):
         #: ``memfd`` is the sealed descriptor ``lib`` was loaded from; the engine owns it.
         self.lib, self.sha256, self.memfd = lib, sha256, memfd
 

@@ -1,10 +1,4 @@
-"""``tessera.native_wire``'s BODY and window engines against the Python reference.
-
-Every test here runs whether or not an engine is loaded, and counts
-the engine calls that returned OK: none without a library, every eligible one
-with it.  Without that count a parity test with no library compares Python
-with Python and proves nothing.
-"""
+"""Compare the Rust BODY and window engines with independent CPU oracles."""
 
 import contextlib
 import os
@@ -15,7 +9,8 @@ import sys
 import pytest
 import torch
 
-from _wire_rs_fixtures import calls, enabled, served  # noqa: F401
+from _wire_reference import reference_engines as _reference
+from _wire_rs_fixtures import calls, served  # noqa: F401
 from tessera import native_wire
 
 
@@ -27,17 +22,6 @@ def _random_body(rng, rates, span, rows):
     widths = torch.tensor([[r + (p > 0) if r else 0 for p in range(span)] for r in rates]).T
     width = widths[torch.arange(rows) % span]
     return (torch.randint(0, 1 << 9, (rows, len(rates)), generator=rng) & ((1 << width) - 1)).to(torch.uint8)
-
-
-@contextlib.contextmanager
-def _reference():
-    """Run the body with every hook unregistered: the Python reference."""
-    real = native_wire.engine
-    native_wire.engine = lambda: None
-    try:
-        yield
-    finally:
-        native_wire.engine = real
 
 
 #: Rates, span and rows: mixed and zero rates, a span the TCQ body uses, rows
@@ -55,7 +39,7 @@ _BODY_CASES = [
 
 
 @pytest.mark.parametrize("rates, span, rows", _BODY_CASES)
-def test_body_pack_and_unpack_match_the_reference(enabled, served, rates, span, rows):
+def test_body_pack_and_unpack_match_the_reference(served, rates, span, rows):
     from tessera.wire import pack_body, unpack_body
 
     rng = torch.Generator().manual_seed(rows * 131 + span)
@@ -72,7 +56,7 @@ def test_body_pack_and_unpack_match_the_reference(enabled, served, rates, span, 
 
 
 @pytest.mark.parametrize("rates, span, rows", [((9, 12, 3, 20, 31), 1, 21), ((9, 4, 15, 30), 2, 18)])
-def test_wide_fields_pack_like_the_reference(enabled, served, rates, span, rows):
+def test_wide_fields_pack_like_the_reference(served, rates, span, rows):
     """Fields wider than a byte: the engine packs them from int64; the unpack stays Python."""
     from tessera.wire import pack_body, unpack_body
 
@@ -86,7 +70,7 @@ def test_wide_fields_pack_like_the_reference(enabled, served, rates, span, rows)
     assert served == calls(twr_pack_body_i64=1)
 
 
-def test_a_zero_rate_above_span_one_is_refused_before_any_engine(enabled, served):
+def test_a_zero_rate_above_span_one_is_refused_before_any_engine(served):
     """tessera#2663: ``pack_body`` wrote a zero-rate column's labels and
     ``unpack_body`` read none; both now refuse it, so no engine is reached."""
     from tessera.errors import GrammarError
@@ -103,7 +87,7 @@ def test_a_zero_rate_above_span_one_is_refused_before_any_engine(enabled, served
 
 @pytest.mark.parametrize("value, message", [(16, "value out of range for a 4-bit field"),
                                             (-1, "value out of range for a 4-bit field")])
-def test_a_body_value_that_does_not_fit_raises_the_reference_message(enabled, served, value, message):
+def test_a_body_value_that_does_not_fit_raises_the_reference_message(served, value, message):
     from tessera.errors import GrammarError
     from tessera.wire import pack_body
 
@@ -126,7 +110,7 @@ def _window_unit(rng, rates, window_bits, rows, start):
     ((4,) * 40, 12, 300), ((3, 4, 3, 5, 8, 1), 8, 257), ((6, 5) * 20, 14, 513), ((1, 2), 3, 9)])
 @pytest.mark.parametrize("with_start", [False, True])
 @pytest.mark.parametrize("code_dtype", [torch.uint8, torch.int32])
-def test_window_codes_match_the_reference(enabled, served, rates, window_bits, rows, with_start, code_dtype):
+def test_window_codes_match_the_reference(served, rates, window_bits, rows, with_start, code_dtype):
     from tessera.decode import _replay_window_codes
 
     rng = torch.Generator().manual_seed(window_bits * 1000 + rows)
@@ -141,7 +125,7 @@ def test_window_codes_match_the_reference(enabled, served, rates, window_bits, r
     assert served == calls(**{symbol: 1})
 
 
-def test_a_window_rate_outside_the_window_raises_the_reference_message(enabled, served):
+def test_a_window_rate_outside_the_window_raises_the_reference_message(served):
     from tessera.decode import _replay_window_codes
     from tessera.errors import GrammarError
 
@@ -171,7 +155,7 @@ _Q256 = {"E2M1x2": 512, "E4M3": 1536, "BF16": 768}
 
 
 @pytest.mark.parametrize("grid, recipe", list(_families()))
-def test_encode_read_and_shard_are_identical_with_the_engines(enabled, served, grid, recipe):
+def test_encode_read_and_shard_are_identical_with_the_engines(served, grid, recipe):
     """Encode, parse, decode, slice and re-serialize a unit with the engines and without."""
     from tessera.alphabet import grid_for_name
     from tessera.export import encode_linear_planes
@@ -212,17 +196,14 @@ def test_encode_read_and_shard_are_identical_with_the_engines(enabled, served, g
     assert torch.equal(got[2], got[4])
     window = served["twr_window_codes_u8"] + served["twr_window_codes_i32"]
     packed = served["twr_pack_body_u8"] + served["twr_pack_body_i64"]
-    if enabled:
-        assert served["twr_unpack_body"] > 0 and packed > 0
-        assert (window > 0) is (manifest.body is BodyKind.WINDOW)
-    else:
-        assert served == calls()
+    assert served["twr_unpack_body"] > 0 and packed > 0
+    assert (window > 0) is (manifest.body is BodyKind.WINDOW)
 
 
 # -- the bridge marshals only what the reference would read the same way ------
 
 
-def test_a_rate_list_that_does_not_match_the_plane_declines(enabled, served):
+def test_a_rate_list_that_does_not_match_the_plane_declines(served):
     """The bridge marshals its own snapshot of the rates and checks it against the plane."""
     from tessera import native_wire
 
@@ -241,7 +222,7 @@ def _unaligned(values: torch.Tensor) -> torch.Tensor:
     return view
 
 
-def test_unaligned_cpu_tensors_are_served(enabled, served):
+def test_unaligned_cpu_tensors_are_served(served):
     """A valid CPU tensor at an unaligned address is copied, never refused as a bad argument."""
     from tessera.decode import _replay_window_codes
     from tessera.wire import pack_body
@@ -261,17 +242,9 @@ def test_unaligned_cpu_tensors_are_served(enabled, served):
     assert served == calls(twr_pack_body_i64=1, twr_window_codes_i32=1)
 
 
-def _outcome(call):
-    """``call()``'s value, or the type and message of what it raised."""
-    try:
-        return call()
-    except Exception as exc:  # the reference's own refusal is the outcome compared
-        return type(exc), str(exc)
-
-
 @pytest.mark.parametrize("case", ["table_2d", "table_long", "start_2d", "start_scalar", "rate_huge"])
-def test_shapes_and_ints_the_reference_reads_differently_decline(enabled, served, case):
-    """Tables and start states of other shapes, and rates beyond int64, go to the reference."""
+def test_invalid_window_shapes_and_rates_fail_closed(served, case):
+    from tessera.errors import GrammarError
     from tessera.decode import _replay_window_codes
 
     rng = torch.Generator().manual_seed(21)
@@ -288,27 +261,20 @@ def test_shapes_and_ints_the_reference_reads_differently_decline(enabled, served
         unit.initial_state = torch.tensor([7])
     else:
         unit.rates = (4, 2**70, 4)
-    with _reference():
-        want = _outcome(lambda: _replay_window_codes(unit, table, torch.uint8))
-    got = _outcome(lambda: _replay_window_codes(unit, table, torch.uint8))
-    if isinstance(want, torch.Tensor):
-        assert isinstance(got, torch.Tensor) and got.shape == want.shape and torch.equal(got, want)
-    else:
-        assert got == want
+    with pytest.raises(GrammarError, match="rate|table|start"):
+        _replay_window_codes(unit, table, torch.uint8)
     assert served == calls()
 
 
 _FORK = """
 import os, sys, warnings
 import torch
-import _wire_rs_fixtures
 from tessera import native_wire
 from tessera.wire import pack_body, unpack_body
 
 served = []
 real = native_wire._call
 native_wire._call = lambda lib, name, *args: served.append(real(lib, name, *args)) or served[-1]
-enabled = native_wire.engine() is not None
 rates, rows = (4,) * 300, 512
 body = torch.randint(0, 16, (rows, 300), generator=torch.Generator().manual_seed(8), dtype=torch.uint8)
 plane = pack_body(body, rates, 1)  # the parent's pool exists, with live workers, from here on
@@ -318,13 +284,13 @@ with warnings.catch_warnings():
 if pid == 0:
     before = sum(served)
     ok = torch.equal(unpack_body(plane, rates, rows, "cpu", 1), body) and pack_body(body, rates, 1) == plane
-    os._exit(0 if ok and sum(served) - before == 2 * enabled else 1)
+    os._exit(0 if ok and sum(served) - before == 2 else 1)
 _, status = os.waitpid(pid, 0)
-sys.exit(os.waitstatus_to_exitcode(status) or (sum(served) != enabled))
+sys.exit(os.waitstatus_to_exitcode(status) or (sum(served) != 1))
 """
 
 
-def test_a_forked_child_runs_the_engines(enabled):
+def test_a_forked_child_runs_the_engines():
     """A child forked while the parent's pool has live workers builds its own pool instead of
     waiting on workers that do not exist in the child, and both are served by the engines."""
     env = dict(os.environ, RAYON_NUM_THREADS="2", PYTHONPATH=os.pathsep.join(sys.path))
@@ -342,8 +308,8 @@ def test_a_forked_child_runs_the_engines(enabled):
 
 
 @pytest.mark.parametrize("rates, span, rows", [c for c in _BODY_CASES if len(c[0]) <= 40])
-def test_both_body_paths_match_the_bit_by_bit_oracle(enabled, rates, span, rows):
-    import _wire_oracles as oracle
+def test_both_body_paths_match_the_bit_by_bit_oracle(rates, span, rows):
+    import _wire_reference as oracle
 
     from tessera.wire import pack_body, unpack_body
 
@@ -357,8 +323,8 @@ def test_both_body_paths_match_the_bit_by_bit_oracle(enabled, rates, span, rows)
 
 
 @pytest.mark.parametrize("with_start", [False, True])
-def test_both_window_paths_match_the_bit_by_bit_oracle(enabled, with_start):
-    import _wire_oracles as oracle
+def test_both_window_paths_match_the_bit_by_bit_oracle(with_start):
+    import _wire_reference as oracle
 
     from tessera.decode import _replay_window_codes
 
@@ -421,3 +387,35 @@ def test_a_child_forked_while_another_thread_holds_the_engine_lock_still_runs():
         proc.wait()
         pytest.fail("the forked child waited on an engine lock held by a thread that is not there")
     assert code == 0
+
+
+def test_cpu_paths_never_recover_from_a_decline(monkeypatch):
+    from tessera.decode import _replay_window_codes
+    from tessera.errors import GrammarError
+    from tessera.wire import pack_body, unpack_body
+
+    unit = _window_unit(torch.Generator().manual_seed(14), (2,), 2, 1, None)
+    for name in ("pack_body", "unpack_body", "window_codes"):
+        monkeypatch.setattr(native_wire, name, lambda *args: None)
+    for call in (lambda: pack_body(unit.body_bits, unit.rates),
+                 lambda: unpack_body(b"\x00", unit.rates, 1),
+                 lambda: _replay_window_codes(unit, torch.arange(4), torch.uint8)):
+        with pytest.raises((GrammarError, native_wire.WireEngineError), match="declined"):
+            call()
+
+
+def test_cpu_width_limits_and_normalization(served):
+    from tessera.decode import _replay_window_codes
+    from tessera.errors import GrammarError
+    from tessera.wire import pack_body
+
+    unit = _window_unit(torch.Generator().manual_seed(12), (2,), 2, 2, None)
+    unit.body_bits = torch.tensor([[1], [2]], dtype=torch.int16)
+    assert pack_body(unit.body_bits, unit.rates) == b"\x60"
+    assert _replay_window_codes(unit, torch.arange(4), torch.uint8).tolist() == [[1], [2]]
+    assert served == calls(twr_pack_body_i64=1, twr_window_codes_u8=1)
+    with pytest.raises(GrammarError, match="32"):
+        pack_body(unit.body_bits, (33,))
+    unit.window_bits = native_wire._MAX_WINDOW_BITS + 1
+    with pytest.raises(GrammarError, match="window"):
+        _replay_window_codes(unit, torch.arange(4), torch.uint8)

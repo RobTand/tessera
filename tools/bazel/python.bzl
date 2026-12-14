@@ -34,6 +34,8 @@ def _unique(labels):
     return list(unique.values())
 
 def ts_py_library(name, srcs, deps = [], data = [], **kwargs):
+    if native.package_name() == "src/tessera" and name == "native_wire":
+        data = data + ["//tools/bazel:wire_rust_bin"]
     py_library(name = name, srcs = srcs, deps = deps, data = data, **kwargs)
 
 def ts_py_test(name, path, library, lane, args = [], tags = [], deps = [], data = [], **kwargs):
@@ -45,6 +47,9 @@ def ts_py_test(name, path, library, lane, args = [], tags = [], deps = [], data 
     kernels with it at run time.
     """
     extra = TEST_INPUTS.get("//%s:%s" % (native.package_name(), name.removesuffix(".bytes")))
+    if name.removesuffix(".bytes") == "test_platform_wheel":
+        deps = deps + [requirement("setuptools")]
+        data = data + ["//src/tessera:files", "//:MANIFEST.in", "//:README.md", "//:LICENSE"]
     extra_tags, exec_properties, env = nonhermetic(name)
     rust = getattr(extra, "rust", [])
     if rust:

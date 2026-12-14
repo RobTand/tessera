@@ -14,6 +14,7 @@ import numpy as np
 import pytest
 import torch
 
+from _wire_reference import reference_pack_body
 from tessera.alphabet import SERIALISABLE_GRIDS, build_forest
 from tessera.container import parse
 from tessera.decode import materialize_nvfp4, reconstruct_unit
@@ -1023,20 +1024,6 @@ def test_every_grid_the_fused_decode_reaches_still_fits_its_bytes():
 # --------------------------------------------------- pack_body, whole-plane
 
 
-def _body_by_column(body, rates, span):
-    """``pack_body``'s definition: one ``_column_to_bits`` stream per column,
-    column-major.  The packer became one expression over the plane on
-    2026-09-11 so the encode thread stops spending ~1 s per batch here with
-    the device idle; this is what it must still equal, bit for bit."""
-    from tessera.wire import _column_to_bits
-
-    array = body.numpy()
-    chunks = [_column_to_bits(array[:, j], rates[j], span) for j in range(len(rates))]
-    return np.packbits(
-        np.concatenate(chunks) if chunks else np.zeros(0, np.uint8), bitorder="big"
-    ).tobytes()
-
-
 @pytest.mark.parametrize("device", ["cpu", "cuda"])
 @pytest.mark.parametrize("span", [1, 2, 4])
 @pytest.mark.parametrize("q256", [640, 832, 1088, 1600, 2304])
@@ -1057,7 +1044,7 @@ def test_the_body_packer_equals_its_per_column_definition(span, q256, device):
     ], dim=1)
     assert body.shape == (rows, cols)
     blob = pack_body(body.to(device), rates, span)
-    assert blob == _body_by_column(body, rates, span)
+    assert blob == reference_pack_body(body, rates, span)
     assert torch.equal(unpack_body(blob, rates, rows, span=span), body)
 
 
@@ -1069,7 +1056,7 @@ def test_the_body_packer_holds_wide_words_and_ragged_rates():
     rates = (0, 3, 11, 1, 17, 0, 9, 9, 2)
     rows = 12
     body = torch.stack([torch.randint(0, 1 << r, (rows,)) for r in rates], dim=1)
-    assert pack_body(body, rates) == _body_by_column(body, rates, 1)
+    assert pack_body(body, rates) == reference_pack_body(body, rates, 1)
     assert torch.equal(unpack_body(pack_body(body, rates), rates, rows), body)
     assert pack_body(torch.zeros(rows, 3, dtype=torch.long), (0, 0, 0)) == b""
     assert pack_body(torch.zeros(0, 3, dtype=torch.long), (4, 5, 4)) == b""

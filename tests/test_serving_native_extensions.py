@@ -618,6 +618,12 @@ def test_every_native_load_reachable_from_serving_is_declared():
     assert not unreadable, (
         f"cannot statically read the module name at {unreadable}; a JIT loader that hides its "
         "name from a reader hides it from every consumer of this contract")
+    # The Linux registry describes /proc/self/maps. Verify the one macOS load
+    # separately, including its platform guard. Every other site needs a row.
+    tree = ast.parse((SRC / "tessera/_rust_library.py").read_text())
+    guard, = (node for node in ast.walk(tree) if isinstance(node, ast.If)
+              and ast.unparse(node.test) == "sys.platform == 'darwin'")
+    sites.remove({"module": "tessera._rust_library", "line": guard.body[0].lineno, "name": "engine.dylib"})
     undeclared = _undeclared(sites, _declared_libraries())
     assert not undeclared, (
         f"{undeclared} is loadable from tessera.serving and is not in "

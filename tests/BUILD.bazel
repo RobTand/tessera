@@ -321,9 +321,13 @@ ts_py_library(
 )
 
 ts_py_library(
-    name = "_wire_oracles",
+    name = "_wire_reference",
     srcs = [
-        "_wire_oracles.py",
+        "_wire_reference.py",
+    ],
+    deps = [
+        "//src/tessera:__init__",
+        "//src/tessera:native_wire",
     ],
 )
 
@@ -3161,7 +3165,7 @@ ts_py_library(
         "_short_conv.py",
         "_tautology.py",
         "_tied_vocab.py",
-        "_wire_oracles.py",
+        "_wire_reference.py",
         "_wire_rs_fixtures.py",
         "accounting_source_support.py",
         "artifact_fixtures.py",
@@ -3547,6 +3551,7 @@ ts_py_library(
         "test_plan_from_layer_config.py",
         "test_plane_layout.py",
         "test_plane_promotion.py",
+        "test_platform_wheel.py",
         "test_pm_timing_timeout.py",
         "test_pq2459_fixture_export.py",
         "test_priced_inputs_snapshot.py",
@@ -11307,6 +11312,7 @@ ts_py_library(
         "//src/tessera:__init__.py",
         "//src/tessera:_alphabet_rs.py",
         "//src/tessera:_encode_tables.py",
+        "//src/tessera:_rust_library.py",
         "//src/tessera:activation_operators.py",
         "//src/tessera:activation_source.py",
         "//src/tessera:alphabet.py",
@@ -11548,7 +11554,7 @@ ts_py_library(
         "_short_conv.py",
         "_tautology.py",
         "_tied_vocab.py",
-        "_wire_oracles.py",
+        "_wire_reference.py",
         "_wire_rs_fixtures.py",
         "accounting_source_support.py",
         "artifact_fixtures.py",
@@ -11933,6 +11939,7 @@ ts_py_library(
         "test_plan_from_layer_config.py",
         "test_plane_layout.py",
         "test_plane_promotion.py",
+        "test_platform_wheel.py",
         "test_pm_timing_timeout.py",
         "test_pq2459_fixture_export.py",
         "test_priced_inputs_snapshot.py",
@@ -16563,6 +16570,7 @@ ts_py_library(
         "//src/tessera:trellis",
         "//src/tessera:unit_codec",
         "//src/tessera:wire",
+        ":_wire_reference",
     ],
 )
 
@@ -17838,6 +17846,51 @@ ts_py_library(
         "//src/tessera:encode",
         "//src/tessera:errors",
         "//src/tessera:export",
+    ],
+)
+
+ts_py_test(
+    name = "test_platform_wheel",
+    path = "tests/test_platform_wheel.py",
+    library = ":test_platform_wheel_lib",
+    data = [
+        "//:files/rust/crates/tessera-alphabet-rs",
+        "//:files/rust/crates/tessera-wire-rs",
+    ],
+    lane = "torch",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_test(
+    name = "test_platform_wheel.bytes",
+    path = "tests/test_platform_wheel.py",
+    library = ":test_platform_wheel_lib",
+    data = [
+        "//:files/rust/crates/tessera-alphabet-rs",
+        "//:files/rust/crates/tessera-wire-rs",
+    ],
+    lane = "bytes",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_library(
+    name = "test_platform_wheel_lib",
+    srcs = [
+        "test_platform_wheel.py",
+    ],
+    deps = [
+        "//src/tessera:__init__",
+        "//src/tessera:native_wire",
+        "//tools:__init__",
+        "//tools:build_platform_wheel",
+        "//tools:build_rust_engines",
+        "//tools:check_wheel",
     ],
 )
 
@@ -25847,6 +25900,7 @@ ts_py_library(
     ],
     deps = [
         "//src/tessera:__init__",
+        "//src/tessera:_rust_library",
         "//src/tessera:kernel_window_gemv",
         "//src/tessera:native_identity",
         "//src/tessera:native_window_moe",
@@ -32151,7 +32205,6 @@ ts_py_library(
         "//src/tessera:grammar",
         "//src/tessera:layout",
         "//src/tessera:manifest",
-        "//src/tessera:native_wire",
         "//src/tessera:planes",
         "//src/tessera:wire",
     ],
@@ -32179,6 +32232,7 @@ ts_py_library(
         "//src/tessera:unit_artifact",
         "//src/tessera:unit_codec",
         "//src/tessera:wire",
+        ":_wire_reference",
     ],
 )
 
@@ -32213,6 +32267,7 @@ ts_py_library(
         "//src/tessera:__init__",
         "//src/tessera:errors",
         "//src/tessera:wire",
+        ":_wire_reference",
     ],
 )
 
@@ -32298,7 +32353,7 @@ ts_py_library(
         "//src/tessera:trellis",
         "//src/tessera:unit_artifact",
         "//src/tessera:wire",
-        ":_wire_oracles",
+        ":_wire_reference",
         ":_wire_rs_fixtures",
     ],
 )
@@ -32332,8 +32387,10 @@ ts_py_library(
     ],
     deps = [
         "//src/tessera:__init__",
+        "//src/tessera:errors",
         "//src/tessera:native_wire",
         "//src/tessera:scale_codec",
+        ":_wire_reference",
         ":_wire_rs_fixtures",
     ],
 )

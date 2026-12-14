@@ -112,10 +112,14 @@ No target reads a `Cargo.toml` or a `Cargo.lock`: the hubs do. Thus a change to 
 `//tools/bazel:rust_bins` holds the four artifacts and a manifest of their runfiles paths and SHA-256 digests.
 A test with a `rust` list in `tools/bazel/test_inputs.bzl` gets them as data.
 For each crate in that list, `tools/bazel/runtime.py` sets the variable that names the artifact and the `_SHA256` variable that pins it: `TESSERA_ALPHABET_RS`, `TESSERA_GRAPH_RS`, `TESSERA_SRCDEPS_RS` and `TESSERA_WIRE_RS_BUILT`.
-A test gets only the engines that it compares, so the Python reference of one engine does not run through a different engine.
-`native_wire` loads only its pinned library and has no variable for a second build. Thus `tests/_wire_rs_fixtures.py` loads the library that `TESSERA_WIRE_RS_BUILT` names with `native_wire.load`, as the engine of the test process. `PINNED` stays the published pin, so the serving contract validates.
+Every test that reaches `native_wire` also gets `//tools/bazel:wire_rust_bin`.
+This target builds only the wire cdylib. The runner resolves its real path and exports
+`TESSERA_WIRE_RS_BUILT` and `TESSERA_WIRE_RS_BUILT_SHA256` in both lanes.
+The production loader verifies the build. The parity fixture counts calls to its symbols.
+The published fleet pins stay unchanged.
 
-The runner sets `TESSERA_RUST_ENGINES=required` for every test. With it, a parity test that has no engine fails. Without it, as in a local run, the test skips.
+The runner sets `TESSERA_RUST_ENGINES=required` for opt-in parity tests.
+The wire tests require a library in every environment.
 
 ## Full shard plans
 

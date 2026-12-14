@@ -24,6 +24,7 @@ ts_py_library(
     ],
     deps = [
         ":__init__",
+        ":_rust_library",
         ":alphabet",
     ],
 )
@@ -94,6 +95,13 @@ ts_py_library(
         ":grammar",
         ":manifest",
         ":trellis",
+    ],
+)
+
+ts_py_library(
+    name = "_rust_library",
+    srcs = [
+        "_rust_library.py",
     ],
 )
 
@@ -1303,6 +1311,10 @@ ts_py_library(
     name = "native_wire",
     srcs = [
         "native_wire.py",
+    ],
+    deps = [
+        ":__init__",
+        ":_rust_library",
     ],
 )
 
