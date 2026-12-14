@@ -233,6 +233,20 @@ def test_map_and_class_projection():
         ep_map_from_layer(None, 7, 4, 0, 2)
 
 
+def test_reordered_single_class_prices_the_rdna_inverse():
+    scheme, _ = checkpoint("nvfp4")
+    layouts = [dict(expert=e, group=group, projection=name, rows=rows, cols=cols, rates=(8,) * cols,
+                    window_bits=14, table_sha256="0" * 64)
+               for e in range(EXPERTS) for group, _, _, name, rows, cols in ROLES]
+    fields = dict(backend="gfx1201", ep_size=2, expert_classes=[dict(scheme["expert_classes"][-1], start=0)],
+                  native_library=routed_native_library(scheme["family"], scheme, "experts"))
+    units, stack = routed_stack_resident_bytes(scheme["family"], EXPERTS, layouts, **fields)
+    assert units > 0 and stack == 0
+    mapping = torch.tensor([3, 2, 1, 0, -1, -1, -1, -1], dtype=torch.int32)
+    assert routed_stack_resident_bytes(scheme["family"], EXPERTS, layouts, expert_map=mapping, **fields) == (
+        units, mapping[:4].nbytes)
+
+
 @pytest.mark.parametrize("kind", FAMILIES)
 def test_rank_price_matches_held_storage(kind):
     scheme, wires = checkpoint(kind)
