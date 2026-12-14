@@ -2123,7 +2123,11 @@ with its refusal recorded. Research inputs cannot bypass native geometry.
 ### Expert parallelism in resident WINDOW stacks
 
 `expert_parallel.py` projects the checkpoint classes onto each rank.
-The loader reads the EP rank and size from `moe_parallel_config`.
+The loader reads the EP rank and size from `moe_parallel_config`. Only EP1 can omit the rank.
+vLLM passes the local count to `create_weights`. The loader checks `layer.global_num_experts`,
+`moe.num_experts` and the optional `global_num_experts` argument.
+Each global count must be an integer and match the sidecar.
+If all three are absent, the loader checks the local count against the sidecar.
 It checks that `expert_map` assigns each local ID exactly once. Remote entries must be `-1`.
 Without a map, ranks own equal contiguous ranges of global IDs.
 The loader rejects EPLB and redundant physical experts. Research selection still requires EP1.

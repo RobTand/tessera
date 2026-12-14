@@ -796,7 +796,8 @@ class _RoutedMethod(RdnaRoutingMethod):
     def _init_experts(self, declared):
         parallel = self.moe.moe_parallel_config
         self._ep_size = int(getattr(parallel, "ep_size", 1))
-        self._ep_rank = int(getattr(parallel, "ep_rank", 0) or 0)
+        rank = getattr(parallel, "ep_rank", None)
+        self._ep_rank = 0 if rank is None and self._ep_size == 1 else rank
         require_ep_rank(self._ep_size, self._ep_rank, getattr(parallel, "enable_eplb", False))
         self._use_ep = self._ep_size > 1
         if bool(getattr(parallel, "use_ep", self._use_ep)) != self._use_ep:
@@ -822,7 +823,15 @@ class _RoutedMethod(RdnaRoutingMethod):
         return False
 
     def _partition_experts(self, layer, declared, num_experts, extra):
-        global_experts = int(extra.get("global_num_experts", num_experts))
+        sources = dict(extra=extra.get("global_num_experts"),
+                       layer=getattr(layer, "global_num_experts", None),
+                       moe=getattr(self.moe, "num_experts", None))
+        counts = [value for value in sources.values() if value is not None]
+        if any(type(value) is not int for value in counts):
+            raise ValueError(f"global_num_experts must be an integer, got {sources}")
+        if len(set(counts)) > 1:
+            raise ValueError(f"global_num_experts sources disagree: {sources}")
+        global_experts = counts[0] if counts else int(num_experts)
         if global_experts != self._global_experts:
             raise ValueError(f"global_num_experts={global_experts}, sidecar declares {self._global_experts}")
         self._local_experts = int(num_experts)

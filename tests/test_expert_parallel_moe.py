@@ -64,20 +64,68 @@ def cpu(monkeypatch):
     monkeypatch.setattr(routed_fused_e2m1, "_ext", lambda: None)
 
 
-def build(kind, size=2, rank=0, tp=1, *, placement=None, count=None, total=EXPERTS, **parallel):
+def make_method(kind, size=2, rank=0, tp=1, *, placement=None, **parallel):
     scheme, _ = checkpoint(kind)
     layer = _layer(tp)
-    layer.global_num_experts = total
+    layer.global_num_experts = EXPERTS
     layer.expert_map = placement
     config = layer.moe_config.moe_parallel_config
     config.ep_size, config.ep_rank, config.use_ep = size, rank, size > 1
     vars(config).update(parallel)
     builder = (nvfp4_moe_route.build_tessera_nvfp4_moe_method if scheme["grid"] == "E2M1x2"
                else moe_route.build_tessera_moe_method)
-    method = builder(scheme, "model.mlp.experts", "resident", layer)
-    method.create_weights(layer, EXPERTS // size if count is None else count, HIDDEN, INTERMEDIATE // tp,
-                          torch.bfloat16, global_num_experts=total)
+    return builder(scheme, "model.mlp.experts", "resident", layer), layer
+
+
+def build(kind, size=2, rank=0, tp=1, *, count=None, **parallel):
+    method, layer = make_method(kind, size, rank, tp, **parallel)
+    local_experts = EXPERTS // size if count is None else count
+    method.create_weights(layer, local_experts, HIDDEN, INTERMEDIATE // tp, torch.bfloat16)
     return method, layer
+
+
+@pytest.mark.parametrize("size", [2, 4, 8])
+def test_create_weights_reads_layer_global_count(size):
+    _, layer = build("nvfp4", size)
+    assert layer.tessera_w2_wire_len.shape == (EXPERTS // size,)
+
+
+def test_create_weights_reads_moe_global_count():
+    method, layer = make_method("nvfp4")
+    del layer.global_num_experts
+    layer.moe_config.num_experts = EXPERTS
+    method.create_weights(layer, EXPERTS // 2, HIDDEN, INTERMEDIATE, torch.bfloat16)
+    assert layer.tessera_w2_wire_len.shape == (EXPERTS // 2,)
+
+
+@pytest.mark.parametrize("source", ["extra", "layer", "moe"])
+@pytest.mark.parametrize("bad,reason", [(EXPERTS + 1, "disagree"), (float(EXPERTS), "integer"),
+                                        (str(EXPERTS), "integer"), (True, "integer")])
+def test_create_weights_checks_each_global_count(source, bad, reason):
+    method, layer = make_method("nvfp4")
+    layer.global_num_experts = bad if source == "layer" else EXPERTS
+    layer.moe_config.num_experts = bad if source == "moe" else EXPERTS
+    with pytest.raises(ValueError, match=f"global_num_experts.*{reason}"):
+        method.create_weights(layer, EXPERTS // 2, HIDDEN, INTERMEDIATE, torch.bfloat16,
+                              global_num_experts=bad if source == "extra" else EXPERTS)
+
+
+@pytest.mark.parametrize("kind", FAMILIES)
+def test_create_weights_checks_layer_count_against_sidecar(kind):
+    method, layer = make_method(kind)
+    layer.global_num_experts = EXPERTS + 1
+    with pytest.raises(ValueError, match=f"global_num_experts={EXPERTS + 1}, sidecar declares {EXPERTS}"):
+        method.create_weights(layer, EXPERTS // 2, HIDDEN, INTERMEDIATE, torch.bfloat16)
+
+
+@pytest.mark.parametrize("rank", [None, False, "0", 0.0])
+def test_ep_requires_an_integer_rank(rank):
+    method, layer = make_method("nvfp4", size=1, rank=None)
+    del layer.global_num_experts
+    method.create_weights(layer, EXPERTS, HIDDEN, INTERMEDIATE, torch.bfloat16)
+    assert layer.tessera_w2_wire_len.shape == (EXPERTS,)
+    with pytest.raises(ValueError, match="ep_rank"):
+        make_method("nvfp4", rank=rank)
 
 
 def load(kind, method, layer, owned, omit=None):
@@ -191,8 +239,7 @@ def test_missing_wire_and_parallel_contract(kind):
         with pytest.raises(ValueError, match="input_global_scale"):
             load(kind, *build(kind), range(4), omit=(3, "w2", "input_global_scale"))
     for kwargs, reason in ((dict(enable_eplb=True), "enable_eplb"), (dict(use_ep=False), "use_ep"),
-                           (dict(count=5), "local_experts"), (dict(total=9), "global_num_experts"),
-                           (dict(rank=2), "ep_rank")):
+                           (dict(count=5), "local_experts"), (dict(rank=2), "ep_rank")):
         with pytest.raises(ValueError, match=reason):
             build(kind, **kwargs)
     if kind in (NVFP4_T2, FP8_T2):
