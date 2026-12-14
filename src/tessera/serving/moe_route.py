@@ -864,57 +864,58 @@ class _RoutedMethod(RdnaRoutingMethod):
         if self._inverse is not None:
             self._expert_inverse = torch.tensor(self._inverse, dtype=torch.int32, device=device)
 
+    def _check_expert_ids(self, ids, mapping):
+        """Check the original IDs before padding and the entire map before lookup."""
+        invalid = ((ids < -1) | (ids >= self._global_experts)).any()
+        if mapping is not None:
+            if (not isinstance(mapping, torch.Tensor) or mapping.shape != (self._global_experts,)
+                    or mapping.dtype not in (torch.int32, torch.int64) or mapping.device != ids.device):
+                raise ValueError(f"expert_map must be an int32 or int64 vector of length {self._global_experts} "
+                                 f"on {ids.device}")
+            invalid |= ((mapping < -1) | (mapping >= self._local_experts)).any()
+        if ids.is_cuda:
+            torch._assert_async(~invalid, "invalid expert_map or expert IDs")
+        elif bool(invalid):
+            raise ValueError(f"invalid expert_map or expert IDs outside [-1, {self._global_experts})")
+
+    def _local_routes(self, ids, weights, mapping):
+        """Keep each token's slots in order. Zero-weight slots reuse its lowest local ID."""
+        if not self._use_ep:
+            # The EP1 inverse already maps global IDs to storage.
+            local = ids
+        elif mapping is None:
+            local = ids - self._owned_global_ids[0]
+        else:
+            safe = ids.clamp(0, self._global_experts - 1)
+            local = torch.where(ids >= 0, mapping[safe], -1)
+        valid = (local >= 0) & (local < self._local_experts)
+        has_local = valid.any(dim=1, keepdim=True)
+        remote = ~valid
+        donor = local.masked_fill(remote, self._local_experts).amin(dim=1, keepdim=True)
+        donor = torch.where(has_local, donor, torch.zeros_like(donor))
+        safe_local = torch.where(valid, local, donor).to(ids.dtype).contiguous()
+        return safe_local, weights.masked_fill(remote, 0).contiguous(), has_local
+
     def _run_experts(self, owner, layer, x, ids, weights, limit):
         """Pass only valid storage IDs to native kernels. A negative ID traps on CUDA."""
         mapping = getattr(layer, "expert_map", None)
         mapped = self._use_ep or mapping is not None
+        input_weight = bool(getattr(layer, "apply_router_weight_on_input", False))
         if mapped:
             if ids.dtype not in (torch.int32, torch.int64) or not weights.is_floating_point():
                 raise ValueError("expert IDs must be int32 or int64 and routing weights must be floating point")
             if ids.device != x.device or weights.device != x.device:
                 raise ValueError("expert IDs, routing weights and inputs must share a device")
-            if getattr(layer, "apply_router_weight_on_input", False) and ids.shape[1] != 1:
+            if input_weight and ids.shape[1] != 1:
                 raise ValueError("apply_router_weight_on_input requires topk=1")
-            invalid = ((ids < -1) | (ids >= self._global_experts)).any()
-            if not self._use_ep and ids.is_cuda and torch.cuda.is_current_stream_capturing():
-                # A full stack has no remote routes. Keep EP1 replay independent of token values.
-                torch._assert_async(~invalid, "invalid global expert ID")
-                weights = weights.masked_fill(ids < 0, 0)
-                ids = ids.clamp(0, self._global_experts - 1)
-                mapped = False
+            self._check_expert_ids(ids, mapping)
         x, ids, weights = local_routed_inputs(self.moe, x, ids, weights)
-
-        def run(rows, local, scores):
-            if self._expert_inverse is not None and not (isinstance(owner, ResidentRdnaMoE) and self._identity_inverse):
-                local = storage_expert_ids(self._expert_inverse, local)
-            return owner(rows, local, scores, swiglu_limit=limit,
-                         apply_router_weight_on_input=bool(getattr(layer, "apply_router_weight_on_input", False)))
-
-        if not mapped:
-            return run(x, ids, weights)
-        if not self._use_ep:
-            # All global IDs are local. The EP1 inverse already maps global IDs to storage.
-            local = ids
-        elif mapping is None:
-            local = ids - self._owned_global_ids[0]
-            local = local.masked_fill(local >= self._local_experts, -1)
-        else:
-            safe = ids.clamp(0, self._global_experts - 1)
-            local = torch.where(ids >= 0, mapping.to(ids.device)[safe], -1)
-            invalid |= ((local < -1) | (local >= self._local_experts)).any()
-        valid = local >= 0
-        # Read the bounds verdict and route count together before any native lookup.
-        bad, count = torch.stack((invalid, valid.sum())).tolist()
-        if bad:
-            raise ValueError(f"invalid expert_map or expert IDs outside [-1, {self._global_experts})")
-        if not count:
-            return torch.zeros_like(x)
-        if count == local.numel():
-            return run(x, local, weights)
-        tokens, slots = torch.nonzero(valid, as_tuple=True)
-        partial = run(x[tokens], local[tokens, slots, None], weights[tokens, slots, None])
-        out = torch.zeros(x.shape, dtype=torch.float32, device=x.device)
-        return out.index_add_(0, tokens, partial.float()).to(x.dtype)
+        if mapped:
+            ids, weights, has_local = self._local_routes(ids, weights, mapping)
+        if self._expert_inverse is not None and not (isinstance(owner, ResidentRdnaMoE) and self._identity_inverse):
+            ids = storage_expert_ids(self._expert_inverse, ids)
+        out = owner(x, ids, weights, swiglu_limit=limit, apply_router_weight_on_input=input_weight)
+        return out.masked_fill(~has_local, 0) if mapped else out
 
 
 def build_tessera_moe_method(scheme: Mapping, prefix: str, mode: str, layer, *,
@@ -1085,8 +1086,7 @@ def build_tessera_moe_method(scheme: Mapping, prefix: str, mode: str, layer, *,
                 from ..regdirect_op import ResidentRegDirect
                 from .short_conv_profile import install_short_conv_profile_output
 
-                compact = self._use_ep or getattr(layer, "expert_map", None) is not None
-                self._native = self._packed = ResidentRegDirect(prepared, self.moe.experts_per_token, compact)
+                self._native = self._packed = ResidentRegDirect(prepared, self.moe.experts_per_token)
                 install_short_conv_profile_output()
             else:
                 self._native = prepared.adapter()

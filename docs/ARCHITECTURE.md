@@ -2188,11 +2188,17 @@ Only a full stack must attain that stride. NVFP4 T1 reduces the owned input scal
 Only tensor parallelism within an expert cuts K. Both T2 operators require full K.
 
 vLLM owns routing, shared experts and reduction across ranks.
-The eager EP path checks global IDs and removes remote routes and padding (`-1`) before native execution.
-It passes all-local batches directly and returns zeros when no route is local.
-For mixed batches it runs one route per gathered row, adds the results by token in FP32 and restores the input dtype.
-FP8 T2 uses a separate top-k-one dispatch over the same weight planes.
-This data-dependent path requires eager execution. CPU checks do not qualify a GPU serving cell.
+For EP or an explicit map, the plugin checks global IDs and map bounds before it applies the row padding mask.
+The map must be an int32 or int64 vector on the input device.
+CUDA checks the bounds asynchronously in eager execution and graph capture. CPU raises `ValueError` for invalid entries.
+EP1 uses global IDs for the storage inverse even when vLLM supplies a map.
+
+Each rank keeps the input rows and the original top-k slot order, including for FP8 T2.
+Remote and padded slots take zero weight and reuse the smallest local ID selected for that token.
+If no slot is local, the rank uses local ID zero and sets the output row to positive zero after dispatch.
+The plugin maps these IDs to storage once. The native owner sums the slots.
+The EP step reads no route counts on the host. Backend execution still follows its own routing policy.
+CPU checks do not qualify a GPU serving cell.
 
 `routed_stack_resident_bytes` prices the same local slots and shared tables.
 Pass `expert_ids` for class-sorted storage and `expert_map` for custom placement.

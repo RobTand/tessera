@@ -156,6 +156,12 @@ def test_rank_load_and_dispatch(kind, size):
     weights = torch.tensor([[.25, .75], [.5, .25], [1., .5], [.5, .5], [1., 1.]])
     x = torch.arange(1, 6).bfloat16()[:, None].expand(-1, HIDDEN).contiguous()
     result = torch.zeros_like(x)
+    shared_calls = []
+
+    def shared(rows):
+        shared_calls.append(rows)
+        return rows * 3
+
     ranks = [(size, r) for r in range(size)]
     for degree, rank in [*ranks, (1, 0)]:
         n = EXPERTS // degree
@@ -183,7 +189,8 @@ def test_rank_load_and_dispatch(kind, size):
         def kernel(self, rows, experts, scores, **options):
             assert ((experts >= 0) & (experts < n)).all()
             assert options == dict(apply_router_weight_on_input=False, swiglu_limit=10.)
-            calls.append((rows.data_ptr(), experts.shape))
+            assert rows.data_ptr() == x.data_ptr() and experts.shape == scores.shape == ids.shape
+            calls.append((experts, scores))
             gain = (torch.tensor(storage)[experts] + 1) * scores
             return (rows * gain.sum(1, keepdim=True)).to(rows.dtype)
 
@@ -193,6 +200,8 @@ def test_rank_load_and_dispatch(kind, size):
             assert float(owner.gs13) == pytest.approx(min(owned) + 1.)
         with pytest.MonkeyPatch.context() as patch:
             if kind == FP8_T2:
+                assert owner.compact_key is None
+
                 def dispatch(rows, experts, scores, *args):
                     resources = routed_class_dispatch.resolve_dispatch_resources(args[-3])
                     assert resources.kernel.top_k == experts.shape[1]
@@ -203,28 +212,137 @@ def test_rank_load_and_dispatch(kind, size):
                 patch.setattr(type(owner), "__call__", kernel)
             if degree == 1:
                 unpadded = weights.masked_fill(ids == -1, 0)
-                expected = method.apply(layer, x, unpadded, ids.clamp_min(0), None, None)
+                expected = method.apply(layer, x, unpadded, ids.clamp_min(0), shared, x)
                 assert torch.equal(result, expected)
+                assert torch.equal(result + shared(x), expected + x * 3)
+                assert len(shared_calls) == 1
                 continue
 
             def apply(routes):
-                return method.apply(layer, x, weights, routes, None, None)
+                return method.apply(layer, x, weights, routes, shared, x)
 
             for bad in (-2, EXPERTS):
                 with pytest.raises(ValueError, match="expert"):
                     apply(torch.full_like(ids, bad))
             remote = torch.full_like(ids, next(e for e in range(EXPERTS) if e not in owned))
-            assert torch.equal(apply(remote), torch.zeros_like(x)) and not calls
-            assert torch.equal(apply(torch.full_like(ids, -1)), torch.zeros_like(x)) and not calls
+            for count, empty in enumerate((remote, torch.full_like(ids, -1)), 1):
+                assert not apply(empty).view(torch.int16).any()
+                assert len(calls) == count
+                experts, scores = calls[-1]
+                assert (experts == storage.index(owned[0])).all() and not scores.any()
             apply(torch.full_like(ids, owned[0], dtype=torch.int32))
-            assert calls == [(x.data_ptr(), ids.shape)]
+            assert torch.equal(calls[-1][1], weights)
             result += apply(ids)
-            routes = sum(e in owned for e in ids.flatten().tolist())
-            assert len(calls) == 1 + bool(routes)
-            if routes:
-                assert calls[-1][1] == (routes, 1)
+            assert len(calls) == 4
     expected = x * ((ids + 1) * weights).sum(1, keepdim=True)
     assert torch.equal(result, expected)
+
+
+@pytest.mark.parametrize("size", [2, 4, 8])
+def test_top_six_keeps_local_slots_and_reuses_the_smallest_local_expert(size):
+    ids = torch.tensor([[3, 5, 0, 3, 2, -1], [7, 7, 1, 2, 4, 6], [3, 5, 0, 3, 2, -1]])
+    weights = (torch.arange(1., 7.) / 16).expand_as(ids)
+    x = torch.tensor([[1.], [2.], [1.]], dtype=torch.bfloat16)
+    reference = x * torch.tensor([sum((e + 1) * (k + 1) for k, e in enumerate(row)) / 16
+                                  for row in ids.tolist()])[:, None]
+    for degree in (1, size):
+        total = torch.zeros_like(x)
+        for rank in range(degree):
+            owned = list(range(rank, EXPERTS, degree))[::-1]
+            placement = torch.tensor([owned.index(e) if e in owned else -1 for e in range(EXPERTS)])
+            method, layer = build("nvfp4", degree, rank, placement=placement)
+            method._finish_experts(x.device)
+            if degree == 1:
+                owned = list(range(EXPERTS))  # EP1 uses global IDs before the storage inverse.
+            storage = [e for e in checkpoint("nvfp4")[0]["expert_ids"] if e in owned]
+
+            def kernel(rows, experts, scores, **options):
+                assert rows.data_ptr() == x.data_ptr() and experts.shape == scores.shape == ids.shape
+                assert experts.is_contiguous() and scores.is_contiguous() and scores.dtype == weights.dtype
+                out = torch.zeros_like(rows)
+                for i, row in enumerate(ids.tolist()):
+                    donor = next((e for e in owned if e in row), owned[0])
+                    for k, e in enumerate(row):
+                        assert experts[i, k] == storage.index(e if e in owned else donor)
+                        assert scores[i, k] == (weights[i, k] if e in owned else 0)
+                        out[i] += rows[i] * (storage[experts[i, k]] + 1) * scores[i, k]
+                return out
+
+            total += method._run_experts(kernel, layer, x, ids, weights, 10.)
+        assert torch.equal(total.view(torch.int16), reference.bfloat16().view(torch.int16))
+
+
+@pytest.mark.parametrize("capturing", [False, True])
+def test_routing_has_no_host_reads_or_dynamic_slots(monkeypatch, capturing):
+    x = torch.tensor([[2.]])
+    ids, weights = torch.tensor([[5, -1]], dtype=torch.int32), torch.tensor([[.25, 1.]])
+    mapping = torch.tensor([-1, 0, -1, 1, -1, 2, -1, 3])
+    for size, placement, donor in ((2, mapping, 2), (2, None, 0), (1, torch.arange(EXPERTS).flip(0), 5)):
+        method, layer = build("nvfp4", size, placement=placement)
+        checks, calls = [], []
+
+        def kernel(rows, experts, scores, **options):
+            calls.append((rows, experts, scores))
+            return rows
+
+        def run(routes, valid):
+            with monkeypatch.context() as patch:
+                patch.setattr(torch.Tensor, "is_cuda", property(lambda _: True))
+                patch.setattr(torch.cuda, "is_current_stream_capturing", lambda: capturing)
+                patch.setattr(torch, "_assert_async", lambda ok, msg: checks.append((ok, msg)))
+                for op in ("tolist", "item", "cpu", "numpy", "__bool__", "nonzero", "index_add_"):
+                    patch.setattr(torch.Tensor, op, lambda *a, name=op, **kw: pytest.fail(name))
+                patch.setattr(torch, "nonzero", lambda *a, **kw: pytest.fail("torch.nonzero"))
+                result = method._run_experts(kernel, layer, x, routes, weights, 10.)
+            assert len(checks) == 1
+            ok, msg = checks.pop()
+            assert ok.dtype == torch.bool and torch.equal(ok, torch.tensor(valid))
+            assert msg == "invalid expert_map or expert IDs"
+            assert ((calls[-1][1] >= 0) & (calls[-1][1] < EXPERTS // size)).all()
+            return result
+
+        out = run(ids, True)
+        (rows, experts, scores), = calls
+        assert rows is x and experts.dtype == ids.dtype and experts.tolist() == [[donor, donor]]
+        assert scores.tolist() == [[.25 if donor else 0., 0.]]
+        assert torch.equal(out, x if donor else torch.zeros_like(x))
+        for bad in (-2, EXPERTS):
+            run(torch.full_like(ids, bad), False)
+        if size > 1 and placement is not None:
+            for bad in (-2, EXPERTS // size):
+                layer.expert_map = placement.clone()
+                layer.expert_map[5] = bad
+                run(ids, False)
+
+
+def test_replaced_expert_map_must_be_a_bounded_vector_on_the_input_device():
+    method, layer = build("nvfp4")
+    x, ids = torch.ones(1, 2), torch.tensor([[0, 1]])
+    mapping = torch.tensor([0, 1, 2, 3, -1, -1, -1, -1])
+
+    def kernel(*args, **kwargs):
+        pytest.fail("invalid expert_map reached the owner")
+
+    for bad in (mapping[:-1], mapping[None], mapping.float(), mapping.to("meta"),
+                mapping.masked_fill(mapping == 0, -2), mapping.masked_fill(mapping == 1, 4),
+                mapping.masked_fill(mapping == 3, 4)):
+        layer.expert_map = bad
+        with pytest.raises(ValueError, match="expert_map"):
+            method._run_experts(kernel, layer, x, ids, x, 10.)
+
+
+def test_input_weighting_masks_empty_rows_after_the_kernel():
+    method, layer = build("nvfp4")
+    layer.apply_router_weight_on_input = True
+    x, ids = torch.tensor([[4.], [float("nan")], [-1.]]), torch.tensor([[2], [7], [-1]])
+
+    def kernel(rows, experts, scores, **options):
+        assert rows is x and options == dict(swiglu_limit=10., apply_router_weight_on_input=True)
+        assert experts.tolist() == [[2], [0], [0]] and scores.tolist() == [[.5], [0.], [0.]]
+        return rows * scores
+
+    out = method._run_experts(kernel, layer, x, ids, torch.full_like(x, .5), 10.)
+    assert torch.equal(out.view(torch.int32), torch.tensor([[2.], [0.], [0.]]).view(torch.int32))
 
 
 @pytest.mark.parametrize("kind", FAMILIES)
