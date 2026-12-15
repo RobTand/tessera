@@ -71,6 +71,7 @@ import triton
 import triton.language as tl
 
 from .errors import GrammarError
+from .manifest import require_mx_scale_group_k
 from .kernel_buffers import require_kernel_buffers
 from .kernel_window_gemv import WindowGemvUnit
 from .e2m1_scale_groups import scale_group_reason, scale_plane_offsets
@@ -261,6 +262,9 @@ class PreparedGroupedWindowGemm:
     half: int = 16
     # Mixed widths use one flat scale plane. Only Python holds the widths.
     expert_halves: tuple[int, ...] | None = None
+    mx_scale_all: torch.Tensor | None = None
+    scale_group_k: int | None = None
+    expert_scale_group_ks: tuple[int, ...] | None = None
 
     def __post_init__(self):
         require_block_sizes(self.block_m, self.block_n, self.block_k)
@@ -279,6 +283,8 @@ class PreparedGroupedWindowGemm:
                  apply_router_weight_on_input: bool = False,
                  route_input: bool = False,
                  round_routes: bool = False) -> torch.Tensor:
+        if self.mx_scale_all is not None:
+            raise GrammarError("the grouped Triton GEMM cannot execute E4M3 MX")
         if self.perm_all is None:
             raise GrammarError(
                 "this native projection retired its compact planes; "
@@ -408,6 +414,13 @@ class PreparedGroupedWindowGemm:
         return result if preserve else result.to(torch.bfloat16)
 
 
+def mx_plane_size(rows, cols, k):
+    require_mx_scale_group_k(k)
+    if rows <= 0 or cols <= 0 or cols % k:
+        raise GrammarError(f"MX scale_group_k={k} must divide {cols} columns with positive rows")
+    return rows * (cols // k)
+
+
 def prepare_grouped_window_gemm_from_soa(
     *,
     words_all: torch.Tensor,
@@ -437,6 +450,9 @@ def prepare_grouped_window_gemm_from_soa(
     global_all: "torch.Tensor | None" = None,
     half: int = 16,
     expert_halves: Sequence[int] | None = None,
+    mx_scale_all: torch.Tensor | None = None,
+    scale_group_k: int | None = None,
+    expert_scale_group_ks: tuple[int, ...] | None = None,
     word_layout: str = "legacy",
 ) -> PreparedGroupedWindowGemm:
     """A prebuilt SoA stack -- what a loader fills incrementally -- validated
@@ -506,7 +522,27 @@ def prepare_grouped_window_gemm_from_soa(
     plane("table_all", table_all, table_types, states if family == "value" else None)
     plane("codes_all", codes_all, u8, None if family == "value" else states)
     plane("native_all", native_all, u8, (experts, 256) if family == "e4m3" else None)
-    plane("scale_all", scale_all, (torch.float32,), None if e2m1 else (experts, rows))
+    if mx_scale_all is None:
+        if scale_group_k is not None or expert_scale_group_ks is not None:
+            raise GrammarError("scale_group_k requires mx_scale_all")
+        plane("scale_all", scale_all, (torch.float32,), None if e2m1 else (experts, rows))
+    else:
+        if family != "e4m3":
+            raise GrammarError("mx_scale_all requires e4m3")
+        plane("scale_all", scale_all, (torch.float32,), (0,))
+        shape = (experts, mx_plane_size(rows, cols, scale_group_k))
+        if expert_scale_group_ks is not None:
+            ks = expert_scale_group_ks
+            if not isinstance(ks, tuple) or len(ks) != experts or ks[0] != scale_group_k:
+                raise GrammarError("expert_scale_group_ks must start at scale_group_k and cover all experts")
+            size = sum(mx_plane_size(rows, cols, k) for k in ks)
+            if len(set(ks)) == 1:
+                expert_scale_group_ks = None
+            else:
+                shape = (size,)
+        plane("mx_scale_all", mx_scale_all, u8, shape)
+        if mx_scale_all.is_neg():
+            raise GrammarError("mx_scale_all cannot be a negative view")
     if e2m1:
         if reason := scale_group_reason(cols, half):
             raise GrammarError(reason)
@@ -565,6 +601,7 @@ def prepare_grouped_window_gemm_from_soa(
         family=family, block_m=block_m, block_n=block_n, block_k=block_k,
         quantizer=quantizer if family == "e4m3" else "native",
         scale_plane_all=scale_plane_all, scale_lut_all=scale_lut_all, global_all=global_all, half=half, expert_halves=expert_halves,
+        mx_scale_all=mx_scale_all, scale_group_k=scale_group_k, expert_scale_group_ks=expert_scale_group_ks,
         word_layout=str(word_layout),
     )
 
@@ -597,6 +634,8 @@ def prepare_grouped_window_gemm(
     units = list(units)
     if not units:
         raise GrammarError("a grouped stack needs at least one expert")
+    if any(unit.mx_scale is not None for unit in units):
+        raise GrammarError("the grouped Triton GEMM cannot execute E4M3 MX")
     prepared = []
     for e, unit in enumerate(units):
         row = None if initial_state is None else initial_state[e]

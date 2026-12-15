@@ -827,8 +827,25 @@ class WindowGemvUnit:
     #: nonzero offset without ``initial_state`` would decode the cut from the
     #: wrong register, so ``__post_init__`` refuses it.
     row_offset: int = 0
+    mx_scale: torch.Tensor | None = None
+    scale_group_k: int | None = None
 
     def __post_init__(self):
+        from .manifest import MX_SCALE_GROUP_KS
+
+        mx, k = self.mx_scale, self.scale_group_k
+        if (self.scale.dtype != torch.float32 or self.scale.device != self.rep.words.device
+                or not self.scale.is_contiguous() or self.scale.is_neg()
+                or self.scale.shape != (self.rows if mx is None else 0,)):
+            raise GrammarError("scale must be contiguous FP32 [rows] for CHANNEL or empty for MX")
+        if mx is None:
+            if k is not None:
+                raise GrammarError("scale_group_k requires mx_scale")
+        elif (self.family != "e4m3" or type(k) is not int or k not in MX_SCALE_GROUP_KS
+              or self.cols % k or mx.shape != (self.rows, self.cols // k)
+              or mx.dtype != torch.uint8 or not mx.is_contiguous() or mx.is_neg()
+              or mx.device != self.rep.words.device):
+            raise GrammarError("E4M3 mx_scale requires contiguous uint8 [rows, cols // scale_group_k]")
         # The start-state contract, checked where the unit is built: a
         # row-offset unit must carry its incoming history, and any state must
         # be the int32[cols] original-order tensor the compact loader emits.
@@ -969,6 +986,8 @@ def _require_legacy_metadata(rates, window_bits, initial_state) -> None:
 
 
 def _require_legacy_unit(unit: WindowGemvUnit, reader: str) -> None:
+    if unit.mx_scale is not None:
+        raise GrammarError(f"{reader} cannot execute E4M3 MX")
     distinct = unit.rep.distinct_rates
     key = (unit.rep.word_layout, distinct, unit.window_bits, unit.initial_state is not None)
     if getattr(unit, "_legacy_validated_key", None) == key:

@@ -8,7 +8,7 @@ from __future__ import annotations
 import re
 from collections.abc import Mapping
 
-from .e2m1_scale_groups import E2M1_SCALE_GROUPS, scale_group_reason
+from .e2m1_scale_groups import E2M1_SCALE_GROUPS
 from .structure import MOE_GROUP_ROLES
 
 _OPTIONAL_PROFILES = ("table_keys", "scale_group_k")
@@ -56,13 +56,15 @@ def _profile(values, field, target):
     return result
 
 
-def class_scale_group_reason(classes, hidden, intermediate):
+def class_scale_group_reason(classes, hidden, intermediate, *, allowed=E2M1_SCALE_GROUPS):
     """Check the columns of the whole stack or one TP rank."""
     for desc in classes:
         for group, widths in desc.get("scale_group_k", {}).items():
+            cols = hidden if group == "w13" else intermediate
             for k in widths:
-                if reason := scale_group_reason(hidden if group == "w13" else intermediate, k):
-                    return f"class [{desc['start']}, {desc['end']}) scale_group_k.{group}: {reason}"
+                if type(k) is not int or k not in allowed or cols <= 0 or cols % k:
+                    return (f"class [{desc['start']}, {desc['end']}) scale_group_k.{group} "
+                            f"must be in {allowed} and divide {cols} columns, got {k!r}")
 
 
 def _profile_key(q256, table_keys=None, scale_group_k=None):

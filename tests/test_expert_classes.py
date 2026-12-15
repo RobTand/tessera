@@ -239,7 +239,7 @@ def test_per_class_scale_profiles_and_ep():
 def test_mx_class_widths_and_platforms():
     from tessera.expert_classes import build_expert_metadata, class_scale_group_reason
     from tessera.expert_parallel import ep_slice_expert_classes
-    from tessera.resident_pricing import MX_SCALE_GROUP_KS
+    from tessera.manifest import MX_SCALE_GROUP_KS
 
     widths = [256, 128, 32, 64]
     scales = {"w13": [[k, k] for k in widths], "w2": [[128]] * 4}

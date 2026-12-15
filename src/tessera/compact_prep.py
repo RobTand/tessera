@@ -618,7 +618,7 @@ def prepare_window_compact(wire: CompactWire, *, rows=None, cols=None,
                            table_dtype=torch.bfloat16,
                            scratch: "dict | None" = None,
                            rate_max: int = WINDOW_GEMM_RATE_MAX):
-    """A CHANNEL-plane window unit -> the native window GEMM's unit.
+    """Prepare a CHANNEL or E4M3 MX window unit for this rank.
 
     The result is ``kernel_window_gemv.WindowGemvUnit`` with the repacked
     tile-word body built directly from the packed wire, plus the two fields
@@ -656,11 +656,10 @@ def prepare_window_compact(wire: CompactWire, *, rows=None, cols=None,
             "prepare_window_compact takes a window unit; this one carries a "
             f"{metadata.body.name} body")
     plane_kind = metadata.manifest.scale_plane.kind
-    if plane_kind is not ScalePlaneKind.CHANNEL:
-        raise GrammarError(
-            "the packaged window unit is the CHANNEL plane (one row scale per "
-            f"output row); this unit carries an {plane_kind.name} plane, whose "
-            "per-group scale the WindowGemvUnit does not express")
+    mx = plane_kind is ScalePlaneKind.MX
+    if plane_kind is not ScalePlaneKind.CHANNEL and not (
+            mx and metadata.grid.name == "E4M3" and family in (None, "e4m3")):
+        raise GrammarError(f"expected the CHANNEL plane or E4M3 MX, got {plane_kind.name} on {family}")
     (r0, r1), (c0, c1) = require_compact_cut(wire, rows, cols)
     require_gemv_window_bits(metadata.manifest.window_bits)
     rows_local, cols_local = r1 - r0, c1 - c0
@@ -684,10 +683,16 @@ def prepare_window_compact(wire: CompactWire, *, rows=None, cols=None,
     table = table.to(table_dtype).contiguous()
     from .wire import unpack_fp16
 
-    scale_rows = unpack_fp16(
-        metadata.chunks[PlaneKind.DIAG_SV], metadata.rows, device)[r0:r1]
-    scale = (scale_rows.float()
-             * float(metadata.manifest.scale_plane.global_scale)).reshape(-1).contiguous()
+    k = mx_scale = None
+    if mx:
+        k = metadata.manifest.geometry.group_weights
+        # Cut before transfer. A contiguous row slice can still pin its parent's storage.
+        raw = _plane_u8(metadata.chunks[PlaneKind.SCALE_BASE], "cpu").view(metadata.rows, -1)
+        mx_scale = raw[r0:r1, c0 // k:c1 // k].to(device, copy=True, memory_format=torch.contiguous_format)
+        scale = torch.empty(0, dtype=torch.float32, device=device)
+    else:
+        scale_rows = unpack_fp16(metadata.chunks[PlaneKind.DIAG_SV], metadata.rows, device)[r0:r1]
+        scale = (scale_rows.float() * float(metadata.manifest.scale_plane.global_scale)).reshape(-1).contiguous()
     rep = _repack_window_compact(metadata, (r0, r1), (c0, c1), device, scratch,
                                  rate_max=rate_max)
     if plan is None:
@@ -695,7 +700,7 @@ def prepare_window_compact(wire: CompactWire, *, rows=None, cols=None,
                                window_bits=int(metadata.manifest.window_bits))
     state = _window_cut_state(metadata, r0, c0, c1, device, scratch).to(torch.int32)
     return kg.WindowGemvUnit(
-        rep=rep, table=table, scale=scale,
+        rep=rep, table=table, scale=scale, mx_scale=mx_scale, scale_group_k=k,
         window_bits=int(metadata.manifest.window_bits), plan=plan,
         codes_of_state=codes_of_state, native=native, family=family,
         initial_state=state, row_offset=r0,

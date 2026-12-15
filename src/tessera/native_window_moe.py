@@ -38,6 +38,8 @@ layer's; this adapter returns the routed-expert result ``[T, rows]`` bf16.
 """
 from __future__ import annotations
 
+from itertools import accumulate
+
 import dataclasses
 from typing import Sequence
 
@@ -45,9 +47,10 @@ import torch
 
 from .e2m1_scale_groups import E2M1_SCALE_GROUPS, scale_group_reason, scale_plane_offsets
 from .errors import GrammarError
+from .manifest import MX_SCALE_GROUP_KS
 from .moe_activation import checked_swiglu_limit
 from .kernel_window_gemv import WindowGemvUnit
-from .window_gemm_grouped import PreparedGroupedWindowGemm, prepare_grouped_window_gemm
+from .window_gemm_grouped import PreparedGroupedWindowGemm, mx_plane_size, prepare_grouped_window_gemm
 
 __all__ = ["NativeWindowMoE", "prepare_native_window_moe", "PackedWindowUnits",
            "SUPPORTED_ACTIVATIONS", "checked_swiglu_limit"]
@@ -76,7 +79,7 @@ class PackedWindowUnits:
         for unit in (*self.gate, *self.up, *self.down):
             rep = unit.rep
             total += rep.words.numel() * rep.words.element_size()
-            for t in (unit.table, unit.scale, unit.initial_state, unit.codes_of_state, unit.native):
+            for t in (unit.table, unit.scale, unit.mx_scale, unit.initial_state, unit.codes_of_state, unit.native):
                 if t is not None:
                     total += t.numel() * t.element_size()
         return total
@@ -276,11 +279,12 @@ class WindowUnitAxis:
         self._scale_group_ks = {}
         self._scale_offsets = {}
         if scale_group_ks is not None:
-            if family != "e2m1" or not isinstance(scale_group_ks, dict):
-                raise GrammarError("scale_group_ks requires an e2m1 projection map")
+            if family == "value" or not isinstance(scale_group_ks, dict):
+                raise GrammarError("scale_group_ks requires an e2m1 or e4m3 projection map")
+            allowed = E2M1_SCALE_GROUPS if family == "e2m1" else MX_SCALE_GROUP_KS
             for part, ks in scale_group_ks.items():
                 if (part not in self.parts or not isinstance(ks, Sequence) or len(ks) != self.experts
-                        or any(type(k) is not int or k not in E2M1_SCALE_GROUPS for k in ks)):
+                        or any(type(k) is not int or k not in allowed for k in ks)):
                     raise GrammarError(f"scale_group_ks[{part!r}] requires one valid width per expert of {self.parts}")
                 self._scale_group_ks[part] = tuple(ks)
         self._sizes: dict = {}
@@ -317,7 +321,8 @@ class WindowUnitAxis:
             state = ((int(unit.codes.numel()), int(unit.arity)) if part in self._scale_group_ks else
                      (int(unit.codes.numel()), int(unit.scale_plane.numel()), int(unit.arity), int(unit.half)))
         else:
-            state = (int(unit.table.numel()), int(unit.scale.numel()))
+            state = (int(unit.table.numel()), int(unit.scale.numel()),
+                     None if part in self._scale_group_ks else unit.scale_group_k)
         shared = (self.family, int(unit.rows), int(unit.cols), int(unit.window_bits),
                   *state, int(rep.n_tiles), str(getattr(rep, "word_layout", "legacy")))
         if self._sizes.get(str(part)):
@@ -336,7 +341,10 @@ class WindowUnitAxis:
         e2m1 = self.family == "e2m1"
         ks = self._scale_group_ks.get(part)
         mixed = ks is not None and len(set(ks)) > 1
-        if mixed:
+        mx = not e2m1 and unit.mx_scale is not None
+        if mixed and mx:
+            self._scale_offsets[part] = tuple(accumulate((mx_plane_size(rows, cols, k) for k in ks), initial=0))
+        elif mixed:
             for k in set(ks):
                 if reason := scale_group_reason(cols, k):
                     raise GrammarError(f"{part} scale_group_k: {reason}")
@@ -363,7 +371,7 @@ class WindowUnitAxis:
         slot = {
             "words": torch.empty(word_shape, dtype=torch.int32, device=device),
             "runs": torch.empty(run_shape, dtype=torch.int32, device=device),
-            "scale": (torch.zeros(0, dtype=torch.float32, device=device) if e2m1
+            "scale": (torch.zeros(0, dtype=torch.float32, device=device) if e2m1 or mx
                       else torch.empty((e, rows), dtype=torch.float32, device=device)),
             "perm": torch.empty((e, cols), dtype=torch.int32, device=device),
             "init": torch.empty((e, cols), dtype=torch.int32, device=device),
@@ -375,6 +383,11 @@ class WindowUnitAxis:
             slot["native"] = empty_u8
         elif self.family == "e4m3":
             slot["table"] = torch.zeros(0, dtype=torch.bfloat16, device=device)
+            if mx:
+                shape = (self._scale_offsets[part][-1],) if mixed else (e, unit.mx_scale.numel())
+                slot.update(mx_scale=torch.empty(shape, dtype=torch.uint8, device=device),
+                            scale_group_k=ks[0] if mixed else unit.scale_group_k,
+                            expert_scale_group_ks=ks if mixed else None)
             slot["codes"] = torch.empty((e, unit.codes_of_state.numel()), dtype=torch.uint8,
                                         device=device)
             slot["native"] = torch.empty((e, unit.native.numel()), dtype=torch.uint8,
@@ -415,10 +428,16 @@ class WindowUnitAxis:
                 f"{part!r} expert {expert}: the {self.family} axis takes "
                 f"{'a LUT-plane window unit' if self.family == 'e2m1' else 'a window GEMV unit'}, "
                 f"got {type(unit).__name__}")
+        if not lut_unit:
+            if unit.family != self.family:
+                raise GrammarError(f"{part} requires a {self.family} unit")
+            if any(("mx_scale" in slot) != (unit.mx_scale is not None) for slot in self._slots.values()):
+                raise GrammarError("a window axis cannot mix CHANNEL and MX")
         if ks := self._scale_group_ks.get(part):
             k = ks[expert]
-            if (unit.half != k or scale_group_reason(unit.cols, unit.half)
-                    or unit.scale_plane.numel() != unit.rows * (unit.cols // k) // 2):
+            if ((unit.half != k or scale_group_reason(unit.cols, unit.half)
+                 or unit.scale_plane.numel() != unit.rows * (unit.cols // k) // 2)
+                    if lut_unit else unit.scale_group_k != k):
                 raise GrammarError(f"{part} expert {expert}: scale plane disagrees with scale_group_k={k}")
         slot = self._slots.get(part) or self._alloc(part, unit)
         rep = unit.rep
@@ -451,12 +470,14 @@ class WindowUnitAxis:
         else:
             slot["words"][expert] = rep.words
             slot["runs"][expert] = rep.runs
-        if self.family == "e2m1":
-            offsets = self._scale_offsets.get(part)
-            index = slice(offsets[expert], offsets[expert + 1]) if offsets else expert
+        offsets = self._scale_offsets.get(part)
+        index = slice(offsets[expert], offsets[expert + 1]) if offsets else expert
+        if lut_unit:
             slot["scale_plane"][index] = unit.scale_plane.reshape(-1)
             slot["scale_lut"][expert] = unit.scale_lut.reshape(-1).view(torch.uint8)
             slot["global_scale"][expert] = float(unit.global_scale)
+        elif unit.mx_scale is not None:
+            slot["mx_scale"][index] = unit.mx_scale.reshape(-1)
         else:
             slot["scale"][expert] = unit.scale
         slot["perm"][expert] = rep.perm
@@ -622,6 +643,8 @@ class PackedWindowMoeBundles:
             raise GrammarError(
                 "e2m1 bundles require FusedRoutedE2M1MoE.from_bundles with checkpoint "
                 "gs13 and gs2; the FP8/BF16 class dispatcher is not a W4A4 substitute")
+        if self.gate.mx_scale_all is not None:
+            raise GrammarError("the routed WINDOW launcher cannot execute E4M3 MX")
         cached = self.__dict__.get("_adapter")
         if cached is not None:
             return cached

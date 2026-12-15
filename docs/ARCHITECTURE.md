@@ -10368,6 +10368,28 @@ A routed FP8 stack uses one scale plane. Its MX expert classes can use
 different widths. The `fp8` tier allows K128 and K256. The `blackwell`
 tier allows all four widths. Both tiers allow CHANNEL.
 
+The serving plan selects MX with an explicit E4M3 `scale_group_k`.
+An expert stack must give this width before it can use `unit_scale_group_k`.
+Each override names the original expert and projection. The exporter sorts
+experts by rate, table keys and widths. Each MX class declares both `w13`
+widths and its `w2` width. Gate and up must agree. Each rank must hold
+whole groups after the TP cut. EP keeps the widths of each local class.
+
+The module declares one `plane` for all roles or classes. A dense MX
+module gives one width or a list in role order. CHANNEL has no width.
+The loader checks each MX width against `geometry.group_weights`.
+Blackwell accepts all four widths. Ada, Hopper, gfx1201 and Apple M5
+accept K128 and K256. The platform token grammar covers CUDA and ROCm.
+Each declared activation platform must accept every width. On gfx1201
+all experts must use the same width for a given projection.
+
+`WindowGemvUnit.mx_scale` holds the local UE8M0 bytes in row order.
+`PreparedGroupedWindowGemm.mx_scale_all` holds a rectangular array for
+one width or a flat array for different widths. The flat array joins
+expert planes in storage order without padding. Python holds the widths.
+The FP32 scale tensors are empty. Dense MX also omits the second row
+scale buffer. No compressed-tensors stock twin represents this plane.
+
 Gate C compares MX with CHANNEL at fixed body rates or matched body plus
 scale rates. It charges CHANNEL at `32 * 256 // cols` and MX at
 `8 * 256 // K` in q256 units. It reports wire bytes and projected resident
@@ -10388,8 +10410,9 @@ window body: the trellis's shared history leaves codes there, and the floor
 word bounds them at `448 * 2^-127`, finite. Both are recorded as negative
 results, not asserted as contracts.
 
-The v89 serving contract has no MX route. Native execution, measured
-residency and served KL against a BF16 teacher at matched bytes remain open.
+The v89 serving contract has no MX execution route. The loaders prepare
+MX units and refuse launchers that require CHANNEL. GPU residency and
+served KL against a BF16 teacher at matched bytes remain unmeasured.
 
 ## 4. Allocation and the uniform gate
 
