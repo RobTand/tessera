@@ -207,3 +207,26 @@ def test_mx_checkpoint_replay_and_cuts(tmp_path):
         slice_unit(parsed, cols=(64, 320))
     with pytest.raises(ManifestError, match="col_offset"):
         replace(parsed.manifest, shard=manifest.ShardOrigin(0, 64, 4, 1024, bytes(32)))
+
+
+def test_mx_serving_plan():
+    from tessera.serving_plan import module_scheme_key, planned_scale_group_k, validate_serving_plan
+
+    stack = "model.layers.0.mlp.experts"
+    unit = stack + ".1.down_proj"
+    bare = dict(grid="E4M3", q256=1024)
+    assert planned_scale_group_k(bare, unit) is None
+    for k in KS:
+        entry = dict(bare, scale_group_k=256, unit_scale_group_k={unit: k})
+        validate_serving_plan({stack: entry, "x.weight": dict(bare, scale_group_k=k)})
+        assert planned_scale_group_k(entry, unit + ".weight") == k
+        assert planned_scale_group_k(entry, stack + ".0.down_proj") == 256
+        assert module_scheme_key(E4M3_GRID, 1024, scale_group_k=k)[3] == "MX"
+    assert module_scheme_key(E4M3_GRID, 1024)[3] == "CHANNEL"
+    for bad in (16, None, True, 32., "32", 96):
+        for choice in (dict(bare, scale_group_k=bad), dict(entry, unit_scale_group_k={unit: bad})):
+            with pytest.raises(ValueError, match="scale_group_k"):
+                validate_serving_plan({stack: choice})
+    for choice in (dict(bare, unit_scale_group_k={unit: 128}), dict(entry, grid="BF16")):
+        with pytest.raises(ValueError, match="scale_group_k"):
+            validate_serving_plan({stack: choice})

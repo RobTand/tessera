@@ -1457,3 +1457,136 @@ def test_per_class_scale_fit_and_pricing_refusals():
         bad = [dict(row, half=32) if i in indexes else row for i, row in enumerate(layouts)]
         with pytest.raises(SystemExit, match="scale_group_k"):
             export._e2m1_stack_resident_bytes(2, bad, expert_classes=classes)
+
+
+@pytest.mark.parametrize("batch,ks", [(1, (128, 256)), (6, (32, 64, 128, 256))])
+def test_mx_serving_export(tmp_path, monkeypatch, cpu_trellis_patch, batch, ks):
+    from tessera.serving_parts import validate_explicit_plan
+
+    monkeypatch.setattr(*cpu_trellis_patch)
+    for name in ("encode_linear_planes", "encode_linears_planes"):
+        monkeypatch.setattr(export, name, partial(getattr(export, name), scale_refit=0))
+    dense = "model.language_model.layers.0.mlp.down_proj"
+    tensors = _nvfp4_stack_tensors(len(ks))
+    tensors[dense + ".weight"] = torch.randn(256, 512, generator=torch.Generator().manual_seed(3147))
+    widths = {f"{STACK}.{i}.{p}": k for i, k in enumerate(reversed(ks)) for p in ("gate_proj", "up_proj")}
+    spec = dict(grid="E4M3", q256=1024, scale_group_k=128)
+    plan = {STACK: dict(spec, unit_scale_group_k=widths), dense + ".weight": spec}
+    out = _export(tmp_path, monkeypatch, tensors, plan, "--device", "cpu", "--encode-batch", str(batch),
+                  "--target-platform", "sm_121", config=_nvfp4_config(len(ks)))
+    groups = json.loads((out / "config.json").read_text())["quantization_config"]["config_groups"]
+    schemes = {t: g["scheme"] for g in groups.values() for t in g["targets"]}
+    manifest = json.loads((out / "tessera_serving_manifest.json").read_text())
+    modules = manifest["modules"]
+    record = modules[STACK]
+    assert [c["scale_group_k"] for c in record["expert_classes"]] == [
+        {"w13": [k, k], "w2": [128]} for k in ks]
+    assert schemes[dense]["scale_group_k"] == modules[dense]["roles"][0]["scale_group_k"] == 128
+    validate_explicit_plan(plan, modules, groups)
+    for target in (dense, STACK):
+        assert schemes[target]["plane"] == "MX"
+        with monkeypatch.context() as patch:
+            patch.setitem(schemes[target], "plane", "CHANNEL")
+            with pytest.raises(ValueError, match="plane|scale_group_k"):
+                validate_explicit_plan(plan, modules, groups)
+        with monkeypatch.context() as patch:
+            patch.delitem(modules[target]["roles"][0], "scale_group_k")
+            with pytest.raises(ValueError, match="scale_group_k"):
+                validate_explicit_plan(plan, modules, groups)
+    with monkeypatch.context() as patch:
+        patch.setitem(schemes[dense], "scale_group_k", 256)
+        with pytest.raises(ValueError, match="scale_group_k"):
+            validate_explicit_plan(plan, modules, groups)
+    tables = checkpoint_tables(out)
+    payload = safetensors_torch.load_file(str(out / "model.safetensors"))
+    def reprice():
+        return export.reprice_routed_tables(manifest, lambda n: payload[n].numpy().tobytes(), shared_tables=tables)
+    assert reprice()["modules"][STACK]["resident_bytes_resident_mode"] == record["resident_bytes_resident_mode"]
+    _check_mx_rank_bytes(monkeypatch, schemes[STACK], record, payload, tables, ks)
+    record["expert_classes"][0]["scale_group_k"]["w2"] = [256]
+    with pytest.raises(ValueError, match="scale_group_k"):
+        reprice()
+
+
+def _check_mx_rank_bytes(monkeypatch, scheme, record, payload, tables, ks):
+    from tessera import routed_fused as rf
+    from tessera.expert_parallel import ep_declared_slots, ep_slice_expert_classes
+    from tessera.serving import moe_route
+    from tessera.serving.residency import resident_storage_bytes
+    from tessera.unit_codec import served_table_sha256
+
+    monkeypatch.setattr(moe_route, "_require_cuda_load", lambda *_: None)
+    monkeypatch.setattr(moe_route, "checkpoint_shared_tables", lambda: tables)
+    declared = validate_tessera_moe_scheme(scheme, STACK, platform="sm_121")
+    ids, classes = declared["expert_ids"], declared["expert_classes"]
+    library = declared["native_library"]
+    layouts, wires = [], {}
+    for role in record["roles"]:
+        slot, name = role["storage_expert"], role["role"]
+        group, index = {"gate_proj": ("w13", 0), "up_proj": ("w13", 1), "down_proj": ("w2", 0)}[name]
+        wire = wires[group, index, slot] = payload[role["wire"]]
+        desc = expert_role_declarations(declared["groups"][group], expert=slot,
+                                        scale_group_k=classes[slot]["scale_group_k"][group])[index]
+        (_, parsed), = moe_route._compact_role_units(wire.numpy().tobytes(), desc, STACK, "cpu", tables)
+        meta = parsed.metadata
+        layouts.append(dict(expert=slot, group=group, projection=name, rows=meta.rows, cols=meta.columns,
+                            rates=tuple(meta.rates), window_bits=meta.manifest.window_bits,
+                            scale_group_k=meta.manifest.geometry.group_weights, table_sha256=served_table_sha256(meta)))
+    for ep, rank, tp in ((1, 0, 1), (1, 0, 2), (2, 0, 1), (2, 1, 2)):
+        n = len(ids) // ep
+        owned = {rank * n + i: i for i in range(n)}
+        slots = ep_declared_slots(ids, owned)
+        local, _, inverse = ep_slice_expert_classes(classes, ids, owned)
+        intake = moe_route._RankLocalPackedIntake(declared, STACK, torch.device("cpu"), tp - 1, tp,
+                                                  slots=slots, classes=local)
+        lengths = {"w13": torch.zeros(n, 2, dtype=torch.long), "w2": torch.zeros(n, 1, dtype=torch.long)}
+        for (group, index, slot), wire in reversed(wires.items()):
+            if slot in slots:
+                intake.load(group, index, slot, wire, device="cpu", slot=slots[slot])
+                lengths[group][slots[slot], index] = wire.numel()
+        before = intake.resident_bytes()
+        owner = intake.finish(lengths["w13"], lengths["w2"].flatten())
+        parts = (owner.gate, owner.up, owner.down)
+        assert before + sum(p.word_off.nbytes + p.run_off.nbytes for p in parts) == owner.resident_bytes()
+        held = []
+        for part, widths in zip(parts, ([ks[i] for i in slots], [ks[i] for i in slots], [128] * n)):
+            size = sum(part.rows * (part.cols // k) for k in widths)
+            mixed = len(set(widths)) > 1
+            assert part.scale_all.numel() == 0 and part.scale_group_k == widths[0]
+            assert part.expert_scale_group_ks == (tuple(widths) if mixed else None)
+            assert part.mx_scale_all.shape == ((size,) if mixed else (n, size // n))
+            assert part.mx_scale_all.untyped_storage().nbytes() == size
+            with pytest.raises(GrammarError, match="MX"):
+                part(None, None, None)
+            held.extend((part.words_all, part.init_all, part.has_init, part.mx_scale_all))
+            held.extend(rf.projection_tables(part)[:2])
+        _, banks = rf.class_table_banks([rf.compose_table(p, library) for p in parts], n, local)
+        held.extend(t for bank in banks for t in bank)
+        if inverse is not None:
+            held.append(torch.tensor(inverse, dtype=torch.int32))
+        price = sum(export.routed_stack_resident_bytes("TESSERA_FP8", len(ids), layouts,
+                    expert_classes=classes, expert_ids=ids, native_library=library,
+                    ep_size=ep, ep_rank=rank, tp_size=tp, tp_rank=tp - 1))
+        assert price == resident_storage_bytes((str(i), t) for i, t in enumerate(held))
+        if ep == tp == 1:
+            assert price == record["resident_bytes_resident_mode"]
+        with pytest.raises(GrammarError, match="MX"):
+            owner.adapter()
+
+
+def test_mx_stack_fit():
+    shapes = _unpacked_shapes(2, 256, 768)
+    config = dict(hidden_size=256, moe_intermediate_size=768, n_routed_experts=2)
+    spec = dict(grid="E4M3", q256=1024, scale_group_k=256,
+                unit_scale_group_k={f"{STACK}.0.down_proj": 128})
+    record = export.project_expert_plan(shapes, config, {STACK: spec})["stacks"][STACK]
+    with pytest.raises(SystemExit, match="scale_group_k.*384"):
+        export.check_native_class_geometry(record, fit_tp_size=2)
+    with pytest.raises(SystemExit, match="RDNA"):
+        export.project_expert_plan(shapes, config, {STACK: spec}, target_platform="gfx1201")
+    spec["unit_scale_group_k"][f"{STACK}.0.down_proj"] = 64
+    with pytest.raises(SystemExit, match="scale_group_k"):
+        export.project_expert_plan(shapes, config, {STACK: spec}, target_platform="sm_90")
+    spec["unit_scale_group_k"][f"{STACK}.0.gate_proj"] = 32
+    with pytest.raises(SystemExit, match="scale_group_k"):
+        export.project_expert_plan(shapes, config, {STACK: spec})
