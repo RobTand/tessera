@@ -114,7 +114,8 @@ def native_metadata(module, **compiled):
         HAS_WIDE_DOWN=module.has_width("e4m3mma", 2, module.BM_WIDE),
         GATE_UP_RATE_MAX=max(module.routed_lane_rates("e4m3mma")),
         MMA8_GATE_UP_B_PREFETCH=bool(module.MMA8_GATE_UP_B_PREFETCH),
-        MMA8_A_RING=module.MMA8_A_RING)
+        MMA8_A_RING=module.MMA8_A_RING,
+        **dict(module.library_abi("sm_121")))
     vars(lib).update(compiled)
     return lib
 
@@ -122,6 +123,7 @@ def native_metadata(module, **compiled):
 @pytest.mark.parametrize("env,want,have", [(ENV, 0, 1), (ENV, 1, 0), (ENV, 1, None), (ENV, 0, None),
                                            (PREFETCH, 0, 1), (PREFETCH, 1, 0)])
 def test_wrong_compiled_schedule_refused(monkeypatch, env, want, have):
+    monkeypatch.setenv("TESSERA_PLATFORM_TOKEN", "sm_121")
     module = fresh(monkeypatch, str(want), env)
     lib = native_metadata(module, **{ATTR[env]: have})
     monkeypatch.setattr(module, "build_library", lambda *args: lib)
@@ -131,6 +133,7 @@ def test_wrong_compiled_schedule_refused(monkeypatch, env, want, have):
 
 @pytest.mark.parametrize("env,value", [(ENV, v) for v in kernel_choices()] + [(PREFETCH, "0"), (PREFETCH, "1")])
 def test_matching_compiled_schedule_admitted(monkeypatch, env, value):
+    monkeypatch.setenv("TESSERA_PLATFORM_TOKEN", "sm_121")
     module = fresh(monkeypatch, value, env)
     lib = native_metadata(module, **{ATTR[env]: int(value)})
     monkeypatch.setattr(module, "build_library", lambda *args: lib)

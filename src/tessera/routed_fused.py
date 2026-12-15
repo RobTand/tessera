@@ -1013,7 +1013,8 @@ def _run_stack_reason(name: str, b, e: int, *, tail: int = TILE_ROWS) -> "str | 
     return None
 
 
-def fused_routed_window_supported(gate, up, down) -> "str | None":
+def fused_routed_window_supported(gate, up, down, *, native_library: str | None = None,
+                                  target: str | None = None) -> "str | None":
     """Why this lane refuses a stack, or ``None`` when it serves it.
 
     The kernel reads the window wire as the packer lays it out: window bits
@@ -1054,7 +1055,10 @@ def fused_routed_window_supported(gate, up, down) -> "str | None":
                 return (f"{name} is piece_major; the lane reads piece-major only for the "
                         f"E4M3 family, not {fam!r}")
             # The FP16 library reads legacy words only, including on Ampere.
-            lib = library_for_device(fam, b.device)
+            try:
+                lib = library_for_device(fam, b.device, native_library=native_library, target=target)
+            except (GrammarError, ValueError) as exc:
+                return str(exc)
             if not library_mma8(lib):
                 return (f"{name} is piece_major, which the lane reads only on the MMA E4M3 "
                         f"reader ({ENV_E4M3_MMA}={os.environ.get(ENV_E4M3_MMA, E4M3_MMA_DEFAULT)!r} "
@@ -1075,8 +1079,9 @@ def fused_routed_window_supported(gate, up, down) -> "str | None":
             if layout != "legacy":
                 return f"{name} MX requires legacy words"
             try:
-                _mx_shift(mx, library_for_device(fam, b.device), b.rows, b.cols, b.device, experts=e)
-            except GrammarError as exc:
+                _mx_shift(mx, library_for_device(fam, b.device, native_library=native_library, target=target),
+                          b.rows, b.cols, b.device, experts=e, width=getattr(b, "scale_group_k", None))
+            except (GrammarError, ValueError) as exc:
                 return f"{name} {exc}"
         elif b.scale_all.dtype != torch.float32 or tuple(b.scale_all.shape) != (e, b.rows):
             return f"{name} scale_all must be fp32 [E, rows]"
@@ -1095,8 +1100,8 @@ def fused_routed_window_supported(gate, up, down) -> "str | None":
                 "the gate/up launch reads one tile stride for both")
     # The word-stage slot each launch needs, against the device's shared memory.
     try:
-        library = library_for_device(fam, down.device)
-    except GrammarError as exc:
+        library = library_for_device(fam, down.device, native_library=native_library, target=target)
+    except (GrammarError, ValueError) as exc:
         return str(exc)
     for mode, bs in ((0, (gate, up)), (2, (down,))):
         slot = max(slot_words_for_pair(run_pair(b.runs_all.reshape(e, -1, 4)[0], b.cols)[0]) for b in bs)
@@ -1437,8 +1442,10 @@ class FusedRoutedWindowMoE:
                                ("down", d, desc["q256"]["w2"][0])):
                 _profile_schedule(b, q, role)
             views.append((desc, g, u, d))
-        for b in (gate, up, down):
+        for name, b in (("gate", gate), ("up", up), ("down", down)):
             if (mx := getattr(b, "mx_scale_all", None)) is not None:
+                if library != "e4m3mma":
+                    raise GrammarError(f"{name} MX requires e4m3mma, got {library!r}")
                 from .wire import require_legal_scale_base
                 require_legal_scale_base(mx, "routed MX scale")
         # Build at load. There is no compact substitute or late-forward build.
@@ -1656,7 +1663,8 @@ def quantize_e4m3_two_term_packed(x: torch.Tensor, *, library=None, pad_zero_row
     return load_for_device(x.device, _ext, library).quantize_t2_packed(x, pad_zero_row)
 
 
-def fused_dense_window_supported(bundle, *, two_term: bool = False, prequantized: bool = False) -> "str | None":
+def fused_dense_window_supported(bundle, *, two_term: bool = False, prequantized: bool = False,
+                                 native_library: str | None = None, target: str | None = None) -> "str | None":
     """Why the dense identity refuses a prepared role, or ``None`` when it serves it.
 
     ``bundle`` is a ``window_gemm.PreparedWindowGemm`` (the frozen role the
@@ -1707,8 +1715,8 @@ def fused_dense_window_supported(bundle, *, two_term: bool = False, prequantized
     if int(bundle.tile_words) != pair_tile_words(pair):
         return f"tile_words {bundle.tile_words} is not {pair_tile_words(pair)} (from the run table)"
     try:
-        library = library_for_device(fam, bundle.device)
-    except GrammarError as exc:
+        library = library_for_device(fam, bundle.device, native_library=native_library, target=target)
+    except (GrammarError, ValueError) as exc:
         return str(exc)
     why = smem_reason(2, slot_words_for_pair(pair), bundle.device, library)
     if why is not None:
@@ -1788,7 +1796,7 @@ class FusedDenseWindowRole:
 
     @property
     def mx_scale(self):
-        return self.wscale if self.wscale.dtype == torch.uint8 else None
+        return self.wscale if self.wscale is not None and self.wscale.dtype == torch.uint8 else None
 
     @property
     def scale(self) -> torch.Tensor:
@@ -1842,16 +1850,18 @@ def prepare_dense_role(bundle, *, two_term: bool = False, prequantized: bool = F
         raise GrammarError(f"the fused dense identity refuses this role: {reason}")
     library = library_for_device(bundle.family, bundle.device, native_library=native_library, target=target)
     device = bundle.device
-    load_for_device(device, _ext, library)
     cols = int(bundle.cols)
     pair, why = run_pair(bundle.runs, cols, rate_max=DENSE_RATE_MAX[bundle.family])
     assert pair is not None, why              # the predicate above admitted it
     scale = getattr(bundle, "mx_scale", None)
     if scale is not None:
+        if library != "e4m3mma":
+            raise GrammarError(f"MX requires e4m3mma, got {library!r}")
         from .wire import require_legal_scale_base
         require_legal_scale_base(scale, "dense MX scale")
     else:
         scale = bundle.scale.reshape(1, -1)
+    load_for_device(device, _ext, library)
     return FusedDenseWindowRole(
         family=bundle.family, rows=int(bundle.rows), cols=cols,
         words=bundle.words.reshape(1, -1), table16=compose_dense_table(bundle, library),

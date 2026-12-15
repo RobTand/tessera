@@ -381,7 +381,7 @@ template<class... Args> void check(bool ok, Args... args) {
 bool launched_pair = false;
 int allocation = -1;
 std::array<int,7> launched_geometry;
-template <bool FP8, int MODE, bool DENSE, bool SPLIT, int RL, bool TWO, int BMT, bool PM, bool PAIRED = false, bool T2 = false>
+template <bool FP8, int MODE, bool DENSE, bool SPLIT, int RL, bool TWO, int BMT, bool PM, bool PAIRED = false, bool T2 = false, bool GROUPED = false, bool MX_SCALE = false>
 void launch_variant(const Params& p, int grid, cudaStream_t stream) {
     check(grid == 3 && stream == 11, "launch arguments changed");
     check(FP8 == FAMILY_FP8, "launch family changed");
@@ -393,7 +393,7 @@ void launch_variant(const Params& p, int grid, cudaStream_t stream) {
 template<int MODE, bool DENSE, bool SPLIT, int RL, bool TWO, int BMT, bool PM>
 void run_case(int K, long rows, int slot_words) {
     const int mode = MODE, bm = BMT;
-    constexpr bool FP8 = FAMILY_FP8;
+    constexpr bool FP8 = FAMILY_FP8, MX_SCALE = false;
     const bool piece_major = PM;
     const int tile_words = 16 * (K * RL + (TWO ? K / 2 : 0));
     torch::Tensor x{rows};
@@ -448,7 +448,7 @@ constexpr bool FAMILY_FP8={str(fp8).lower()}, FAMILY_MMA8={str(mma8).lower()}, F
 
 
 def _native_launch_source(text, enabled, fp8, mma8):
-    dispatch_start = text.index('template <bool FP8, int MODE, bool DENSE, bool SPLIT, int RL, bool TWO, int BMT, bool PM = false, bool T2 = false>\nvoid launch_pair(')
+    dispatch_start = text.index('template <bool FP8, int MODE, bool DENSE, bool SPLIT, int RL, bool TWO, int BMT, bool PM = false, bool T2 = false, bool MX_SCALE = false>\nvoid launch_pair(')
     dispatch_end = _function_end(text, text.index('{', dispatch_start))
     slot_start = text.index('void check_slot(')
     slot_end = _function_end(text, text.index('{', slot_start))
@@ -483,9 +483,10 @@ def native_launch(tmp_path_factory):
             if mutation == 'disabled':
                 text = _mutate(text, 'return PAIRED_K32_BUILD && fp8 && mma8', 'return fp8 && mma8')
             elif mutation == 'piece-major-entry':
-                text = _mutate(text, 'const bool paired = !piece_major', 'const bool paired = true')
+                text = _mutate(text, 'const bool paired = !MX_SCALE && !piece_major', 'const bool paired = !MX_SCALE')
             elif mutation == 'piece-major-dispatch':
-                text = _mutate(text, 'if constexpr (!PM && PAIRED_K32_BUILD', 'if constexpr (PAIRED_K32_BUILD')
+                text = _mutate(text, 'if constexpr (!MX_SCALE && !PM && PAIRED_K32_BUILD',
+                               'if constexpr (!MX_SCALE && PAIRED_K32_BUILD')
             elif mutation == 'allocation':
                 text = _mutate(text, 'launch_smem_bytes(mode, (int)slot_words, bmt, paired);',
                                'launch_smem_bytes(mode, (int)slot_words, bmt, false);')
@@ -574,8 +575,19 @@ using std::min;
 using std::max;
 constexpr int BAR_FULL0=1, BAR_EMPTY0=3;
 constexpr int BMT=128, WROWS=BMT/2, MI=WROWS/16, A_STAGE=BMT*BK;
-constexpr bool FP8=true, DENSE=false, SPLIT=false, TWO=false, T2=false;
+constexpr bool FP8=true, DENSE=false, SPLIT=false, TWO=false, T2=false, MX_SCALE=false, MULTI=false;
 constexpr int RL=4;
+constexpr int desc[16]={}, slot=0, nb=0, e=0, n_role=0, nk=0;
+struct {
+    int mx_scale_shift=0;
+    long mx_stride0=0, mx_stride1=0;
+    const uint8_t *mx_scale0=nullptr, *mx_scale1=nullptr;
+    const uint8_t* role_mx_scale[1]={};
+} p;
+template<class T> const uint8_t* role_pick(T, int) { throw std::runtime_error("unexpected MX branch"); }
+float ue8m0_to_f32(uint8_t) { throw std::runtime_error("unexpected MX branch"); }
+float __fadd_rn(float, float) { throw std::runtime_error("unexpected MX branch"); }
+float __fmul_rn(float, float) { throw std::runtime_error("unexpected MX branch"); }
 using Traces = std::array<std::vector<int>,MI*4*4>;
 struct Context {
     int micros, nkc, mb, mw, q=-1, full=0, empty=0, b_reads=0;
@@ -737,7 +749,7 @@ def test_paired_consumer_proof_rejects_order_and_early_empty_mutants(native_cons
     print(f'unsafe consumer {mutation} mutation: {failure.value}')
 
 
-def _compiled_metadata(paired):
+def _compiled_metadata(rf, paired, token="sm_121"):
     """A compiled-metadata fixture at default independent MMA8 controls."""
     return SimpleNamespace(
         BM=64, BN=128, HALF=64, BK=32, DENSE_ROW_QUANTUM=4,
@@ -747,13 +759,14 @@ def _compiled_metadata(paired):
         STAGES=2, MAX_ROLES=8, SMEM_FIXED_GATE_UP=47312, SMEM_FIXED_DOWN=30736, SHARED_TABLE_LAYOUT=1,
         BM_WIDE=128, BM_T2=32, A_REGION_BYTES_WIDE=8192, HAS_WIDE_GATE_UP=True,
         HAS_WIDE_DOWN=True, GATE_UP_RATE_MAX=8, MMA8_GATE_UP_B_PREFETCH=False,
-        MMA8_A_RING=0)
+        MMA8_A_RING=0, **dict(rf.library_abi(token)))
 
 
 @pytest.mark.parametrize('selected,compiled', [(0, True), (1, False)])
 def test_paired_compiled_selector_mismatch_is_refused(fresh_paired, monkeypatch, selected, compiled):
+    monkeypatch.setenv("TESSERA_PLATFORM_TOKEN", "sm_121")
     rf = fresh_paired(selected)
-    lib = _compiled_metadata(bool(selected))
+    lib = _compiled_metadata(rf, bool(selected))
     monkeypatch.setattr(rf, 'build_library', lambda *args: lib)
     assert rf._ext('e4m3mma') is lib
     rf._ext.cache_clear()

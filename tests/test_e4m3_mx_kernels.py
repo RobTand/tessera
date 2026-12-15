@@ -154,6 +154,90 @@ def test_legacy_rdna_window_refuses_mx(torch):
         rdna_window.prepare_window(unit)
 
 
+def test_mx_load_refuses_non_mma8_library_and_mismatched_scale_group_k(torch, monkeypatch):
+    from tessera import rdna_fragment_wire as rfw, routed_fused as rf
+
+    class _CudaDev:
+        type = "cuda"
+
+        def __eq__(self, other):
+            return True
+
+        def __hash__(self):
+            return 0
+
+    dev = _CudaDev()
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *a: (12, 1))
+    monkeypatch.delenv("TESSERA_FUSED_E4M3_MMA", raising=False)
+    monkeypatch.delenv("TESSERA_DENSE_FUSED", raising=False)
+    monkeypatch.setattr(rf, "smem_reason", lambda *a, **k: None)
+    monkeypatch.setattr(rf, "_ext", lambda *a, **k: pytest.fail("must refuse before _ext"))
+
+    # FusedDenseWindowRole.mx_scale must tolerate wscale=None without AttributeError.
+    none_role = rf.FusedDenseWindowRole("e4m3", 128, 512, None, None, None, None, None, None, None, 32768, 8)
+    assert none_role.mx_scale is None
+
+    # Dense MX positive control, then native_library="e4m3" refusal at support and prepare boundaries.
+    runs = torch.tensor([[4, 0, 512, 0]], dtype=torch.int32)
+    dense = SimpleNamespace(
+        word_layout="legacy", family="e4m3", device=dev, window_bits=14, quantizer="native",
+        rows=128, cols=512, words=torch.zeros(32768, dtype=torch.int32), runs=runs,
+        perm=torch.arange(512, dtype=torch.int32), tile_words=32768,
+        init_perm=torch.zeros(512, dtype=torch.int32), has_init=False,
+        mx_scale=torch.full((128, 4), 127, dtype=torch.uint8), scale_group_k=128, scale=None,
+        codes=torch.zeros(16384, dtype=torch.uint8), native=torch.full((256,), 0x38, dtype=torch.uint8))
+    assert rf.fused_dense_window_supported(dense) is None
+    assert "e4m3" in rf.fused_dense_window_supported(dense, native_library="e4m3")
+    with pytest.raises((GrammarError, ValueError), match="e4m3"):
+        rf.prepare_dense_role(dense, native_library="e4m3")
+    with monkeypatch.context() as mp:
+        mp.setenv("TESSERA_FUSED_E4M3_MMA", "f16")
+        assert "e4m3mma" in rf.fused_dense_window_supported(dense, native_library="e4m3")
+        mp.setattr(rf, "fused_dense_window_supported", lambda *_a, **_k: None)
+        with pytest.raises(GrammarError, match="e4m3mma"):
+            rf.prepare_dense_role(dense, native_library="e4m3")
+
+    # Routed MX positive control, then scale_group_k mismatch and native_library="e4m3" refusals.
+    routed = SimpleNamespace(
+        word_layout="legacy", family="e4m3", device=dev, window_bits=14, quantizer="native",
+        experts=1, rows=512, cols=512, words_all=torch.zeros(1, 32768, dtype=torch.int32),
+        word_off=torch.tensor([0, 32768], dtype=torch.int64),
+        total_words=torch.tensor([32768], dtype=torch.int64),
+        runs_all=runs, run_off=torch.tensor([0, 1], dtype=torch.int64),
+        perm_all=torch.arange(512, dtype=torch.int32).unsqueeze(0),
+        tile_words=torch.tensor([32768], dtype=torch.int64),
+        init_all=torch.zeros(1, 512, dtype=torch.int32), has_init=torch.zeros(1, dtype=torch.int32),
+        mx_scale_all=torch.full((1, 512, 4), 127, dtype=torch.uint8), scale_group_k=128, scale_all=None,
+        expert_scale_group_ks=(128,), codes_all=torch.zeros(1, 16384, dtype=torch.uint8),
+        native_all=torch.full((1, 256), 0x38, dtype=torch.uint8),
+        table_all=None, scale_plane_all=None, scale_lut_all=None, global_all=None)
+    assert rf.fused_routed_window_supported(routed, routed, routed) is None
+    bad_routed = SimpleNamespace(**{**vars(routed), "scale_group_k": 256})
+    assert "scale_group_k" in rf.fused_routed_window_supported(bad_routed, bad_routed, bad_routed)
+    assert "e4m3" in rf.fused_routed_window_supported(routed, routed, routed, native_library="e4m3")
+    classes = [{"start": 0, "end": 1, "q256": {"w13": [1024, 1024], "w2": [1024]}}]
+    with pytest.raises((GrammarError, ValueError), match="e4m3"):
+        rf.FusedRoutedWindowMoE.from_bundles(routed, routed, routed, expert_classes=classes, native_library="e4m3")
+    with monkeypatch.context() as mp:
+        mp.setenv("TESSERA_FUSED_E4M3_MMA", "f16")
+        assert "e4m3mma" in rf.fused_routed_window_supported(routed, routed, routed, native_library="e4m3")
+        mp.setattr(rf, "fused_routed_window_supported", lambda *_a, **_k: None)
+        with pytest.raises(GrammarError, match="e4m3mma"):
+            rf.FusedRoutedWindowMoE.from_bundles(routed, routed, routed, expert_classes=classes, native_library="e4m3")
+
+    # RDNA repack_e4m3_unit treats scale_group_k=None as unset, matching routed_fused._mx_shift.
+    wire, _ = _vocab(torch)
+    monkeypatch.setattr(rfw, "repack_channel_stack", lambda *_a, **_k: wire)
+    unit = SimpleNamespace(
+        family="e4m3", arity=1, rows=65, cols=512, window_bits=10, row_offset=0, initial_state=None,
+        scale=None, mx_scale=torch.full((65, 4), 127, dtype=torch.uint8), scale_group_k=None,
+        codes_of_state=torch.zeros(1024, dtype=torch.uint8), native=torch.full((256,), 0x38, dtype=torch.uint8),
+        rep=SimpleNamespace(rates=[4] * 512, words=torch.zeros(1, dtype=torch.int32)))
+    assert rd.repack_e4m3_unit(unit).scales.shape == (1, 1, 65, 4)
+    with pytest.raises(GrammarError, match="scale_group_k"):
+        rd.repack_e4m3_unit(SimpleNamespace(**{**vars(unit), "scale_group_k": 256}))
+
+
 def test_native_mx_column_map_and_split(torch):
     if torch.version.hip or not torch.cuda.is_available() or torch.cuda.get_device_capability() < (8, 9):
         pytest.skip("requires NVIDIA E4M3 MMA")

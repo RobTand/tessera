@@ -171,7 +171,7 @@ def repack_e4m3_stack(experts, *, device=None, tables=None, table_experts=None, 
             mx = getattr(u, "mx_scale", None)
             scale = u.scale if mx is None else mx
             width = _scale_width(scale, (n,), k, u.rep.words.device)
-            if mx is not None and (width is None or getattr(u, "scale_group_k", width) != width):
+            if mx is not None and (width is None or getattr(u, "scale_group_k", None) not in (None, width)):
                 raise GrammarError("MX scale_group_k disagrees with mx_scale")
             if planes and scale.shape != planes[0].shape:
                 raise GrammarError("one RDNA stack requires one scale kind and scale_group_k")
