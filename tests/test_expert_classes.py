@@ -263,6 +263,8 @@ def test_mx_class_widths_and_platforms():
     assert validate_tessera_moe_scheme(scheme, "s", platform="sm_90")["plane"] == "MX"
     with pytest.raises(ValueError, match="RDNA"):
         validate_tessera_moe_scheme(scheme, "s", platform="gfx1201")
-    scheme["expert_classes"] = [dict(start=0, end=2, q256=local[0]["q256"])]
+    scheme.update(expert_ids=[0, 1], expert_classes=[dict(local[0], end=2)])
+    assert validate_tessera_moe_scheme(scheme, "s", platform="gfx1201")["plane"] == "MX"
+    del scheme["expert_classes"][0]["scale_group_k"]
     with pytest.raises(ValueError, match="scale_group_k"):
         validate_tessera_moe_scheme(scheme, "s")
