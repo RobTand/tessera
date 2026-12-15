@@ -1910,3 +1910,26 @@ def test_a_release_partition_export_hashes_each_output_once(tmp_path, monkeypatc
     shard.write_bytes(raw[:-1] + bytes([raw[-1] ^ 1]))
     with pytest.raises(ValueError, match="partition 1: output sha256 mismatch: model.safetensors"):
         parts.merge_serving_parts(paths, tmp_path / "merged", source, verify_digests=True)
+
+
+def test_a_size_bound_export_and_merge_record_no_digest_receipt(tmp_path, monkeypatch):
+    """tessera#3157: a size pass takes no digest from a source digest cache, so no receipt
+    may read as if it had hashed or reused one."""
+    from tessera.source_digest_cache import SourceDigestCache
+
+    exporter, source, _ = _dense_partition_source(tmp_path)
+    cache = tmp_path / "digests"
+    cache.mkdir()
+    paths = []
+    for rank in range(2):
+        out = tmp_path / f"export{rank}"
+        monkeypatch.setattr("sys.argv", ["export", str(source), str(out), "--grid", "E4M3",
+            "--q256", "1024", "--layers", "0", "--device", "cpu", "--partition", f"{rank}/2",
+            "--partition-runtime-image", "test/image@sha256:" + "b" * 64, "--source-digest-cache", str(cache)])
+        exporter.main()
+        part = json.loads((out / "tessera_serving_manifest.json").read_text())["export_partition"]
+        assert "output_sizes" in part and "source_digest_receipt" not in part
+        paths.append(out)
+    manifest = parts.merge_serving_parts(paths, tmp_path / "merged", source,
+                                         source_digest_cache=SourceDigestCache(cache, source=source))
+    assert "source_proof" not in manifest

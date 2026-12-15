@@ -171,8 +171,7 @@ def test_dense_handoff_across_processes(tmp_path, monkeypatch):
     bundle = tmp_path / "dense"
     digests = tmp_path / "digests"
     digests.mkdir()
-    # The expert cache below binds its source by sha256, so the dense cache does too (tessera#3157).
-    digest_cache = ("--source-digest-cache", digests, "--verify-digests")
+    digest_cache = ("--source-digest-cache", digests)
     result = _run("produce-interrupt", src, bundle, plan, "--encode-dense-only",
                   *calibration, *digest_cache)
     assert result.returncode == 17, result.stdout + result.stderr
@@ -338,18 +337,23 @@ def dense_only(tmp_path, monkeypatch):
     return _dense_source(tmp_path, monkeypatch)
 
 
-def _dense_bundle(root, partitions):
+def _dense_bundle(root, partitions, *flags):
     """The bundle of a byte-identical ``dense_only`` source. It binds content digests and relative files only."""
     with pytest.MonkeyPatch.context() as patch:
         _, _, run = _dense_source(root, patch)
         patch.setattr(export_serving, "output_partitions", lambda census, module: partitions)
-        run(root / "dense", "--encode-dense-only")
+        run(root / "dense", "--encode-dense-only", *flags)
     return root / "dense"
 
 
 @pytest.fixture(scope="module")
 def dense_bundle(tmp_path_factory):
     return _dense_bundle(tmp_path_factory.mktemp("bundle"), [64, 64])
+
+
+@pytest.fixture(scope="module")
+def release_dense_bundle(tmp_path_factory):
+    return _dense_bundle(tmp_path_factory.mktemp("release_bundle"), [64, 64], "--verify-digests")
 
 
 @pytest.fixture(scope="module")
@@ -453,9 +457,15 @@ def test_dense_cache_binds_the_planned_index(tmp_path, monkeypatch, dense_only):
     assert not (output / "config.json").exists()
 
 
-def test_dense_cache_verifies_the_shard_it_opens(tmp_path, monkeypatch, dense_only, dense_bundle):
+@pytest.mark.parametrize(("mode", "match"), [
+    ("release", "source shard digest mismatch"),     # hashed again through the staged descriptor
+    ("inherited", "source shard identity mismatch"),  # not the file the source pass hashed
+    ("size", "source changed during export"),         # the path moved after the shard's last read
+])
+def test_dense_cache_verifies_the_shard_it_opens(tmp_path, monkeypatch, dense_only, dense_bundle,
+                                                  release_dense_bundle, mode, match):
     src, tensors, run = dense_only
-    bundle = copytree(dense_bundle, tmp_path / "dense")
+    bundle = copytree(dense_bundle if mode == "size" else release_dense_bundle, tmp_path / "dense")
     shard = src / "model.safetensors"
     replacement = tmp_path / "replacement.safetensors"
     tensors["model.layers.0.input_layernorm.weight"].zero_()
@@ -483,8 +493,8 @@ def test_dense_cache_verifies_the_shard_it_opens(tmp_path, monkeypatch, dense_on
                         lambda path, **kwargs: open_shard(str(opened(path)), **kwargs))
     monkeypatch.setattr(Path, "open", lambda path, *args, **kwargs: open_path(opened(path), *args, **kwargs))
     output = tmp_path / "packed"
-    with pytest.raises(ValueError, match="source changed during export"):
-        run(output, "--dense-cache", bundle / "manifest.json")
+    with pytest.raises(ValueError, match=match):
+        run(output, "--dense-cache", bundle / "manifest.json", *(("--verify-digests",) if mode == "release" else ()))
     assert not (output / "config.json").exists()
 
 
@@ -506,6 +516,7 @@ def test_cached_export_reads_the_source_shard_itself(tmp_path, monkeypatch, dens
 def _source_shards(tmp_path, monkeypatch, count=3, fail_first=()):
     """``count`` one-tensor shards, a staging spy, and a read error for each stage named in ``fail_first``."""
     import errno
+    import hashlib
     import threading
 
     src = tmp_path / "src"
@@ -513,8 +524,7 @@ def _source_shards(tmp_path, monkeypatch, count=3, fail_first=()):
     names = [f"model-{index}.safetensors" for index in range(count)]
     for index, name in enumerate(names):
         save_file({"w": torch.full((4,), float(index))}, src / name)
-    # What the pass that read each shard stamped (tessera#3157): its identity, not its digest.
-    stamps = {name: export_serving._file_identity(os.stat(src / name)) for name in names}
+    digests = {name: hashlib.sha256((src / name).read_bytes()).hexdigest() for name in names}
     started = {name: threading.Event() for name in names}
     failing = list(fail_first)
     stage = export_serving.VerifiedShards._stage
@@ -527,7 +537,7 @@ def _source_shards(tmp_path, monkeypatch, count=3, fail_first=()):
         return stage(self, shard)
 
     monkeypatch.setattr(export_serving.VerifiedShards, "_stage", observed)
-    return src, names, stamps, started
+    return src, names, digests, started
 
 
 def _verified(src, names, stamps, ahead_bytes, order=None, **kwargs):
@@ -538,10 +548,10 @@ def _verified(src, names, stamps, ahead_bytes, order=None, **kwargs):
 
 @pytest.mark.parametrize("change", ["in_place", "rename"])
 def test_a_source_that_moves_after_its_hash_is_refused(tmp_path, monkeypatch, change):
-    src, names, _stamps, _started = _source_shards(tmp_path, monkeypatch, count=1)
+    src, names, digests, _started = _source_shards(tmp_path, monkeypatch, count=1)
     shard = src / names[0]
     os.utime(shard, ns=(10**18, 10**18))  # an old mtime, so a later write cannot share its clock tick
-    verified = _verified(src, names, {names[0]: export_serving._file_identity(os.stat(shard))}, 0)
+    verified = _verified(src, names, digests, 0)
     try:
         with verified.open(names[0]) as handle:
             if change == "in_place":
@@ -561,8 +571,8 @@ def test_a_source_that_moves_after_its_hash_is_refused(tmp_path, monkeypatch, ch
 
 
 def test_the_next_shards_stage_while_one_is_in_use(tmp_path, monkeypatch):
-    src, names, stamps, started = _source_shards(tmp_path, monkeypatch)
-    verified = _verified(src, names, stamps, (src / names[1]).stat().st_size)
+    src, names, digests, started = _source_shards(tmp_path, monkeypatch)
+    verified = _verified(src, names, digests, (src / names[1]).stat().st_size)
     try:
         with verified.open(names[0]) as handle:
             assert started[names[1]].wait(60) and not started[names[2]].is_set()
@@ -570,15 +580,15 @@ def test_the_next_shards_stage_while_one_is_in_use(tmp_path, monkeypatch):
         save_file({"w": torch.full((4,), 9.0)}, src / names[2])
         with verified.open(names[1]) as handle:
             assert handle.get_tensor("w").tolist() == [1.0] * 4
-        with pytest.raises(ValueError, match=f"source changed during export: .*{names[2]}"):
+        with pytest.raises(ValueError, match=f"source shard digest mismatch for {names[2]}"):
             verified.open(names[2])
     finally:
         verified.close()
 
 
 def test_staging_ahead_stays_in_its_window(tmp_path, monkeypatch):
-    src, names, stamps, _started = _source_shards(tmp_path, monkeypatch)
-    verified = _verified(src, names, stamps, (src / names[1]).stat().st_size - 1)
+    src, names, digests, _started = _source_shards(tmp_path, monkeypatch)
+    verified = _verified(src, names, digests, (src / names[1]).stat().st_size - 1)
     submit, submitted = verified._pool.submit, []
     verified._pool.submit = lambda stage, shard: (submitted.append(shard), submit(stage, shard))[1]
     try:
@@ -592,9 +602,9 @@ def test_staging_ahead_stays_in_its_window(tmp_path, monkeypatch):
 def test_a_failed_stage_is_never_kept(tmp_path, monkeypatch):
     # The stage ahead and the first open both meet a read error; the open after
     # it stages the shard.
-    src, names, stamps, started = _source_shards(
+    src, names, digests, started = _source_shards(
         tmp_path, monkeypatch, fail_first=["model-1.safetensors"] * 2)
-    verified = _verified(src, names, stamps, (src / names[1]).stat().st_size)
+    verified = _verified(src, names, digests, (src / names[1]).stat().st_size)
     try:
         verified.open(names[0]).__exit__(None, None, None)
         assert started[names[1]].wait(60)
@@ -607,9 +617,9 @@ def test_a_failed_stage_is_never_kept(tmp_path, monkeypatch):
 
 
 def test_a_missing_shard_refuses_at_its_own_open(tmp_path, monkeypatch):
-    src, names, stamps, _started = _source_shards(tmp_path, monkeypatch, count=2)
+    src, names, digests, _started = _source_shards(tmp_path, monkeypatch, count=2)
     order = [names[0], "model-gone.safetensors", names[1]]
-    verified = _verified(src, names, stamps, 1 << 30, order=order)
+    verified = _verified(src, names, digests, 1 << 30, order=order)
     try:
         with verified.open(names[0]) as handle:
             assert handle.get_tensor("w").tolist() == [0.0] * 4
@@ -620,16 +630,18 @@ def test_a_missing_shard_refuses_at_its_own_open(tmp_path, monkeypatch):
 
 
 def test_staging_binds_the_stamp_and_hashes_no_payload(tmp_path, monkeypatch):
-    """tessera#3157: the pass that stamped a shard read it once; staging reads its header only."""
+    """tessera#3157: an inherited sha256 run stages against the file identity that its source
+    pass hashed, and reads only the header."""
     import types
 
-    src, names, stamps, _started = _source_shards(tmp_path, monkeypatch, count=1)
+    src, names, _digests, _started = _source_shards(tmp_path, monkeypatch, count=1)
+    stamps = {names[0]: export_serving._file_identity(os.stat(src / names[0]))}
 
     def refuse(*args):
         raise AssertionError("staging hashed a source shard")
 
     monkeypatch.setattr(export_serving, "hashlib", types.SimpleNamespace(sha256=refuse))
-    verified = _verified(src, names, stamps, 0)
+    verified = _verified(src, names, stamps, 0, stamp=export_serving._identity_stamp)
     try:
         with verified.open(names[0]) as handle:
             assert handle.get_tensor("w").tolist() == [0.0] * 4
@@ -640,7 +652,7 @@ def test_staging_binds_the_stamp_and_hashes_no_payload(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("change", ["grown", "truncated", "reshaped"])
 def test_size_staging_refuses_a_shard_of_another_size_or_geometry(tmp_path, monkeypatch, change):
-    src, names, _stamps, _started = _source_shards(tmp_path, monkeypatch, count=1)
+    src, names, _digests, _started = _source_shards(tmp_path, monkeypatch, count=1)
     shard = src / names[0]
     sizes = {names[0]: shard.stat().st_size}
     raw = shard.read_bytes()
@@ -648,7 +660,7 @@ def test_size_staging_refuses_a_shard_of_another_size_or_geometry(tmp_path, monk
         save_file({"w": torch.zeros(2, 2)}, shard)
     else:
         shard.write_bytes(raw + b"\0" if change == "grown" else raw[:-1])
-    verified = _verified(src, names, sizes, 0, stamp=export_serving._file_size)
+    verified = _verified(src, names, sizes, 0, stamp=export_serving._size_stamp)
     try:
         with pytest.raises(ValueError, match="source changed during export|geometry differs from planning"):
             verified.open(names[0])
@@ -657,9 +669,9 @@ def test_size_staging_refuses_a_shard_of_another_size_or_geometry(tmp_path, monk
 
 
 def test_size_staging_accepts_the_shard_it_stamped(tmp_path, monkeypatch):
-    src, names, _stamps, _started = _source_shards(tmp_path, monkeypatch, count=2)
+    src, names, _digests, _started = _source_shards(tmp_path, monkeypatch, count=2)
     sizes = {name: (src / name).stat().st_size for name in names}
-    verified = _verified(src, names, sizes, 1 << 20, stamp=export_serving._file_size)
+    verified = _verified(src, names, sizes, 1 << 20, stamp=export_serving._size_stamp)
     try:
         for index, name in enumerate(names):
             with verified.open(name) as handle:
