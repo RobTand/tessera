@@ -910,11 +910,8 @@ def test_a_size_bound_cached_part_refuses_a_source_replaced_after_binding(tmp_pa
     bundle = tmp_path / "bundle.json"
     bundle.write_text(json.dumps(dict(schema=cached_unit.CACHE_SCHEMA, units=records,
                                       source=parts.source_identity(src, verify_digests=False))))
-    changed = {name: value.clone() for name, value in safetensors_torch.load_file(src / "model.safetensors").items()}
-    first = sorted(changed)[0]
-    changed[first].view(-1)[0] += 1
-    safetensors_torch.save_file(changed, tmp_path / "replacement.safetensors")
-    assert (tmp_path / "replacement.safetensors").stat().st_size == (src / "model.safetensors").stat().st_size
+    raw = (src / "model.safetensors").read_bytes()
+    (tmp_path / "replacement.safetensors").write_bytes(raw[:-1] + bytes([raw[-1] ^ 1]))  # same header and size
     bind = cached_unit.CachedUnitBundle
 
     def bind_then_replace(*args, **kwargs):
