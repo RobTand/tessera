@@ -5419,10 +5419,13 @@ exactly as before.
   output field disagree. `merged_from` records each part's `output_sha256` or
   `output_sizes`. A release part's output sha256 is taken once, on the shard
   writer, from the file it has just published.
-- **Cached units.** A cached export takes the mode of its caches. When a cache's
-  source identity binds by sha256, the export binds by sha256 whatever the flag
-  says, so every existing cache is proved as before. `--verify-digests` refuses
-  a cache bound by size. In size mode, `cached_unit.encoding_input_identity`
+- **Cached units.** Each cache is proved in the mode it records. Its bundle is
+  held to the run's source identity in that mode (`checkpoint_identity.bound_by_size`
+  re-stamps a sha256 identity by size, one `stat` per shard), and the expected
+  identity of each of its units is derived in that mode. The run stamps its own
+  source and outputs by sha256 when a release or any cache needs that, so every
+  existing cache is proved as before, and a default dense cache packs beside a
+  sha256 expert cache. `--verify-digests` refuses a cache bound by size. In size mode, `cached_unit.encoding_input_identity`
   and `unit_input_identity` (`verify_digests=False`) name the source weight
   and a plain-mapping H by `tensor_digest.fast_tensor_identity`: dtype, shape
   and byte count, under the algorithm `meta.dtype_shape_nbytes.v1`. A sha256

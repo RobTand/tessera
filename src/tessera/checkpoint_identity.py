@@ -200,6 +200,12 @@ def _shard_stamps(paths, workers, digest_cache, verify_digests) -> dict:
         paths, workers, digest_cache.sha256 if digest_cache is not None else None)))}
 
 
+def bound_by_size(identity: dict, source: Path) -> dict:
+    """``identity`` with its shards stamped by size: the form a cache bound by size records."""
+    return {**identity, **_shard_stamps([Path(source) / name for name in identity["files"]],
+                                        None, None, False)}
+
+
 def source_identity(source: Path, *, workers=None, digest_cache=None,
                     snapshot: SourceSnapshot | None = None, verify_digests: bool = True) -> dict:
     """Exact whole-source identity, with the same fenced shard reuse as parts.

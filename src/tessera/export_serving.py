@@ -210,7 +210,8 @@ from tessera.stock import (  # noqa: E402
 from tessera.shared_alphabet import SIDECAR_NAME, checkpoint_sidecar, stored_unit  # noqa: E402
 from tessera.unit_artifact import parse_unit_artifact  # noqa: E402
 from tessera.unit_codec import parse_unit_metadata, served_table_sha256  # noqa: E402
-from tessera.checkpoint_identity import read_serving_manifest, stamps_sha256, unique_json_pairs  # noqa: E402
+from tessera.checkpoint_identity import (  # noqa: E402
+    bound_by_size, read_serving_manifest, stamps_sha256, unique_json_pairs)
 from tessera.resident_pricing import dense_fused_roles_eligible, mx_scale_bytes, pricing_backend  # noqa: E402
 from tessera.manifest import ScalePlaneKind  # noqa: E402
 from tessera.serving_parts import (  # noqa: E402
@@ -4521,16 +4522,20 @@ def _main(resources):
         if args.dense_cache.name != "manifest.json" or args.dense_cache.is_symlink():
             raise ValueError("--dense-cache requires the published manifest.json")
         dense_document = read_manifest(args.dense_cache)
-    # A cache bound by sha256 is proved by sha256, and a release proves nothing by
-    # size (tessera#3157): the run's digest mode, sealed in a part's options.
-    bound = [document.get("source") for document in (cached_manifest, dense_document)
-             if isinstance(document, dict)]
+    def binds_sha256(document):
+        """Whether a cache binds its source by sha256; its bundle refuses a malformed one."""
+        source = document.get("source") if isinstance(document, dict) else None
+        return not isinstance(source, dict) or stamps_sha256(source)
+
+    # Each cache is proved in the mode it records, and a release proves nothing by
+    # size (tessera#3157). The run stamps its own source by sha256 when a release
+    # or any cache needs that; the mode is sealed in a part's options.
+    caches = [document for document in (cached_manifest, dense_document) if document is not None]
     release = args.verify_digests
-    if release and any(isinstance(b, dict) and not stamps_sha256(b) for b in bound):
+    if release and not all(map(binds_sha256, caches)):
         raise SystemExit("--verify-digests: a release export needs caches bound by sha256, and a "
                          "cache given here binds its source by size")
-    args.verify_digests = release or any(
-        not isinstance(b, dict) or stamps_sha256(b) for b in bound)
+    args.verify_digests = release or any(map(binds_sha256, caches))
     # The pass that stamps the source binds each shard it read; the export reads it there.
     fresh_shards = (ShardDigests(source_digest_cache) if args.partition and not cached_export
                     or args.verify_digests and cached_export else None)
@@ -4701,12 +4706,16 @@ def _main(resources):
             plane_digests[name] = source_plane_digest(weight, scale, spec)
         return read_source_weight(weight, scale, spec)
 
-    def input_identity(producer, weight, name, unit, grid, q256, **kwargs):
+    def input_identity(producer, weight, name, unit, grid, q256, *, verify_digests, **kwargs):
         key = unit["source_tensor"] if unit is not None else name
         # An internal identity binds no source plane digest either (tessera#3157).
-        digest = plane_digests[key] if key in source_weights and args.verify_digests else None
+        digest = plane_digests[key] if key in source_weights and verify_digests else None
         return cached_input_identity(producer, weight, name, unit, grid, q256, source_plane_sha256=digest,
-                                     verify_digests=args.verify_digests, **kwargs)
+                                     verify_digests=verify_digests, **kwargs)
+
+    def cache_source(document):
+        """The run's source identity in the mode ``document`` records (tessera#3157)."""
+        return source if binds_sha256(document) or not stamps_sha256(source) else bound_by_size(source, args.src)
 
     sharded_source = len(shards) > 1
     shards = {shard: kept for shard, names in shards.items()
@@ -4727,7 +4736,8 @@ def _main(resources):
                    "input_scales_sha256": input_scales_sha256, "layers": args.layers,
                    "default_grid": default_grid.name, "default_q256": args.q256}
         dense_identity = CachedUnitIdentity(
-            functools.partial(input_identity, None),
+            functools.partial(input_identity, None, verify_digests=binds_sha256(dense_document)
+                              if dense_document is not None else args.verify_digests),
             activation, mode=args.cached_hessian_identity)
 
         def identity_for(weight, module, part, grid, q256):
@@ -4746,10 +4756,12 @@ def _main(resources):
         if dense_document is not None:
             if not isinstance(dense_document, dict) or dense_document.get("schema") != CACHE_SCHEMA:
                 raise ValueError("--dense-cache requires a local dense role cache")
-            dense_cache = CachedUnitBundle(dense_document, args.dense_cache.parent, dense_keys, source)
+            dense_cache = CachedUnitBundle(dense_document, args.dense_cache.parent, dense_keys,
+                                           cache_source(dense_document))
     if cache_path is not None:
         cached_units = CachedUnitBundle(cached_manifest,
-                                        cache_path.parent, cache_unit_names, source, optional_units=optional_units,
+                                        cache_path.parent, cache_unit_names, cache_source(cached_manifest),
+                                        optional_units=optional_units,
                                         encoder_source_proof_mode=args.cached_encoder_source_proof_mode,
                                         authority=producer_authority)
         if cached_units.producer_packages:
@@ -4764,7 +4776,7 @@ def _main(resources):
             producers = {seal: load_historical_producer(Path(bound["path"]), bound["sha256"])
                          for seal, bound in cached_units.producer_packages.items()}
             cached_identity = ProducerCachedUnitIdentities(
-                cached_units, producers, input_identity,
+                cached_units, producers, functools.partial(input_identity, verify_digests=binds_sha256(cached_manifest)),
                 activation, mode=args.cached_hessian_identity)
         else:
             if args.cached_producer_package is not None:
@@ -4772,7 +4784,7 @@ def _main(resources):
                 historical_producer = load_historical_producer(
                     args.cached_producer_package, args.cached_producer_source_sha256)
             cached_identity = CachedUnitIdentity(
-                functools.partial(input_identity, historical_producer),
+                functools.partial(input_identity, historical_producer, verify_digests=binds_sha256(cached_manifest)),
                 activation, mode=args.cached_hessian_identity)
 
     # Check the donor values from the same snapshot as the partition digest.
@@ -5014,7 +5026,8 @@ def _main(resources):
                                 verify=not args.no_verify, shared_tables=shared_tables)
                         elif cached_embedding:
                             producer = producer_for(embedding.owner)
-                            expected = input_identity(producer, tensor, name, None, embedding.grid, embedding.q256)
+                            expected = input_identity(producer, tensor, name, None, embedding.grid, embedding.q256,
+                                                      verify_digests=binds_sha256(cached_manifest))
                             raw, receipt, observed = intake.take(None, name, embedding.owner)
                             accepted = _accept_cached_unit(raw, receipt, expected, producer, observed)
                             exported = ExportedUnit(name, raw, *tensor.shape, embedding.q256, accepted.wire_bytes)
