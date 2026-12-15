@@ -171,7 +171,8 @@ def test_dense_handoff_across_processes(tmp_path, monkeypatch):
     bundle = tmp_path / "dense"
     digests = tmp_path / "digests"
     digests.mkdir()
-    digest_cache = ("--source-digest-cache", digests)
+    # The expert cache below binds its source by sha256, so the dense cache does too (tessera#3157).
+    digest_cache = ("--source-digest-cache", digests, "--verify-digests")
     result = _run("produce-interrupt", src, bundle, plan, "--encode-dense-only",
                   *calibration, *digest_cache)
     assert result.returncode == 17, result.stdout + result.stderr
@@ -482,7 +483,7 @@ def test_dense_cache_verifies_the_shard_it_opens(tmp_path, monkeypatch, dense_on
                         lambda path, **kwargs: open_shard(str(opened(path)), **kwargs))
     monkeypatch.setattr(Path, "open", lambda path, *args, **kwargs: open_path(opened(path), *args, **kwargs))
     output = tmp_path / "packed"
-    with pytest.raises(ValueError, match="source shard digest mismatch"):
+    with pytest.raises(ValueError, match="source changed during export"):
         run(output, "--dense-cache", bundle / "manifest.json")
     assert not (output / "config.json").exists()
 
@@ -537,10 +538,10 @@ def _verified(src, names, stamps, ahead_bytes, order=None, **kwargs):
 
 @pytest.mark.parametrize("change", ["in_place", "rename"])
 def test_a_source_that_moves_after_its_hash_is_refused(tmp_path, monkeypatch, change):
-    src, names, stamps, _started = _source_shards(tmp_path, monkeypatch, count=1)
+    src, names, _stamps, _started = _source_shards(tmp_path, monkeypatch, count=1)
     shard = src / names[0]
     os.utime(shard, ns=(10**18, 10**18))  # an old mtime, so a later write cannot share its clock tick
-    verified = _verified(src, names, stamps, 0)
+    verified = _verified(src, names, {names[0]: export_serving._file_identity(os.stat(shard))}, 0)
     try:
         with verified.open(names[0]) as handle:
             if change == "in_place":
