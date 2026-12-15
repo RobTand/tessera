@@ -171,13 +171,44 @@ class SourceSnapshot:
             raise ValueError(f"source changed during export: {path}") from exc
 
 
+#: ``file_digest`` of a source stamp whose ``files`` are shard sizes, not sha256s
+#: (tessera#3157): what an internal export binds. A stamp without the key is sha256.
+SIZE_STAMP = "st_size"
+
+
+def file_size(path: Path) -> int:
+    """The size of the regular file at ``path``; anything else is refused by name."""
+    status = os.stat(path)
+    if not stat.S_ISREG(status.st_mode):
+        raise ValueError(f"{path}: not a regular file")
+    return status.st_size
+
+
+def stamps_sha256(identity: dict) -> bool:
+    """Whether a source identity binds its shards by sha256 (no ``file_digest``) or by size."""
+    mode = identity.get("file_digest", "sha256")
+    if mode not in ("sha256", SIZE_STAMP):
+        raise ValueError(f"source identity file_digest {mode!r} is neither sha256 nor {SIZE_STAMP}")
+    return mode == "sha256"
+
+
+def _shard_stamps(paths, workers, digest_cache, verify_digests) -> dict:
+    """``files`` and, for a size stamp, its ``file_digest`` marker, for ``paths`` in order."""
+    if not verify_digests:
+        return {"files": {path.name: file_size(path) for path in paths}, "file_digest": SIZE_STAMP}
+    return {"files": dict(zip((path.name for path in paths), sha256_files(
+        paths, workers, digest_cache.sha256 if digest_cache is not None else None)))}
+
+
 def source_identity(source: Path, *, workers=None, digest_cache=None,
-                    snapshot: SourceSnapshot | None = None) -> dict:
+                    snapshot: SourceSnapshot | None = None, verify_digests: bool = True) -> dict:
     """Exact whole-source identity, with the same fenced shard reuse as parts.
 
     Config, auxiliaries and complete header coverage are always read. Only
     shard payload hashes use the optional owning SourceDigestCache; the caller
     must retain its receipt. Parallel hashing preserves path/error order.
+    ``verify_digests=False`` binds each shard by its size and reads no payload
+    (``SIZE_STAMP``, tessera#3157).
     """
     source = Path(source)
     tensors = source_inventory(source, snapshot=snapshot)
@@ -187,8 +218,7 @@ def source_identity(source: Path, *, workers=None, digest_cache=None,
         snapshot.watch(config)
     return {"config_sha256": sha256_file(config),
             "auxiliary_sha256": _auxiliary_sha256(source, snapshot=snapshot),
-            "files": dict(zip(files, sha256_files([source / name for name in files], workers,
-                digest_cache.sha256 if digest_cache is not None else None))),
+            **_shard_stamps([source / name for name in files], workers, digest_cache, verify_digests),
             "tensors": tensors}
 
 
@@ -240,7 +270,8 @@ def source_inventory(source: Path, *, snapshot: SourceSnapshot | None = None) ->
     return inventory_files(source, snapshot=snapshot, read_names=tensor_names)
 
 
-def source_part_identity(source: Path, shards=None, *, workers=None, digest_cache=None) -> dict:
+def source_part_identity(source: Path, shards=None, *, workers=None, digest_cache=None,
+                         verify_digests: bool = True) -> dict:
     """``source_identity`` for a part that read only ``shards``.
 
     The same binding under the same field names -- ``config_sha256``,
@@ -264,6 +295,8 @@ def source_part_identity(source: Path, shards=None, *, workers=None, digest_cach
     :class:`tessera.source_digest_cache.SourceDigestCache`) serves the shard
     digests only -- never config or auxiliary files -- and the document is the
     same as a fresh pass's; the caller records the cache's receipt.
+    ``verify_digests=False`` stamps each chosen shard's size and reads no
+    payload, as :func:`source_identity` does (tessera#3157).
     """
     source = Path(source)
     tensors = source_inventory(source)
@@ -283,12 +316,10 @@ def source_part_identity(source: Path, shards=None, *, workers=None, digest_cach
     # refusals still precede any shard's.
     config_sha256 = sha256_file(config_path) if config_path.exists() else None
     auxiliary_sha256 = {p.name: sha256_file(p) for p in auxiliary}
-    digests = sha256_files([source / name for name in chosen], workers,
-                           digest_cache.sha256 if digest_cache is not None else None)
     return {"schema": SOURCE_PART_SCHEMA,
             "config_sha256": config_sha256,
             "auxiliary_sha256": auxiliary_sha256,
-            "files": dict(zip(chosen, digests)),
+            **_shard_stamps([source / name for name in chosen], workers, digest_cache, verify_digests),
             "tensors": tensors}
 
 
@@ -302,12 +333,18 @@ def prove_source_part(stamp, whole: dict, who: str) -> None:
     ``auxiliary_sha256`` and ``tensors`` must equal the source's, and every
     shard it read must be a shard of the source with the same sha256. A
     shard of the source the stamp does not name is not this part's to prove.
-    Raises ``ValueError`` naming ``who`` and the field or shard at fault.
+    A size stamp is proved only by a size pass and a sha256 stamp only by a
+    sha256 pass (tessera#3157). Raises ``ValueError`` naming ``who`` and the
+    field or shard at fault.
     """
     if not isinstance(stamp, dict) or stamp.get("schema") != SOURCE_PART_SCHEMA:
         found = stamp.get("schema") if isinstance(stamp, dict) else type(stamp).__name__
         raise ValueError(f"{who}: source identity is not a {SOURCE_PART_SCHEMA} stamp "
                          f"({found!r}); it was written before tessera#495, re-export it")
+    modes = ["sha256" if stamps_sha256(identity) else "size" for identity in (stamp, whole)]
+    if modes[0] != modes[1]:
+        raise ValueError(f"{who}: the source stamp binds shards by {modes[0]} and "
+                         f"the source pass by {modes[1]}; neither proves the other")
     for field in ("config_sha256", "auxiliary_sha256"):
         if stamp.get(field) != whole.get(field):
             raise ValueError(f"{who}: source identity changed since partition export: "
@@ -328,7 +365,7 @@ def prove_source_part(stamp, whole: dict, who: str) -> None:
                              f"which the source does not hold")
         if digest != whole["files"][shard]:
             raise ValueError(f"{who}: source identity changed since partition export: "
-                             f"{shard} read sha256 {digest}, the source's is {whole['files'][shard]}")
+                             f"{shard} read {modes[0]} {digest}, the source's is {whole['files'][shard]}")
 
 
 #: The block an exporter stamps for the shards it WROTE (``tessera_config.json``
