@@ -4519,10 +4519,12 @@ def _main(resources):
         manifest_trust = ("pinned" if args.cached_units_sha256 else
                           "allow_manifest_producers" if args.allow_manifest_producers else "unpinned")
     if args.dense_cache is not None:
-        from tessera.cached_unit import read_manifest
+        from tessera.cached_unit import CACHE_SCHEMA, read_manifest
         if args.dense_cache.name != "manifest.json" or args.dense_cache.is_symlink():
             raise ValueError("--dense-cache requires the published manifest.json")
         dense_document = read_manifest(args.dense_cache)
+        if not isinstance(dense_document, dict) or dense_document.get("schema") != CACHE_SCHEMA:
+            raise ValueError("--dense-cache requires a local dense role cache")
     def binds_sha256(document):
         """Whether a cache binds its source by sha256; its bundle refuses a malformed one."""
         source = document.get("source") if isinstance(document, dict) else None
@@ -4757,8 +4759,6 @@ def _main(resources):
                                     "source_rows": part.source_rows, "padding_rows": part.padding_rows})
 
         if dense_document is not None:
-            if not isinstance(dense_document, dict) or dense_document.get("schema") != CACHE_SCHEMA:
-                raise ValueError("--dense-cache requires a local dense role cache")
             dense_cache = CachedUnitBundle(dense_document, args.dense_cache.parent, dense_keys,
                                            cache_source(dense_document))
     if cache_path is not None:
