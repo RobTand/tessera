@@ -105,7 +105,9 @@ def head_part(src, choice, *args, grid="E4M3", legacy=False):
     with pytest.MonkeyPatch.context() as patch:
         if legacy:
             legacy_export(patch)
-        return run_export(src, patch, {HEAD: choice}, "--layers", "0", *PART_ARGV, *args, grid=grid)
+        # These parts are edited and re-stamped by sha256 to reach the head checks (tessera#3157).
+        return run_export(src, patch, {HEAD: choice}, "--layers", "0", *PART_ARGV, "--verify-digests",
+                          *args, grid=grid)
 
 
 def merge_control(part, src):
@@ -1253,7 +1255,8 @@ def wire_owner_controls(tmp_path_factory):
         if encode_body:
             plan[body] = CHOICE
         with pytest.MonkeyPatch.context() as patch:
-            part = run_export(src, patch, plan, "--q256", "768", *PART_ARGV)
+            # Edited and re-stamped by sha256 below (tessera#3157).
+            part = run_export(src, patch, plan, "--q256", "768", *PART_ARGV, "--verify-digests")
         merge_control(part, src)
         controls[encode_body] = src, part
     return controls, weight
@@ -1340,7 +1343,8 @@ def omitted_head_controls(tmp_path_factory):
         source["architectures"] = [QWEN4]
         src = _write(root, {source_name: head, BODY: head[:32].clone()}, source)
         with pytest.MonkeyPatch.context() as patch:
-            plain = run_export(src, patch, {}, "--layers", "0", *PART_ARGV)
+            # Same digest mode as the donor, whose options this part takes (tessera#3157).
+            plain = run_export(src, patch, {}, "--layers", "0", *PART_ARGV, "--verify-digests")
         merge_control(plain, src)
         assert torch.equal(load_file(str(plain / "model.safetensors"))[source_name], head)
         controls[source_name] = src, plain

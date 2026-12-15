@@ -214,7 +214,7 @@ def encoding_input_identity(weight, unit_name: str, grid, q256: int, *,
                             scale_group_k: int | None = None,
                             scale_plane: ScalePlaneKind | None = None,
                             row_slice: "tuple[int, int] | None" = None,
-                            parent_rows: "int | None" = None) -> dict:
+                            parent_rows: "int | None" = None, verify_digests: bool = True) -> dict:
     """Source/H/settings identity shared by dense and projected campaign units.
 
     This function imposes no source-layout or runtime topology. A caller using
@@ -227,6 +227,12 @@ def encoding_input_identity(weight, unit_name: str, grid, q256: int, *,
     Both E2M1x2 structures use WINDOW L14. The receipt carries no separate
     structure key because the wire fields state the same recipe.
     E4M3 uses CHANNEL unless a block width selects MX.
+
+    ``verify_digests=False`` is an internal export's identity (tessera#3157):
+    the weight and a plain-mapping H are named by
+    ``tensor_digest.fast_tensor_identity`` -- dtype, shape and size, no
+    value read -- under an algorithm a sha256 identity never equals; a
+    reference owner's H by its sealed commitment; and no capture is sealed.
     """
     if not isinstance(unit_name, str) or not unit_name:
         raise ValueError("encoding input identity requires a unit name")
@@ -243,25 +249,26 @@ def encoding_input_identity(weight, unit_name: str, grid, q256: int, *,
         if weight.shape[0] != row_slice[1]:
             raise ValueError(f"{name}: weight rows {weight.shape[0]} differ from row_slice {row_slice!r}")
     scales = scale_identity(grid, weight.shape, scale_refit, scale_grid, scale_group_k, scale_plane=scale_plane)
+    identify = tensor_digest.tensor_identity if verify_digests else tensor_digest.fast_tensor_identity
     calibration = None
     if activation is not None:
         hessians = activation.hessians
         if name not in hessians:
             raise ValueError(f"{name}: cached unit has no exact Hessian key")
-        # A reference owner reads and verifies a unit once across formats.
-        hessian = (hessians.verified_identity(name) if isinstance(hessians, REFERENCE_OWNER_TYPES)
-                   else tensor_digest.tensor_identity(hessians[name]))
+        # A reference owner reads and verifies a unit once across formats; an
+        # internal identity takes its sealed commitment and reads no H.
+        hessian = ((hessians.verified_identity(name) if verify_digests else hessians.commitment(name))
+                   if isinstance(hessians, REFERENCE_OWNER_TYPES) else identify(hessians[name]))
         if hessian["shape"] != [weight.shape[1], weight.shape[1]]:
             raise ValueError(f"{name}: cached unit Hessian shape disagrees with columns")
-        settings = activation._unit_config_block()
+        settings = activation._unit_config_block(seal=verify_digests)
         # Paths and prose are not calibration identity. Every numerical setting
         # in the owner's config remains, including trailing objectives/sweeps.
         settings["hessian"] = {key: activation.provenance[key] for key in HESSIAN_IDENTITY}
         calibration = _calibration(activation, name, settings, hessian,
                                    row_slice=row_slice, parent_rows=parent_rows)
     recipe = _recipe(grid, q256, structure, scales)
-    source = (tensor_digest.tensor_identity(weight) if source_identity is None
-              else checked_source_identity(weight, source_identity))
+    source = identify(weight) if source_identity is None else checked_source_identity(weight, source_identity)
     return _json_copy({"schema": ENCODING_INPUT_SCHEMA, "unit": name,
                        "source": source, "calibration": calibration,
                        "recipe": recipe,
@@ -327,7 +334,8 @@ def unit_input_identity(weight, projection: dict, grid, q256: int, *,
                         structure: str = STRUCTURE_DENSE,
                         source_identity: dict | None = None,
                         scale_refit: int | None = None, scale_grid: str | None = None,
-                        scale_group_k: int | None = None, scale_plane: ScalePlaneKind | None = None) -> dict:
+                        scale_group_k: int | None = None, scale_plane: ScalePlaneKind | None = None,
+                        verify_digests: bool = True) -> dict:
     """Add an explicit producer projection to the common encoding inputs.
 
     ``projection.tensor`` is the logical producer tensor name WITH ``.weight``;
@@ -348,7 +356,8 @@ def unit_input_identity(weight, projection: dict, grid, q256: int, *,
     identity = encoding_input_identity(weight, projection["tensor"], grid, q256,
                                        activation=activation, structure=structure,
                                        source_identity=source_identity, scale_refit=scale_refit,
-                                       scale_grid=scale_grid, scale_group_k=scale_group_k, scale_plane=scale_plane)
+                                       scale_grid=scale_grid, scale_group_k=scale_group_k, scale_plane=scale_plane,
+                                       verify_digests=verify_digests)
     return _json_copy({**identity, "schema": INPUT_SCHEMA,
                        "projection": {key: projection[key] for key in sorted(required)}})
 
@@ -383,14 +392,20 @@ class CachedUnitIdentity:
         ``calibration.settings``, which is unit-independent (it is the
         owner's shared settings, without the per-unit row weights).
 
+    ``metadata``
+        an internal identity (``verify_digests=False``, tessera#3157) of a
+        plain mapping: H is named by dtype, shape and size, and no byte of it
+        is digested.  An internal identity of a reference owner takes the
+        sealed commitment and is recorded as ``committed``.
+
     Only a checked reference owner has commitments; a plain mapping is
-    digested whatever was asked, and no activation means no calibration
-    block at all.  ``record()`` says which happened, so a receipt never
+    digested whatever was asked unless the identity is internal, and no
+    activation means no calibration block at all.  ``record()`` says which happened, so a receipt never
     implies bytes were compared when they were not.  Safe to call from
     several threads once witnessed; the witness itself is serialised.
     """
 
-    def __init__(self, derive, activation, *, mode: str = "committed"):
+    def __init__(self, derive, activation, *, mode: str = "committed", verify_digests: bool = True):
         import threading
 
         if mode not in HESSIAN_IDENTITY_MODES:
@@ -405,7 +420,10 @@ class CachedUnitIdentity:
             self.established = None
         else:
             reference = isinstance(activation.hessians, REFERENCE_OWNER_TYPES)
-            self.established = mode if reference else "digested"
+            # An internal identity (tessera#3157) takes a reference owner's
+            # commitment and a plain mapping's metadata; it digests no H.
+            self.established = ((mode if verify_digests else "committed") if reference
+                                else "digested" if verify_digests else "metadata")
             if reference:
                 owner = activation.hessians
                 if isinstance(owner, ReferenceHessianCollection):
@@ -767,7 +785,7 @@ class CachedUnitBundle:
             # the bundle's whole-checkpoint identity must vouch for each.
             whole = manifest["source"]
             if (not isinstance(whole, dict)
-                    or set(whole) != {"config_sha256", "auxiliary_sha256", "files", "tensors"}
+                    or set(whole) - {"file_digest"} != {"config_sha256", "auxiliary_sha256", "files", "tensors"}
                     or not isinstance(whole["files"], dict) or not isinstance(whole["tensors"], dict)
                     or set(whole["files"]) != set(whole["tensors"].values())):
                 raise ValueError("cached unit bundle source is not a whole-checkpoint identity")
@@ -1062,14 +1080,14 @@ def _bound_document(bound):
 class ProducerCachedUnitIdentities:
     """Keep each historical factory and its H commitment witness separate."""
 
-    def __init__(self, bundle, producers, derive, activation, *, mode="committed"):
+    def __init__(self, bundle, producers, derive, activation, *, mode="committed", verify_digests=True):
         self.bundle, self.producers = bundle, producers
         if set(producers) != set(bundle.producer_packages):
             raise ValueError("cached unit identity producers differ from the bound bundle")
         self.identities = {
             seal: CachedUnitIdentity(
                 lambda *args, _producer=producer, **kwargs: derive(_producer, *args, **kwargs),
-                activation, mode=mode)
+                activation, mode=mode, verify_digests=verify_digests)
             for seal, producer in producers.items()}
         self.established = "per_producer"
 

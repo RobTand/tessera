@@ -193,6 +193,10 @@ def test_dense_handoff_across_processes(tmp_path, monkeypatch):
         producer.setattr(sys, "argv", ["export", *_args(src, bundle, plan, "--encode-dense-only",
                                                          *calibration, *digest_cache)])
         export_serving.main()
+        # A release dense cache binds the dense unit's H by content (tessera#3157).
+        producer.setattr(sys, "argv", ["export", *_args(src, tmp_path / "release-dense", plan, "--encode-dense-only",
+                                                         *calibration, *digest_cache, "--verify-digests")])
+        export_serving.main()
     manifest_path = bundle / "manifest.json"
     original_manifest = manifest_path.read_text()
     records = _read(manifest_path)["units"]
@@ -286,9 +290,17 @@ def test_dense_handoff_across_processes(tmp_path, monkeypatch):
     shard.write_bytes(shard_bytes)
 
     hessian_bytes = hessian.read_bytes()
-    hessians[dense.removesuffix(".weight")][0, 0] *= 2
+    # The default dense cache names H by dtype, shape and size and binds its capture by
+    # provenance (tessera#3157): a changed H of one capture is refused by the caches that
+    # bind H content, the sha256 expert cache and a release dense cache.
+    hessians[f"{stack}.0.w1"][0, 0] *= 2
     torch.save({"H": hessians, "provenance": provenance}, hessian)
     refuse("changed-calibration", "calibration identity mismatch")
+    hessian.write_bytes(hessian_bytes)
+    changed = torch.load(hessian)
+    changed["H"][dense.removesuffix(".weight")][0, 0] *= 2
+    torch.save(changed, hessian)
+    refuse("changed-dense-calibration", "calibration identity mismatch", tmp_path / "release-dense" / "manifest.json")
     hessian.write_bytes(hessian_bytes)
 
     def fail_write(*args, **kwargs):
@@ -337,18 +349,23 @@ def dense_only(tmp_path, monkeypatch):
     return _dense_source(tmp_path, monkeypatch)
 
 
-def _dense_bundle(root, partitions):
+def _dense_bundle(root, partitions, *flags):
     """The bundle of a byte-identical ``dense_only`` source. It binds content digests and relative files only."""
     with pytest.MonkeyPatch.context() as patch:
         _, _, run = _dense_source(root, patch)
         patch.setattr(export_serving, "output_partitions", lambda census, module: partitions)
-        run(root / "dense", "--encode-dense-only")
+        run(root / "dense", "--encode-dense-only", *flags)
     return root / "dense"
 
 
 @pytest.fixture(scope="module")
 def dense_bundle(tmp_path_factory):
     return _dense_bundle(tmp_path_factory.mktemp("bundle"), [64, 64])
+
+
+@pytest.fixture(scope="module")
+def release_dense_bundle(tmp_path_factory):
+    return _dense_bundle(tmp_path_factory.mktemp("release_bundle"), [64, 64], "--verify-digests")
 
 
 @pytest.fixture(scope="module")
@@ -452,9 +469,10 @@ def test_dense_cache_binds_the_planned_index(tmp_path, monkeypatch, dense_only):
     assert not (output / "config.json").exists()
 
 
-def test_dense_cache_verifies_the_shard_it_opens(tmp_path, monkeypatch, dense_only, dense_bundle):
+def _swap_the_staged_shard(tmp_path, monkeypatch, dense_only, bundle, *flags):
+    """Pack ``bundle`` while the first open of the source shard after binding reads a replacement."""
     src, tensors, run = dense_only
-    bundle = copytree(dense_bundle, tmp_path / "dense")
+    bundle = copytree(bundle, tmp_path / "dense")
     shard = src / "model.safetensors"
     replacement = tmp_path / "replacement.safetensors"
     tensors["model.layers.0.input_layernorm.weight"].zero_()
@@ -482,9 +500,30 @@ def test_dense_cache_verifies_the_shard_it_opens(tmp_path, monkeypatch, dense_on
                         lambda path, **kwargs: open_shard(str(opened(path)), **kwargs))
     monkeypatch.setattr(Path, "open", lambda path, *args, **kwargs: open_path(opened(path), *args, **kwargs))
     output = tmp_path / "packed"
+    try:
+        run(output, "--dense-cache", bundle / "manifest.json", *flags)
+    finally:
+        assert not (output / "config.json").exists()
+
+
+def test_dense_cache_verifies_the_shard_it_opens(tmp_path, monkeypatch, dense_only, release_dense_bundle):
+    """A release hashes the staged descriptor again (tessera#3157 keeps it)."""
     with pytest.raises(ValueError, match="source shard digest mismatch"):
-        run(output, "--dense-cache", bundle / "manifest.json")
-    assert not (output / "config.json").exists()
+        _swap_the_staged_shard(tmp_path, monkeypatch, dense_only, release_dense_bundle, "--verify-digests")
+
+
+def test_a_sha256_cache_without_the_flag_stages_the_hashed_file(tmp_path, monkeypatch, dense_only,
+                                                                release_dense_bundle):
+    """tessera#3157: no second read, but the staged descriptor must be the file the source pass hashed."""
+    with pytest.raises(ValueError, match="source shard identity mismatch"):
+        _swap_the_staged_shard(tmp_path, monkeypatch, dense_only, release_dense_bundle)
+
+
+def test_a_size_cache_refuses_a_swapped_shard_after_its_last_read(tmp_path, monkeypatch, dense_only, dense_bundle):
+    """tessera#3157: a size-bound run stages against the file identity it stamped, so a
+    same-size replacement is refused."""
+    with pytest.raises(ValueError, match="source shard identity mismatch"):
+        _swap_the_staged_shard(tmp_path, monkeypatch, dense_only, dense_bundle)
 
 
 def test_cached_export_reads_the_source_shard_itself(tmp_path, monkeypatch, dense_only):
@@ -529,9 +568,10 @@ def _source_shards(tmp_path, monkeypatch, count=3, fail_first=()):
     return src, names, digests, started
 
 
-def _verified(src, names, digests, ahead_bytes, order=None):
-    return export_serving.VerifiedShards(src, digests, dict.fromkeys(names, {"w": (4,)}),
-                                         order=names if order is None else order, ahead_bytes=ahead_bytes)
+def _verified(src, names, stamps, ahead_bytes, order=None, **kwargs):
+    return export_serving.VerifiedShards(src, stamps, dict.fromkeys(names, {"w": (4,)}),
+                                         order=names if order is None else order, ahead_bytes=ahead_bytes,
+                                         **kwargs)
 
 
 @pytest.mark.parametrize("change", ["in_place", "rename"])
@@ -615,6 +655,282 @@ def test_a_missing_shard_refuses_at_its_own_open(tmp_path, monkeypatch):
             verified.open(order[1])
     finally:
         verified.close()
+
+
+def test_staging_binds_the_stamp_and_hashes_no_payload(tmp_path, monkeypatch):
+    """tessera#3157: an inherited sha256 run stages against the file identity that its source
+    pass hashed, and reads only the header."""
+    import types
+
+    src, names, _digests, _started = _source_shards(tmp_path, monkeypatch, count=1)
+    stamps = {names[0]: export_serving._file_identity(os.stat(src / names[0]))}
+
+    def refuse(*args):
+        raise AssertionError("staging hashed a source shard")
+
+    monkeypatch.setattr(export_serving, "hashlib", types.SimpleNamespace(sha256=refuse))
+    verified = _verified(src, names, stamps, 0, stamp=export_serving._identity_stamp)
+    try:
+        with verified.open(names[0]) as handle:
+            assert handle.get_tensor("w").tolist() == [0.0] * 4
+        verified.finish(names[0])
+    finally:
+        verified.close()
+
+
+@pytest.mark.parametrize("change", ["grown", "truncated", "reshaped"])
+def test_identity_staging_refuses_a_shard_rewritten_after_its_stamp(tmp_path, monkeypatch, change):
+    """tessera#3157: a run that is not a release stages every shard against the file
+    identity it stamped, so a rewrite of any size is refused."""
+    src, names, _digests, _started = _source_shards(tmp_path, monkeypatch, count=1)
+    shard = src / names[0]
+    os.utime(shard, ns=(10**18, 10**18))  # an old mtime, so the rewrite cannot share its clock tick
+    stamps = {names[0]: export_serving._file_identity(os.stat(shard))}
+    raw = shard.read_bytes()
+    if change == "reshaped":
+        save_file({"w": torch.zeros(2, 2)}, shard)
+    else:
+        shard.write_bytes(raw + b"\0" if change == "grown" else raw[:-1])
+    verified = _verified(src, names, stamps, 0, stamp=export_serving._identity_stamp)
+    try:
+        with pytest.raises(ValueError, match="source changed during export|geometry differs from planning"):
+            verified.open(names[0])
+    finally:
+        verified.close()
+
+
+def test_identity_staging_accepts_the_shard_it_stamped(tmp_path, monkeypatch):
+    src, names, _digests, _started = _source_shards(tmp_path, monkeypatch, count=2)
+    stamps = {name: export_serving._file_identity(os.stat(src / name)) for name in names}
+    verified = _verified(src, names, stamps, 1 << 20, stamp=export_serving._identity_stamp)
+    try:
+        for index, name in enumerate(names):
+            with verified.open(name) as handle:
+                assert handle.get_tensor("w").tolist() == [float(index)] * 4
+            verified.finish(name)
+    finally:
+        verified.close()
+
+
+def test_the_shard_writer_overlaps_and_holds_at_most_two_payloads(tmp_path, monkeypatch):
+    """tessera#3157: the loop runs on while a shard is written, and a third waits for the first."""
+    import threading
+    import weakref
+
+    entered = [threading.Event() for _ in range(3)]
+    release = [threading.Event() for _ in range(3)]
+    log, refs = [], []
+
+    def save(payload, destination):
+        index = int(destination.name.split(".")[0])
+        entered[index].set()
+        assert release[index].wait(60)
+        save_file(payload, destination)
+        log.append(f"saved {index}")
+
+    def payload(index):
+        value = torch.full((4,), float(index))
+        refs.append(weakref.ref(value))
+        return {"w": value}
+
+    monkeypatch.setattr(export_serving, "save_serving_shard", save)
+    with export_serving.AsyncShardWriter(max_in_flight=2) as writer:
+        writer.submit(payload(0), tmp_path / "0.safetensors")
+        writer.submit(payload(1), tmp_path / "1.safetensors")
+        assert entered[0].wait(60)
+        third = threading.Thread(target=lambda: (writer.submit(payload(2), tmp_path / "2.safetensors"),
+                                                 log.append("submitted 2")))
+        third.start()
+        release[0].set()
+        assert entered[1].wait(60)
+        third.join(60)
+        assert not third.is_alive()
+        assert refs[0]() is None  # the written payload is released, not held to the end
+        release[1].set()
+        release[2].set()
+    assert log.index("saved 0") < log.index("submitted 2")
+    assert [load_file(tmp_path / f"{index}.safetensors")["w"].tolist() for index in range(3)] == [
+        [float(index)] * 4 for index in range(3)]
+    assert [ref() for ref in refs] == [None] * 3
+    assert writer.written == {tmp_path / f"{index}.safetensors": ((tmp_path / f"{index}.safetensors").stat().st_size, None)
+                              for index in range(3)}
+
+
+def test_a_failed_shard_write_refuses_the_next_submit_and_the_flush(tmp_path, monkeypatch):
+    import errno
+
+    def save(payload, destination):
+        if destination.name == "0.safetensors":
+            raise OSError(errno.ENOSPC, "No space left on device")
+        save_file(payload, destination)
+
+    monkeypatch.setattr(export_serving, "save_serving_shard", save)
+    with pytest.raises(OSError, match="No space left on device"):
+        with export_serving.AsyncShardWriter(max_in_flight=1) as writer:
+            writer.submit({"w": torch.zeros(4)}, tmp_path / "0.safetensors")
+            writer.submit({"w": torch.zeros(4)}, tmp_path / "1.safetensors")
+    assert not (tmp_path / "1.safetensors").exists()
+    with pytest.raises(OSError, match="No space left on device"):
+        with export_serving.AsyncShardWriter() as writer:
+            writer.submit({"w": torch.zeros(4)}, tmp_path / "0.safetensors")
+            writer.flush()
+
+
+def test_a_release_shard_writer_hashes_the_shard_it_wrote(tmp_path):
+    import hashlib
+
+    with export_serving.AsyncShardWriter(sha256=True) as writer:
+        writer.submit({"w": torch.ones(4)}, tmp_path / "model.safetensors")
+    raw = (tmp_path / "model.safetensors").read_bytes()
+    assert writer.written == {tmp_path / "model.safetensors": (len(raw), hashlib.sha256(raw).hexdigest())}
+
+
+def test_an_export_writes_shards_off_its_main_thread_and_publishes_nothing_after_a_failed_write(
+        tmp_path, monkeypatch, dense_only):
+    import errno
+    import threading
+
+    _, _, run = dense_only
+    on_main, save = [], export_serving.save_serving_shard
+
+    def observed(payload, destination):
+        on_main.append(threading.current_thread() is threading.main_thread())
+        return save(payload, destination)
+
+    monkeypatch.setattr(export_serving, "save_serving_shard", observed)
+    run(tmp_path / "out")
+    assert on_main == [False]
+
+    def failed(payload, destination):
+        raise OSError(errno.EIO, "Input/output error")
+
+    monkeypatch.setattr(export_serving, "save_serving_shard", failed)
+    with pytest.raises(OSError, match="Input/output error"):
+        run(tmp_path / "failed")
+    assert not [name for name in ("model.safetensors.index.json", "tessera_serving_manifest.json", "config.json")
+                if (tmp_path / "failed" / name).exists()]
+
+
+def test_a_dense_cache_takes_the_digest_mode_of_its_export(tmp_path, monkeypatch, dense_only):
+    """tessera#3157: a default dense cache binds sizes and meta identities, digests no tensor,
+    serves a default export and is refused by a release one; a release cache binds sha256."""
+    from tessera import tensor_digest
+
+    _, _, run = dense_only
+
+    def refuse(value):
+        raise AssertionError("an internal export digested a tensor")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(tensor_digest, "digest_host_tensor", refuse)
+        run(tmp_path / "fast", "--encode-dense-only")
+        run(tmp_path / "fast-packed", "--dense-cache", tmp_path / "fast" / "manifest.json")
+    fast = _read(tmp_path / "fast" / "manifest.json")
+    assert fast["source"]["file_digest"] == "st_size"
+    assert {record["identity"]["source"]["algorithm"] for record in fast["units"].values()} == {
+        tensor_digest.FAST_ALGORITHM}
+    with pytest.raises(SystemExit, match="--verify-digests.*binds its source by size"):
+        run(tmp_path / "refused", "--dense-cache", tmp_path / "fast" / "manifest.json", "--verify-digests")
+    run(tmp_path / "release", "--encode-dense-only", "--verify-digests")
+    release = _read(tmp_path / "release" / "manifest.json")
+    assert "file_digest" not in release["source"]
+    assert {record["identity"]["source"]["algorithm"] for record in release["units"].values()} == {
+        tensor_digest.ALGORITHM}
+    run(tmp_path / "release-packed", "--dense-cache", tmp_path / "release" / "manifest.json")
+    assert ((tmp_path / "release-packed" / "model.safetensors").read_bytes()
+            == (tmp_path / "fast-packed" / "model.safetensors").read_bytes())
+
+
+def _staged_stamps(monkeypatch):
+    """``(shard, stamp kind)`` of every shard a VerifiedShards stages."""
+    staged, stage = [], export_serving.VerifiedShards._stage
+
+    def observed(self, shard):
+        staged.append((shard, export_serving._STAMP_KIND[self.stamp]))
+        return stage(self, shard)
+
+    monkeypatch.setattr(export_serving.VerifiedShards, "_stage", observed)
+    return staged
+
+
+def test_a_whole_release_export_hashes_the_shard_it_serves_and_states_its_digests(tmp_path, monkeypatch, dense_only):
+    """tessera#3157 R2: an uncached whole release reads each source shard through a hashed
+    descriptor, and its manifest states the source identity and each output's sha256."""
+    import hashlib
+
+    src, _, run = dense_only
+    staged = _staged_stamps(monkeypatch)
+    run(tmp_path / "out", "--verify-digests")
+    assert staged == [("model.safetensors", "digest")]
+    release = _read(tmp_path / "out" / "tessera_serving_manifest.json")["release"]
+    assert release["source"] == source_identity(src)
+    assert release["output_sha256"] == {
+        "model.safetensors": hashlib.sha256((tmp_path / "out" / "model.safetensors").read_bytes()).hexdigest()}
+
+
+def test_a_cached_whole_release_states_its_output_digests(tmp_path, monkeypatch, dense_only, release_dense_bundle):
+    import hashlib
+
+    src, _, run = dense_only
+    staged = _staged_stamps(monkeypatch)
+    run(tmp_path / "packed", "--dense-cache", release_dense_bundle / "manifest.json", "--verify-digests")
+    assert staged == [("model.safetensors", "digest")]
+    release = _read(tmp_path / "packed" / "tessera_serving_manifest.json")["release"]
+    assert release["source"] == source_identity(src)
+    assert release["output_sha256"] == {
+        "model.safetensors": hashlib.sha256((tmp_path / "packed" / "model.safetensors").read_bytes()).hexdigest()}
+
+
+def test_an_internal_whole_export_states_no_release(tmp_path, monkeypatch, dense_only, dense_bundle):
+    _, _, run = dense_only
+    run(tmp_path / "packed", "--dense-cache", dense_bundle / "manifest.json")
+    assert "release" not in _read(tmp_path / "packed" / "tessera_serving_manifest.json")
+
+
+def test_a_source_shard_is_released_only_after_its_outputs_are_written(tmp_path, monkeypatch, dense_only,
+                                                                      dense_bundle):
+    """tessera#3157 R2: the final check of a source shard runs after the shard writer has
+    published every output that holds its tensors, never while a write is pending."""
+    import threading
+
+    _, _, run = dense_only
+    finished, written_after_finish = [], []
+    loop_done = threading.Event()
+    finish, flush, save = (export_serving.VerifiedShards.finish, export_serving.AsyncShardWriter.flush,
+                           export_serving.save_serving_shard)
+
+    def observed_finish(self, shard):
+        finished.append(shard)
+        return finish(self, shard)
+
+    def observed_flush(self):
+        loop_done.set()
+        return flush(self)
+
+    def paused_save(payload, destination):
+        assert loop_done.wait(60)  # the shard loop has moved past this shard
+        if destination.name in finished:
+            written_after_finish.append(destination.name)
+        return save(payload, destination)
+
+    monkeypatch.setattr(export_serving.VerifiedShards, "finish", observed_finish)
+    monkeypatch.setattr(export_serving.AsyncShardWriter, "flush", observed_flush)
+    monkeypatch.setattr(export_serving, "save_serving_shard", paused_save)
+    run(tmp_path / "packed", "--dense-cache", dense_bundle / "manifest.json")
+    assert finished == ["model.safetensors"] and written_after_finish == []
+
+
+def test_a_dense_cache_manifest_that_is_not_an_object_is_refused_before_any_encode(tmp_path, monkeypatch,
+                                                                                    dense_only):
+    _, _, run = dense_only
+    cache = tmp_path / "dense"
+    cache.mkdir()
+    (cache / "manifest.json").write_text("null")
+    monkeypatch.setattr(export_serving, "encode_linear_planes",
+                        lambda *args, **kwargs: pytest.fail("a refused dense cache fell through to an encode"))
+    with pytest.raises(ValueError, match="--dense-cache requires a local dense role cache"):
+        run(tmp_path / "packed", "--dense-cache", cache / "manifest.json")
+    assert not (tmp_path / "packed" / "tessera_serving_manifest.json").exists()
 
 
 class _Handle:

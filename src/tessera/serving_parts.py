@@ -22,9 +22,10 @@ if __package__:
     from . import DISTRIBUTION
     from .checkpoint_identity import (  # noqa: F401 -- this module's public names before #1588
         OUTPUT_PART_SCHEMA, SOURCE_PART_SCHEMA, SOURCE_ROSTER_FIELDS, SourceSnapshot, _HashAhead, _leaf,
-        output_part_identity, output_part_stamp, prove_source_part, read_serving_manifest,
+        file_size, output_part_identity, output_part_stamp, prove_source_part, read_serving_manifest,
+        safetensors_names,
         require_json, sha256_file, sha256_files, source_identity, source_inventory,
-        source_part_identity, source_roster_identity, tensor_names, unique_json_pairs,
+        source_part_identity, source_roster_identity, stamps_sha256, tensor_names, unique_json_pairs,
         write_serving_manifest)
     from .resident_pricing import (
         DENSE_BF16_RATE_MAX, DENSE_FUSED_LIBRARIES, DENSE_NATIVE_LANES, DenseLaneError, DenseLibraryError,
@@ -238,7 +239,7 @@ def git_hash() -> str:
 
 
 def export_identity(source: Path, options: dict, runtime_image: str, root: Path,
-                    shards=None, *, digest_cache=None) -> dict:
+                    shards=None, *, digest_cache=None, verify_digests=True) -> dict:
     """What every serving part of one export must agree on, plus its own input.
 
     ``source`` is :func:`source_part_identity` over ``shards`` -- the shards
@@ -246,6 +247,7 @@ def export_identity(source: Path, options: dict, runtime_image: str, root: Path,
     part costs one pass over its own input rather than over the whole
     checkpoint (tessera#495). :func:`merge_serving_parts` takes the whole
     source once and proves every part's stamp against that pass.
+    ``verify_digests=False`` stamps those shards by size (tessera#3157).
     """
     if not re.fullmatch(r"[^\s]+@sha256:[0-9a-f]{64}", runtime_image or ""):
         raise ValueError("partition runtime image must be an exact repository@sha256 digest")
@@ -273,7 +275,8 @@ def export_identity(source: Path, options: dict, runtime_image: str, root: Path,
         digest.update(str(path.relative_to(root)).encode() + b"\0")
         digest.update(path.read_bytes())
         digest.update(b"\0")
-    return {"source": source_part_identity(source, shards, digest_cache=digest_cache),
+    return {"source": source_part_identity(source, shards, digest_cache=digest_cache,
+                                           verify_digests=verify_digests),
             "code_sha256": digest.hexdigest(),
             # The dispatch command pins this image as the READER/runtime the
             # parts are destined to serve on. It is never a claim about the
@@ -1036,12 +1039,41 @@ def _require_part_carriers(part, manifest):
             raise ValueError(f"partition {rank}: encode_batch disagrees with integer sealed export identity")
 
 
+def _part_digests(rank, part, release) -> bool:
+    """Whether a part binds its shards by sha256 (``True``) or by size (tessera#3157).
+
+    The part's sealed ``verify_digests`` option decides -- a part written
+    before the option binds by sha256 -- and its source stamp and its output
+    field must say the same. A ``release`` (``verify_digests=True`` on the
+    merge) refuses a part bound by size.
+    """
+    sealed = part["identity"]["options"].get("verify_digests", True)
+    if type(sealed) is not bool:
+        raise ValueError(f"partition {rank}: verify_digests must be a boolean")
+    field = "output_sha256" if sealed else "output_sizes"
+    carried = sorted({"output_sha256", "output_sizes"} & part.keys())
+    if carried != [field]:
+        raise ValueError(f"partition {rank}: a part sealed with verify_digests={sealed} carries "
+                         f"{carried}; it needs exactly {field}")
+    stamp = part["identity"].get("source")
+    # A stamp that is no source-part block is refused by prove_source_part, by name.
+    if isinstance(stamp, dict) and stamps_sha256(stamp) != sealed:
+        raise ValueError(f"partition {rank}: its source stamp does not bind shards the way "
+                         f"its seal (verify_digests={sealed}) does")
+    if release and not sealed:
+        raise ValueError(f"partition {rank}: binds its shards by size; a release needs sha256 "
+                         "parts, re-export with --verify-digests")
+    return sealed
+
+
 def validate_serving_part(path, source, *, partition=None, producer=None, encode_batch=None,
-                          source_digest_cache=None):
+                          source_digest_cache=None, verify_digests=False):
     """Prove one completed part with the same contents owner as assembly.
 
     Source inventory/config/auxiliary coverage is whole; only the owned input
-    shards need body hashes. A reused digest is exposed in source_proof.
+    shards need body hashes, or sizes for a part bound by size. A reused
+    digest is exposed in source_proof. ``verify_digests`` refuses a part bound
+    by size (:func:`_part_digests`).
     """
     path, source = Path(path), Path(source)
     manifest = read_serving_manifest(path / "tessera_serving_manifest.json")
@@ -1056,17 +1088,19 @@ def validate_serving_part(path, source, *, partition=None, producer=None, encode
         raise ValueError("manifest producer receipt differs from fresh authentication")
     if encode_batch is not None and manifest.get("encode_batch") != encode_batch:
         raise ValueError("manifest encode_batch differs from requested batch")
+    digests = _part_digests(rank, part, verify_digests)
     stamped_files = part["identity"]["source"]["files"]
-    whole = source_part_identity(source, stamped_files, digest_cache=source_digest_cache)
+    whole = source_part_identity(source, stamped_files, digest_cache=source_digest_cache,
+                                 verify_digests=digests)
     prove_source_part(part["identity"]["source"], whole, f"partition {rank}")
     index = read_serving_manifest(path / "model.safetensors.index.json")
     config = read_serving_manifest(path / "tessera_part_config.json")
     source_config = read_serving_manifest(source / "config.json")
     source_config.pop("quantization_config", None)
-    _prove_part_contents(rank, count, path, part, manifest, index, whole, source, source_config, sha256_file,
-                         config=config)
+    _prove_part_contents(rank, count, path, part, manifest, index, whole, source, source_config,
+                         sha256_file if digests else None, config=config)
     return {"manifest_sha256": sha256_file(path / "tessera_serving_manifest.json"),
-            "source_proof": source_digest_cache.receipt() if source_digest_cache is not None else None}
+            "source_proof": source_digest_cache.receipt() if source_digest_cache is not None and digests else None}
 
 
 def consumed_input_content(path, plan, hessian, authority, scales=None):
@@ -1227,7 +1261,13 @@ def _prove_head_container(shard, scheme, module, target, source_shard, source_na
 
 
 def _prove_part_contents(rank, count, path, part, manifest, index, whole, source, source_config, hash_file, *, config):
-    """The single-part ownership and written-payload proof used by assembly."""
+    """The single-part ownership and written-payload proof used by assembly.
+
+    ``hash_file`` proves each output shard against ``output_sha256``; ``None``
+    proves a part bound by size against ``output_sizes`` instead, with no
+    payload read: a regular file of the exact size, whose header names the
+    tensors the index names (tessera#3157).
+    """
     from .serving_plan import SERVING_PLAN_SCHEMA
 
     _require_part_carriers(part, manifest)
@@ -1290,16 +1330,21 @@ def _prove_part_contents(rank, count, path, part, manifest, index, whole, source
     if SIDECAR_NAME in files:
         raise ValueError(f"partition {rank}: the index names {SIDECAR_NAME} as a weight shard; "
                          "that file name is reserved for the part's shared WINDOW tables")
-    if files != set(part["output_sha256"]):
-        raise ValueError(f"partition {rank}: output sha256 coverage disagrees with index")
+    mode, stamped = ("sha256", part["output_sha256"]) if hash_file else ("size", part["output_sizes"])
+    if files != set(stamped):
+        raise ValueError(f"partition {rank}: output {mode} coverage disagrees with index")
 
     actual, payloads = {}, []
     for filename in sorted(files):
         filename = _leaf(filename)
         payload = path / filename
-        if hash_file(payload) != part["output_sha256"][filename]:
-            raise ValueError(f"partition {rank}: output sha256 mismatch: {filename}")
-        for name in tensor_names(payload):
+        if (hash_file or file_size)(payload) != stamped[filename]:
+            raise ValueError(f"partition {rank}: output {mode} mismatch: {filename}")
+        try:
+            names = safetensors_names(payload)
+        except ValueError as exc:
+            raise ValueError(f"partition {rank}: {exc}") from exc
+        for name in names:
             if name in actual:
                 raise ValueError(f"tensor appears in two files: {name}")
             actual[name] = filename
@@ -1453,19 +1498,69 @@ def _merged_batch_widths(loaded) -> dict | None:
     return dict(sorted(widths.items(), key=lambda item: int(item[0])))
 
 
+def _wire_member_heads(handle, start: int, length: int) -> list:
+    """The manifest of each member of the fused wire at ``[start, start + length)`` of ``handle``.
+
+    Reads the fused member table and each member's container header and
+    manifest, and never a plane region (tessera#3157): kilobytes per wire,
+    where the whole wire is the size of its encoded weights.  The framing is
+    refused by ``fused_frame``'s own rules, and each head by ``parse_head``.
+    """
+    from .container import HEADER_BYTES, _HEADER as ARTIFACT_HEADER, parse_head
+    from .errors import GrammarError
+    from .fused_frame import FUSED_MAGIC, _HEADER, _MEMBER, _VERSION, _check_member, _check_unique_names
+
+    def read(offset, size, what):
+        if offset + size > length:
+            raise GrammarError(f"truncated fused {what}")
+        handle.seek(start + offset)
+        data = handle.read(size)
+        if len(data) != size:
+            raise GrammarError(f"truncated fused {what}")
+        return data
+
+    magic, version, count = _HEADER.unpack(read(0, _HEADER.size, "container header"))
+    if magic != FUSED_MAGIC or version != _VERSION:
+        raise GrammarError("not a Tessera fused container (v1)")
+    if count == 0:
+        raise GrammarError("a fused container with no members")
+    cursor, rows = _HEADER.size, []
+    for _ in range(count):
+        name_len, member_rows, blob_len = _MEMBER.unpack(read(cursor, _MEMBER.size, "member table"))
+        raw = read(cursor + _MEMBER.size, name_len, "member name")
+        cursor += _MEMBER.size + name_len
+        try:
+            name = raw.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise GrammarError(f"fused member name is not UTF-8: {raw!r}") from exc
+        _check_member(name, name_len, member_rows, blob_len)
+        rows.append((name, blob_len))
+    _check_unique_names([name for name, _ in rows])
+    heads = []
+    for name, blob_len in rows:
+        if cursor + blob_len > length:
+            raise GrammarError(f"fused member {name!r}: truncated blob")
+        fixed = min(blob_len, HEADER_BYTES)
+        manifest_bytes = ARTIFACT_HEADER.unpack(read(cursor, fixed, "member"))[4] if fixed == HEADER_BYTES else 0
+        heads.append(parse_head(read(cursor, min(blob_len, HEADER_BYTES + manifest_bytes), "member")).manifest)
+        cursor += blob_len
+    if cursor != length:
+        raise GrammarError(f"{length - cursor} trailing bytes after the last fused member")
+    return heads
+
+
 def _module_wire_tables(label, path: Path, local_map, modules, referenced=None, *, part_minor=None) -> dict:
     """``{sha256 hex: bytes}`` of each shared table the part's wires name (tessera#2934).
 
-    Every wire is read once, in file order, and must be a 1-D uint8
-    fused container of Tessera artifacts.  Only each member's header and
-    manifest are parsed (``container.parse_head``), so a part without a
-    shared member resolves no grid.  A shared member's table length is its
-    own grid's ``2^L`` codes (``unit_codec.window_table_bytes``).
+    Every wire is read in file order, and must be a 1-D uint8 fused
+    container of Tessera artifacts.  Only each member's header and manifest
+    are read and parsed (``_wire_member_heads``), so a part without a shared
+    member resolves no grid.  A shared member's table length is its own
+    grid's ``2^L`` codes (``unit_codec.window_table_bytes``).
     """
-    from .container import parse_head, SCALE_GRID_SCHEMA_MINOR, SHARED_ALPHABET_SCHEMA_MINOR
+    from .container import SCALE_GRID_SCHEMA_MINOR, SHARED_ALPHABET_SCHEMA_MINOR
     from .manifest import BodyKind
     from .errors import TesseraError
-    from .fused_frame import parse_fused
 
     by_file = {}
     for name, module in modules.items():
@@ -1480,9 +1575,8 @@ def _module_wire_tables(label, path: Path, local_map, modules, referenced=None, 
                 if header[wire].get("dtype") != "U8" or header[wire].get("shape") != [hi - lo]:
                     raise ValueError(f"{label}: {wire}: a wire is a one-dimensional "
                                      "uint8 tensor")
-                handle.seek(start + lo)
                 try:
-                    heads = [parse_head(member.blob).manifest for member in parse_fused(handle.read(hi - lo))]
+                    heads = _wire_member_heads(handle, start + lo, hi - lo)
                     for head in heads:
                         if (head.schema_minor == SCALE_GRID_SCHEMA_MINOR and part_minor is not None
                                 and part_minor != SCALE_GRID_SCHEMA_MINOR):
@@ -1563,7 +1657,7 @@ def checkpoint_shared_tables(label, path: Path, manifest, referenced) -> tuple:
 
 
 def merge_serving_parts(paths, out: Path, source: Path, *, move=False,
-                        source_digest_cache=None) -> dict:
+                        source_digest_cache=None, verify_digests=False) -> dict:
     """Prove identities, ownership and written tensor coverage before publishing.
 
     ``source_digest_cache`` (a :class:`tessera.source_digest_cache.SourceDigestCache`)
@@ -1571,7 +1665,9 @@ def merge_serving_parts(paths, out: Path, source: Path, *, move=False,
     re-reading every shard; the merged manifest then records ``source_proof``
     with the receipt, whose ``mode`` is ``stat-bound`` when any digest was
     reused. Without it the pass hashes every shard and no ``source_proof`` is
-    written. Output shards are always hashed.
+    written. A part bound by sha256 has every output shard hashed; parts
+    bound by size (tessera#3157) are proved by size, source and output alike,
+    with no payload read, and ``verify_digests`` -- a release -- refuses them.
     """
     from .container import SCALE_GRID_SCHEMA_MINOR, SHARED_ALPHABET_SCHEMA_MINOR
     from .shared_alphabet import SIDECAR_NAME, checkpoint_sidecar
@@ -1604,8 +1700,10 @@ def merge_serving_parts(paths, out: Path, source: Path, *, move=False,
     shared_identity = shared(identity)
     if any(not _same_json(shared(row[2]["identity"]), shared_identity) for row in loaded[1:]):
         raise ValueError("serving partition identity mismatch (plan, encoder or runtime)")
+    # Equal identities seal one digest mode; each part's fields must carry it.
+    digests = [_part_digests(rank, part, verify_digests) for rank, _path, part, *_ in loaded][0]
     # The one pass over the whole source; every part's stamp is held to it.
-    whole = source_part_identity(source, digest_cache=source_digest_cache)
+    whole = source_part_identity(source, digest_cache=source_digest_cache, verify_digests=digests)
     for rank, path, part, *_ in loaded:
         prove_source_part(part["identity"].get("source"), whole, f"partition {rank}")
     expected_source = set(whole["tensors"])
@@ -1628,10 +1726,11 @@ def merge_serving_parts(paths, out: Path, source: Path, *, move=False,
     # Every part's output shards hash ahead on a bounded pool (tessera#499);
     # each digest is still taken, and each refusal raised, where the serial
     # loop hashed that file, so a refusal names the file it named before.
-    with _HashAhead(_output_payloads(loaded)) as hashed:
+    with _HashAhead(_output_payloads(loaded) if digests else ()) as hashed:
         for rank, path, part, manifest, config, index in loaded:
             owned, local_map, payloads, research_execution, part_tables = _prove_part_contents(
-                rank, count, path, part, manifest, index, whole, source, source_config, hashed.sha256, config=config)
+                rank, count, path, part, manifest, index, whole, source, source_config,
+                hashed.sha256 if digests else None, config=config)
             # A digest key names its bytes, so two parts that share a table agree on it.
             tables.update(part_tables)
             if not _same_json(manifest.get("plan_schema"), plan_schema):
@@ -1697,12 +1796,12 @@ def merge_serving_parts(paths, out: Path, source: Path, *, move=False,
         # A partial observation is not a histogram of the whole merged run.
         manifest.pop("encode_batch_observed", None)
     manifest["modules"] = modules
-    manifest["merged_from"] = [{"index": r[0], "path": str(r[1]),
-                                 "output_sha256": r[2]["output_sha256"]} for r in loaded]
+    field = "output_sha256" if digests else "output_sizes"
+    manifest["merged_from"] = [{"index": r[0], "path": str(r[1]), field: r[2][field]} for r in loaded]
     # The published artifact records the whole source this merge proved, not
     # part 0's subset.
     manifest["export_identity"] = {**identity, "source": whole}
-    if source_digest_cache is not None:
+    if source_digest_cache is not None and digests:  # a size pass takes no digest from it
         manifest["source_proof"] = source_digest_cache.receipt()
     moe = manifest["routed_moe"]
     for field in ("modules", "quantized_stacks"):

@@ -201,3 +201,34 @@ def test_strip_observation_binds_exact_bytes_and_keeps_plane_checks(monkeypatch)
     legacy = _window(PlaneLayout.LEGACY)
     with pytest.raises(ManifestError, match="LADDER"):
         strip_shared_alphabet(legacy, observed_wire=container.ObservedWire(legacy))
+
+
+def test_strip_hashes_the_stripped_region_once_and_never_copies_it(monkeypatch):
+    """tessera#3157: one sha256 of the stripped region serves the manifest and its full
+    terminal, the region is a view of the parsed artifact, and the blob is the same."""
+    import types
+
+    from tessera import shared_alphabet
+
+    lengths, regions = [], []
+    real_sha256, respell = hashlib.sha256, shared_alphabet._respell
+
+    def counted(data=b""):
+        lengths.append(memoryview(data).nbytes)
+        return real_sha256(data)
+
+    def observed(manifest, region, *args):
+        regions.append(region)
+        return respell(manifest, region, *args)
+
+    v1 = _window()
+    expected = strip_shared_alphabet(v1)
+    monkeypatch.setattr(shared_alphabet, "hashlib", types.SimpleNamespace(sha256=counted))
+    monkeypatch.setattr(shared_alphabet, "_respell", observed)
+    v2, key, table = strip_shared_alphabet(v1)
+    monkeypatch.undo()
+    assert (v2, key, table) == expected
+    region = len(parse(v2).plane_region)
+    assert [type(view) for view in regions] == [memoryview]
+    assert lengths.count(region) == 1, lengths
+    assert hydrate_shared_alphabet(v2, {key: table}, _one_byte_codes) == v1

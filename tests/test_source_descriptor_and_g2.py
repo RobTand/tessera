@@ -170,7 +170,8 @@ def test_export_companions(tmp_path, monkeypatch):
 
     cache = tmp_path / "dense"
     args = sys.argv[:]
-    monkeypatch.setattr(sys, "argv", [*args[:2], str(cache), *args[3:], "--encode-dense-only"])
+    # A release cache binds each physical source plane by sha256 (tessera#3157).
+    monkeypatch.setattr(sys, "argv", [*args[:2], str(cache), *args[3:], "--encode-dense-only", "--verify-digests"])
     export.main()
     records = json.loads((cache / "manifest.json").read_text())["units"]
     assert len(records) == 4

@@ -565,7 +565,7 @@ def test_a_partition_part_stamps_only_the_shards_it_reads(tmp_path, monkeypatch)
         out = tmp_path / f"export{rank}"
         monkeypatch.setattr("sys.argv", ["export", str(source), str(out), "--grid", "E4M3",
             "--q256", "1024", "--layers", "0", "--device", "cpu", "--partition", f"{rank}/2",
-            "--partition-runtime-image", "test/image@sha256:" + "b" * 64])
+            "--partition-runtime-image", "test/image@sha256:" + "b" * 64, "--verify-digests"])
         exporter.main()
         stamp = json.loads((out / "tessera_serving_manifest.json").read_text())[
             "export_partition"]["identity"]["source"]
@@ -1732,3 +1732,301 @@ def test_routed_scheme_rejects_a_wrong_axis(tmp_path, group, axis):
     scheme["groups"][group]["tp_axis"] = axis
     with pytest.raises(ValueError, match="tp_axis"):
         validate_tessera_moe_scheme(scheme, "stack")
+
+
+# tessera#3157: an internal part binds its shards by size; only a release binds them by sha256.
+
+
+def _payload_hash_spy(monkeypatch, refuse=False):
+    """Every ``sha256_file`` path, in each module that names it; ``refuse`` fails a shard payload."""
+    hashed = []
+    real = checkpoint_identity.sha256_file
+
+    def spy(path):
+        if refuse and str(path).endswith(".safetensors"):
+            raise AssertionError(f"hashed a shard payload: {path}")
+        hashed.append(Path(path))
+        return real(path)
+
+    # The exporter modules need torch; a test that drives them has imported them.
+    for module in (checkpoint_identity, parts, *(sys.modules[name] for name in (
+            "tessera.export_serving", "tessera.export") if name in sys.modules)):
+        monkeypatch.setattr(module, "sha256_file", spy)
+    return hashed
+
+
+def _size_parts(tmp_path, ranks=(0, 1), **kwargs):
+    """``_fixture``'s parts, the ``ranks`` stamped the way a default export stamps them."""
+    source, paths = _fixture(tmp_path, **kwargs)
+    for rank in ranks:
+        def size_mode(manifest, path=paths[rank]):
+            part = manifest["export_partition"]
+            part["identity"]["source"] = parts.source_part_identity(
+                source, part["identity"]["source"]["files"], verify_digests=False)
+            part["identity"]["options"]["verify_digests"] = False
+            part["output_sizes"] = {name: (path / name).stat().st_size for name in part.pop("output_sha256")}
+        _change(paths[rank], size_mode)
+    return source, paths
+
+
+def test_a_size_stamp_reads_no_shard_payload(tmp_path, monkeypatch):
+    source, _ = _fixture(tmp_path, two_shards=True)
+    digests = parts.source_part_identity(source, [SHARD_A])
+    _payload_hash_spy(monkeypatch, refuse=True)
+    sizes = parts.source_part_identity(source, [SHARD_A], verify_digests=False)
+    assert sizes == {**digests, "file_digest": "st_size",
+                     "files": {SHARD_A: (source / SHARD_A).stat().st_size}}
+    whole = parts.source_identity(source, verify_digests=False)
+    assert whole["files"] == {name: (source / name).stat().st_size for name in (SHARD_A, SHARD_B)}
+    assert whole["file_digest"] == "st_size"
+
+
+def test_a_size_stamp_and_a_sha256_pass_never_prove_each_other(tmp_path):
+    source, _ = _fixture(tmp_path)
+    sizes = parts.source_part_identity(source, verify_digests=False)
+    digests = parts.source_part_identity(source)
+    parts.prove_source_part(sizes, parts.source_part_identity(source, verify_digests=False), "part 0")
+    for stamp, whole in ((sizes, digests), (digests, sizes)):
+        with pytest.raises(ValueError, match="part 0: the source stamp binds shards by .* the source pass by"):
+            parts.prove_source_part(stamp, whole, "part 0")
+
+
+def test_size_parts_merge_without_hashing_a_shard_payload(tmp_path, monkeypatch):
+    source, paths = _size_parts(tmp_path, two_shards=True)
+    _payload_hash_spy(monkeypatch, refuse=True)
+    for path in paths:
+        parts.validate_serving_part(path, source)
+    manifest = parts.merge_serving_parts(paths, tmp_path / "merged", source)
+    assert manifest["export_identity"]["source"] == parts.source_part_identity(source, verify_digests=False)
+    assert [row["output_sizes"] for row in manifest["merged_from"]] == [
+        {"model.safetensors": (path / "model.safetensors").stat().st_size} for path in paths]
+    assert all("output_sha256" not in row for row in manifest["merged_from"])
+
+
+@pytest.mark.parametrize("change", ["grown", "truncated", "renamed"])
+def test_a_size_part_whose_output_moved_is_refused(tmp_path, change):
+    source, paths = _size_parts(tmp_path)
+    shard = paths[1] / "model.safetensors"
+    raw = shard.read_bytes()
+    match = "partition 1: output size mismatch: model.safetensors"
+    if change == "renamed":
+        header = struct.unpack_from("<Q", raw)[0]
+        name = next(iter(parts.tensor_names(shard))).encode()
+        raw = raw[:8 + header].replace(name, name[:-1] + b"X") + raw[8 + header:]
+        match = "partition 1: index disagrees with actual tensor headers"
+    shard.write_bytes(raw + b"\0" if change == "grown" else raw[:-1] if change == "truncated" else raw)
+    with pytest.raises(ValueError, match=match):
+        parts.validate_serving_part(paths[1], source)
+    with pytest.raises(ValueError, match=match):
+        parts.merge_serving_parts(paths, tmp_path / "merged", source)
+
+
+def test_a_size_part_is_refused_by_a_release_merge(tmp_path):
+    source, paths = _size_parts(tmp_path)
+    match = "partition 0: binds its shards by size; a release needs sha256 parts, re-export with --verify-digests"
+    with pytest.raises(ValueError, match=match):
+        parts.validate_serving_part(paths[0], source, verify_digests=True)
+    with pytest.raises(ValueError, match=match):
+        parts.merge_serving_parts(paths, tmp_path / "merged", source, verify_digests=True)
+    assert not (tmp_path / "merged").exists()
+
+
+def test_a_merge_refuses_parts_of_two_digest_modes(tmp_path):
+    source, paths = _size_parts(tmp_path, ranks=(1,))
+    with pytest.raises(ValueError, match="identity mismatch"):
+        parts.merge_serving_parts(paths, tmp_path / "merged", source)
+
+
+@pytest.mark.parametrize("forgery", ["sizes_under_sha256_seal", "sha256_under_size_seal",
+                                     "both", "neither", "sha256_stamp_under_size_seal"])
+def test_a_part_whose_digest_fields_disagree_with_its_seal_is_refused(tmp_path, forgery):
+    source, paths = _fixture(tmp_path) if forgery == "sizes_under_sha256_seal" else _size_parts(tmp_path)
+    path = paths[0]
+    size = (path / "model.safetensors").stat().st_size
+    digest = parts.sha256_file(path / "model.safetensors")
+
+    def forge(manifest):
+        part = manifest["export_partition"]
+        if forgery == "sizes_under_sha256_seal":
+            part["output_sizes"] = {"model.safetensors": size}
+            del part["output_sha256"]
+        elif forgery == "sha256_under_size_seal":
+            part["output_sha256"] = {"model.safetensors": digest}
+            del part["output_sizes"]
+        elif forgery == "both":
+            part["output_sha256"] = {"model.safetensors": digest}
+        elif forgery == "neither":
+            del part["output_sizes"]
+        else:
+            part["identity"]["source"] = parts.source_part_identity(
+                source, part["identity"]["source"]["files"])
+    _change(path, forge)
+    with pytest.raises(ValueError, match="partition 0: .*(output_s|source stamp)"):
+        parts.validate_serving_part(path, source)
+
+
+def test_a_default_partition_export_binds_sizes_and_reads_no_shard_back(tmp_path, monkeypatch):
+    exporter, source, tensors = _dense_partition_source(tmp_path)
+    hashed = _payload_hash_spy(monkeypatch)
+    paths = []
+    for rank in range(2):
+        out = tmp_path / f"export{rank}"
+        monkeypatch.setattr("sys.argv", ["export", str(source), str(out), "--grid", "E4M3",
+            "--q256", "1024", "--layers", "0", "--device", "cpu", "--partition", f"{rank}/2",
+            "--partition-runtime-image", "test/image@sha256:" + "b" * 64])
+        exporter.main()
+        part = json.loads((out / "tessera_serving_manifest.json").read_text())["export_partition"]
+        assert "output_sha256" not in part
+        assert part["output_sizes"] == {"model.safetensors": (out / "model.safetensors").stat().st_size}
+        assert part["identity"]["source"]["file_digest"] == "st_size"
+        assert part["identity"]["source"]["files"] == {"model.safetensors": (source / "model.safetensors").stat().st_size}
+        assert part["identity"]["options"]["verify_digests"] is False
+        paths.append(out)
+    parts.merge_serving_parts(paths, tmp_path / "merged", source)
+    assert not [path for path in hashed if path.suffix == ".safetensors" or path.parent == Path("/dev/fd")], hashed
+
+
+@pytest.mark.parametrize("flag", ["--verify-digests", "--release-manifest"])
+def test_a_release_partition_export_hashes_each_output_once(tmp_path, monkeypatch, flag):
+    exporter, source, tensors = _dense_partition_source(tmp_path)
+    paths = []
+    for rank in range(2):
+        hashed = _payload_hash_spy(monkeypatch)
+        out = tmp_path / f"export{rank}"
+        monkeypatch.setattr("sys.argv", ["export", str(source), str(out), "--grid", "E4M3",
+            "--q256", "1024", "--layers", "0", "--device", "cpu", "--partition", f"{rank}/2",
+            "--partition-runtime-image", "test/image@sha256:" + "b" * 64, flag])
+        exporter.main()
+        part = json.loads((out / "tessera_serving_manifest.json").read_text())["export_partition"]
+        assert hashed.count(out / "model.safetensors") == 1, hashed
+        digest = hashlib.sha256((out / "model.safetensors").read_bytes()).hexdigest()
+        assert part["output_sha256"] == {"model.safetensors": digest}
+        assert "output_sizes" not in part and "file_digest" not in part["identity"]["source"]
+        assert part["identity"]["options"]["verify_digests"] is True
+        monkeypatch.undo()
+        paths.append(out)
+    shard = paths[1] / "model.safetensors"
+    raw = shard.read_bytes()
+    shard.write_bytes(raw[:-1] + bytes([raw[-1] ^ 1]))
+    with pytest.raises(ValueError, match="partition 1: output sha256 mismatch: model.safetensors"):
+        parts.merge_serving_parts(paths, tmp_path / "merged", source, verify_digests=True)
+
+
+def test_a_size_bound_export_and_merge_record_no_digest_receipt(tmp_path, monkeypatch):
+    """tessera#3157: a size pass takes no digest from a source digest cache, so no receipt
+    may read as if it had hashed or reused one."""
+    from tessera.source_digest_cache import SourceDigestCache
+
+    exporter, source, _ = _dense_partition_source(tmp_path)
+    cache = tmp_path / "digests"
+    cache.mkdir()
+    paths = []
+    for rank in range(2):
+        out = tmp_path / f"export{rank}"
+        monkeypatch.setattr("sys.argv", ["export", str(source), str(out), "--grid", "E4M3",
+            "--q256", "1024", "--layers", "0", "--device", "cpu", "--partition", f"{rank}/2",
+            "--partition-runtime-image", "test/image@sha256:" + "b" * 64, "--source-digest-cache", str(cache)])
+        exporter.main()
+        part = json.loads((out / "tessera_serving_manifest.json").read_text())["export_partition"]
+        assert "output_sizes" in part and "source_digest_receipt" not in part
+        paths.append(out)
+    manifest = parts.merge_serving_parts(paths, tmp_path / "merged", source,
+                                         source_digest_cache=SourceDigestCache(cache, source=source))
+    assert "source_proof" not in manifest
+
+
+def test_a_release_part_hashes_the_shard_it_serves_whatever_its_digest_cache_holds(tmp_path, monkeypatch):
+    """tessera#3157 R2: a warm source digest cache serves the stamp without a read; a release
+    still hashes the shard through the descriptor it reads."""
+    from tessera.source_digest_cache import SourceDigestCache
+
+    exporter, source, _ = _dense_partition_source(tmp_path)
+    known = {"model.safetensors": hashlib.sha256((source / "model.safetensors").read_bytes()).hexdigest()}
+    monkeypatch.setattr(SourceDigestCache, "sha256", lambda self, path: known[Path(path).name])
+    staged, stage = [], exporter.VerifiedShards._stage
+
+    def observed(self, shard):
+        staged.append((shard, exporter._STAMP_KIND[self.stamp]))
+        return stage(self, shard)
+
+    monkeypatch.setattr(exporter.VerifiedShards, "_stage", observed)
+    cache = tmp_path / "digests"
+    cache.mkdir()
+    out = tmp_path / "export0"
+    monkeypatch.setattr("sys.argv", ["export", str(source), str(out), "--grid", "E4M3",
+        "--q256", "1024", "--layers", "0", "--device", "cpu", "--partition", "0/2",
+        "--partition-runtime-image", "test/image@sha256:" + "b" * 64,
+        "--source-digest-cache", str(cache), "--verify-digests"])
+    exporter.main()
+    assert staged == [("model.safetensors", "digest")]
+
+
+def test_a_size_part_whose_header_misstates_a_tensor_is_refused(tmp_path):
+    """tessera#3157 R2: a size part's header must describe its bytes as safe_open reads them."""
+    source, paths = _size_parts(tmp_path)
+    shard = paths[1] / "model.safetensors"
+    raw = shard.read_bytes()
+    header = struct.unpack_from("<Q", raw)[0]
+    mutated = raw[:8 + header].replace(b'"shape": [1]', b'"shape": [2]', 1) + raw[8 + header:]
+    assert len(mutated) == len(raw) and mutated != raw
+    shard.write_bytes(mutated)
+    match = "partition 1: .*model.safetensors.*BF16 shape \\[2\\]"
+    with pytest.raises(ValueError, match=match):
+        parts.validate_serving_part(paths[1], source)
+    with pytest.raises(ValueError, match=match):
+        parts.merge_serving_parts(paths, tmp_path / "merged", source)
+
+
+def test_the_part_table_check_reads_no_wire_plane_region(tmp_path, monkeypatch):
+    """tessera#3157 R2: the shared-table check reads each wire's fused member table and each
+    member's container header and manifest, never a member's plane region."""
+    from tessera.checkpoint_files import tensor_header
+    from tessera.container import parse_head
+    from tessera.fused_frame import parse_fused
+
+    source, paths, _plan = _moe_plan_parts(tmp_path, count=1)
+    path = paths[0]
+    shard = path / "model.safetensors"
+    start, header = tensor_header(shard)
+    raw = shard.read_bytes()
+    planes = []
+    for name, entry in header.items():
+        if name == "__metadata__" or entry["dtype"] != "U8":
+            continue
+        lo, hi = entry["data_offsets"]
+        members = parse_fused(raw[start + lo:start + hi])
+        offset = start + hi - sum(len(member.blob) for member in members)
+        for member in members:
+            planes.append((offset + parse_head(member.blob).region_offset, offset + len(member.blob)))
+            offset += len(member.blob)
+    assert planes and all(begin < end for begin, end in planes)
+    reads, real_open = [], Path.open
+
+    class Recorded:
+        def __init__(self, handle):
+            self._handle = handle
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return self._handle.__exit__(*exc)
+
+        def read(self, size=-1):
+            begin = self._handle.tell()
+            data = self._handle.read(size)
+            reads.append((begin, begin + len(data)))
+            return data
+
+        def __getattr__(self, name):
+            return getattr(self._handle, name)
+
+    monkeypatch.setattr(Path, "open", lambda self, *args, **kwargs: (
+        Recorded(real_open(self, *args, **kwargs)) if self == shard else real_open(self, *args, **kwargs)))
+    manifest = json.loads((path / "tessera_serving_manifest.json").read_text())
+    config = json.loads((path / "tessera_part_config.json").read_text())
+    index = json.loads((path / "model.safetensors.index.json").read_text())
+    parts._part_tables(0, path, manifest, config["quantization_config"], index["weight_map"])
+    assert reads
+    assert not [(read, plane) for read in reads for plane in planes
+                if read[0] < plane[1] and plane[0] < read[1]], (reads, planes)

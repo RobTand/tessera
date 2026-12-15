@@ -7,7 +7,7 @@ def legacy_export(patch):
 
     patch.setattr(export_serving, "SHARED_ALPHABET_SCHEMA_MINOR", 7)
     for writer in (export_serving, embedding_export):
-        patch.setattr(writer, "stored_unit", lambda blob, body, tables: blob)
+        patch.setattr(writer, "stored_unit", lambda blob, body, tables, observed_wire=None: blob)
 
 
 def inline_unit(out, member):
