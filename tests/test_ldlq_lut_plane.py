@@ -477,10 +477,10 @@ def test_the_fixed_sum_is_one_pairwise_tree_on_every_device():
 @pytest.mark.parametrize("half", [16, 32, 64, 128, 256])
 def test_the_per_block_sums_are_one_tree_on_every_device(half, site):
     """The fit's targets and weights rest on per-block sums -- the pack's
-    energy, the refits' ``A`` and ``B``.  ``torch.sum`` orders them by device
-    and CPU instruction set, so a CPU encode and a GPU encode differed there.
-    Each sum must be the declared halving tree of float32 adds, read off the
-    fit request the step yields."""
+    energy, the refits' ``A`` and ``B``.  ``torch.sum`` picks their order
+    per device kernel; its CPU order is not a halving tree.  Each sum must be
+    the declared halving tree of float32 adds, read off the fit request the
+    step yields."""
     from tessera.encode import _pack_scales_lut_steps, _refit_scales_lut_steps
 
     def tree(x):

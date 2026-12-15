@@ -390,9 +390,10 @@ def _lane_tree(lanes: torch.Tensor) -> torch.Tensor:
 def _fixed_sum(values: torch.Tensor, dim: "int | None" = None) -> torch.Tensor:
     """Sum in one order on every device: add the tail onto the first lanes, then halve.
 
-    Every step is an elementwise add, so CPU, CUDA and ROCm give one float;
-    ``torch.sum`` orders by device and splits a long sum by SM or CU count
-    (tessera#3149).  ``dim`` sums one dimension, ``None`` every element.
+    Every step is an elementwise add, so the order depends only on the shape.
+    ``torch.sum`` splits a long CUDA sum by SM count (``sum_plan``), and its
+    CPU order is not this tree (tessera#3149).  ``dim`` sums one dimension,
+    ``None`` every element.
     """
     lanes = (values.reshape(-1) if dim is None else values.movedim(dim, -1)).movedim(-1, 0)
     return _lane_tree(_sum_rows(lanes, _last_pow2(max(lanes.shape[0], 1))).movedim(0, -1))
