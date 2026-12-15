@@ -4511,9 +4511,9 @@ def _main(resources):
                          "cache given here binds its source by size")
     args.verify_digests = args.verify_digests or any(
         not isinstance(b, dict) or stamps_sha256(b) for b in bound)
-    # The pass that hashes the source stamps each shard it read; the export reads it there.
-    fresh_shards = (ShardDigests(source_digest_cache)
-                    if args.verify_digests and (args.partition or cached_export) else None)
+    # The pass that stamps the source binds each shard it read; the export reads it there.
+    fresh_shards = (ShardDigests(source_digest_cache) if args.partition and not cached_export
+                    or args.verify_digests and cached_export else None)
     if args.partition:
         options = {key: value for key, value in vars(args).items()
                    if key not in {"src", "out", "partition", "partition_runtime_image",
@@ -4592,6 +4592,15 @@ def _main(resources):
             # across a part written before receipts existed.  No schema
             # bypass, no compatibility shim, no waiver.
             identity["producer"] = producer_receipt
+        if fresh_shards is not None and not args.verify_digests:
+            # A size stamp reads no payload, but the part still reads each shard by
+            # the file identity it stamped, so a replaced source is refused.
+            for shard in read_shards:
+                with (args.src / shard).open("rb") as handle:
+                    status = os.fstat(handle.fileno())
+                if status.st_size != identity["source"]["files"][shard]:
+                    raise ValueError(f"source changed during export: {args.src / shard}")
+                fresh_shards.stamps[args.src / shard] = _file_identity(status)
         identity["encoder_fixture_id"] = encoder_fixture_id().hex()
         partition_record = {"schema": PART_SCHEMA, "index": index, "count": count,
                             "identity": identity, "source_tensors": selected}
