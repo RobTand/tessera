@@ -2328,7 +2328,7 @@ def _pack_scales_lut_steps(
     halves = flat.reshape(-1, half)
     amax_half = halves.abs().amax(dim=1).clamp_min(1e-30)
     target = amax_half / (peak * headroom)
-    energy = ((halves / target[:, None]) ** 2).sum(dim=1)
+    energy = _fixed_sum((halves / target[:, None]) ** 2, dim=1)
     table_bytes, table, global_scale = yield _LutFit(target, energy, None, entries)
     index = _nearest(target, table)
     return table_bytes, index.to(torch.uint8), table[index], global_scale
@@ -2632,8 +2632,8 @@ def _refit_scales_lut_metric_steps(
         rw = row_weight.to(W.dtype).to(W.device).reshape(rows, 1)
     if metric.ndim == 1:
         h = metric.to(W.dtype).to(W.device).reshape(1, nb, half)
-        A = (Ub * Ub * h).sum(dim=2)
-        B = (W.reshape(rows, nb, half) * Ub * h).sum(dim=2)
+        A = _fixed_sum(Ub * Ub * h, dim=2)
+        B = _fixed_sum(W.reshape(rows, nb, half) * Ub * h, dim=2)
         target = torch.where(A > 0, B / torch.where(A > 0, A, 1.0), S)
 
         def change(C: torch.Tensor, C0: torch.Tensor) -> torch.Tensor:
@@ -2997,8 +2997,8 @@ def _refit_scales_lut_steps(
         rw = row_weight.to(device=work.device, dtype=torch.float32).repeat_interleave(cols // half)
     W = work.float().reshape(-1, half)
     U = units.float().reshape(-1, half)
-    A = (U * U).sum(dim=1)
-    B = (W * U).sum(dim=1)
+    A = _fixed_sum(U * U, dim=1)
+    B = _fixed_sum(W * U, dim=1)
     # The assignment rule.  A half with ``B <= 0`` -- codes that anti-correlate
     # with its weights -- has its exact minimiser at the smallest positive
     # scale, but handing it a collapsed scale is not free: the trellis runs on
