@@ -2870,8 +2870,9 @@ def _coupled_landing(W, U, Ub, H, A, C, I, table, half, start_cost,
     the returned plane's own recomputed number -- at or below ``start_cost``
     by construction again, this time including the rounding.  Whether the
     exact quadratic would have improved is beside the point: the function's
-    acceptance IS the FP32 recompute, and a candidate its own check calls
-    worse is not returned.  Returns ``(C, I, cost, record)``.
+    acceptance IS its own recompute, the float64 ``_metric_cost`` of the FP32
+    ``E @ H`` products, and a candidate its own check calls worse is not
+    returned.  Returns ``(C, I, cost, record)``.
     """
     rows, nb = C.shape
     C, I = C.clone(), I.clone()
@@ -3058,9 +3059,9 @@ def _refit_scales_lut(
     alternation with the trellis could oscillate.
 
     ``metric`` hands the step off to ``_refit_scales_lut_metric``, which is the
-    same least squares in the metric's geometry; the plain path below is left
-    exactly as it was so that a weights-only encode is byte for byte what it
-    always was.  ``row_weight`` (``[rows]``, ``encode_unit``'s output Fisher
+    same least squares in the metric's geometry; the plain path below keeps
+    the plain closed form, and its accept test reads the exact change of the
+    parabola (tessera#3149).  ``row_weight`` (``[rows]``, ``encode_unit``'s output Fisher
     weight) weights the shared table's fit and the cost between tables; each
     half's own target cancels it.  ``None`` is the unweighted refit.
     """
