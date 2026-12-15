@@ -26430,6 +26430,7 @@ ts_py_library(
         "//src/tessera:serving/scheme",
         "//src/tessera:serving_parts",
         "//src/tessera:shared_alphabet",
+        "//src/tessera:source_digest_cache",
         "//src/tessera:unit_codec",
         "//src/tessera:window_geometry",
         "//src/tessera:window_layout",
