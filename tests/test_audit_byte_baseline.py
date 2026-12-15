@@ -1020,8 +1020,20 @@ def test_tied_vocab_written_and_resident_bytes(tmp_path, monkeypatch, choice, pl
     config = CONFIG if platform.startswith("gfx") and "scale_group_k" not in choice else CUDA_CONFIG
     weight = source(tmp_path, config)
     plan = plan_embedding(tmp_path, {"model.safetensors": [KEY]}, config, choice, 2, platform=platform)
-    data, scheme, record, ref = encode_embedding(weight, plan, verify=True, fit_tp=2, stock_twin=True,
-                                                 **w4a4_scale(choice))
+    if "scale_group_k" in choice:
+        # The exporter writes an MX tied vocabulary through its own encoder; it has no stock twin.
+        from tessera import export_serving
+        from tessera.unit_artifact import read_unit_artifact
+
+        encode = export_serving.encode_linear_planes
+        monkeypatch.setattr(export_serving, "encode_linear_planes", lambda *a, **kw: encode(*a, **kw, scale_refit=0))
+        data, scheme, record, _ = export_serving._encode_mx_vocab(weight, plan, choice["scale_group_k"], fit_tp=2,
+                                                                  verify=True, shared_tables=None)
+        ref = read_unit_artifact(parse_fused(data.numpy().tobytes())[0].blob).bfloat16()
+    else:
+        data, scheme, record, ref = encode_embedding(weight, plan, verify=True, fit_tp=2, stock_twin=True,
+                                                     **w4a4_scale(choice))
+    assert (scheme.get("plane") == "MX") == ("scale_group_k" in choice)
     blob = data.numpy().tobytes()
     assert len(blob) == scheme["wire_bytes"] == record["container_bytes"]
     assert scheme["structure"] == record["structure"] == "tied_vocab"

@@ -307,6 +307,7 @@ ts_py_library(
         "//src/tessera:__init__",
         "//src/tessera:compact_prep",
         "//src/tessera:decode",
+        "//src/tessera:manifest",
         "//src/tessera:planes",
         "//src/tessera:routed_fused",
         "//src/tessera:routed_fused_e2m1",

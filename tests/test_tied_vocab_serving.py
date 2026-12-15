@@ -40,11 +40,11 @@ def _register_cuda_fp4_op():
     return vllm_stubbed
 
 
-def export_checkpoint(tmp_path, monkeypatch, spec, platform, scale=1.0, weight_scale=1.0, options=()):
+def export_checkpoint(tmp_path, monkeypatch, spec, platform, scale=1.0, weight_scale=1.0, options=(), config=None):
     """Export a source tied vocabulary for TP2 at ``platform``; return the source and output directories."""
     src, out = tmp_path / "source", tmp_path / "out"
     src.mkdir()
-    weight = source(src, CONFIG if platform.startswith("gfx") else CUDA_CONFIG)
+    weight = source(src, config or (CONFIG if platform.startswith("gfx") else CUDA_CONFIG))
     if weight_scale != 1.0:
         save_file({KEY: (weight.float() * weight_scale).bfloat16(), "model.norm.weight": weight[0].clone()},
                   src / "model.safetensors")
@@ -81,9 +81,17 @@ def test_tied_vocab_refuses_cached_expert_units(tmp_path, monkeypatch):
     assert not (tmp_path / "out").exists()
 
 
+#: E4M3 MX tied vocabularies (#3147), one-term at K128 on CUDA and two-term at K256 on gfx1201.
+MX_TIED = [(dict(CHOICES[3], scale_group_k=128), "sm_121"), (dict(CHOICES[1], scale_group_k=256), "gfx1201")]
+
+
 @pytest.fixture
 def exported(tmp_path, monkeypatch, request):
     index, platform = request.param if isinstance(request.param, tuple) else (request.param, "gfx1201")
+    if isinstance(index, dict):
+        encode = export_serving.encode_linear_planes
+        monkeypatch.setattr(export_serving, "encode_linear_planes", lambda *a, **kw: encode(*a, **kw, scale_refit=0))
+        return export_checkpoint(tmp_path, monkeypatch, index, platform, config=CUDA_CONFIG)[1]
     src, out = export_checkpoint(tmp_path, monkeypatch, CHOICES[index % len(CHOICES)], platform)
     if index == len(CHOICES):
         from tessera.vocab_swap import swap_vocab
@@ -93,7 +101,7 @@ def exported(tmp_path, monkeypatch, request):
     return out
 
 
-@pytest.mark.parametrize("exported", [(i, p) for p in ("gfx1201", "sm_121") for i in range(len(CHOICES) + 1)],
+@pytest.mark.parametrize("exported", [(i, p) for p in ("gfx1201", "sm_121") for i in range(len(CHOICES) + 1)] + MX_TIED,
                          indirect=True)
 def test_lfm_tie_and_load(exported, runtime_modules, monkeypatch):
     from vllm import config

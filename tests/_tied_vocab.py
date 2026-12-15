@@ -68,14 +68,18 @@ def cpu_repack(monkeypatch, platform="gfx1201"):
 
 
 def fp8_logits(blob, x, terms):
-    """Decode wire codes on CPU and apply the row scales after the activation dot."""
+    """Decode wire codes on CPU and apply the row scales after the activation dot.
+
+    An MX plane scales each block by a power of two inside the dot, which is exact."""
     from tessera.decode import unit_scale_field
+    from tessera.manifest import ScalePlaneKind
     from tessera.unit_artifact import parse_unit_artifact, reconstruct_unit
 
     parsed = parse_unit_artifact(blob)
     rows, cols = parsed.unit.body_bits.shape
     weights = reconstruct_unit(parsed.unit, parsed.forests, parsed.code, scale=torch.ones(rows, cols))
-    scales = unit_scale_field(parsed.unit, rows, cols)[:, 0]
+    field = unit_scale_field(parsed.unit, rows, cols)
+    weights, scales = (weights * field, 1.0) if parsed.unit.scale_plane is ScalePlaneKind.MX else (weights, field[:, 0])
     residual = x.cpu().float()
     dot = torch.zeros(len(x), rows)
     for _ in range(terms):
