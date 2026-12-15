@@ -806,7 +806,7 @@ def validate_explicit_plan(plan, modules: dict, config_groups: dict, *, source_t
     # sealed historical copy of this file stays importable: an absolute
     # ``tessera.*`` import reads as an escape into the current producer
     # (historical_producer._SealedLoader) and refuses the whole package.
-    from .serving_plan import SCHEMA_KEY, validate_serving_plan
+    from .serving_plan import SCHEMA_KEY, planned_scale_group_k, validate_serving_plan
     try:
         validate_serving_plan(plan)
     except ValueError as exc:
@@ -894,16 +894,19 @@ def validate_explicit_plan(plan, modules: dict, config_groups: dict, *, source_t
             if record.get("grid") != wanted_grid or scheme.get("grid") != wanted_grid:
                 raise ValueError(f"explicit plan stack {name}: manifest/declared grid differs from plan")
             by_unit = spec.get("unit_q256", {})
-            if by_unit and any(not isinstance(r.get("tensor"), str) for r in roles):
-                raise ValueError(f"explicit plan stack {name}: unit_q256 requires emitted unit tensor names")
-            names = {r["tensor"].removesuffix(".weight") for r in roles} if by_unit else set()
-            unknown = sorted(set(by_unit) - names)
+            overrides = set(by_unit) | set(spec.get("unit_scale_group_k", {}))
+            if overrides and any(not isinstance(r.get("tensor"), str) for r in roles):
+                raise ValueError(f"explicit plan stack {name}: unit_q256 or unit_scale_group_k requires emitted unit tensor names")
+            names = {r["tensor"].removesuffix(".weight") for r in roles} if overrides else set()
+            unknown = sorted(overrides - names)
             if unknown:
                 raise ValueError(f"explicit plan stack {name}: unknown projected units {unknown[:5]}")
-            declared_rungs = {
-                (declared["expert_ids"][expert], role["roles"][0][0]): role["q256"]
-                for expert in range(experts) for group in declared["groups"].values()
-                for role in expert_role_declarations(group, expert=expert)}
+            declarations = {
+                (declared["expert_ids"][expert], role["roles"][0][0]): role
+                for desc in declared["expert_classes"] for expert in range(desc["start"], desc["end"])
+                for group, geometry in declared["groups"].items()
+                for role in expert_role_declarations(geometry, expert=expert,
+                                                     scale_group_k=desc.get("scale_group_k", {}).get(group))}
             selected_rungs = {by_unit.get(r["tensor"].removesuffix(".weight"), wanted_rung)
                               if by_unit else wanted_rung for r in roles}
             manifest_baseline = next(iter(selected_rungs)) if len(selected_rungs) == 1 else wanted_rung
@@ -922,8 +925,12 @@ def validate_explicit_plan(plan, modules: dict, config_groups: dict, *, source_t
                         if by_unit else wanted_rung)
                 if not _same_json(role.get("q256"), want):
                     raise ValueError(f"explicit plan {name}: manifest unit rung differs from plan")
-                if declared_rungs[role["expert"], role["role"]] != want:
+                declaration = declarations[original, role["role"]]
+                if declaration["q256"] != want:
                     raise ValueError(f"explicit plan {name}: declared unit rung differs from plan")
+                k = planned_scale_group_k(spec, role.get("tensor", ""))
+                if not _same_json(declaration.get("scale_group_k"), k):
+                    raise ValueError(f"explicit plan {name}: class scale_group_k differs from plan")
         else:
             roles = [r for r in all_roles if r.get("tensor") == name]
             if not roles:
@@ -958,6 +965,9 @@ def validate_explicit_plan(plan, modules: dict, config_groups: dict, *, source_t
                 or isinstance(operator, dict) and record.get("activation_contract") != scheme.get("activation_contract")):
             raise ValueError(f"explicit plan {name}: manifest or scheme differs from activation_contract {operator!r}")
         for role in roles:
+            k = planned_scale_group_k(spec, role.get("tensor", ""))
+            if not _same_json(role.get("scale_group_k"), k):
+                raise ValueError(f"explicit plan {name}: emitted role scale_group_k differs from plan")
             overrides = spec.get("unit_q256", {})
             want = (overrides.get(role["tensor"].removesuffix(".weight"), wanted_rung)
                     if overrides else wanted_rung)

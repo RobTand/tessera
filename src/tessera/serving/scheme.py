@@ -1181,14 +1181,20 @@ def validate_tessera_moe_scheme(scheme: Mapping, target: str, *, platform: str |
             f"tessera target {target!r}: w13 takes {declared_groups['w13']['columns']} input "
             f"columns and w2 stacks {declared_groups['w2']['rows']} rows; both are the model's "
             "hidden size, so they are one number")
-    from tessera.expert_classes import normalize_expert_metadata, validate_gate_up_schedule
+    from tessera.expert_classes import class_scale_group_reason, normalize_expert_metadata, validate_gate_up_schedule
 
     matrices = {name: group.get("expert_role_q256", [group["role_q256"]] * experts)
                 for name, group in declared_groups.items()}
     metadata = normalize_expert_metadata(
         scheme.get("expert_ids"), scheme.get("expert_classes"), matrices, target=target)
+    classes = metadata["expert_classes"]
+    if "scale_group_k" in classes[0]:
+        if family != TESSERA_NVFP4:
+            raise ValueError(f"{target}: scale_group_k requires TESSERA_NVFP4")
+        if reason := class_scale_group_reason(classes, declared_groups["w13"]["columns"], declared_groups["w2"]["columns"]):
+            raise ValueError(f"{target}: {reason}")
     if family in (TESSERA_FP8, TESSERA_BF16) and shared["body"] == "WINDOW":
-        for descriptor in metadata["expert_classes"]:
+        for descriptor in classes:
             validate_gate_up_schedule(
                 *descriptor["q256"]["w13"], declared_groups["w13"]["columns"],
                 target=f"{target} class {descriptor['start']}:{descriptor['end']}")
@@ -1338,6 +1344,9 @@ def _parse_container(blob: bytes, declared: Mapping, target: str, device="cpu",
         }
         if declared["family"] == TESSERA_NVFP4:
             actual["window_bits"] = int(manifest.window_bits)
+            if "scale_group_k" in declared and geometry.half_weights != declared["scale_group_k"]:
+                raise ValueError(f"{target}: {member.name} wire half_weights={geometry.half_weights} "
+                                 f"differs from declared scale_group_k={declared['scale_group_k']}")
             if reason := scale_group_reason(geometry.columns, geometry.half_weights):
                 raise ValueError(f"{target}: {member.name} {reason}")
         _require_role_facts(actual, _role_expected(declared, member, member_q256), target, member.name)
@@ -1425,7 +1434,7 @@ def parse_compact_tessera_expert_blob(blob: bytes, declared_role: Mapping, targe
 
 def expert_role_declarations(declared_group: Mapping, *,
                              expert: int = 0, logical: "int | None" = None,
-                             stack: "str | None" = None) -> "list[dict]":
+                             stack: "str | None" = None, scale_group_k=None) -> "list[dict]":
     """One single-member declaration per projection, in the group's row order,
     resolved for ONE expert.
 
@@ -1462,8 +1471,9 @@ def expert_role_declarations(declared_group: Mapping, *,
         # bound here, and the caller's expert loop stays the authority.
         row = declared_group["role_q256"]
     out = []
-    for (name, rows), rung in zip(declared_group["roles"], row):
+    for i, ((name, rows), rung) in enumerate(zip(declared_group["roles"], row)):
         out.append({
+            **({} if scale_group_k is None else {"scale_group_k": scale_group_k[i]}),
             "family": declared_group["family"], "grid": declared_group["grid"],
             "body": declared_group["body"], "plane": declared_group["plane"],
             "columns": declared_group["columns"], "rows": int(rows),

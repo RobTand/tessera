@@ -2337,3 +2337,21 @@ def test_a4_grouped_bundles_preserve_scale_width(monkeypatch, half):
     bundles, *_ = _make_packed_moe_bundles("e2m1", hidden=256, inter=256, half=half)
     owner = rd.prepare_rdna_a4_moe_from_packed(bundles, w4a16=True, warm=lambda *_: None)
     assert owner.w13.half == owner.w2.half == half
+
+
+def test_per_class_scale_rdna_refuses_mixed_widths_before_pack(monkeypatch):
+    from tessera.serving import rdna_a4_dispatch as rd, rdna_target
+
+    monkeypatch.setattr(rdna_target, "require_rdna_device", lambda *_: "gfx1201")
+    bundles, *_ = _make_packed_moe_bundles("e2m1", hidden=256, inter=256, half=64)
+    with pytest.raises(ValueError, match="scale_group_k"):
+        rdna_target.units_from_grouped_bundle(replace(bundles.gate, expert_halves=(16, 64, 32)), "gate")
+    gate, down = [_make_lut_unit(256, 256, half=k) for k in (256, 32)]
+    good = [[gate, gate], [gate, gate], [down, down]]
+    owner = rd.prepare_rdna_a4_moe_from_units(*good, device="cpu", w4a16=True, warm=lambda *_: None)
+    assert (owner.w13.half, owner.w2.half) == (256, 32)
+    for index in range(3):
+        bad = good.copy()
+        bad[index] = [bad[index][0], down if index < 2 else gate]
+        with pytest.raises(ValueError, match="scale_group_k"):
+            rd.prepare_rdna_a4_moe_from_units(*bad, device="cpu", w4a16=True, warm=lambda *_: None)

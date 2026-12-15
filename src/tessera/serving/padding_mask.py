@@ -1,4 +1,4 @@
-"""Read the vLLM padding mask for local expert rows."""
+"""Prepare local expert rows and storage IDs for routing."""
 
 import torch
 
@@ -52,3 +52,12 @@ def local_routed_inputs(moe, x, expert_ids, routing_weights):
         return x, expert_ids, routing_weights
     pad = padding[:, None]
     return x.masked_fill(pad, 0), expert_ids.masked_fill(pad, 0), routing_weights.masked_fill(pad, 0)
+
+
+def storage_expert_ids(inverse, expert_ids):
+    """Map router IDs ``[T, top_k]`` to storage IDs through the one device inverse.
+
+    ``index_select`` rejects negative IDs rather than wrapping them like
+    advanced indexing.  Positions, and so routing weights, are unchanged.
+    """
+    return inverse.index_select(0, expert_ids.reshape(-1)).reshape_as(expert_ids)

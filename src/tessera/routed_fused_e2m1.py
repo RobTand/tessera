@@ -324,6 +324,8 @@ def fused_routed_e2m1_supported(gate, up, down) -> "str | None":
     if os.environ.get(ENV_TOGGLE_E2M1, "1") == "0":
         return f"disabled by {ENV_TOGGLE_E2M1}=0"
     bundles = {"gate": gate, "up": up, "down": down}
+    if any(getattr(b, "expert_halves", None) is not None for b in bundles.values()):
+        return "mixed scale_group_k requires expert_classes and a uniform class view"
     e = int(down.experts)
     for name, b in bundles.items():
         if b.family != "e2m1":
@@ -484,7 +486,7 @@ def _class_operands(full, view, start, end, scale, codes) -> "tuple[_E2M1Operand
     and its tile and slot words."""
     runs, desc, tile_words, slot_words = projection_tables(view)
     return (_E2M1Operands(words_by_expert(view), codes, full.init_all[start:end], full.has_init[start:end],
-                          full.scale_plane_all[start:end], full.scale_lut_all[start:end], scale[start:end],
+                          view.scale_plane_all, full.scale_lut_all[start:end], scale[start:end],
                           runs, desc), tile_words, slot_words)
 
 
@@ -621,6 +623,9 @@ class FusedRoutedE2M1MoE:
             for desc in descriptors:
                 start, end = desc["start"], desc["end"]
                 g, u, d = (grouped_class_view(b, start, end) for b in (gate, up, down))
+                ks = desc.get("scale_group_k")
+                if ks and (g.half, u.half, d.half) != (*ks["w13"], *ks["w2"]):
+                    raise GrammarError(f"class [{start}, {end}) planes disagree with declared scale_group_k {ks}")
                 validate_gate_up_schedule(*desc["q256"]["w13"], int(g.cols), arity=2,
                                           target=f"class [{start}, {end})")
                 for role, b, q in (("gate", g, desc["q256"]["w13"][0]), ("up", u, desc["q256"]["w13"][1]),

@@ -220,10 +220,11 @@ from tessera.serving_parts import (  # noqa: E402
     routed_window_part_resident_bytes, routed_window_unit_resident_bytes, sha256_file,
     source_input_scale_key, static_input_scale_bytes, summarize_modules, validate_explicit_plan,
     wire_input_scale_key, write_serving_manifest)
+from tessera.e2m1_scale_groups import scale_group_reason
 from tessera.structure import MOE_TP_AXES, declared_tp_axis
 from tessera.serving_plan import (  # noqa: E402
     SERVING_PLAN_SCHEMA, TP_AXES, dense_rank_shape, dense_tp_axis, family_for, module_scheme_key, split_serving_plan,
-    validate_serving_plan)
+    planned_scale_group_k, validate_serving_plan)
 
 WIRE_MANIFEST_NAME = "tessera_serving_manifest.json"
 STOCK_TWIN_MANIFEST_NAME = "tessera_stock_twin_manifest.json"
@@ -1653,7 +1654,7 @@ def plan_expert_stack(stack: str, experts: dict, grid, q256: int, *,
                 record["native_library"] = library_for("value" if family == BF16 else "e4m3", token=target_platform)
         except (ValueError, GrammarError) as exc:
             raise SystemExit(f"{stack}: {exc}") from exc
-    assign_expert_unit_rungs(record, selection.get("unit_q256", {}))
+    assign_expert_unit_rungs(record, selection.get("unit_q256", {}), selection=selection)
     check_native_class_geometry(
         record, allow_unserveable=allow_unserveable, target_platform=target_platform,
         placement_may_vary=placement_may_vary)
@@ -1992,7 +1993,9 @@ def reprice_routed_tables(manifest: dict, read_wire, *, shared_tables=None) -> d
             if role["wire"] != own:
                 raise ValueError(f"{name} {role['wire']}: a {projection} role of storage expert {storage_expert} "
                                  f"must read its own wire {own!r}")
-            expected_q256 = int(class_of[storage_expert]["q256"][group][MOE_GROUP_PROJECTIONS[group].index(projection)])
+            descriptor = class_of[storage_expert]
+            index = MOE_GROUP_PROJECTIONS[group].index(projection)
+            expected_q256 = int(descriptor["q256"][group][index])
             if int(role["q256"]) != expected_q256:
                 raise ValueError(f"{name} {role['wire']}: role q256={role['q256']} disagrees with "
                                  f"expert_classes q256={expected_q256}")
@@ -2004,6 +2007,8 @@ def reprice_routed_tables(manifest: dict, read_wire, *, shared_tables=None) -> d
                 "role_q256": [int(role["q256"])], "wire_stride": wire_strides[group],
                 "logical_expert": int(role["expert"]), "stack": name,
             }
+            if "scale_group_k" in descriptor:
+                declared_role["scale_group_k"] = descriptor["scale_group_k"][group][index]
             # The serving reader's full check: stride, framing, role name, rows, columns, grid, body, plane, rung, span.
             ((_, wire),) = parse_compact_tessera_expert_blob(
                 read_wire(role["wire"]), declared_role, f"{name} {role['wire']}", device="cpu", shared_tables=shared_tables)
@@ -2084,28 +2089,36 @@ def _e2m1_stack_resident_bytes(experts: int, layouts, *, expert_classes, tp_size
         has_inverse = len(classes) > 1
     class_of = [i for i, c in enumerate(classes) for _ in range(c["start"], c["end"])]
     layouts = list(layouts)
-    units_total, parts, refused, fused_total = 0, set(), False, 0
+    units_total, parts, fused_total = 0, set(), 0
     schedules = {}
     for layout in layouts:
         cut = routed_unit_rank_cut(layout, tp_size, tp_rank)
+        half = cut.get("half", 16)
+        if reason := scale_group_reason(cut["cols"], half):
+            raise SystemExit(f"{cut['projection']} TP{tp_size} scale_group_k: {reason}")
         # The paired body stores one code for two weight rows.
         units_total += _routed_unit_bytes(NVFP4, cut)
         part = "down" if cut["group"] == "w2" else str(cut["projection"]).removesuffix("_proj")
         parts.add(part)
         counts = tuple((rate, cut["rates"].count(rate)) for rate in sorted(set(cut["rates"])))
-        signature = (cut["rows"], cut["cols"], int(cut["window_bits"]), counts)
-        if schedules.setdefault((part, class_of[cut["expert"]]), signature) != signature:
-            refused = True
+        c = class_of[cut["expert"]]
+        ks = classes[c].get("scale_group_k")
+        if ks and ks[cut["group"]][MOE_GROUP_PROJECTIONS[cut["group"]].index(cut["projection"])] != half:
+            raise SystemExit(f"class {c} {part} half={half} disagrees with declared scale_group_k {ks}")
+        signature = (cut["rows"], cut["cols"], int(cut["window_bits"]), half, counts)
+        if schedules.setdefault((part, c), signature) != signature:
+            raise SystemExit(f"class {c} {part}: unequal expert schedules within a class or unequal scale_group_k")
         fused_total += routed_fused_unit_bytes(int(cut["window_bits"]), cut["cols"], family=NVFP4,
                                               activation_contract=activation_contract)
     for c in range(len(classes)):
         gate, up = schedules.get(("gate", c)), schedules.get(("up", c))
-        if gate is not None and up is not None and sum(r * n for r, n in gate[-1]) != sum(r * n for r, n in up[-1]):
-            refused = True
+        if gate is not None and up is not None:
+            if gate[-2] != up[-2]:
+                raise SystemExit(f"class {c}: gate and up must share scale_group_k")
+            if sum(r * n for r, n in gate[-1]) != sum(r * n for r, n in up[-1]):
+                raise SystemExit(f"class {c}: the fused E2M1 stack has unequal gate/up strides")
     if not layouts:
         return units_total, 0
-    if refused:
-        raise SystemExit("the fused E2M1 stack has unequal expert schedules within a class or gate/up strides")
     stack_total = len(parts) * routed_window_part_resident_bytes(experts)
     codes = held_table_bytes(layouts, experts, element_bytes=1, table_plan=routed_table_plan, expert_classes=classes)
     inverse = 4 * experts if has_inverse else 0
@@ -2204,9 +2217,14 @@ def _check_class_geometry(record, fit_tp_size, allow_unserveable, overrides, tar
     except ValueError as exc:
         raise SystemExit(str(exc)) from exc
     if record["family"] == NVFP4:
+        from tessera.expert_classes import class_scale_group_reason
         from tessera.serving.dispatch_spec import e2m1_rank_shape_reason
 
         for tp_size in sorted({1, fit_tp_size}):
+            reason = class_scale_group_reason(record["expert_classes"], record["hidden_size"],
+                                              record["intermediate_size"] // tp_size)
+            if reason:
+                raise SystemExit(f"{record['stack']}: TP{tp_size} {reason}")
             why = (f"intermediate size {record['intermediate_size']} does not divide across {tp_size} ranks"
                    if int(record["intermediate_size"]) % tp_size else
                    e2m1_rank_shape_reason(record["hidden_size"], record["intermediate_size"], tp_size))
@@ -2596,10 +2614,11 @@ def expert_unit_q256(record, unit):
         unit["tensor"].removesuffix(".weight"), record["q256"]))
 
 
-def assign_expert_unit_rungs(record, assignments):
+def assign_expert_unit_rungs(record, assignments, *, selection=None):
     """Resolve projected names before reading weights; uniform spelling stays exact."""
     names = {u["tensor"].removesuffix(".weight") for u in record["units"]}
-    unknown = sorted(set(assignments) - names)
+    selection = selection or {}
+    unknown = sorted((set(assignments) | set(selection.get("unit_scale_group_k", {}))) - names)
     if unknown:
         raise SystemExit(f"{record['stack']}: unknown projected unit(s) {unknown[:5]}")
     base = module_scheme_key(record["grid"], record["q256"], STRUCTURE_ROUTED_MOE)
@@ -2609,15 +2628,16 @@ def assign_expert_unit_rungs(record, assignments):
         if module_scheme_key(record["grid"], rung, STRUCTURE_ROUTED_MOE) != base:
             raise SystemExit(f"{name}: selected rung changes the stack grid/body/plane")
     effective = {name: assignments.get(name, record["q256"]) for name in names}
+
+    def matrix(value):
+        by_unit = {(u["expert"], u["projection"]): value(u) for u in record["units"]}
+        return {g: [[by_unit[e, role] for role in roles] for e in range(record["experts"])]
+                for g, roles in MOE_GROUP_PROJECTIONS.items()}
+
+    matrices = matrix(lambda u: effective[u["tensor"].removesuffix(".weight")])
     if record["family"] == NVFP4:
         from tessera.serving.scheme import e2m1_expert_rate_reason
-        by_slot = {(unit["expert"], unit["projection"]):
-                   effective[unit["tensor"].removesuffix(".weight")]
-                   for unit in record["units"]}
-        matrix = [[by_slot[expert, projection] for projection in EXPERT_PROJECTIONS]
-                  for expert in range(record["experts"])]
-        reason = e2m1_expert_rate_reason(matrix)
-        if reason is not None:
+        if reason := e2m1_expert_rate_reason(matrices["w13"]):
             raise SystemExit(f"{record['stack']}: {reason}")
     if len(set(effective.values())) == 1:
         record["q256"] = next(iter(effective.values()))
@@ -2627,17 +2647,18 @@ def assign_expert_unit_rungs(record, assignments):
                                if rung != record["q256"]}
     from tessera.expert_classes import build_expert_metadata, inverse_expert_ids, validate_gate_up_schedule
 
-    by_unit = {(u["expert"], u["projection"]): expert_unit_q256(record, u)
-               for u in record["units"]}
-    matrices = {group: [[by_unit[e, role] for role in roles]
-                        for e in range(record["experts"])]
-                for group, roles in MOE_GROUP_PROJECTIONS.items()}
+    scales = None
+    for unit in record["units"]:
+        if (k := planned_scale_group_k(selection, unit["tensor"])) is not None:
+            unit["scale_group_k"] = k
+    if any("scale_group_k" in u for u in record["units"]):
+        scales = matrix(lambda u: u.get("scale_group_k", 16))
     try:
         if record["family"] != NVFP4:
             for expert, row in enumerate(matrices["w13"]):
                 validate_gate_up_schedule(*row, record["groups"]["w13"]["columns"],
                                           target=f"{record['stack']} expert {expert}")
-        record.update(build_expert_metadata(matrices, target=record["stack"]))
+        record.update(build_expert_metadata(matrices, scale_group_k=scales, target=record["stack"]))
     except ValueError as exc:
         raise SystemExit(str(exc)) from exc
     inverse = inverse_expert_ids(record["expert_ids"])
@@ -2738,6 +2759,9 @@ def fresh_joined_encode(members, *, stack_plan, activation, device, no_verify,
     unit_q256 = expert_unit_q256(stack_spec, members[0][0])
     if any(expert_unit_q256(stack_plan[u["stack"]], u) != unit_q256 for u, _ in members):
         raise ValueError("a joined encode must share the selected per-unit rung")
+    k = members[0][0].get("scale_group_k")
+    if any(u.get("scale_group_k") != k for u, _ in members):
+        raise ValueError("a joined encode must share scale_group_k")
     unit_recipe = served_recipe(unit_grid, unit_q256, STRUCTURE_ROUTED_MOE)
     prepared = []
     for unit, source in members:
@@ -2752,7 +2776,7 @@ def fresh_joined_encode(members, *, stack_plan, activation, device, no_verify,
         batch_observed.append(len(subset))
         encoded = encode_linears_planes(
             [weight for _unit, weight, _mapping in subset],
-            grid=unit_grid, q256=unit_q256,
+            grid=unit_grid, q256=unit_q256, scale_group_k=k,
             names=[unit["tensor"] for unit, _weight, _mapping in subset],
             per_unit=[mapping for _unit, _weight, mapping in subset],
             body=unit_recipe.body, span=unit_recipe.span, scale_plane=unit_recipe.scale_plane,
@@ -2798,7 +2822,7 @@ class JoinedExpertEncode:
     ``encode_linear_planes`` writes for it alone, so joining is a machine
     schedule and moves no byte.
 
-    Group projections across tensor names by stack, shape and rung.
+    Group projections by stack, shape, rung and scale group width.
     ``take`` returns one result from ``fresh_joined_encode``, including its
     table digest. It encodes the whole batch when its first
     member comes up.  Members later in the shard are read from ``handle``
@@ -2811,7 +2835,7 @@ class JoinedExpertEncode:
         self.encode = encode
         self.staged: dict = {}
         self.done: dict = {}
-        keys = [(unit["stack"], int(unit["rows"]), int(unit["cols"]), unit.get("q256"))
+        keys = [(unit["stack"], int(unit["rows"]), int(unit["cols"]), unit.get("q256"), unit.get("scale_group_k"))
                 for _name, unit in shard_units]
         self.batch_of: dict = {}
         for positions in plan_joined_encodes(keys, batch):
@@ -3043,7 +3067,7 @@ def _stock_size(parsed, unit, exported, family):
 
 
 def encode_dense_role(weight, tensor, name, grid, q256, *, activation, device, verify,
-                      row_slice=None, parent_rows=None):
+                      row_slice=None, parent_rows=None, scale_group_k=None):
     # A row slice must name its explicit ``(row_offset, source_rows)`` span when
     # ``hout_diags`` is active so the parent's vector is sliced and validated
     # against ``parent_rows`` rather than silently misapplied (tessera#2909).
@@ -3074,7 +3098,7 @@ def encode_dense_role(weight, tensor, name, grid, q256, *, activation, device, v
              activation.for_unit(tensor, weight.shape[1], device, scale_plane=recipe.scale_plane,
                                  row_slice=row_slice, parent_rows=parent_rows))
     return encode_linear_planes(
-        weight, grid=grid, q256=q256, name=name,
+        weight, grid=grid, q256=q256, name=name, scale_group_k=scale_group_k,
         body=recipe.body, span=recipe.span,
         scale_plane=recipe.scale_plane, window_bits=recipe.window_bits,
         window_seed=recipe.window_seed, window_sigma=recipe.window_sigma,
@@ -3256,7 +3280,8 @@ def write_dense_cache(resources, args, shards, roles_by_tensor, plan, source, sn
                         exported = encode_dense_role(
                             role_weight, tensor, identity["dense_role"]["wire_unit_id"], grid, q256,
                             activation=activation, device=args.device, verify=not args.no_verify,
-                            row_slice=rslice, parent_rows=total_rows)[0]
+                            row_slice=rslice, parent_rows=total_rows,
+                            scale_group_k=identity["recipe"].get("scale_group_k"))[0]
                         filename = f"unit-{len(records)}.tessera"
                         record = make_unit_record(exported.blob, identity, filename=filename)
                         with (args.out / filename).open("xb") as wire:
@@ -3854,6 +3879,7 @@ def _main(resources):
     # passthrough fallbacks; explicit "PASSTHROUGH"/"BF16" stays a passthrough.
     explicit = {name for name, spec in overrides.items() if spec is not None}
     dense_activations = {}
+    dense_widths = {}
     plan: dict[str, tuple] = {}          # tensor -> (grid, q256, rows, cols)
     passthrough: list[str] = []
     for name, (rows, cols) in shapes.items():
@@ -3890,6 +3916,10 @@ def _main(resources):
                     "PASSTHROUGH to keep it at source precision deliberately.")
             passthrough.append(name); continue
         selection = plan_snapshot.entries[name] if name in explicit else {}
+        if "scale_group_k" in selection:
+            dense_widths[name] = selection["scale_group_k"]
+            if reason := scale_group_reason(cols, dense_widths[name]):
+                raise SystemExit(f"{name}: scale_group_k: {reason}")
         dense_activations[name] = _activation_fields(family, selection, name, args.target_platform, contract)
         plan[name] = (grid, q256, rows, cols)
     # Group by vLLM module: every role quantizable, and every role on the same
@@ -4459,7 +4489,8 @@ def _main(resources):
             name = dense_role_name(part, total_rows)
             rslice = _dense_hout_slice(part, total_rows, activation)
             identity = dense_identity(weight, part.tensor, None, grid, q256,
-                                      row_slice=rslice, parent_rows=total_rows)
+                                      row_slice=rslice, parent_rows=total_rows,
+                                      scale_group_k=dense_widths.get(part.tensor))
             return dict(identity, unit=dense_cache_key(part), export_inputs=binding,
                         dense_role={"module": module, "role": part.role, "tensor": part.tensor,
                                     "wire_unit_id": name, "row_offset": part.row_offset,
@@ -4634,7 +4665,8 @@ def _main(resources):
             stack_spec = stack_plan[unit["stack"]]
             unit_grid, unit_q256 = stack_spec["grid"], expert_unit_q256(stack_spec, unit)
             source_weight = packed_expert_weight(read_weight(handle, name, open_scale), unit)
-            expected = cached_identity(source_weight, unit["tensor"], unit, unit_grid, unit_q256)
+            expected = cached_identity(source_weight, unit["tensor"], unit, unit_grid, unit_q256,
+                                       scale_group_k=unit.get("scale_group_k"))
             cached_blob, cache_record, observed = cached_units.read_observed(expected["unit"])
             accepted = _accept_cached_unit(cached_blob, cache_record, expected, producer_for(expected["unit"]), observed)
             exported = ExportedUnit(unit["tensor"], accepted.blob, unit["rows"], unit["cols"],
@@ -4774,7 +4806,7 @@ def _main(resources):
                                 unit["tensor"], weight.shape[1], args.device,
                                 scale_plane=unit_recipe.scale_plane))
                             exported, unit_artifact_, _forests = encode_linear_planes(
-                                weight, grid=unit_grid, q256=unit_q256,
+                                weight, grid=unit_grid, q256=unit_q256, scale_group_k=unit.get("scale_group_k"),
                                 body=unit_recipe.body, span=unit_recipe.span,
                                 scale_plane=unit_recipe.scale_plane, window_bits=unit_recipe.window_bits,
                                 window_seed=unit_recipe.window_seed, window_sigma=unit_recipe.window_sigma,
@@ -4833,6 +4865,7 @@ def _main(resources):
                         stack_record["unit_layouts"].append(layout)
                         stack_record["roles"].append({
                             **expert_scale,
+                            **({"scale_group_k": layout["half"]} if "scale_group_k" in unit else {}),
                             "tensor": unit["tensor"],
                             "source_tensor": unit["source_tensor"],
                             "source_layout": unit["source_layout"],
@@ -4890,7 +4923,7 @@ def _main(resources):
                     exported, unit, forests = encode_dense_role(
                         weight, member, unit_name, member_grid, q256, activation=activation,
                         device=args.device, verify=not args.no_verify,
-                        row_slice=rslice, parent_rows=source_rows)
+                        row_slice=rslice, parent_rows=source_rows, scale_group_k=dense_widths.get(member))
                     parsed = (parse_unit_metadata(exported.blob) if twin is None else
                               parse_unit_artifact(exported.blob, device=args.device))
                     stock_code = DEFAULT_CODE
@@ -4906,7 +4939,8 @@ def _main(resources):
                         derive = cached_identity.for_unit(key) if cached_units.producer_packages else cached_identity
                         expected = dense_role_input_identity(
                             derive(weight, member, None, member_grid, q256,
-                                   row_slice=rslice, parent_rows=source_rows),
+                                   row_slice=rslice, parent_rows=source_rows,
+                                   scale_group_k=dense_widths.get(member)),
                             part, source_rows,
                             input_global_scale=dense_input_scales.get(module))
                         cached_blob, cache_record, observed = intake.take(None, member, key)
@@ -4949,6 +4983,7 @@ def _main(resources):
                     "row_offset": part.row_offset, "source_rows": source_rows,
                     "padding_rows": part.padding_rows,
                     "grid": member_grid.name, "q256": q256, "family": family,
+                    **({"scale_group_k": unit.half} if member in dense_widths else {}),
                     "wire_bytes": exported.exact_bytes, "blob_bytes": len(stored),
                     "wire_bpp": float(exported.bpp), "own_global": float(unit.scale_global),
                     "resident_bytes_stock": stock_size,

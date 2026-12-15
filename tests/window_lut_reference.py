@@ -15,7 +15,7 @@ from tessera.compact_prep import WindowLutUnit
 from tessera.encode import EncodedUnit
 from tessera.grammar import bresenham_rate_schedule
 from tessera.lane_planes import lut_scale_bytes, pack_scale_nibbles
-from tessera.manifest import BodyKind, ScalePlaneKind
+from tessera.manifest import BodyKind, ScalePlaneKind, scale_group_weights
 from tessera.slicing import slice_unit
 from tessera.unit_artifact import _window_unit, build_unit_artifact
 from tessera.window_layout import TILE_ROWS
@@ -24,7 +24,7 @@ from window_pack_reference import cut_tail, pack_bitstream
 
 
 def window_blob(q256, *, rows=512, cols=512, seed=0, global_scale=1.0,
-                window_bits=14, name="weight", reverse_rates=False):
+                window_bits=14, name="weight", reverse_rates=False, half=16):
     """A real self-describing wire with nonuniform code and scale bytes."""
     grid = tuple_grid(E2M1_GRID, 2)
     rates = bresenham_rate_schedule(Fraction(int(q256) * 2, 256), cols, cap=8)
@@ -39,13 +39,14 @@ def window_blob(q256, *, rows=512, cols=512, seed=0, global_scale=1.0,
     unit = EncodedUnit(
         rates=rates, anchors=zeros, codes=zeros, body_bits=body,
         completion_bits=zeros, scale_base=torch.empty(0, dtype=torch.uint8),
-        scale_refine=torch.randint(0, 16, (rows * cols // 16,),
+        scale_refine=torch.randint(0, 16, (rows * cols // half,),
                                    generator=generator, dtype=torch.uint8),
         release_index=empty, release_code=empty, sse=0.0, completion_limit=0,
-        span=1, scale_plane=ScalePlaneKind.LUT,
+        span=1, scale_plane=ScalePlaneKind.LUT, half=half, group=scale_group_weights(half),
+        scale_grid="ue4m3" if half != 16 else None, body_recipe="shaped-l14" if half != 16 else None,
         scale_lut=torch.arange(0x20, 0x30, dtype=torch.uint8),
         scale_global=float(global_scale), body=BodyKind.WINDOW, window_bits=window_bits,
-        window_codes=(torch.arange(1 << window_bits) % 256).to(torch.uint8))
+        window_codes=((torch.arange(1 << window_bits) + (half != 16)) % 256).to(torch.uint8))
     return build_unit_artifact(unit, name, grid, int(q256) * 2, fixture_id=None)[2]
 
 

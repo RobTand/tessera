@@ -1472,3 +1472,70 @@ def test_a4_wide_scale_bytes_round_trip(half):
         assert result[label + "rdna_a4_resident_bytes"] == result[label + "rdna_a4_priced_bytes"]
         assert result[label + "rdna_a4_decode"] == result[label + "reference"]
         assert result[label + "rdna_a4_restored_body"] == result[label + "body"]
+
+
+def test_per_class_scale_plane_storage():
+    from dataclasses import replace
+
+    from tessera.compact_prep import prepare_window_lut_compact
+    from tessera.native_window_moe import WindowUnitAxis
+    from tessera.routed_fused import grouped_class_view
+    from tessera.routed_fused_e2m1 import TAIL_TUPLES, FusedRoutedE2M1MoE, fused_routed_e2m1_supported
+    from tessera.serving.nvfp4_moe_route import _window_bundles
+    from tessera.unit_codec import parse_compact_wire
+    from tessera.window_gemm_grouped import prepare_grouped_window_gemm_from_soa
+    from window_lut_reference import window_blob
+
+    halves = (16, 64, 256)
+    parts = {"w13": ("gate_proj", "up_proj"), "w2": ("down_proj",)}
+    axes = {g: WindowUnitAxis(3, names, family="e2m1", scale_group_ks=dict.fromkeys(names, halves))
+            for g, names in parts.items()}
+    planes = []
+    for i, k in enumerate(halves):
+        wire = parse_compact_wire(window_blob(512, half=k, seed=i), device="cpu")
+        unit = prepare_window_lut_compact(wire, device="cpu", tail=TAIL_TUPLES)
+        planes.append(unit.scale_plane.flatten().clone())
+        if not i:
+            with pytest.raises(GrammarError, match="scale_group_k"):
+                axes["w13"].put("gate_proj", 1, unit)
+        for group, names in parts.items():
+            for part in names:
+                axes[group].put(part, i, unit)
+    classes = [dict(start=i, end=i + 1, q256={"w13": [512, 512], "w2": [512]},
+                    scale_group_k={"w13": [k, k], "w2": [k]}) for i, k in enumerate(halves)]
+    stack = _window_bundles(axes, 3, classes)
+    gate = stack.gate
+    assert gate.expert_halves == halves
+    assert torch.equal(gate.scale_plane_all, torch.cat(planes))
+    for i, k in enumerate(halves):
+        view = grouped_class_view(gate, i, i + 1)
+        assert view.half == k and view.expert_halves is None
+        assert torch.equal(view.scale_plane_all, planes[i][None])
+    with pytest.raises(GrammarError, match="scale_group_k"):
+        grouped_class_view(gate, 0, 2)
+    for plane in (None, gate.scale_plane_all[:-1], gate.scale_plane_all[::2]):
+        with pytest.raises(GrammarError, match="scale_group_k"):
+            grouped_class_view(replace(gate, scale_plane_all=plane), 0, 1)
+    for family, part in (("value", "gate"), ("e4m3", "gate"), ("e2m1", "unknown")):
+        with pytest.raises(GrammarError, match="scale_group_ks"):
+            WindowUnitAxis(3, ["gate"], family=family, scale_group_ks={part: halves})
+    with pytest.raises(GrammarError, match="expert_halves"):
+        prepare_grouped_window_gemm_from_soa(**dict(vars(gate), family="value"))
+    assert "scale_group_k" in fused_routed_e2m1_supported(gate, stack.up, stack.down)
+    with pytest.raises(GrammarError, match="scale_group_k"):
+        FusedRoutedE2M1MoE.from_bundles(gate, stack.up, stack.down, two_term_act=True)
+    classes[1]["scale_group_k"]["w2"] = [32]
+    with pytest.raises(GrammarError, match="scale_group_k"):
+        FusedRoutedE2M1MoE.from_bundles(gate, stack.up, stack.down, expert_classes=classes, two_term_act=True)
+    for ks in ((16,), (16, 64, 256.), (16, True, 256), (16, 48, 256)):
+        with pytest.raises(GrammarError):
+            WindowUnitAxis(3, ["gate"], family="e2m1", scale_group_ks={"gate": ks})
+        with pytest.raises(GrammarError):
+            prepare_grouped_window_gemm_from_soa(**dict(vars(gate), expert_halves=ks))
+    for bad in (gate.scale_plane_all[:-1], gate.scale_plane_all[None], gate.scale_plane_all.int()):
+        with pytest.raises(GrammarError, match="scale_plane_all"):
+            prepare_grouped_window_gemm_from_soa(**dict(vars(gate), scale_plane_all=bad))
+    uniform = dict(vars(gate), expert_halves=(16,) * 3, scale_plane_all=planes[0].repeat(3, 1))
+    assert prepare_grouped_window_gemm_from_soa(**uniform).expert_halves is None
+    with pytest.raises(GrammarError, match="half"):
+        prepare_grouped_window_gemm_from_soa(**dict(uniform, half=32))

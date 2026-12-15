@@ -73,7 +73,7 @@ import triton.language as tl
 from .errors import GrammarError
 from .kernel_buffers import require_kernel_buffers
 from .kernel_window_gemv import WindowGemvUnit
-from .e2m1_scale_groups import scale_group_reason
+from .e2m1_scale_groups import scale_group_reason, scale_plane_offsets
 from .window_geometry import TILE_ROWS, require_block_sizes, require_window_geometry
 from .window_gemm import (
     _decode_e4m3_bytes,
@@ -259,6 +259,8 @@ class PreparedGroupedWindowGemm:
     scale_lut_all: "torch.Tensor | None" = None
     global_all: "torch.Tensor | None" = None
     half: int = 16
+    # Mixed widths use one flat scale plane. Only Python holds the widths.
+    expert_halves: tuple[int, ...] | None = None
 
     def __post_init__(self):
         require_block_sizes(self.block_m, self.block_n, self.block_k)
@@ -434,6 +436,7 @@ def prepare_grouped_window_gemm_from_soa(
     scale_lut_all: "torch.Tensor | None" = None,
     global_all: "torch.Tensor | None" = None,
     half: int = 16,
+    expert_halves: Sequence[int] | None = None,
     word_layout: str = "legacy",
 ) -> PreparedGroupedWindowGemm:
     """A prebuilt SoA stack -- what a loader fills incrementally -- validated
@@ -451,6 +454,21 @@ def prepare_grouped_window_gemm_from_soa(
         raise GrammarError(
             f"window_gemm_grouped serves the value, e4m3 and e2m1 families, got {family!r}")
     e2m1 = family == "e2m1"
+    if expert_halves is not None:
+        if (not e2m1 or not isinstance(expert_halves, Sequence) or len(expert_halves) != experts
+                or not expert_halves or any(type(k) is not int for k in expert_halves)):
+            raise GrammarError("expert_halves requires one integer scale_group_k per e2m1 expert")
+        expert_halves = tuple(expert_halves)
+        widths = set(expert_halves)
+        if len(widths) == 1:
+            if half != expert_halves[0]:
+                raise GrammarError("half must match uniform expert_halves")
+            expert_halves = None
+        else:
+            for k in widths:
+                if reason := scale_group_reason(cols, k):
+                    raise GrammarError(f"expert_halves: {reason}")
+            half = expert_halves[0]
     if e2m1 != (scale_plane_all is not None) or e2m1 != (scale_lut_all is not None) \
             or e2m1 != (global_all is not None):
         raise GrammarError(
@@ -492,7 +510,9 @@ def prepare_grouped_window_gemm_from_soa(
     if e2m1:
         if reason := scale_group_reason(cols, half):
             raise GrammarError(reason)
-        plane("scale_plane_all", scale_plane_all, u8, (experts, rows * (cols // half) // 2))
+        shape = ((scale_plane_offsets(rows, cols, expert_halves)[-1],) if expert_halves
+                 else (experts, rows * (cols // half) // 2))
+        plane("scale_plane_all", scale_plane_all, u8, shape)
         plane("scale_lut_all", scale_lut_all, u8, (experts, 16))
         plane("global_all", global_all, (torch.float32,), (experts,))
 
@@ -544,7 +564,7 @@ def prepare_grouped_window_gemm_from_soa(
         perm_all=perm_all, rows=rows, cols=cols, experts=experts, window_bits=window_bits,
         family=family, block_m=block_m, block_n=block_n, block_k=block_k,
         quantizer=quantizer if family == "e4m3" else "native",
-        scale_plane_all=scale_plane_all, scale_lut_all=scale_lut_all, global_all=global_all, half=half,
+        scale_plane_all=scale_plane_all, scale_lut_all=scale_lut_all, global_all=global_all, half=half, expert_halves=expert_halves,
         word_layout=str(word_layout),
     )
 

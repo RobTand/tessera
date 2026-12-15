@@ -2216,9 +2216,21 @@ reader, implicit map, version shim or default-off WINDOW serving path.
 `expert_classes.py` owns map/profile normalization and class construction.
 `build_expert_metadata` can also take `table_keys` in the same expert order as
 the rung matrices. Each expert supplies two lowercase SHA-256 digests for
-`w13` and one for `w2`. The sort compares the three rungs, then the three
-digests, then the original ID. Every class in a stack declares the digests
-or every class omits them. Omission preserves the original rung-only grouping.
+`w13` and one for `w2`. NVFP4 classes can also declare
+`scale_group_k = {"w13": [gate, up], "w2": [down]}`. Each width is an integer
+from 16, 32, 64, 128 or 256. Gate and up share one width. Down can differ.
+Each optional field applies to all classes in the stack or to none.
+The sort compares rungs, optional digests, optional widths and finally the
+original ID. EP keeps the widths of each local class and drops empty classes.
+
+In `tessera.serving_plan.v1`, E2M1 and E2M1x2 entries can set `scale_group_k`.
+A stack can also set `unit_scale_group_k` by original projection name without
+`.weight`. Each override replaces the stack width, which defaults to 16.
+If both fields are absent, export keeps the legacy wire and omits the width
+from the metadata. Joined encodes require equal widths and equal rungs.
+Cache identities bind the selected width. The loader and repricer check each
+wire's `half_weights` against its storage class before they cut the wire.
+Each width must divide the projection columns on every TP rank.
 
 The producer accepts stack plans with `unit_q256` keyed by canonical original
 projection name without `.weight`. It writes class-ordered checkpoint wires
@@ -11191,7 +11203,18 @@ its temporary storage is not retained as a separate expert pool.
 The finalizer builds `FusedRoutedE2M1MoE` and releases the intake owner.
 An NVFP4 stack can hold more than one expert class (tessera#2726), on CUDA,
 for T1 and T2. `dispatch_spec.e2m1_expert_rate_reason` requires only gate and
-up to have the same rung for each expert. Equal expert rows form one storage class.
+up to have the same rung for each expert. Equal complete profiles form one storage class.
+
+A projection with one width keeps its rectangular scale plane. With several
+widths, `WindowUnitAxis` stores the expert planes in one flat byte tensor,
+even when all rates match. Python holds the widths and byte offsets.
+Each expert uses exactly `rows * (cols // scale_group_k) // 2` bytes on its
+rank. Pricing and serving use this sum with no padding or device offset table.
+`grouped_class_view` returns a rectangular view without copying bytes.
+Each CUDA class sets `scale_shift_gate_up` and `scale_shift_down` from its
+own widths. RDNA requires one class per stack and one width per projection
+group. Its gate and up widths must match. Its down width can differ.
+
 At load, `expert_classes.validate_gate_up_schedule` checks each class's gate/up
 schedule at the per-code root `2 * q256 / 256` (`arity=2`), the root that
 `_profile_schedule` checks against the stored runs. So a class below q256 256

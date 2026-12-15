@@ -56,6 +56,7 @@ import os
 
 import torch
 
+from .e2m1_scale_groups import scale_group_reason, scale_plane_offsets
 from .errors import GrammarError
 from .table_plan import routed_table_plan
 from .serving.backend import device_cache, load_for_device
@@ -1109,6 +1110,18 @@ def grouped_class_view(bundle, start: int, end: int):
         # A [1, 2^L] table is every expert's row (shared_tables, tessera#2560).
         whole = tensor is None or tensor.numel() == 0 or (name in ("table_all", "codes_all") and tensor.shape[0] == 1)
         changes[name] = tensor if whole else tensor[start:end]
+    if (halves := getattr(bundle, "expert_halves", None)) is not None:
+        plane = bundle.scale_plane_all
+        if (len(halves) != e or any(scale_group_reason(bundle.cols, k) for k in halves)
+                or plane is None or not plane.is_contiguous() or plane.dtype != torch.uint8):
+            raise GrammarError("invalid scale_group_k or non-contiguous expert scale plane")
+        if len(set(halves[start:end])) != 1:
+            raise GrammarError(f"class [{start}, {end}) mixes scale_group_k")
+        offsets = scale_plane_offsets(bundle.rows, bundle.cols, halves)
+        if plane.numel() != offsets[-1]:
+            raise GrammarError("scale_plane_all does not cover the declared scale_group_k widths")
+        narrow = plane.view(-1).narrow(0, offsets[start], offsets[end] - offsets[start])
+        changes.update(scale_plane_all=narrow.view(count, -1), half=halves[start], expert_halves=None)
     return dataclasses.replace(bundle, **changes, experts=count,
         words_all=words.narrow(0, w0, width * count).view(count, width),
         runs_all=runs.narrow(0, r0, r1 - r0),

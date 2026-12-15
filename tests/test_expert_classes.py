@@ -199,3 +199,38 @@ def test_gate_up_schedule_refuses_a_non_integer_arity_by_name(arity):
 
     with pytest.raises(ValueError, match="arity must be an integer >= 1"):
         validate_gate_up_schedule(512, 512, 512, arity=arity)
+
+
+def test_per_class_scale_profiles_and_ep():
+    from tessera.expert_classes import build_expert_metadata, normalize_expert_classes, normalize_expert_metadata
+    from tessera.expert_parallel import ep_slice_expert_classes
+
+    q = {"w13": [[512, 512]] * 4, "w2": [[512]] * 4}
+    keys = {"w13": [["a" * 64] * 2] * 4, "w2": [["b" * 64]] * 4}
+    scales = {"w13": [[256, 256], [16, 16], [16, 16], [256, 256]], "w2": [[32], [128], [64], [32]]}
+    assert build_expert_metadata(q) == {
+        "expert_ids": [0, 1, 2, 3],
+        "expert_classes": [{"start": 0, "end": 4, "q256": {"w13": [512, 512], "w2": [512]}}]}
+    data = build_expert_metadata(q, table_keys=keys, scale_group_k=scales)
+    assert data["expert_ids"] == [2, 1, 0, 3]
+    stored = {g: [rows[i] for i in data["expert_ids"]] for g, rows in scales.items()}
+    assert normalize_expert_metadata(**data, group_q256=q, table_keys=keys, scale_group_k=stored) == data
+    with pytest.raises(ValueError, match="scale_group_k"):
+        normalize_expert_metadata(**data, group_q256=q, table_keys=keys, scale_group_k=scales)
+    classes = data["expert_classes"]
+    local, ids, inverse = ep_slice_expert_classes(classes, data["expert_ids"], {0: 0, 2: 1})
+    assert local == [classes[0], dict(classes[2], start=1, end=2)]
+    assert ids == inverse == [1, 0]
+    for bad in (8, 512, True, 16., "16"):
+        with pytest.raises(ValueError, match="scale_group_k"):
+            build_expert_metadata(q, scale_group_k=dict(scales, w2=[[bad]] * 4))
+    for bad in ({"w13": [16, 16]}, {"w13": [16], "w2": [16]}, {"w13": [16, 32], "w2": [16]}):
+        with pytest.raises(ValueError, match=r"expert_classes\[0\].*scale_group_k"):
+            normalize_expert_classes([dict(classes[0], scale_group_k=bad)], 1)
+    classes[1].pop("scale_group_k")
+    with pytest.raises(ValueError, match="scale_group_k.*every class"):
+        normalize_expert_classes(classes, 4)
+    scheme = _metadata_scheme()
+    scheme["expert_classes"][0]["scale_group_k"] = {"w13": [16, 16], "w2": [16]}
+    with pytest.raises(ValueError, match="scale_group_k.*NVFP4"):
+        validate_tessera_moe_scheme(scheme, "FP8")
