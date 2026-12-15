@@ -81,8 +81,8 @@ def test_tied_vocab_refuses_cached_expert_units(tmp_path, monkeypatch):
     assert not (tmp_path / "out").exists()
 
 
-#: E4M3 MX tied vocabularies (#3147), one-term at K128 on CUDA and two-term at K256 on gfx1201.
-MX_TIED = [(dict(CHOICES[3], scale_group_k=128), "sm_121"), (dict(CHOICES[1], scale_group_k=256), "gfx1201")]
+#: E4M3 MX tied vocabularies (#3147): one-term on CUDA and two-term on gfx1201, two blocks per row.
+MX_TIED = [(dict(CHOICES[3], scale_group_k=128), "sm_121"), (dict(CHOICES[1], scale_group_k=128), "gfx1201")]
 
 
 @pytest.fixture
@@ -127,6 +127,12 @@ def test_lfm_tie_and_load(exported, runtime_modules, monkeypatch):
     unit_blob = inline_unit(exported, parse_fused(payload[WIRE].numpy().tobytes())[0])
     decoded = read_unit_artifact(unit_blob)
     ref = decoded.bfloat16()
+    if manifest["modules"][OWNER].get("plane") == "MX":
+        from tessera.unit_artifact import parse_unit_artifact
+
+        # A wrong block index must change some row: at least one row holds two exponents.
+        plane = parse_unit_artifact(unit_blob).unit.scale_base.reshape(len(decoded), -1)
+        assert plane.shape[1] > 1 and bool((plane.amax(1) > plane.amin(1)).any())
     hf = SimpleNamespace(**dict(CONFIG, hidden_size=cols))
     model = SimpleNamespace(hf_config=hf, hf_text_config=hf, model=str(exported))
     current = SimpleNamespace(model_config=model, parallel_config=SimpleNamespace(pipeline_parallel_size=1))
@@ -806,3 +812,26 @@ def test_cuda_mx_gather_metadata():
             columns(bad)
     with pytest.raises(GrammarError, match="scale_group_k"):
         columns(torch.zeros(rows, 1, dtype=torch.uint8))
+
+
+def test_mx_tied_vocab_parses_at_the_probed_platform(tmp_path, monkeypatch):
+    """A K32 MX tied vocabulary serves on Blackwell and refuses by width at parse on sm_90 (#3147)."""
+    from tessera.serving.tied_vocab import prepare_tied_vocab
+    from tessera.shared_alphabet import SIDECAR_NAME, read_shared_tables
+
+    encode = export_serving.encode_linear_planes
+    monkeypatch.setattr(export_serving, "encode_linear_planes", lambda *a, **kw: encode(*a, **kw, scale_refit=0))
+    _, out = export_checkpoint(tmp_path, monkeypatch, dict(CHOICES[3], scale_group_k=32), "sm_121")
+    side = json.loads((out / "config.json").read_text())["quantization_config"]["config_groups"]
+    scheme, = [group["scheme"] for group in side.values() if OWNER in group["targets"]]
+    blob = load_file(out / "model.safetensors")[WIRE].numpy().tobytes()
+    tables = read_shared_tables(out / SIDECAR_NAME)
+    for platform in ("sm_121", "sm_90"):
+        with monkeypatch.context() as patch:
+            cpu_repack(patch, platform)
+            if platform == "sm_121":
+                prepared = prepare_tied_vocab(blob, scheme, (0, 64), torch.device("cpu"), None, shared_tables=tables)
+                assert prepared.role.mx_scale is not None
+            else:
+                with pytest.raises(ValueError, match=r"scale_group_k must be in \(128, 256\).*got 32"):
+                    prepare_tied_vocab(blob, scheme, (0, 64), torch.device("cpu"), None, shared_tables=tables)

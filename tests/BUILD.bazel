@@ -25337,6 +25337,7 @@ ts_py_library(
         "//src/tessera:fused_frame",
         "//src/tessera:metadata",
         "//src/tessera:native_window_moe",
+        "//src/tessera:planes",
         "//src/tessera:rdna_quant",
         "//src/tessera:rdna_regdirect_launch",
         "//src/tessera:resident_pricing",

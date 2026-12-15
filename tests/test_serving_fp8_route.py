@@ -577,6 +577,35 @@ def test_mx_dense_route_holds_no_row_scale_and_refuses_decode_once(monkeypatch):
             assert layer.tessera_native is prepared and not hasattr(layer, "scale_b")
 
 
+def pack_mx(blobs):
+    from tessera.fused import pack_fused
+
+    return pack_fused(blobs)
+
+
+def _live_mx_route(monkeypatch, roles, cols, k, contract, gen):
+    """Real MX wires whose blocks step two binades along each row, loaded into the FP8 route on cuda:0."""
+    from tessera.alphabet import E4M3_GRID
+    from tessera.export import encode_linear
+
+    step = 2.0 ** (2 * (torch.arange(cols) // k))
+    blobs = [(n, r, encode_linear(torch.randn(r, cols, generator=gen) * 0.002 * step, name=n, grid=E4M3_GRID,
+                                  q256=1024, scale_group_k=k, scale_refit=0, verify=False).blob) for n, r in roles]
+    blob = pack_mx(blobs)
+    scheme = _scheme(rows=sum(r for _, r in roles), columns=cols, wire_bytes=len(blob),
+                     roles=[[n, r] for n, r in roles], plane="MX", scale_group_k=k, activation_contract=contract)
+    _install_vllm_stubs(monkeypatch)
+    monkeypatch.setattr(route, "install_short_conv_profile_output", lambda: None)
+    monkeypatch.setenv(TESSERA_MODE_ENV, MODE_RESIDENT)
+    method = build_tessera_method(scheme, "live.mx")
+    layer = _Layer()
+    method.create_weights(layer, input_size_per_partition=cols, output_partition_sizes=[r for _, r in roles],
+                          input_size=cols, output_size=scheme["rows"], params_dtype=torch.bfloat16)
+    layer.wire_bytes.data = torch.frombuffer(bytearray(blob), dtype=torch.uint8).clone()
+    layer.to(torch.device("cuda:0"))
+    return blobs, scheme, method, layer
+
+
 def _live_gfx1201():
     from tessera.serving.backend import probed_platform_token
 
@@ -594,59 +623,47 @@ def test_live_rdna_mx_dense_matches_the_decoded_weight(monkeypatch, k, two_term)
     accumulation of ``cols`` exact E4M3 products (``cols * 2^-24`` of their absolute sum)."""
     _live_gfx1201()
     from tessera import rdna_quant
-    from tessera.alphabet import E4M3_GRID
-    from tessera.export import encode_linear
-    from tessera.fused import pack_fused
     from tessera.metadata import FP8_T2
+    from tessera.planes import PlaneKind
     from tessera.rdna_regdirect_launch import LANE_RDNA_REGDIRECT
     from tessera.resident_pricing import rdna_dense_resident_bytes
-    from tessera.serving.native_window import prepare_dense_native_module
     from tessera.serving.residency import resident_storage_bytes
-    from tessera.serving.sharding import plan_shard
     from tessera.unit_artifact import read_unit_artifact
 
-    roles, cols, device = [("gate_proj", 128), ("up_proj", 64)], 512, torch.device("cuda:0")
+    roles, cols = [("gate_proj", 128), ("up_proj", 64)], 512
     gen = torch.Generator().manual_seed(3147 + k)
-    blobs = [(n, r, encode_linear(torch.randn(r, cols, generator=gen) * 0.02, name=n, grid=E4M3_GRID, q256=1024,
-                                  scale_group_k=k, scale_refit=0, verify=False).blob) for n, r in roles]
-    blob = pack_fused(blobs)
     contract = FP8_T2 if two_term else route.ACTIVATION_CONTRACT
-    scheme = _scheme(rows=192, columns=cols, wire_bytes=len(blob), roles=[[n, r] for n, r in roles],
-                     plane="MX", scale_group_k=k, activation_contract=contract)
-    layouts = [dict(rows=r, cols=cols, rates=tuple(wire.metadata.rates), window_bits=14, tile_rows=64, scale_group_k=k)
-               for (_, r), (_, wire) in zip(roles, route.parse_compact_blob_for_scheme(blob, scheme, "live", device="cpu"))]
-    if two_term:
-        plan = plan_shard("live.mx", roles=roles, columns=cols, out_partitions=[r for _, r in roles], in_size=cols,
-                          tp_rank=0, tp_size=1, input_size=cols, output_size=192)
-        native = prepare_dense_native_module(
-            route.parse_compact_blob_for_scheme(blob, scheme, "live.mx", device=device, platform="gfx1201"), plan,
-            family=TESSERA_FP8, device=device, two_term=True)
-        apply, held = native.apply, list(native.named_tensors())
-    else:
-        _install_vllm_stubs(monkeypatch)
-        monkeypatch.setenv(TESSERA_MODE_ENV, MODE_RESIDENT)
-        method = build_tessera_method(scheme, "live.mx")
-        layer = _Layer()
-        method.create_weights(layer, input_size_per_partition=cols, output_partition_sizes=[r for _, r in roles],
-                              input_size=cols, output_size=192, params_dtype=torch.bfloat16)
-        layer.wire_bytes.data = torch.frombuffer(bytearray(blob), dtype=torch.uint8).clone()
-        layer.to(device)
-        method.process_weights_after_loading(layer)
-        native = layer.tessera_native
-        assert not hasattr(layer, "scale_b")
-        apply, held = (lambda x: method.apply(layer, x)), list(method.resident_tensors(layer))
-    assert native.lane == LANE_RDNA_REGDIRECT and native.is_mx
+    blobs, scheme, method, layer = _live_mx_route(monkeypatch, roles, cols, k, contract, gen)
+    wires = [wire for _, wire in route.parse_compact_blob_for_scheme(pack_mx(blobs), scheme, "live", device="cpu")]
+    # Each row steps two binades per block, so a wrong block index cannot pass the bound below.
+    for wire in wires:
+        plane = torch.frombuffer(bytearray(wire.metadata.chunks[PlaneKind.SCALE_BASE]), dtype=torch.uint8)
+        assert bool((plane.reshape(wire.metadata.rows, -1).diff(dim=1) > 0).all())
+    method.process_weights_after_loading(layer)
+    native = layer.tessera_native
+    assert native.lane == LANE_RDNA_REGDIRECT and native.is_mx and not hasattr(layer, "scale_b")
     # An MX route holds no FP32 row scale beside the stacks, so the stacks are the whole price.
-    assert resident_storage_bytes(held) == rdna_dense_resident_bytes(
+    layouts = [dict(rows=r, cols=cols, rates=tuple(wire.metadata.rates), window_bits=14, tile_rows=64,
+                    scale_group_k=k) for (_, r), wire in zip(roles, wires)]
+    assert resident_storage_bytes(method.resident_tensors(layer)) == rdna_dense_resident_bytes(
         TESSERA_FP8, 192, cols, layouts, backend="gfx1201", activation_contract=contract)
 
     weight = torch.cat([read_unit_artifact(b).double() for _, _, b in blobs])
-    x = torch.randn(8, cols, generator=gen).bfloat16().to(device)
-    got = apply(x)
+    x = torch.randn(8, cols, generator=gen).bfloat16().to(torch.device("cuda:0"))
+    got = method.apply(layer, x)
     terms = (rdna_quant.e4m3_per_row_unfloored_t2(x) if two_term else rdna_quant.fp8_per_token_dynamic(x))
     terms = [(q.cpu().float().double(), s.cpu().double().reshape(-1, 1)) for q, s in zip(terms[::2], terms[1::2])]
     want = sum((q * s) @ weight.T for q, s in terms)
     mass = sum((q * s).abs() @ weight.abs().T for q, s in terms)
     assert bool(((got.cpu().double() - want).abs() <= 2**-8 * want.abs() + cols * 2**-24 * mass).all())
     # Batch invariance (#1864): one token alone reads the bits it reads inside a batch.
-    assert torch.equal(apply(x[:1]), got[:1])
+    assert torch.equal(method.apply(layer, x[:1]), got[:1])
+
+
+def test_live_rdna_mx_dense_refuses_k64(monkeypatch):
+    """gfx1201 reads MX blocks of 128 or 256 columns: a K64 wire refuses by width when the route loads it."""
+    _live_gfx1201()
+    _, _, method, layer = _live_mx_route(monkeypatch, [("weight", 64)], 512, 64, route.ACTIVATION_CONTRACT,
+                                         torch.Generator().manual_seed(3164))
+    with pytest.raises(ValueError, match=r"scale_group_k must be in \(128, 256\).*got 64"):
+        method.process_weights_after_loading(layer)

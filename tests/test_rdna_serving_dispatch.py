@@ -2472,7 +2472,8 @@ def test_routed_owner_serves_mx_on_rdna_and_the_class_dispatcher(monkeypatch):
 
 
 @pytest.mark.parametrize("two_term", [False, True], ids=["T1", "T2"])
-def test_live_rdna_mx_routed_owner_matches_its_kernels_and_price(two_term):
+@pytest.mark.parametrize("k", [128, 256])
+def test_live_rdna_mx_routed_owner_matches_its_kernels_and_price(k, two_term):
     """gfx1201 serves a routed E4M3 MX stack from the grouped bundles a loader fills (#3147): the
     owner returns its kernels' bits at every M, one token alone reads the bits it reads in a batch,
     and the owner holds the bytes the exporter prices."""
@@ -2482,7 +2483,7 @@ def test_live_rdna_mx_routed_owner_matches_its_kernels_and_price(two_term):
     from tessera.serving import rdna_window_dispatch as rw
     from tessera.window_gemm_grouped import prepare_grouped_window_gemm
 
-    device, k, experts, limit = torch.device("cuda:0"), 128, 3, 2.5
+    device, experts, limit = torch.device("cuda:0"), 3, 2.5
     gate, up, down = ([_mx_unit(256, 256, k, seed + e, device) for e in range(experts)] for seed in (110, 120, 130))
     bundles = SimpleNamespace(gate=prepare_grouped_window_gemm(gate, quantizer=None),
                               up=prepare_grouped_window_gemm(up, quantizer=None),
