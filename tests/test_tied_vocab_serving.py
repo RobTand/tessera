@@ -140,7 +140,9 @@ def test_lfm_tie_and_load(exported, runtime_modules, monkeypatch):
     lane.reset_for_tests()
     monkeypatch.setenv("TESSERA_SERVE_MODE", "resident")
     rdna = platform.startswith("gfx")
-    live = torch.cuda.is_available() and (is_rdna_device("cuda:0") if rdna else probed_platform_token(0, torch) == platform)
+    live = torch.cuda.is_available() and (
+        probed_platform_token(0, torch) == platform and (is_rdna_device("cuda:0") if rdna else True)
+    )
     device = torch.device("cuda:0" if live else "cpu")
     if device.type == "cpu":
         from tessera.serving import telemetry
@@ -862,3 +864,39 @@ def test_swap_vocab_writes_the_mx_plane_it_is_asked_for(tmp_path, monkeypatch):
     assert resident_storage_bytes(prepared.named_tensors()) == record["resident_bytes_resident_mode"]
     assert torch.equal(prepared.gather(torch.arange(128)),
                        read_unit_artifact(member.blob, shared_tables=tables).bfloat16())
+
+
+def test_swap_vocab_refuses_cuda_mx_with_f16_library(tmp_path, monkeypatch):
+    """CUDA E4M3 MX tied_vocab refuses TESSERA_FUSED_E4M3_MMA=f16 before publication (#3147)."""
+    from tessera.routed_fused import ENV_E4M3_MMA
+    from tessera.vocab_swap import swap_vocab
+
+    encode = export_serving.encode_linear_planes
+    monkeypatch.setattr(export_serving, "encode_linear_planes", lambda *a, **kw: encode(*a, **kw, scale_refit=0))
+    src, out = export_checkpoint(tmp_path, monkeypatch, CHOICES[0], "sm_121", options=("--fit-tp-size", "1"))
+    swapped = tmp_path / "swapped_f16"
+    monkeypatch.setenv(ENV_E4M3_MMA, "f16")
+    with pytest.raises(ValueError, match="CUDA E4M3 MX tied_vocab requires native_library 'e4m3mma'"):
+        swap_vocab(out, src / "model.safetensors", swapped, dict(CHOICES[3], scale_group_k=128), device="cpu")
+    assert not swapped.exists()
+
+
+def test_tied_vocab_mx_refuses_gfx1151(tmp_path, monkeypatch):
+    """gfx1151 has no E4M3 MX tier and refuses tied_vocab MX at planning and parse (#3147)."""
+    from tessera.embedding_export import plan_embedding
+    from tessera.serving.tied_vocab import prepare_tied_vocab
+    from tessera.shared_alphabet import SIDECAR_NAME, read_shared_tables
+
+    encode = export_serving.encode_linear_planes
+    monkeypatch.setattr(export_serving, "encode_linear_planes", lambda *a, **kw: encode(*a, **kw, scale_refit=0))
+    src, out = export_checkpoint(tmp_path, monkeypatch, dict(CHOICES[1], scale_group_k=128), "gfx1201")
+    with pytest.raises(ValueError, match="gfx1151"):
+        plan_embedding(src, {"model.safetensors": [KEY]}, CONFIG, dict(CHOICES[1], scale_group_k=128), 2,
+                       platform="gfx1151")
+    side = json.loads((out / "config.json").read_text())["quantization_config"]["config_groups"]
+    scheme, = [group["scheme"] for group in side.values() if OWNER in group["targets"]]
+    blob = load_file(out / "model.safetensors")[WIRE].numpy().tobytes()
+    tables = read_shared_tables(out / SIDECAR_NAME)
+    cpu_repack(monkeypatch, "gfx1151")
+    with pytest.raises(ValueError, match="gfx1151"):
+        prepare_tied_vocab(blob, scheme, (0, 64), torch.device("cpu"), None, shared_tables=tables)

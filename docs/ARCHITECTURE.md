@@ -10390,7 +10390,8 @@ tied vocabulary widths against the source columns and each declared
 platform before it encodes a shard. A dense MX
 module gives one width or a list in role order. CHANNEL has no width.
 The loader checks each MX width against `geometry.group_weights`.
-Blackwell accepts all four widths. Ada, Hopper, gfx1201 and Apple M5
+Blackwell metadata admits all four widths; `routed_fused` executes K32
+and K64 on `sm_120` and `sm_121`. Ada, Hopper, gfx1201 and Apple M5
 accept K128 and K256. The platform token grammar covers CUDA and ROCm.
 Each declared activation platform must accept every width. On gfx1201
 all experts must use the same width for a given projection.

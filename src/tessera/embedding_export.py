@@ -12,8 +12,11 @@ from .e2m1_scales import static_global_ratio
 from .arithmetic_models import validate_platform_token
 from .e4m3_operands import CUDA_PLUGIN_MIN_CAPABILITY, library_for
 from .embedding_layout import EmbeddingLayout
-from .metadata import module_activation_contract, requires_input_global_scale
-from .resident_pricing import FUSED_RATE_MAX, is_rdna_pricing_backend, pricing_backend, rdna_group_rates
+from .metadata import module_activation_contract, mx_tier, requires_input_global_scale
+from .resident_pricing import (
+    FUSED_RATE_MAX, is_rdna_pricing_backend, pricing_backend, rdna_group_rates,
+    require_mx_scale_group_for_tier,
+)
 from .shared_alphabet import stored_unit
 from .structure import STRUCTURE_TIED_VOCAB, declared_tp_axis
 from .vocab_geometry import (VOCAB_OWNER as OWNER, embedding_owner, embedding_partition,
@@ -133,6 +136,10 @@ def plan_embedding(src, shards, config, spec, fit_tp, *, platform=None, weight_n
         for token in bindings or (platform,):
             route = pricing_backend(token)
             _require_tied_serving(family, width, columns, rates, route)
+            if grid.name == "E4M3" and "scale_group_k" in spec:
+                k = require_mx_scale_group_for_tier(spec["scale_group_k"], mx_tier(token))
+                if columns % k:
+                    raise ValueError(f"{owner}: MX scale_group_k={k} must divide {columns} columns")
             if route != "cuda":
                 continue
             if token is not None and int(token[3:]) < CUDA_PLUGIN_MIN_CAPABILITY:
@@ -140,6 +147,10 @@ def plan_embedding(src, shards, config, spec, fit_tp, *, platform=None, weight_n
                     f"{owner}: CUDA tied_vocab requires sm_{CUDA_PLUGIN_MIN_CAPABILITY} or later, got {token!r}"
                 )
             library = library_for(TIED_LIBRARY_FAMILY[family], token=token)
+            if grid.name == "E4M3" and "scale_group_k" in spec and library != "e4m3mma":
+                raise ValueError(
+                    f"{owner}: CUDA E4M3 MX tied_vocab requires native_library 'e4m3mma', got {library!r}"
+                )
         if platform is None and bindings and library is None:
             backend = pricing_backend(next(iter(bindings)))
     return EmbeddingPlan(grid, q256, recipe, structure, operator, backend, library,

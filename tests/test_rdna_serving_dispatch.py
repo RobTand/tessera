@@ -2514,3 +2514,21 @@ def test_live_rdna_mx_routed_owner_matches_its_kernels_and_price(k, two_term):
         assert torch.equal(got, rdna_regdirect.token_sum(r, ids.shape[1], shared=sh))
         served[m] = got
     assert torch.equal(served[1], served[8][:1])
+
+
+@pytest.mark.parametrize("two_term", [False, True], ids=["T1", "T2"])
+@pytest.mark.parametrize("mx_first", [False, True], ids=["channel_mx", "mx_channel"])
+def test_prepare_rdna_window_dense_refuses_mixed_channel_and_mx(monkeypatch, two_term, mx_first):
+    """Direct RDNA dense preparation refuses mixed CHANNEL and E4M3 MX roles in either order (#3147)."""
+    from tessera.errors import GrammarError
+    from tessera.serving import rdna_dispatch, rdna_target, rdna_window_dispatch as rw
+
+    monkeypatch.setattr(rdna_target, "require_rdna_device", lambda *_: "gfx1201")
+    monkeypatch.setattr(rw, "_warm_window_extensions", lambda *_: None)
+    channel = _mx_unit(256, 256, None, 31)
+    mx = _mx_unit(256, 256, 256, 32)
+    roles = [("a", mx), ("b", channel)] if mx_first else [("a", channel), ("b", mx)]
+    with pytest.raises(GrammarError, match="cannot mix CHANNEL and E4M3 MX"):
+        rw.prepare_rdna_window_dense(roles, family="e4m3", device="cpu", two_term=two_term, warm=lambda *_: None)
+    with pytest.raises(GrammarError, match="cannot mix CHANNEL and E4M3 MX"):
+        rdna_dispatch.prepare_rdna_dense_module(roles, family="e4m3", device="cpu", two_term=two_term)

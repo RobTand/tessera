@@ -590,7 +590,7 @@ def _live_mx_route(monkeypatch, roles, cols, k, contract, gen):
 
     step = 2.0 ** (2 * (torch.arange(cols) // k))
     blobs = [(n, r, encode_linear(torch.randn(r, cols, generator=gen) * 0.002 * step, name=n, grid=E4M3_GRID,
-                                  q256=1024, scale_group_k=k, scale_refit=0, verify=False).blob) for n, r in roles]
+                                  q256=1024, scale_group_k=k, verify=False).blob) for n, r in roles]
     blob = pack_mx(blobs)
     scheme = _scheme(rows=sum(r for _, r in roles), columns=cols, wire_bytes=len(blob),
                      roles=[[n, r] for n, r in roles], plane="MX", scale_group_k=k, activation_contract=contract)

@@ -413,6 +413,8 @@ class PreparedRdnaWindowDenseModule:
                 self.__stacks = tuple(stacks)
         else:
             self.__stacks = tuple(stacks)
+        if len({stack.scales.dtype for stack in self.__stacks}) > 1:
+            raise GrammarError("one RDNA dense module cannot mix CHANNEL and E4M3 MX roles")
         self.__role_rows = tuple(int(r) for r in role_rows)
         self.__window_bits = tuple(int(w) for w in window_bits)
         self.__rows = sum(self.__role_rows)
@@ -542,6 +544,9 @@ def prepare_rdna_window_dense(
         raise ValueError(f"{context}: two-term activations are supported for e4m3 only, got {family!r}")
     if not role_units:
         raise ValueError(f"{context}: at least one role is required")
+    kinds = {getattr(unit, "mx_scale", None) is not None for _name, unit in role_units}
+    if len(kinds) > 1:
+        raise GrammarError(f"{context}: one RDNA dense module cannot mix CHANNEL and E4M3 MX roles")
 
     names, role_rows, wbits = [], [], []
     columns = None

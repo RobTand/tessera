@@ -1025,8 +1025,6 @@ def test_tied_vocab_written_and_resident_bytes(tmp_path, monkeypatch, choice, pl
         from tessera import export_serving
         from tessera.unit_artifact import read_unit_artifact
 
-        encode = export_serving.encode_linear_planes
-        monkeypatch.setattr(export_serving, "encode_linear_planes", lambda *a, **kw: encode(*a, **kw, scale_refit=0))
         data, scheme, record, _ = export_serving._encode_mx_vocab(weight, plan, choice["scale_group_k"], fit_tp=2,
                                                                   verify=True, shared_tables=None)
         ref = read_unit_artifact(parse_fused(data.numpy().tobytes())[0].blob).bfloat16()
@@ -1464,7 +1462,7 @@ def test_dense_mx_written_and_resident_bytes(monkeypatch, backend, two_term, k):
     gen = torch.Generator().manual_seed(3147 + k)
     roles_spec = [("gate_proj", rows), ("up_proj", rows)]
     blob = pack_fused([(name, n, encode_linear(torch.randn(n, cols, generator=gen) * 0.02, name=name, grid=E4M3_GRID,
-                                               q256=1024, scale_group_k=k, scale_refit=0, verify=False).blob)
+                                               q256=1024, scale_group_k=k, verify=False).blob)
                        for name, n in roles_spec])
     scheme = {"family": "TESSERA_FP8", "grid": "E4M3", "body": "WINDOW", "plane": "MX", "scale_group_k": k,
               "q256": 1024, "rows": 2 * rows, "columns": cols, "wire_bytes": len(blob),
