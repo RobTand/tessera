@@ -197,7 +197,7 @@ def test_mx_load_refuses_non_mma8_library_and_mismatched_scale_group_k(torch, mo
         assert rf.fused_dense_window_supported(dense) is None
     assert "e4m3" in rf.fused_dense_window_supported(dense, native_library="e4m3")
     assert not ext_calls
-    with pytest.raises((GrammarError, ValueError), match="e4m3"):
+    with pytest.raises(ValueError, match="e4m3"):
         rf.prepare_dense_role(dense, native_library="e4m3")
     with monkeypatch.context() as mp:
         mp.setenv("TESSERA_FUSED_E4M3_MMA", "f16")

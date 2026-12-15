@@ -1846,11 +1846,9 @@ def prepare_dense_role(bundle, *, two_term: bool = False, prequantized: bool = F
 
     ``prequantized`` admits a one-term E4M3 role whose caller passes its own E4M3 codes and scales,
     so the role needs no activation quantizer of its own."""
-    options = {name: True for name, on in (("two_term", two_term), ("prequantized", prequantized)) if on}
     if native_library is not None:
-        options["native_library"] = native_library
-    if target is not None:
-        options["target"] = target
+        library_for_device(bundle.family, bundle.device, native_library=native_library, target=target)
+    options = {name: True for name, on in (("two_term", two_term), ("prequantized", prequantized)) if on}
     reason = fused_dense_window_supported(bundle, **options)
     if reason is not None:
         raise GrammarError(f"the fused dense identity refuses this role: {reason}")
