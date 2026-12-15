@@ -550,3 +550,39 @@ def test_invalid_json_types(pilot, tmp_path):
     for data in (dict(units=[1]), dict(experts=[None]), dict(experts=[dict(expert="x", projections={"a": 1})])):
         with pytest.raises((ValueError, TypeError)):
             pilot._experts(data)
+
+
+@pytest.mark.parametrize("inputs", [256], indirect=True)
+@pytest.mark.parametrize("target", [False, True])
+def test_e4m3_mx_screen(pilot, inputs, tmp_path, target):
+    inputs.pop("experts")
+    inputs.pop("rates")
+    inputs.update(units=["layer.experts.0.w1"], scale_refit=1)
+    spec = dict(routed_layers=2, experts_per_layer=3,
+                projections=dict.fromkeys(("gate_proj", "up_proj", "down_proj"), [256, 256]))
+    result = run(pilot, tmp_path, inputs, pilot.GRID, "--grid", "E4M3",
+                 *(["--target-bpps", "5"] if target else ["--rates", "1280"]),
+                 "--resident-projection", json.dumps(spec))
+    control, *mx = result["rows"]
+    assert control["arm"] == control["identity"]["recipe"]["plane"] == "channel"
+    assert [r["scale_group_k"] for r in mx] == [32, 64, 128, 256]
+    for r in result["rows"]:
+        k = r["scale_group_k"]
+        scale = 2048 // k if k else 32
+        assert r["scale_bpp"] == scale / 256
+        assert r["q256"] == (1280 - scale if target else 1280)
+        assert r["target_q256"] == r["q256"] + scale
+        assert r["resident_bytes"] == 64 * r["q256"] + 1028 + (512 // k if k else 8)
+        assert r["paired"]["h_error"]["delta"] == r["h_error"] - control["h_error"]
+        point, = result["summary"]["arms"][r["arm"]]["points"]
+        assert point["scale_bytes_saved_vs_channel"] == (18 * 256 * (4 - 256 // k) if k else 0)
+    assert pilot.compare(result, dict(result, rows=mx + [control]))["summary"]["silent_reassignment_allowed"]
+    for row in (control, mx[0]):
+        for cols in (0, -256, 256.0, True):
+            bad = deepcopy(row)
+            bad["identity"]["source"]["shape"][1] = cols
+            with pytest.raises(ValueError, match="columns"):
+                pilot.compare(result, dict(result, rows=[bad]))
+    mx[0]["scale_group_k"] = 16
+    with pytest.raises(ValueError):
+        pilot.compare(result, result)

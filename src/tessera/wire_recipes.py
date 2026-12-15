@@ -1,12 +1,13 @@
 """Wire recipes and rate limits shared by the encoder and control pricing."""
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from .alphabet import PayloadGrid
 from .errors import GrammarError
 from .manifest import (
     BodyKind, E2M1X2_SERVED_WINDOW_BITS, E2M1X2_SUBCAP_WINDOW_BITS, IDENTITY_V1_SHA256, ScalePlaneKind,
+    require_mx_scale_group_k, scale_group_weights,
 )
 from .structure import STRUCTURE_DENSE, STRUCTURES
 
@@ -44,31 +45,11 @@ DEFAULT_CHANNEL_SIGMA: "float | None" = None
 #: The config's spelling of each scale plane.  Defined here rather than beside
 #: the other config helpers because the refit objective is keyed by it.
 _PLANE_NAMES = {ScalePlaneKind.S6B: "s6b", ScalePlaneKind.LUT: "lut16",
-                ScalePlaneKind.CHANNEL: "channel"}
+                ScalePlaneKind.CHANNEL: "channel", ScalePlaneKind.MX: "mx"}
 
 
 def _plane_name(scale_plane: "ScalePlaneKind | int") -> str:
-    """The config's spelling of a plane, refusing one the config cannot spell.
-
-    ``ScalePlaneKind.MX`` (tessera#443) is a wire the unit artifact carries
-    and the reader decodes, and it is deliberately NOT in ``_PLANE_NAMES``: a
-    checkpoint config that named it would describe an artifact no route in
-    ``serving.scheme.ROUTES`` serves, and the config spelling, the refit
-    objective row and the served route are #443 bullet 6.  So the plane is
-    encodable through ``encode_linear`` -- the unit blob is self-describing
-    and byte-proved -- and refused here, by name, wherever a config would be
-    written or read.
-    """
-    kind = ScalePlaneKind(scale_plane)
-    name = _PLANE_NAMES.get(kind)
-    if name is None:
-        raise GrammarError(
-            f"the checkpoint config has no spelling for the {kind.name} scale "
-            "plane: no serving route decodes it and no refit objective is "
-            "measured for it (tessera#443 bullet 6). encode_linear writes the "
-            "unit; export_checkpoint does not"
-        )
-    return name
+    return _PLANE_NAMES[ScalePlaneKind(scale_plane)]
 
 _BODY_NAMES = {BodyKind.TCQ: "tcq", BodyKind.WINDOW: "window"}
 #: The config's spelling of a projected field whose value varies with the
@@ -346,7 +327,7 @@ def wire_recipe(grid: PayloadGrid, q256: "int | None" = None) -> WireRecipe:
 
 
 def served_recipe(grid: PayloadGrid, q256: int,
-                  structure: str = STRUCTURE_DENSE) -> WireRecipe:
+                  structure: str = STRUCTURE_DENSE, *, scale_group_k: int | None = None) -> WireRecipe:
     """Return the wire for a served unit at this grid, rung and structure.
 
     The exporter, cached-unit records and accountant use this function.
@@ -356,15 +337,22 @@ def served_recipe(grid: PayloadGrid, q256: int,
     measured route eligibility or quality.
 
     ``wire_recipe`` keeps its research defaults. Callers can select TCQ
-    explicitly for research and byte-matched quality screens. E4M3, BF16
-    and scalar E2M1 keep their existing recipes.
+    explicitly for research and byte-matched quality screens. An explicit
+    E4M3 block width selects the MX wire without asserting a serving route.
     """
     if structure not in STRUCTURES:
         raise GrammarError(
             f"structure {structure!r} is not one of {STRUCTURES}; there is no served "
             "wire for a unit served as it")
     if grid.arity == 2 and grid.name.startswith("E2M1"):
+        if scale_group_k is not None:
+            scale_group_weights(scale_group_k)
         return E2M1X2_SERVED_RECIPE
+    if scale_group_k is not None:
+        if grid.name != "E4M3" or grid.arity != 1:
+            raise GrammarError(f"scale_group_k is not supported on {grid.name}")
+        require_mx_scale_group_k(scale_group_k)
+        return replace(E4M3_RECIPE, scale_plane=ScalePlaneKind.MX)
     return wire_recipe(grid, q256)
 
 

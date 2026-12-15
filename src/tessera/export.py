@@ -52,7 +52,8 @@ from .errors import GrammarError
 # exporter reads it rather than restating it.
 from .slicing import tp_agnostic_at_minor
 from .hessian_capture import CAPTURE_CONTEXT, HESSIAN_IDENTITY
-from .manifest import BodyKind, IDENTITY_V1_SHA256, RotationState, ScalePlaneKind
+from .manifest import (BodyKind, IDENTITY_V1_SHA256, RotationState, ScalePlaneKind,
+                       require_mx_scale_group_k, resolve_mx_scale_group)
 from .trellis import ConvCode
 from .encoder_identity import _resolve_fixture_id, encoder_fixture_id, stamped_fixture_id
 from .unit_artifact import build_unit_artifact, parse_unit_artifact, read_unit_artifact
@@ -279,6 +280,7 @@ def export_checkpoint(
     scale_refit: int = DEFAULT_SCALE_REFIT,
     span: "int | None" = None,
     scale_plane: "ScalePlaneKind | None" = None,
+    scale_group_k: int | None = None,
     trellis_weighting: str = DEFAULT_TRELLIS_WEIGHTING,
     body: "BodyKind | None" = None,
     window_bits: "int | None" = None,
@@ -310,6 +312,7 @@ def export_checkpoint(
     out = _destination(out_dir)
     _check_plan(tensors, plan)
     out.mkdir(parents=True, exist_ok=True)
+    scale_plane, group, half = resolve_mx_scale_group(grid, scale_plane, scale_group_k, group, half)
     resolve = _resolve_recipe(
         grid, span, scale_plane, body, window_bits, window_seed, window_sigma,
         channel_sigma,
@@ -564,7 +567,7 @@ def _write_config(out: Path, grid, code, group, half, rotation, with_diagonals,
         # interleave, because the same count meant a different encoder before
         # 61df165 (k refits BETWEEN k+1 passes) -- the merge guard compares both.
         # ``plane`` is the segment-2b kind: ``s6b`` (E8M0 base + nibble),
-        # ``lut16`` (nibble into a per-unit sixteen-entry E4M3 table) or
+        # ``mx`` (UE8M0 per group), ``lut16`` (a nibble index) or
         # ``channel`` (schema minor 3: one fp16 word per output row on
         # DIAG_SV times a global; ``sigma`` is the source spread, in grid
         # units, the rows were scaled to and the table/forest modelled).
@@ -668,6 +671,7 @@ def export_checkpoint_streaming(
     shard_filter: "set[str] | None" = None,
     span: "int | None" = None,
     scale_plane: "ScalePlaneKind | None" = None,
+    scale_group_k: int | None = None,
     trellis_weighting: str = DEFAULT_TRELLIS_WEIGHTING,
     body: "BodyKind | None" = None,
     window_bits: "int | None" = None,
@@ -750,6 +754,7 @@ def export_checkpoint_streaming(
             shards[shard].append(tensor_name)
 
     out.mkdir(parents=True, exist_ok=True)
+    scale_plane, group, half = resolve_mx_scale_group(grid, scale_plane, scale_group_k, group, half)
     resolve = _resolve_recipe(
         grid, span, scale_plane, body, window_bits, window_seed, window_sigma,
         channel_sigma,
@@ -914,9 +919,10 @@ def encode_settings_from_config(config: dict, q256: "int | None" = None) -> dict
             window_sigma=None if sigma is None else float(sigma),
             channel_sigma=None if channel_sigma is None else float(channel_sigma),
         )
+    group = scale.get("group", DEFAULT_GROUP)
     return dict(
         code=code,
-        group=int(scale.get("group", DEFAULT_GROUP)),
+        group=require_mx_scale_group_k(group) if recipe.scale_plane is ScalePlaneKind.MX else int(group),
         half=int(scale.get("half", DEFAULT_HALF)),
         rotation=RotationState[config.get("rotation", "NONE")],
         with_diagonals=bool(config.get("with_diagonals", False)),

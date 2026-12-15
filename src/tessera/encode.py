@@ -74,13 +74,12 @@ from .diagonals import (
     undo_diagonals,
 )
 from .manifest import (E2M1X2_SERVED_WINDOW_BITS, IDENTITY_V1, PO2_LUT, WINDOW_BITS_MAX,
-                       BodyKind, RotationState, ScalePlaneKind, resolve_scale_grid)
+                       BodyKind, RotationState, ScalePlaneKind, require_mx_scale_group_k, resolve_scale_grid)
 from .errors import GrammarError, NonFiniteWindowCost
 from .window_cost import WindowCost, require_window_chunk, traceback_dtype, traceback_row_bytes, window_chunk
 from .grammar import require_release_defined, require_scale_groups
 from .row_weight import check_row_weight, shared_row_weight
 from .scale_channel import _ChannelInit, _ChannelRefit, _refit_checks, _run_channel_inits, _run_channel_refits
-from .scale_codec import GROUP_WEIGHTS
 from .trellis import SUBSET_COUNT, ConvCode, TCQ
 
 __all__ = [
@@ -1973,7 +1972,7 @@ def _tcq_alphabet(grid, forests, rates, completion, device, *, mx):
 
 
 def _mx_alphabet(grid, window_bits, window_sigma, window_seed, group, device):
-    # The MX window models the whole 32-weight group.
+    # The MX window models the whole scale group.
     opts = dict(sigma=window_sigma, seed=window_seed, half=group)
     codes = window_table(grid, window_bits, device="cpu", **opts)
     emit = grid_vector_table(grid, "cpu")[codes.long()].float().unique()
@@ -1984,7 +1983,7 @@ def _mx_alphabet(grid, window_bits, window_sigma, window_seed, group, device):
 def _pack_scales_mx(
     weights: torch.Tensor, group: int, emit: torch.Tensor, reach: float | torch.Tensor | None = None,
 ) -> "tuple[torch.Tensor, torch.Tensor]":
-    """The MX plane's initial words: one E8M0 per 32-weight block (tessera#443).
+    """The MX plane's initial words: one E8M0 per block (tessera#443).
 
     A block's scale is a bare power of two, so there is no mantissa to land
     on and only one question per block: which binade.  The candidates are the
@@ -3869,11 +3868,7 @@ def _encode_unit_steps(
         del initial
         base_byte = table_bytes.new_empty(0)
     elif scale_plane is ScalePlaneKind.MX:
-        if group != GROUP_WEIGHTS:
-            raise GrammarError(
-                f"the MX scale plane is one E8M0 word per {GROUP_WEIGHTS} weights "
-                f"(OCP K32); got group={group}"
-            )
+        require_mx_scale_group_k(group)
         if fitted is not None:
             raise GrammarError(
                 "the MX scale plane carries no DIAG_SU/DIAG_SV planes: an MXFP8 "

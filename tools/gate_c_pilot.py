@@ -40,11 +40,18 @@ PHASES = ("h_verify", "factor_build", "initial_lut", "importance", "feedback", "
           "swap", "encode", "framing", "decode_verify", "hash", "quality", "write")
 PILOT_NS = 300 * 10**9
 FAMILY = "TESSERA_NVFP4"
+FP8 = "TESSERA_FP8"
 GIB = 1 << 30
 
 
-def _scale_q256(k):
+def _scale_q256(k, grid, cols):
+    if grid == "E4M3":
+        return 32 * 256 // cols if k is None else 8 * 256 // k
     return 4 * 256 // k
+
+
+def _fp8_arm(k):
+    return "channel" if k is None else f"k{k}-mx"
 
 
 def ratio(value, base):
@@ -107,12 +114,29 @@ def _index(receipt):
             raise ValueError("invalid screen row")
         key = (r["unit"], r.get("target_q256"), r["q256"], r["arm"])
         if receipt["command"] == GRID:
-            k, target = r.get("half_weights"), r.get("target_q256")
+            target = r.get("target_q256")
             recipe = r["identity"]["recipe"]
-            if (type(k) is not int or k not in price.SCALE_GROUP_KS or k not in (settings.get("scale_group_ks") or ())
-                    or k != recipe.get("scale_group_k") or r.get("scale_grid") != recipe.get("scale_grid")
-                    or r["arm"] != f"k{k}-{r['scale_grid']}"
-                    or type(target) is not int or target != r["q256"] + _scale_q256(k)
+            grid = settings.get("grid")
+            widths = settings.get("scale_group_ks") or ()
+            if grid == "E4M3":
+                k = r.get("scale_group_k")
+                cols = r["identity"]["source"]["shape"][1]
+                if type(cols) is not int or cols <= 0:
+                    raise ValueError(f"E4M3 columns must be a positive integer, got {cols!r}")
+                if k is None:
+                    valid = recipe.get("plane") == "channel" and "scale_group_k" not in recipe
+                else:
+                    valid = (recipe.get("plane") == "mx" and type(k) is int and k in price.MX_SCALE_GROUP_KS
+                             and k in widths and cols % k == 0 and type(recipe.get("scale_group_k")) is int
+                             and k == recipe["scale_group_k"])
+                valid = (valid and "scale_group_k" in r and recipe.get("grid") == grid and r["arm"] == _fp8_arm(k)
+                         and r.get("scale_grid") is None and "scale_grid" not in recipe)
+            else:
+                k, cols = r.get("half_weights"), None
+                valid = (type(k) is int and k in price.SCALE_GROUP_KS and k in widths
+                         and k == recipe.get("scale_group_k") and r.get("scale_grid") == recipe.get("scale_grid")
+                         and r["arm"] == f"k{k}-{r['scale_grid']}")
+            if (not valid or type(target) is not int or target != r["q256"] + _scale_q256(k, grid, cols)
                     or r.get("target_bpp") != target / 256
                     or (r["q256"] not in settings["rates"] if settings.get("rates")
                         else target / 256 not in settings["target_bpps"])):
@@ -354,7 +378,8 @@ def _observe(encoded, ident, reuse, device, profile, grid_screen):
         decoded = decode_wire(accepted, device)
     m = accepted.manifest
     with profile.phase("hash"):
-        scales = {k: _sha(getattr(unit, k)) for k in ("scale_lut", "scale_refine", "scale_base")}
+        scales = {k: _sha(getattr(unit, k)) for k in ("scale_lut", "scale_refine", "scale_base", "scale_rows")
+                  if getattr(unit, k) is not None}
         scales["scale_global"] = float(unit.scale_global).hex()
         host = decoded.cpu()
         evidence = dict(h_sha256=ident["calibration"]["hessian"]["sha256"], scales=scales,
@@ -363,13 +388,18 @@ def _observe(encoded, ident, reuse, device, profile, grid_screen):
                         decoded_sha256=_sha(host.view(torch.int32)), verified=True)
     if grid_screen:
         g = m.geometry
+        grid = ident["recipe"]["grid"]
+        fp8 = grid == "E4M3"
+        k = ident["recipe"].get("scale_group_k")
+        if fp8:
+            evidence["scale_group_k"] = k
         resident = price.routed_window_unit_resident_bytes(
-            FAMILY, g.rows, g.columns, m.rates, window_bits=m.window_bits,
-            tile_rows=price.NATIVE_TILE_ROWS, half=g.half_weights)
+            FP8 if fp8 else FAMILY, g.rows, g.columns, m.rates, window_bits=m.window_bits,
+            tile_rows=price.NATIVE_TILE_ROWS, half=g.half_weights, scale_group_k=k if fp8 else None)
         q = ident["recipe"]["q256"]
-        target = q + _scale_q256(g.half_weights)
+        target = q + _scale_q256(k, grid, g.columns)
         evidence.update(target_q256=target, target_bpp=target / 256, body_bpp=q / 256,
-                        scale_bpp=4 / g.half_weights, resident_bytes=resident)
+                        scale_bpp=(target - q) / 256, resident_bytes=resident)
     return host, dict(evidence, exact_bytes=wire.exact_bytes, bpp=float(wire.bpp),
                       framed_bytes=len(blob), stripped_bytes=len(stripped), schema_minor=m.schema_minor,
                       half_weights=m.geometry.half_weights, scale_grid=m.scale_grid, max_span=m.max_span)
@@ -412,8 +442,16 @@ def _derive(weight, name, unit, grid, q256, **options):
     return encoding_input_identity(weight, name, grid, q256, **options)
 
 
-def _rates(cfg, k):
-    return cfg.rates or [target - _scale_q256(k) for target in cfg.target_q256]
+def _body_rate(cfg, point, k, cols=None):
+    q = point if cfg.rates else point - _scale_q256(k, cfg.grid, cols)
+    lo, hi = (256, 2048) if cfg.grid == "E4M3" else (128, 1024)
+    if not lo <= q <= hi:
+        raise ValueError(f"body q256 {q} outside {lo}..{hi} for K={k}")
+    return q
+
+
+def _rates(cfg, k, cols=None):
+    return [_body_rate(cfg, point, k, cols) for point in cfg.rates or cfg.target_q256]
 
 
 def _encode_arm(cfg, units, base, grid, scales, counts, fresh, full, deadline):
@@ -425,16 +463,17 @@ def _encode_arm(cfg, units, base, grid, scales, counts, fresh, full, deadline):
     identity = cached_unit.CachedUnitIdentity(_derive, source)
     reference = isinstance(source.hessians, REFERENCE_OWNER_TYPES)
     verify = cfg.verify
-    rates = _rates(cfg, scales.get("scale_group_k"))
+    k = scales.get("scale_group_k")
     pending = []
     with _measure(source, counts) as meter:
         for batch in _groups(units, 1 if fresh else cfg.batch_size):
             weights = [u.weight for u in batch]
             names = [u.name + ".weight" for u in batch]
             device = weights[0].device
+            rates = _rates(cfg, k, weights[0].shape[1])
             prepared = None
             for q in rates:
-                recipe = export.served_recipe(grid, q)
+                recipe = export.served_recipe(grid, q, scale_group_k=k)
                 profile = meter.profile = Profile(device, len(batch))
                 if fresh or prepared is None:
                     with profile.phase("h_verify"):
@@ -449,11 +488,11 @@ def _encode_arm(cfg, units, base, grid, scales, counts, fresh, full, deadline):
                     with profile.phase("hash"):
                         factors = [_sha(item["ldl"]) for item in per_unit]
                     if not fresh:
-                        with profile.phase("initial_lut"):
-                            starts = export.prepare_initial_lut_scales(
-                                weights, grid=grid, scale_group_k=scales.get("scale_group_k"),
-                                scale_grid=scales.get("scale_grid"))
-                        prepared = dict(initial_lut_scales=starts)
+                        prepared = {}
+                        if cfg.grid != "E4M3":
+                            with profile.phase("initial_lut"):
+                                prepared["initial_lut_scales"] = export.prepare_initial_lut_scales(
+                                    weights, grid=grid, scale_group_k=k, scale_grid=scales.get("scale_grid"))
                         if any(q256 * grid.arity % 256 for q256 in rates):
                             with profile.phase("importance"):
                                 prepared["column_importance"] = export.prepare_column_importance_scores(
@@ -553,6 +592,9 @@ def _arms(cfg, i):
         for refit in (control, *alternatives):
             yield f"refit-{refit}", dict(scale_refit=refit, scale_grid=cfg.scale_grid,
                                           scale_group_k=cfg.scale_group_k)
+    elif cfg.grid == "E4M3":
+        for k in (None, *cfg.scale_group_ks):
+            yield _fp8_arm(k), dict(scale_refit=cfg.scale_refit, scale_group_k=k)
     else:
         cells = [(k, g) for k in cfg.scale_group_ks for g in cfg.scale_grids]
         cells.remove((16, "ue4m3"))
@@ -603,45 +645,54 @@ def _shapes(units, expected):
     return expected
 
 
-def _project(spec, q, k):
+def _project(cfg, spec, point, k, *, baseline=False):
     from tessera.grammar import bresenham_rate_schedule, root_from_q256
 
     experts, count = spec["experts_per_layer"], spec["table_classes"]
+    fp8 = cfg.grid == "E4M3"
+    family = FP8 if fp8 else FAMILY
+    width = (None if fp8 else 16) if baseline else k
     # Each class holds a distinct table per projection. Only equality matters to the bank plan.
     classes = [dict(start=i * experts // count, end=(i + 1) * experts // count) for i in range(count)]
     layouts = []
     for name, (rows, cols) in spec["projections"].items():
-        rates = bresenham_rate_schedule(root_from_q256(q * 2), cols, 8)
+        q = _body_rate(cfg, point, k, cols)
+        rates = bresenham_rate_schedule(root_from_q256(q if fp8 else q * 2), cols, 8)
         for i, span in enumerate(classes):
             key = hashlib.sha256(f"{name}/{i}".encode()).hexdigest()
             layouts.extend(dict(rows=rows, cols=cols, rates=rates, projection=name, expert=e,
                                 group="w2" if name == "down_proj" else "w13", table_sha256=key,
-                                window_bits=price.NATIVE_WINDOW_BITS, half=k)
+                                window_bits=price.NATIVE_WINDOW_BITS, half=16 if fp8 else width,
+                                scale_group_k=width if fp8 else None)
                            for e in range(span["start"], span["end"]))
     backend = spec["backend"]
     if backend == "cuda":
         stack = price.lut_stack_resident_bytes(
-            FAMILY, experts, layouts, tile_rows=price.NATIVE_TILE_ROWS, table_element_bytes=1,
+            family, experts, layouts, tile_rows=price.NATIVE_TILE_ROWS, table_element_bytes=1,
             table_plan=table_plan.routed_table_plan, expert_classes=classes)
     else:
         stack = price.rdna_routed_stack_resident_bytes(
-            FAMILY, experts, layouts, backend=backend, table_plan=table_plan.rdna_table_bank_plan)
+            family, experts, layouts, backend=backend,
+            table_plan=table_plan.rdna_routed_table_plan if fp8 else table_plan.rdna_table_bank_plan)
     return sum(stack) * spec["routed_layers"]
 
 
 def _projection_points(cfg, spec):
     points = {}
-    for k in cfg.scale_group_ks:
+    fp8 = cfg.grid == "E4M3"
+    baseline = "channel" if fp8 else "k16"
+    for k in (None, *cfg.scale_group_ks) if fp8 else cfg.scale_group_ks:
         saved = None
-        for q in _rates(cfg, k):
-            routed = _project(spec, q, k)
+        for value in cfg.rates or cfg.target_q256:
+            routed = _project(cfg, spec, value, k)
             total = routed + spec["fixed_resident_bytes"]
             if saved is None:
                 # Change only K. Body bytes and table ownership cancel, including at mixed rates.
-                saved = 0 if k == 16 else _project(spec, q, 16) - routed
-            point = points[k, q] = dict(routed_resident_bytes=routed, routed_resident_gib=routed / GIB,
-                                        total_resident_bytes=total, total_resident_gib=total / GIB,
-                                        scale_bytes_saved_vs_k16=saved, scale_gib_saved_vs_k16=saved / GIB)
+                saved = 0 if k in (None, 16) else _project(cfg, spec, value, k, baseline=True) - routed
+            point = points[k, value] = dict(routed_resident_bytes=routed, routed_resident_gib=routed / GIB,
+                                            total_resident_bytes=total, total_resident_gib=total / GIB)
+            point[f"scale_bytes_saved_vs_{baseline}"] = saved
+            point[f"scale_gib_saved_vs_{baseline}"] = saved / GIB
             if (budget := spec["budget_gib"]) is not None:
                 point.update(budget_gib=budget, headroom_gib=budget - total / GIB, fits_budget=total <= budget * GIB)
     return points
@@ -660,6 +711,8 @@ def _summary(cfg, rows, complete, exact, projections):
         params = sum(math.prod(r["identity"]["source"]["shape"]) for r in selected)
         spans = [r["max_span"] for r in selected if r["max_span"] is not None]
         cell = {k: selected[0][k] for k in ("scale_refit", "scale_grid", "half_weights")}
+        if cfg.grid == "E4M3":
+            cell["scale_group_k"] = selected[0]["scale_group_k"]
         arms[arm] = dict(verdict, **cell, max_span=max(spans, default=None), units_rates=len(selected),
                          exact_bytes=size, bpp=8 * size / params,
                          stripped_bytes=sum(r["stripped_bytes"] for r in selected),
@@ -668,9 +721,12 @@ def _summary(cfg, rows, complete, exact, projections):
             points = {}
             for r in selected:
                 q = r["q256"]
-                if q not in points:
-                    points[q] = {key: r[key] for key in ("q256", "target_q256", "target_bpp", "body_bpp", "scale_bpp")}
-                    points[q].update(projections.get((r["half_weights"], q), {}))
+                pair = q, r["target_q256"]
+                if pair not in points:
+                    fields = ("q256", "target_q256", "target_bpp", "body_bpp", "scale_bpp")
+                    points[pair] = {key: r[key] for key in fields}
+                    k = r.get("scale_group_k", r["half_weights"])
+                    points[pair].update(projections.get((k, q if cfg.rates else r["target_q256"]), {}))
             arms[arm]["points"] = list(points.values())
     if not complete:
         decision = "keep_4_incomplete"
@@ -831,6 +887,7 @@ def _config(command, cli):
                     producer_authority=None, hout_diags=None, hout_diags_sha256=None, hout_diags_index=None,
                     out_md=None, max_loss_regression=None)
     required = {"checkpoint", "hessian", "out_json", "experts"}
+    fp8 = command == GRID and data.get("grid") == "E4M3"
     if command == REFIT:
         required.add("rates")
         defaults.update(refits=[4, 3, 2], scale_group_k=None, scale_grid=None,
@@ -840,7 +897,10 @@ def _config(command, cli):
             raise ValueError("supply exactly one of rates or target_bpps")
         if data.get("scale_refit") == 0:
             defaults["refit_objective"] = "plain"
-        defaults.update(scale_refit=4, scale_group_ks=list(manifest.SCALE_GROUP_KS), scale_grids=["ue4m3", "po2"],
+        if fp8 and "scale_grids" in data:
+            raise ValueError("E4M3 does not accept scale_grids")
+        widths = manifest.MX_SCALE_GROUP_KS if fp8 else manifest.SCALE_GROUP_KS
+        defaults.update(scale_refit=4, scale_group_ks=list(widths), scale_grids=[] if fp8 else ["ue4m3", "po2"],
                         rates=None, target_bpps=None, resident_projection=None)
     if missing := required - data.keys():
         raise ValueError(f"missing inputs {sorted(missing)}")
@@ -884,7 +944,10 @@ def _config(command, cli):
         if type(v) not in (int, float) or not math.isfinite(v) or v < 0 or (not v and key == "ldlq_sigma"):
             raise ValueError(f"invalid {key}")
     rate_key = "target_q256" if "target_bpps" in data else "rates"
-    for key in ("rates", "refits") if command == REFIT else (rate_key, "scale_group_ks", "scale_grids"):
+    keys = ("rates", "refits") if command == REFIT else (rate_key, "scale_group_ks")
+    if command == GRID and not fp8:
+        keys += ("scale_grids",)
+    for key in keys:
         values = getattr(cfg, key)
         if not isinstance(values, list) or not values or len(values) != len(set(values)):
             raise ValueError(f"expected unique {key}")
@@ -893,23 +956,22 @@ def _config(command, cli):
     if command == REFIT:
         if cfg.refits[0] != 4 or set(cfg.refits) - {2, 3, 4}:
             raise ValueError("refits must start with 4 and may include 3 and 2")
-    elif 16 not in cfg.scale_group_ks or "ue4m3" not in cfg.scale_grids:
+    elif not fp8 and (16 not in cfg.scale_group_ks or "ue4m3" not in cfg.scale_grids):
         raise ValueError("scale sweep requires the (16, ue4m3) baseline")
     elif type(cfg.scale_refit) is not int or cfg.scale_refit < 0:
         raise ValueError("scale_refit must be a nonnegative integer")
-    elif set(cfg.scale_group_ks) - set(manifest.SCALE_GROUP_KS):
-        raise ValueError(f"scale_group_ks must be in {manifest.SCALE_GROUP_KS}")
+    elif set(cfg.scale_group_ks) - set(widths):
+        raise ValueError(f"scale_group_ks must be in {widths}")
     grid = export.grid_for_name(cfg.grid)
     for k in cfg.scale_group_ks if command == GRID else (cfg.scale_group_k,):
         if command == GRID:
             for spelling in cfg.scale_grids:
                 manifest.resolve_scale_grid(grid, spelling, k, export.DEFAULT_GROUP, export.DEFAULT_HALF)
         for q in _rates(cfg, k):
-            if not 128 <= q <= 1024:
-                raise ValueError(f"body q256 {q} outside 128..1024 for K={k}")
-            recipe = export.served_recipe(grid, q)
-            if recipe.body != manifest.BodyKind.WINDOW or recipe.scale_plane != manifest.ScalePlaneKind.LUT:
-                raise ValueError("Gate C requires a served WINDOW recipe with LUT scales")
+            recipe = export.served_recipe(grid, q, scale_group_k=k)
+            plane = manifest.ScalePlaneKind.MX if fp8 else manifest.ScalePlaneKind.LUT
+            if recipe.body != manifest.BodyKind.WINDOW or recipe.scale_plane != plane:
+                raise ValueError(f"Gate C requires a served WINDOW recipe with {plane.name} scales")
     return cfg
 
 
@@ -984,7 +1046,7 @@ def main(argv=None):
             p.add_argument("--require-exact", action=argparse.BooleanOptionalAction)
             p.add_argument("--max-loss-regression", type=float, help="Maximum relative increase in either loss")
         else:
-            p.add_argument("--target-bpps", nargs="+", type=float, help="Match body plus LUT index bits per weight")
+            p.add_argument("--target-bpps", nargs="+", type=float, help="Match body plus scale bits per weight")
             p.add_argument("--resident-projection", help="Resident stack settings as JSON or a JSON file path")
             p.add_argument("--scale-refit", type=int)
             p.add_argument("--scale-grids", nargs="+")

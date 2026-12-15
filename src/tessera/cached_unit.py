@@ -39,7 +39,7 @@ from .linear_encoding import DEFAULT_CODE, DEFAULT_GROUP, DEFAULT_HALF, DEFAULT_
 from .wire_recipes import E2M1X2_SERVED_RECIPE, WireRecipe, served_recipe
 from .grammar import bresenham_rate_schedule
 from .errors import GrammarError
-from .manifest import BodyKind, ContainerClass, RotationState, body_rate_cap, resolve_scale_grid, scale_group_weights
+from .manifest import BodyKind, ContainerClass, RotationState, ScalePlaneKind, body_rate_cap, resolve_scale_settings
 from .checkpoint_identity import unique_json_pairs
 from .structure import EMBEDDING_OWNERS, STRUCTURE_DENSE, STRUCTURES
 from . import tensor_digest
@@ -171,27 +171,36 @@ def checked_source_identity(weight, source_identity) -> dict:
     return dict(source, shape=list(shape))
 
 
-def scale_identity(grid, shape, scale_refit, scale_grid, scale_group_k) -> dict:
-    """Keep the four-pass default implicit. Bind both minor-10 fields together."""
+def scale_identity(grid, shape, scale_refit, scale_grid, scale_group_k, *, scale_plane=None) -> dict:
+    """Bind MX width alone or both LUT settings. Omit the default refit count."""
     settings = {}
     if scale_refit is not None:
         if type(scale_refit) is not int or scale_refit < 0:
             raise ValueError("scale_refit must be a nonnegative integer")
         if scale_refit != DEFAULT_SCALE_REFIT:
             settings["scale_refit"] = scale_refit
-    if scale_grid is not None or scale_group_k is not None:
-        try:
-            _, k, spelling = resolve_scale_grid(grid, scale_grid, scale_group_k, DEFAULT_GROUP, DEFAULT_HALF)
-        except GrammarError as error:
-            raise ValueError(str(error)) from error
-        if len(shape) != 2 or shape[0] % grid.arity or shape[1] % k:
-            raise ValueError("scale_group_k requires whole K blocks and E2M1 row pairs")
-        settings.update(scale_grid=spelling, scale_group_k=k)
+    if scale_grid is None and scale_group_k is None and scale_plane is None:
+        return settings
+    try:
+        plane, group, half, spelling = resolve_scale_settings(
+            grid, scale_plane, scale_grid, scale_group_k, DEFAULT_GROUP, DEFAULT_HALF)
+    except GrammarError as error:
+        raise ValueError(str(error)) from error
+    if spelling is not None or plane is ScalePlaneKind.MX:
+        k = group if plane is ScalePlaneKind.MX else half
+        if len(shape) != 2 or min(shape) <= 0 or shape[0] % grid.arity or shape[1] % k:
+            raise ValueError("scale_group_k requires whole column blocks and complete row tuples")
+        if spelling is not None:
+            settings["scale_grid"] = spelling
+        settings["scale_group_k"] = k
+    if scale_plane is not None and scale_plane is not served_recipe(
+            grid, 256, scale_group_k=settings.get("scale_group_k")).scale_plane:
+        raise ValueError(f"scale_plane={scale_plane.name} differs from the served {grid.name} recipe")
     return settings
 
 
 def _recipe(grid, q256, structure, settings):
-    recipe = served_recipe(grid, q256, structure)
+    recipe = served_recipe(grid, q256, structure, scale_group_k=settings.get("scale_group_k"))
     if "scale_grid" in settings and recipe != E2M1X2_SERVED_RECIPE:
         raise ValueError("scale_grid requires WINDOW L14 and LUT scales")
     return {"grid": grid.name, "q256": q256, **recipe.to_config(), **settings}
@@ -203,6 +212,7 @@ def encoding_input_identity(weight, unit_name: str, grid, q256: int, *,
                             source_identity: dict | None = None,
                             scale_refit: int | None = None, scale_grid: str | None = None,
                             scale_group_k: int | None = None,
+                            scale_plane: ScalePlaneKind | None = None,
                             row_slice: "tuple[int, int] | None" = None,
                             parent_rows: "int | None" = None) -> dict:
     """Source/H/settings identity shared by dense and projected campaign units.
@@ -216,7 +226,7 @@ def encoding_input_identity(weight, unit_name: str, grid, q256: int, *,
     ``export.served_recipe(grid, q256, structure)``, as the exporter does.
     Both E2M1x2 structures use WINDOW L14. The receipt carries no separate
     structure key because the wire fields state the same recipe.
-    E4M3 and BF16 keep their research recipes.
+    E4M3 uses CHANNEL unless a block width selects MX.
     """
     if not isinstance(unit_name, str) or not unit_name:
         raise ValueError("encoding input identity requires a unit name")
@@ -232,7 +242,7 @@ def encoding_input_identity(weight, unit_name: str, grid, q256: int, *,
             raise ValueError(f"{name}: invalid row_slice {row_slice!r}")
         if weight.shape[0] != row_slice[1]:
             raise ValueError(f"{name}: weight rows {weight.shape[0]} differ from row_slice {row_slice!r}")
-    scales = scale_identity(grid, weight.shape, scale_refit, scale_grid, scale_group_k)
+    scales = scale_identity(grid, weight.shape, scale_refit, scale_grid, scale_group_k, scale_plane=scale_plane)
     calibration = None
     if activation is not None:
         hessians = activation.hessians
@@ -317,7 +327,7 @@ def unit_input_identity(weight, projection: dict, grid, q256: int, *,
                         structure: str = STRUCTURE_DENSE,
                         source_identity: dict | None = None,
                         scale_refit: int | None = None, scale_grid: str | None = None,
-                        scale_group_k: int | None = None) -> dict:
+                        scale_group_k: int | None = None, scale_plane: ScalePlaneKind | None = None) -> dict:
     """Add an explicit producer projection to the common encoding inputs.
 
     ``projection.tensor`` is the logical producer tensor name WITH ``.weight``;
@@ -338,7 +348,7 @@ def unit_input_identity(weight, projection: dict, grid, q256: int, *,
     identity = encoding_input_identity(weight, projection["tensor"], grid, q256,
                                        activation=activation, structure=structure,
                                        source_identity=source_identity, scale_refit=scale_refit,
-                                       scale_grid=scale_grid, scale_group_k=scale_group_k)
+                                       scale_grid=scale_grid, scale_group_k=scale_group_k, scale_plane=scale_plane)
     return _json_copy({**identity, "schema": INPUT_SCHEMA,
                        "projection": {key: projection[key] for key in sorted(required)}})
 
@@ -421,12 +431,12 @@ class CachedUnitIdentity:
     def __call__(self, weight, unit_name: str, unit, grid, q256: int, *,
                  row_slice=None, parent_rows=None, source_identity: dict | None = None,
                  scale_refit: int | None = None, scale_grid: str | None = None,
-                 scale_group_k: int | None = None) -> dict:
+                 scale_group_k: int | None = None, scale_plane: ScalePlaneKind | None = None) -> dict:
         if row_slice is not None and weight.shape[0] != row_slice[1]:
             name = ActivationSource.unit_name(unit_name)
             raise ValueError(f"{name}: weight rows {weight.shape[0]} differ from row_slice {row_slice!r}")
         args = weight, unit_name, unit, grid, q256
-        options = scale_identity(grid, weight.shape, scale_refit, scale_grid, scale_group_k)
+        options = scale_identity(grid, weight.shape, scale_refit, scale_grid, scale_group_k, scale_plane=scale_plane)
         options.update(row_slice=row_slice, parent_rows=parent_rows)
         if source_identity is not None:
             options["source_identity"] = source_identity
@@ -583,14 +593,14 @@ def _check_wire(blob: bytes, identity: dict, observed_wire: ObservedWire | None)
         raise ValueError("cached unit wire geometry disagrees with source projection")
     superblock = inspect.signature(build_unit_artifact).parameters["superblock"].default
     scale_grid = settings.get("scale_grid")
-    half = settings.get("scale_group_k", DEFAULT_HALF)
-    group = DEFAULT_GROUP if scale_grid is None else scale_group_weights(half)
+    k = settings.get("scale_group_k")
+    _, group, half, _ = resolve_scale_settings(grid, recipe.scale_plane, scale_grid, k, DEFAULT_GROUP, DEFAULT_HALF)
     body_recipe = None if scale_grid is None else "shaped-l14"
     if (manifest.scale_grid, manifest.body_recipe) != (scale_grid, body_recipe):
         raise ValueError("cached unit wire scale_grid or body_recipe differs from recipe")
     if (geometry.group_weights, geometry.half_weights, geometry.superblock_columns) != (group, half, superblock):
         raise ValueError("cached unit wire scale_group_k or group geometry differs from recipe")
-    profile_scales = dict(scale_grid=scale_grid, scale_group_k=half, body_recipe=body_recipe)
+    profile_scales = dict(scale_grid=scale_grid, scale_group_k=k, body_recipe=body_recipe)
     if manifest.branch.root_q256 != q256 * grid.arity:
         raise ValueError("cached unit wire rung differs from the requested rung")
     if manifest.branch.rotation != RotationState.NONE or manifest.branch.container != ContainerClass.GRIDBOOK:

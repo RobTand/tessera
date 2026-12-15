@@ -469,7 +469,6 @@ ts_py_library(
         ":manifest",
         ":row_weight",
         ":scale_channel",
-        ":scale_codec",
         ":tcq_fused",
         ":trellis",
         ":window_cost",

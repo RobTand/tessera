@@ -30,6 +30,9 @@ DENSE_NATIVE_LANES: tuple[str, ...] = ("fused", "triton")
 RDNA_PRICING_PLATFORMS: frozenset[str] = frozenset({"gfx1151", "gfx1201"})
 #: Keep this leaf independent. Tests pin the widths to manifest.SCALE_GROUP_KS.
 SCALE_GROUP_KS: tuple[int, ...] = (16, 32, 64, 128, 256)
+MX_SCALE_GROUP_KS: tuple[int, ...] = (32, 64, 128, 256)
+MX_FP8_TIER_KS: tuple[int, ...] = (128, 256)
+MX_BLACKWELL_TIER_KS: tuple[int, ...] = MX_SCALE_GROUP_KS
 #: Restated from ``metadata.NVFP4_T2`` for the same zero-dependency leaf boundary.
 _NVFP4_T2 = "e2m1_group16_ue4m3_dynamic_t2"
 
@@ -93,6 +96,51 @@ def _exact_int(value, name: str) -> int:
         raise ValueError(f"{name} must be an integer, got {value!r}") from None
 
 
+def mx_scale_groups_for_tier(tier: str) -> tuple[int, ...]:
+    if tier == "fp8":
+        return MX_FP8_TIER_KS
+    if tier == "blackwell":
+        return MX_BLACKWELL_TIER_KS
+    raise ValueError(f"unknown MX tier {tier!r}")
+
+
+def require_mx_scale_group_for_tier(scale_group_k: int, tier: str) -> int:
+    allowed = mx_scale_groups_for_tier(tier)
+    if type(scale_group_k) is not int or scale_group_k not in allowed:
+        raise ValueError(f"{tier} scale_group_k must be in {allowed}, got {scale_group_k!r}")
+    return scale_group_k
+
+
+def mx_scale_bytes(rows: int, cols: int, scale_group_k: int) -> int:
+    """Count one UE8M0 byte per whole block in each row."""
+    rows, cols = _exact_int(rows, "rows"), _exact_int(cols, "cols")
+    k = require_mx_scale_group_for_tier(scale_group_k, "blackwell")
+    if rows <= 0 or cols <= 0 or cols % k:
+        raise ValueError(f"MX requires positive rows and cols and whole blocks of scale_group_k={k}")
+    return rows * (cols // k)
+
+
+def _check_mx(family, k, backend):
+    if k is not None:
+        if family != "TESSERA_FP8":
+            raise ValueError(f"MX scale_group_k requires TESSERA_FP8, got {family}")
+        require_mx_scale_group_for_tier(k, "fp8" if is_rdna_pricing_backend(backend) else "blackwell")
+
+
+def _weight_scale_bytes(family, rows, cols, k, backend="cuda"):
+    if k is None:
+        return int(rows) * 4
+    _check_mx(family, k, backend)
+    return mx_scale_bytes(rows, cols, k)
+
+
+def _stack_layouts(layouts, k=None):
+    layouts = list(layouts)
+    if len({part.get("scale_group_k", k) is None for part in layouts}) > 1:
+        raise ValueError("scale_group_k cannot mix CHANNEL and MX in one stack")
+    return layouts
+
+
 def _lut_scale_bytes(rows, cols, half):
     """The wire packs two row indices per byte. Paired projections have even rows."""
     half = _exact_int(half, "half")
@@ -150,6 +198,7 @@ def rdna_regdirect_stack_bytes(
     backend: str = "gfx1201",
     half: int = 16,
     table_index: bool = False,
+    scale_group_k: int | None = None,
 ) -> int:
     """Exact resident GPU bytes of one RDNA Wave32 register-direct stack.
 
@@ -186,6 +235,7 @@ def rdna_regdirect_stack_bytes(
     tiles = (n + RDNA_TILE_ROWS - 1) // RDNA_TILE_ROWS
     g = len(groups[0])
     rate_sum = sum(sum(sched) for sched in groups) * (e // len(groups))
+    scales = _weight_scale_bytes(family, n, g * RDNA_GROUP_COLS, scale_group_k, backend)
     if family == "TESSERA_NVFP4":
         # Only tile zero stores seeds. All tiles store packed scale indices.
         scales = _lut_scale_bytes(tiles * RDNA_TILE_ROWS, g * RDNA_GROUP_COLS, half)
@@ -194,25 +244,27 @@ def rdna_regdirect_stack_bytes(
                 + te * pt * (1 << wb) + 20 * e * p)
     table_elem = 2 if family == "TESSERA_BF16" else 1
     return (128 * tiles * p * rate_sum + 32 * p * e * g + 4 * e * (2 * g + 1) + 8 * (e + 1)
-            + table_elem * te * pt * (1 << wb) + 4 * e * p * n)
+            + table_elem * te * pt * (1 << wb) + e * p * scales)
 
 
 def rdna_roles_eligible(native_roles) -> bool:
     """Return True iff every dense role satisfies RDNA Wave32 register-direct layout."""
-    if not native_roles:
-        return False
-    for role in native_roles:
-        try:
+    try:
+        roles = _stack_layouts(native_roles)
+        for role in roles:
             count = _exact_int(role["rows"], "rows")
             width = _exact_int(role["cols"], "cols")
             bits = _exact_int(role["window_bits"], "window_bits")
             rates = role["rates"]
             if count <= 0 or width <= 0 or len(rates) != width or bits != NATIVE_WINDOW_BITS:
                 return False
+            k = role.get("scale_group_k")
+            if k is not None and width % require_mx_scale_group_for_tier(k, "fp8"):
+                return False
             rdna_group_rates(rates)
-        except (KeyError, TypeError, ValueError):
-            return False
-    return True
+        return bool(roles)
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return False
 
 
 def rdna_dense_resident_bytes(
@@ -224,13 +276,12 @@ def rdna_dense_resident_bytes(
     backend: str,
     activation_contract: str | None = None,
     tied_vocab: bool = False,
+    scale_group_k: int | None = None,
 ) -> int:
     """Price a dense RDNA register-direct module as served by bf16/fp8/nvfp4 routes.
 
-    ``bf16_route`` and ``fp8_route`` register an independent ``float32 [rows]``
-    row-scale buffer (``row_scale`` / ``scale_b``) beside
-    ``PreparedRdnaWindowDenseModule``; ``nvfp4_route`` deletes
-    ``trellis_input_global_scale`` after reading ``input_global`` into a float.
+    CHANNEL roles keep an independent FP32 row buffer beside the packed
+    scales. Tied vocabulary, MX and NVFP4 roles have no extra row buffer.
     """
     require_rdna_pricing_backend(backend)
     if family not in _WINDOW_FAMILIES:
@@ -243,9 +294,10 @@ def rdna_dense_resident_bytes(
     cols = _exact_int(cols, "cols")
     if rows <= 0 or cols <= 0:
         raise ValueError("invalid RDNA dense module geometry")
-    total = 0 if tied_vocab or family == "TESSERA_NVFP4" else rows * 4
+    _check_mx(family, scale_group_k, backend)
+    total = 0
     role_rows = 0
-    for role in native_roles:
+    for role in _stack_layouts(native_roles, scale_group_k):
         count = _exact_int(role["rows"], "rows")
         width = _exact_int(role["cols"], "cols")
         rates = role["rates"]
@@ -260,9 +312,13 @@ def rdna_dense_resident_bytes(
             arity = _exact_int(role.get("arity", 2), "arity")
             if arity != 2 or count % 2:
                 raise ValueError("invalid RDNA W4A4 dense role layout")
+        k = role.get("scale_group_k", scale_group_k)
+        if not tied_vocab and family != "TESSERA_NVFP4" and k is None:
+            total += count * 4
         total += rdna_regdirect_stack_bytes(
             family, count, rates, projection_group="down", window_bits=bits,
             experts=1, table_experts=1, tables_per_expert=1, backend=backend, half=role.get("half", 16),
+            scale_group_k=k,
         )
         role_rows += count
     if role_rows != rows:
@@ -278,6 +334,7 @@ def rdna_routed_stack_resident_bytes(
     backend: str,
     table_plan,
     activation_contract: str | None = None,
+    scale_group_k: int | None = None,
 ) -> tuple[int, int]:
     """Price a rank-local routed RDNA MoE stack as ``(units_bytes, stack_bytes)``.
 
@@ -299,7 +356,8 @@ def rdna_routed_stack_resident_bytes(
     experts = _exact_int(experts, "experts")
     if experts <= 0:
         raise ValueError("a routed stack needs at least one expert")
-    layouts = list(layouts)
+    _check_mx(family, scale_group_k, backend)
+    layouts = _stack_layouts(layouts, scale_group_k)
     if not layouts:
         return 0, 0
     plan = table_plan(routed_table_keys(layouts, experts))
@@ -309,17 +367,22 @@ def rdna_routed_stack_resident_bytes(
         experts13, tables13, experts2, shared = plan
         idx13 = idx2 = None
     parts = {}
+    scale_delta = 0
     for part in layouts:
         projection, group = part["projection"], "w2" if part["projection"] == "down_proj" else "w13"
         if part.get("group") != group:
             raise ValueError(f"RDNA routed {projection} belongs to group {group!r}, not {part.get('group')!r}")
         rows, cols = _exact_int(part["rows"], "rows"), _exact_int(part["cols"], "cols")
+        k = part.get("scale_group_k", scale_group_k)
+        if k is not None:
+            # Replace each CHANNEL allocation at its own expert width.
+            scale_delta += _weight_scale_bytes(family, rows, cols, k, backend) - 4 * rows
         rates = tuple(_exact_int(r, "rate") for r in part["rates"])
         if len(rates) != cols:
             raise ValueError(f"RDNA routed expert {part['expert']} {projection}: rates length {len(rates)} != cols {cols}")
         half = _exact_int(part.get("half", 16), "half") if family == "TESSERA_NVFP4" else 16
         shape = rows, cols, _exact_int(part["window_bits"], "window_bits"), half
-        parts[projection, _exact_int(part["expert"], "expert")] = shape, rates
+        parts[projection, _exact_int(part["expert"], "expert")] = shape, rates, k
 
     def stack(projection):
         shape = parts[projection, 0][0]
@@ -329,8 +392,8 @@ def rdna_routed_stack_resident_bytes(
 
     gate_shape, gate = stack("gate_proj")
     inter, _, bits13, half13 = gate_shape
-    if stack("up_proj") != (gate_shape, gate):
-        raise ValueError("RDNA routed gate_proj and up_proj must share one shape, window_bits, half and rate schedule "
+    if any(parts["gate_proj", e] != parts["up_proj", e] for e in range(experts)):
+        raise ValueError("RDNA gate_proj and up_proj must share shape, window_bits, half, rates and scale_group_k "
                          "per expert")
     (hidden, _, bits2, half2), down = stack("down_proj")
     if shared and bits13 != bits2:
@@ -342,7 +405,7 @@ def rdna_routed_stack_resident_bytes(
         + rdna_regdirect_stack_bytes(family, hidden, down, projection_group="down", window_bits=bits2, half=half2,
                                      experts=experts, table_index=idx2 is not None,
                                      table_experts=0 if shared else experts2, backend=backend))
-    return units_bytes, 0 if family == "TESSERA_NVFP4" else 4 * experts
+    return units_bytes + scale_delta, 0 if family == "TESSERA_NVFP4" else 4 * experts
 
 
 #: The column rates the fused routed and tied-vocabulary window launches read.
@@ -354,11 +417,13 @@ E2M1_TAIL_TUPLES = 128
 
 
 def routed_window_unit_resident_bytes(family: str, rows: int, cols: int, rates,
-                                      *, window_bits: int, tile_rows: int, backend: str = "cuda", half: int = 16) -> int:
+                                      *, window_bits: int, tile_rows: int, backend: str = "cuda", half: int = 16,
+                                      scale_group_k: int | None = None) -> int:
     """Price packed words, weight scales, init and has_init for one rank-local projection."""
     require_resident_pricing_backend(backend)
     if family not in _WINDOW_FAMILIES:
         raise ValueError(f"no native routed accounting for family {family!r}")
+    scales = _weight_scale_bytes(family, rows, cols, scale_group_k)
     rows, cols, tile = int(rows), int(cols), int(tile_rows)
     rates = tuple(int(rate) for rate in rates)
     if rows <= 0 or cols <= 0 or len(rates) != cols or tile <= 0 or tile % 8:
@@ -377,7 +442,7 @@ def routed_window_unit_resident_bytes(family: str, rows: int, cols: int, rates,
                 + len(set(rates)) * 16 + cols * 8 + 16)
     padded = -(-rows // tile) * tile
     words = padded * sum(rates) // 8
-    return words + rows * 4 + cols * 4 + 4  # weight scales, init, has_init
+    return words + scales + cols * 4 + 4  # weight scales, init, has_init
 
 
 def routed_fused_table_bytes(window_bits: int, *, element_bytes: int, backend: str = "cuda") -> int:
@@ -489,10 +554,11 @@ def dense_fused_role_resident_bytes(
     tile_rows: int,
     native_library: str | None,
     backend: str = "cuda",
+    scale_group_k: int | None = None,
 ) -> int:
     """Exact retained bytes of one ``FusedDenseWindowRole`` on CUDA ``LANE_FUSED``.
 
-    Retains ``words``, ``wscale`` (``rows * 4``), ``init`` (``cols * 4``),
+    Retains ``words``, CHANNEL or MX scales, ``init`` (``cols * 4``),
     ``fused_has_init`` (4), ``fused_runs`` (32), ``fused_bdesc``
     (``48 * (cols // 32)``), and ``fused_table16`` (``16,384`` for ``e4m3mma``
     or ``32,768`` for ``e4m3`` / ``value``). Triton-only planes (``table``,
@@ -512,7 +578,8 @@ def dense_fused_role_resident_bytes(
     parsed_rates = tuple(_exact_int(r, "rate") for r in rates)
     padded = -(-rows // tile) * tile
     words = padded * sum(parsed_rates) // 8
-    return words + rows * 4 + cols * 4 + 4 + lut_launch_bytes(bits, cols, element, backend)
+    scales = _weight_scale_bytes(family, rows, cols, scale_group_k)
+    return words + scales + cols * 4 + 4 + lut_launch_bytes(bits, cols, element, backend)
 
 
 def dense_triton_role_resident_bytes(
@@ -523,6 +590,7 @@ def dense_triton_role_resident_bytes(
     *,
     window_bits: int,
     tile_rows: int,
+    scale_group_k: int | None = None,
 ) -> int:
     """Exact retained bytes of one ``PreparedWindowGemm`` on ``LANE_TRITON``."""
     if family not in DENSE_FUSED_LIBRARIES:
@@ -541,7 +609,8 @@ def dense_triton_role_resident_bytes(
     tables = (1 << bits) * (2 if family == "TESSERA_BF16" else 1)
     if family == "TESSERA_FP8":
         tables += 256
-    return words + tables + rows * 4 + len(set(parsed_rates)) * 16 + cols * 8
+    scales = _weight_scale_bytes(family, rows, cols, scale_group_k)
+    return words + tables + scales + len(set(parsed_rates)) * 16 + cols * 8
 
 
 def _lut_descriptor_bytes(cols) -> int:
@@ -602,7 +671,7 @@ def held_table_bytes(layouts, experts, *, element_bytes: int, table_plan, backen
 
 
 def lut_stack_resident_bytes(family, experts, layouts, *, tile_rows, table_element_bytes, table_plan,
-                             backend="cuda", expert_classes=None, half=16):
+                             backend="cuda", expert_classes=None, half=16, scale_group_k: int | None = None):
     """Price the rank-local projections, their held tables and inverse expert map.
 
     ``table_plan`` is the runtime's rule (``table_plan.routed_table_plan``,
@@ -611,7 +680,8 @@ def lut_stack_resident_bytes(family, experts, layouts, *, tile_rows, table_eleme
     and projections with equal tables share one allocation (tessera#2560).
     """
     require_resident_pricing_backend(backend)
-    layouts = list(layouts)
+    _check_mx(family, scale_group_k, backend)
+    layouts = _stack_layouts(layouts, scale_group_k)
     experts = _exact_int(experts, "experts")
     units = launch = 0
     previous = None
@@ -619,10 +689,11 @@ def lut_stack_resident_bytes(family, experts, layouts, *, tile_rows, table_eleme
         rows, cols, rates = part["rows"], part["cols"], part["rates"]
         bits, k = part["window_bits"], part.get("half", half)
         # A projection can share one immutable schedule across all experts.
-        inputs = rows, cols, bits, k, rates
+        mx = part.get("scale_group_k", scale_group_k)
+        inputs = rows, cols, bits, k, rates, mx
         if previous is None or any(a is not b for a, b in zip(previous, inputs)):
             size = routed_window_unit_resident_bytes(family, rows, cols, rates, window_bits=bits,
-                                                      tile_rows=tile_rows, backend=backend, half=k)
+                                                      tile_rows=tile_rows, backend=backend, half=k, scale_group_k=mx)
             immutable = (type(rates) is tuple and all(type(v) is int for v in (rows, cols, bits, k, tile_rows))
                          and all(type(r) is int for r in rates))
             previous = inputs if immutable else None

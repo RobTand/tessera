@@ -58,6 +58,12 @@ __all__ = [
     "Geometry",
     "ScalePlaneKind",
     "SCALE_GROUP_KS",
+    "MX_SCALE_GROUP_KS",
+    "MX_FP8_TIER_KS",
+    "MX_BLACKWELL_TIER_KS",
+    "require_mx_scale_group_k",
+    "resolve_mx_scale_group",
+    "resolve_scale_settings",
     "scale_group_weights",
     "scale_plane_terminal_flags",
     "scale_block_columns",
@@ -238,16 +244,8 @@ class ScalePlaneKind(IntEnum):
     #: grid this plane is both cheaper and the served layout
     #: (``scale_channel.py``).
     CHANNEL = 2
-    #: The OCP microscaling block plane (schema minor 8, tessera#443): one
-    #: E8M0 byte per ``scale_codec.GROUP_WEIGHTS`` (32) consecutive columns of
-    #: one output row on SCALE_BASE, and nothing else -- no SCALE_REFINE, no
-    #: DIAG_SU/DIAG_SV, no table, no global.  A weight is ``grid_value(code)
-    #: * 2^(E-127)`` in fp32, exactly, which is the MXFP8 tile (E4M3 values
-    #: under E8M0/K32 scales) a block-scaled tensor core consumes.  Defined
-    #: on the E4M3 grid alone (``alphabet.require_mx_grid``); the geometry's
-    #: ``group_weights`` must be 32.  Not a served route in this tree: no
-    #: ``serving.scheme.ROUTES`` row names it, ``export`` refuses to spell
-    #: it, and the owed kernel, contract cells and A/B are #443 bullets 3-7.
+    #: E4M3 only (minor 8, tessera#443). Each group of consecutive columns
+    #: in one row has one UE8M0 byte on SCALE_BASE. K32 is OCP MXFP8.
     MX = 3
 
 
@@ -270,9 +268,6 @@ def scale_plane_terminal_flags(kind: "ScalePlaneKind | int") -> "tuple[bool, boo
     if kind is ScalePlaneKind.CHANNEL:
         return False, False, True
     if kind is ScalePlaneKind.MX:
-        # The base plane alone: the E8M0 word is the whole scale.  T-po2's
-        # terminal shape, which ``calculator.terminal_rate`` has priced at
-        # exactly a quarter bit per weight since before the plane existed.
         return True, False, False
     raise ManifestError(f"scale plane {kind.name} declares no terminal flags")
 
@@ -344,32 +339,72 @@ E2M1X2_SUBCAP_WINDOW_BITS = 12
 E2M1X2_SERVED_WINDOW_BITS = 14
 SCALE_GRID_SCHEMA_MINOR = 10
 SCALE_GROUP_KS: tuple[int, ...] = (16, 32, 64, 128, 256)
+MX_SCALE_GROUP_KS: tuple[int, ...] = (32, 64, 128, 256)
+MX_FP8_TIER_KS: tuple[int, ...] = (128, 256)
+MX_BLACKWELL_TIER_KS: tuple[int, ...] = MX_SCALE_GROUP_KS
 IDENTITY_V1 = bytes(range(256)) * (1 << (E2M1X2_SERVED_WINDOW_BITS - 8))
 IDENTITY_V1_SHA256 = hashlib.sha256(IDENTITY_V1).digest()
 PO2_LUT = bytes(range(8, 0x7f, 8))
 
 
+def require_mx_scale_group_k(k: int) -> int:
+    if type(k) is not int or k not in MX_SCALE_GROUP_KS:
+        raise GrammarError(f"MX scale_group_k must be in {MX_SCALE_GROUP_KS}, got {k!r}")
+    return k
+
+
+def resolve_mx_scale_group(grid, scale_plane, scale_group_k, group, half):
+    """Select MX only for an explicit plane or an E4M3 block width."""
+    if scale_plane is not None and not isinstance(scale_plane, ScalePlaneKind):
+        raise GrammarError(f"scale_plane must be a ScalePlaneKind, got {scale_plane!r}")
+    if scale_plane is not ScalePlaneKind.MX and scale_group_k is None:
+        return scale_plane, group, half
+    if grid.name != "E4M3" or grid.arity != 1:
+        raise GrammarError("scale_plane=MX and its scale_group_k require E4M3")
+    if scale_plane not in (None, ScalePlaneKind.MX):
+        raise GrammarError("E4M3 scale_group_k requires scale_plane=MX")
+    k = require_mx_scale_group_k(group if scale_group_k is None else scale_group_k)
+    if type(half) is not int or half <= 0 or k % half:
+        raise GrammarError(f"half_weights {half!r} must divide MX scale_group_k {k}")
+    return ScalePlaneKind.MX, k, half
+
+
 def scale_group_weights(k: int) -> int:
     if type(k) is not int or k not in SCALE_GROUP_KS:
         raise GrammarError(f"scale_group_k must be in {SCALE_GROUP_KS}, got {k!r}")
-    return max(32, k)
+    return max(GROUP_WEIGHTS, k)
 
 
 def resolve_scale_grid(grid, scale_grid, scale_group_k, group, half):
     """Resolve the optional minor-10 scale pair for the encoder and its receipts."""
     if scale_group_k is None and scale_grid is None:
         return group, half, None
+    if grid.name != "E2M1x2" or grid.arity != 2:
+        field = "scale_grid" if scale_grid is not None else "scale_group_k"
+        raise GrammarError(f"{field} requires E2M1x2")
     if scale_group_k is not None:
         group, half = scale_group_weights(scale_group_k), scale_group_k
     if scale_grid is None:
         scale_grid = "ue4m3"
     if type(scale_grid) is not str or scale_grid not in ("po2", "ue4m3"):
         raise GrammarError(f"unknown scale_grid {scale_grid!r}")
-    if grid.name != "E2M1x2" or grid.arity != 2:
-        raise GrammarError("scale_grid requires E2M1x2")
     if group != scale_group_weights(half):
         raise GrammarError("scale_group_k requires matching group_weights")
     return group, half, scale_grid
+
+
+def resolve_scale_settings(grid, scale_plane, scale_grid, scale_group_k, group, half):
+    """The encoder and cache must use the same plane, group, half and LUT grid."""
+    mx_k = scale_group_k if grid.name == "E4M3" else None
+    plane, group, half = resolve_mx_scale_group(grid, scale_plane, mx_k, group, half)
+    if plane is ScalePlaneKind.MX:
+        if scale_grid is not None:
+            raise GrammarError("scale_grid requires E2M1x2 LUT scales")
+        return plane, group, half, None
+    group, half, spelling = resolve_scale_grid(grid, scale_grid, scale_group_k, group, half)
+    if spelling is not None and plane not in (None, ScalePlaneKind.LUT):
+        raise GrammarError("E2M1x2 scale settings require scale_plane=LUT")
+    return plane, group, half, spelling
 
 
 def lut_span(table: bytes, packed) -> int:
@@ -955,17 +990,13 @@ class Manifest:
                 raise ManifestError(
                     "a unit whose ALPHABET table is shared keeps an empty ALPHABET plane; "
                     f"this one declares {'none' if alphabet is None else alphabet.element_count}")
-        # K32 is the plane, not a parameter of it: the E8M0 word scales the
-        # 32 weights OCP MXFP8 names, and a reader that accepted another
-        # group would decode a tile no block-scaled kernel reads.  Bound at
-        # read as well as at write, because a manifest is bytes.
-        if (self.scale_plane.kind is ScalePlaneKind.MX
-                and self.geometry.group_weights != GROUP_WEIGHTS):
-            raise ManifestError(
-                f"an MX scale plane is one E8M0 word per {GROUP_WEIGHTS} "
-                f"weights (OCP K32); this geometry declares group_weights "
-                f"{self.geometry.group_weights}"
-            )
+        if self.scale_plane.kind is ScalePlaneKind.MX:
+            try:
+                k = require_mx_scale_group_k(self.geometry.group_weights)
+            except GrammarError as exc:
+                raise ManifestError(f"geometry.group_weights: {exc}") from exc
+            if self.geometry.columns % k or (self.shard and self.shard.col_offset % k):
+                raise ManifestError(f"MX columns and shard.col_offset must be multiples of {k}")
 
         kinds = [plane.kind for plane in self.planes]
         if len(set(kinds)) != len(kinds):

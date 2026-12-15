@@ -173,7 +173,10 @@ def test_the_validator_speaks_both_dialects_it_compares():
     from tessera.serving.scheme import ROUTES
 
     assert _ATTESTED_WIRE_BODY == {spelling: kind.name for kind, spelling in RECIPE_BODY.items()}
-    assert _ATTESTED_WIRE_PLANE == {spelling: kind.name for kind, spelling in RECIPE_PLANE.items()}
+    # MX is the only checkpoint plane outside the v89 serving contract.
+    planes = {spelling: kind.name for kind, spelling in RECIPE_PLANE.items()}
+    assert planes.pop("mx") == "MX"
+    assert planes == _ATTESTED_WIRE_PLANE
     for route in ROUTES.values():
         assert route["body"] in set(_ATTESTED_WIRE_BODY.values())
         assert route["plane"] in set(_ATTESTED_WIRE_PLANE.values())

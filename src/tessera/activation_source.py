@@ -594,8 +594,9 @@ def _coerce_refit_objective(obj, field: str):
             f"an empty {field} map names no plane, so every export "
             "through it would refuse; pass an objective string instead")
     _check_plane_keys(items, field)
-    for value in items.values():
-        _check_refit_objective(value)
+    for plane, value in items.items():
+        if plane != "mx" or value != "diagonal":
+            _check_refit_objective(value)
     return MappingProxyType(items)
 
 
@@ -890,7 +891,7 @@ class ActivationSource:
         say which plane it is encoding on cannot be served a default, because
         the two measured answers disagree.
 
-        A plane the map does not name is refused rather than defaulted: every
+        Outside the default map, a missing plane is refused. Every
         refit runs under *some* objective, so there is no neutral value to
         fall back to, and another plane's entry is a measurement made
         somewhere else.  ``gauss_seidel_for`` reads an unnamed plane the other
@@ -900,6 +901,9 @@ class ActivationSource:
             return obj
         key = ActivationSource._plane_key(
             scale_plane, "a per-plane refit objective")
+        # Keep the legacy capture and cache settings unchanged.
+        if key == "mx" and obj == DEFAULT_REFIT_OBJECTIVE:
+            return "diagonal"
         if key not in obj:
             raise GrammarError(
                 f"no refit objective for the {key!r} scale plane in {dict(obj)!r}. "
@@ -1018,6 +1022,8 @@ class ActivationSource:
         for field, choice in objectives:
             if choice == "hessian":
                 kwargs[field] = H_reg
+            elif choice == "diagonal":
+                kwargs[field] = hessian_diag.clone() if held else hessian_diag
             elif choice not in (None, "plain"):
                 if diagonal is None:
                     h = H_reg.diagonal()
