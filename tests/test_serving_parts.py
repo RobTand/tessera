@@ -1898,10 +1898,11 @@ def test_a_release_partition_export_hashes_each_output_once(tmp_path, monkeypatc
             "--partition-runtime-image", "test/image@sha256:" + "b" * 64, flag])
         exporter.main()
         part = json.loads((out / "tessera_serving_manifest.json").read_text())["export_partition"]
-        assert part["output_sha256"] == {"model.safetensors": parts.sha256_file(out / "model.safetensors")}
+        assert hashed.count(out / "model.safetensors") == 1, hashed
+        digest = hashlib.sha256((out / "model.safetensors").read_bytes()).hexdigest()
+        assert part["output_sha256"] == {"model.safetensors": digest}
         assert "output_sizes" not in part and "file_digest" not in part["identity"]["source"]
         assert part["identity"]["options"]["verify_digests"] is True
-        assert hashed.count(out / "model.safetensors") == 1, hashed
         monkeypatch.undo()
         paths.append(out)
     shard = paths[1] / "model.safetensors"
