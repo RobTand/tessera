@@ -505,7 +505,6 @@ def test_cached_export_reads_the_source_shard_itself(tmp_path, monkeypatch, dens
 def _source_shards(tmp_path, monkeypatch, count=3, fail_first=()):
     """``count`` one-tensor shards, a staging spy, and a read error for each stage named in ``fail_first``."""
     import errno
-    import hashlib
     import threading
 
     src = tmp_path / "src"
@@ -513,7 +512,8 @@ def _source_shards(tmp_path, monkeypatch, count=3, fail_first=()):
     names = [f"model-{index}.safetensors" for index in range(count)]
     for index, name in enumerate(names):
         save_file({"w": torch.full((4,), float(index))}, src / name)
-    digests = {name: hashlib.sha256((src / name).read_bytes()).hexdigest() for name in names}
+    # What the pass that read each shard stamped (tessera#3157): its identity, not its digest.
+    stamps = {name: export_serving._file_identity(os.stat(src / name)) for name in names}
     started = {name: threading.Event() for name in names}
     failing = list(fail_first)
     stage = export_serving.VerifiedShards._stage
@@ -526,20 +526,21 @@ def _source_shards(tmp_path, monkeypatch, count=3, fail_first=()):
         return stage(self, shard)
 
     monkeypatch.setattr(export_serving.VerifiedShards, "_stage", observed)
-    return src, names, digests, started
+    return src, names, stamps, started
 
 
-def _verified(src, names, digests, ahead_bytes, order=None):
-    return export_serving.VerifiedShards(src, digests, dict.fromkeys(names, {"w": (4,)}),
-                                         order=names if order is None else order, ahead_bytes=ahead_bytes)
+def _verified(src, names, stamps, ahead_bytes, order=None, **kwargs):
+    return export_serving.VerifiedShards(src, stamps, dict.fromkeys(names, {"w": (4,)}),
+                                         order=names if order is None else order, ahead_bytes=ahead_bytes,
+                                         **kwargs)
 
 
 @pytest.mark.parametrize("change", ["in_place", "rename"])
 def test_a_source_that_moves_after_its_hash_is_refused(tmp_path, monkeypatch, change):
-    src, names, digests, _started = _source_shards(tmp_path, monkeypatch, count=1)
+    src, names, stamps, _started = _source_shards(tmp_path, monkeypatch, count=1)
     shard = src / names[0]
     os.utime(shard, ns=(10**18, 10**18))  # an old mtime, so a later write cannot share its clock tick
-    verified = _verified(src, names, digests, 0)
+    verified = _verified(src, names, stamps, 0)
     try:
         with verified.open(names[0]) as handle:
             if change == "in_place":
@@ -559,8 +560,8 @@ def test_a_source_that_moves_after_its_hash_is_refused(tmp_path, monkeypatch, ch
 
 
 def test_the_next_shards_stage_while_one_is_in_use(tmp_path, monkeypatch):
-    src, names, digests, started = _source_shards(tmp_path, monkeypatch)
-    verified = _verified(src, names, digests, (src / names[1]).stat().st_size)
+    src, names, stamps, started = _source_shards(tmp_path, monkeypatch)
+    verified = _verified(src, names, stamps, (src / names[1]).stat().st_size)
     try:
         with verified.open(names[0]) as handle:
             assert started[names[1]].wait(60) and not started[names[2]].is_set()
@@ -568,15 +569,15 @@ def test_the_next_shards_stage_while_one_is_in_use(tmp_path, monkeypatch):
         save_file({"w": torch.full((4,), 9.0)}, src / names[2])
         with verified.open(names[1]) as handle:
             assert handle.get_tensor("w").tolist() == [1.0] * 4
-        with pytest.raises(ValueError, match=f"source shard digest mismatch for {names[2]}"):
+        with pytest.raises(ValueError, match=f"source changed during export: .*{names[2]}"):
             verified.open(names[2])
     finally:
         verified.close()
 
 
 def test_staging_ahead_stays_in_its_window(tmp_path, monkeypatch):
-    src, names, digests, _started = _source_shards(tmp_path, monkeypatch)
-    verified = _verified(src, names, digests, (src / names[1]).stat().st_size - 1)
+    src, names, stamps, _started = _source_shards(tmp_path, monkeypatch)
+    verified = _verified(src, names, stamps, (src / names[1]).stat().st_size - 1)
     submit, submitted = verified._pool.submit, []
     verified._pool.submit = lambda stage, shard: (submitted.append(shard), submit(stage, shard))[1]
     try:
@@ -590,9 +591,9 @@ def test_staging_ahead_stays_in_its_window(tmp_path, monkeypatch):
 def test_a_failed_stage_is_never_kept(tmp_path, monkeypatch):
     # The stage ahead and the first open both meet a read error; the open after
     # it stages the shard.
-    src, names, digests, started = _source_shards(
+    src, names, stamps, started = _source_shards(
         tmp_path, monkeypatch, fail_first=["model-1.safetensors"] * 2)
-    verified = _verified(src, names, digests, (src / names[1]).stat().st_size)
+    verified = _verified(src, names, stamps, (src / names[1]).stat().st_size)
     try:
         verified.open(names[0]).__exit__(None, None, None)
         assert started[names[1]].wait(60)
@@ -605,9 +606,9 @@ def test_a_failed_stage_is_never_kept(tmp_path, monkeypatch):
 
 
 def test_a_missing_shard_refuses_at_its_own_open(tmp_path, monkeypatch):
-    src, names, digests, _started = _source_shards(tmp_path, monkeypatch, count=2)
+    src, names, stamps, _started = _source_shards(tmp_path, monkeypatch, count=2)
     order = [names[0], "model-gone.safetensors", names[1]]
-    verified = _verified(src, names, digests, 1 << 30, order=order)
+    verified = _verified(src, names, stamps, 1 << 30, order=order)
     try:
         with verified.open(names[0]) as handle:
             assert handle.get_tensor("w").tolist() == [0.0] * 4
@@ -615,6 +616,185 @@ def test_a_missing_shard_refuses_at_its_own_open(tmp_path, monkeypatch):
             verified.open(order[1])
     finally:
         verified.close()
+
+
+def test_staging_binds_the_stamp_and_hashes_no_payload(tmp_path, monkeypatch):
+    """tessera#3157: the pass that stamped a shard read it once; staging reads its header only."""
+    import types
+
+    src, names, stamps, _started = _source_shards(tmp_path, monkeypatch, count=1)
+
+    def refuse(*args):
+        raise AssertionError("staging hashed a source shard")
+
+    monkeypatch.setattr(export_serving, "hashlib", types.SimpleNamespace(sha256=refuse))
+    verified = _verified(src, names, stamps, 0)
+    try:
+        with verified.open(names[0]) as handle:
+            assert handle.get_tensor("w").tolist() == [0.0] * 4
+        verified.finish(names[0])
+    finally:
+        verified.close()
+
+
+@pytest.mark.parametrize("change", ["grown", "truncated", "reshaped"])
+def test_size_staging_refuses_a_shard_of_another_size_or_geometry(tmp_path, monkeypatch, change):
+    src, names, _stamps, _started = _source_shards(tmp_path, monkeypatch, count=1)
+    shard = src / names[0]
+    sizes = {names[0]: shard.stat().st_size}
+    raw = shard.read_bytes()
+    if change == "reshaped":
+        save_file({"w": torch.zeros(2, 2)}, shard)
+    else:
+        shard.write_bytes(raw + b"\0" if change == "grown" else raw[:-1])
+    verified = _verified(src, names, sizes, 0, stamp=export_serving._file_size)
+    try:
+        with pytest.raises(ValueError, match="source changed during export|geometry differs from planning"):
+            verified.open(names[0])
+    finally:
+        verified.close()
+
+
+def test_size_staging_accepts_the_shard_it_stamped(tmp_path, monkeypatch):
+    src, names, _stamps, _started = _source_shards(tmp_path, monkeypatch, count=2)
+    sizes = {name: (src / name).stat().st_size for name in names}
+    verified = _verified(src, names, sizes, 1 << 20, stamp=export_serving._file_size)
+    try:
+        for index, name in enumerate(names):
+            with verified.open(name) as handle:
+                assert handle.get_tensor("w").tolist() == [float(index)] * 4
+            verified.finish(name)
+    finally:
+        verified.close()
+
+
+def test_the_shard_writer_overlaps_and_holds_at_most_two_payloads(tmp_path, monkeypatch):
+    """tessera#3157: the loop runs on while a shard is written, and a third waits for the first."""
+    import threading
+    import weakref
+
+    entered = [threading.Event() for _ in range(3)]
+    release = [threading.Event() for _ in range(3)]
+    log, refs = [], []
+
+    def save(payload, destination):
+        index = int(destination.name.split(".")[0])
+        entered[index].set()
+        assert release[index].wait(60)
+        save_file(payload, destination)
+        log.append(f"saved {index}")
+
+    def payload(index):
+        value = torch.full((4,), float(index))
+        refs.append(weakref.ref(value))
+        return {"w": value}
+
+    monkeypatch.setattr(export_serving, "save_serving_shard", save)
+    with export_serving.AsyncShardWriter(max_in_flight=2) as writer:
+        writer.submit(payload(0), tmp_path / "0.safetensors")
+        writer.submit(payload(1), tmp_path / "1.safetensors")
+        assert entered[0].wait(60)
+        third = threading.Thread(target=lambda: (writer.submit(payload(2), tmp_path / "2.safetensors"),
+                                                 log.append("submitted 2")))
+        third.start()
+        release[0].set()
+        assert entered[1].wait(60)
+        third.join(60)
+        assert not third.is_alive()
+        assert refs[0]() is None  # the written payload is released, not held to the end
+        release[1].set()
+        release[2].set()
+    assert log.index("saved 0") < log.index("submitted 2")
+    assert [load_file(tmp_path / f"{index}.safetensors")["w"].tolist() for index in range(3)] == [
+        [float(index)] * 4 for index in range(3)]
+    assert [ref() for ref in refs] == [None] * 3
+    assert writer.written == {tmp_path / f"{index}.safetensors": ((tmp_path / f"{index}.safetensors").stat().st_size, None)
+                              for index in range(3)}
+
+
+def test_a_failed_shard_write_refuses_the_next_submit_and_the_flush(tmp_path, monkeypatch):
+    import errno
+
+    def save(payload, destination):
+        if destination.name == "0.safetensors":
+            raise OSError(errno.ENOSPC, "No space left on device")
+        save_file(payload, destination)
+
+    monkeypatch.setattr(export_serving, "save_serving_shard", save)
+    with pytest.raises(OSError, match="No space left on device"):
+        with export_serving.AsyncShardWriter(max_in_flight=1) as writer:
+            writer.submit({"w": torch.zeros(4)}, tmp_path / "0.safetensors")
+            writer.submit({"w": torch.zeros(4)}, tmp_path / "1.safetensors")
+    assert not (tmp_path / "1.safetensors").exists()
+    with pytest.raises(OSError, match="No space left on device"):
+        with export_serving.AsyncShardWriter() as writer:
+            writer.submit({"w": torch.zeros(4)}, tmp_path / "0.safetensors")
+            writer.flush()
+
+
+def test_a_release_shard_writer_hashes_the_shard_it_wrote(tmp_path):
+    import hashlib
+
+    with export_serving.AsyncShardWriter(sha256=True) as writer:
+        writer.submit({"w": torch.ones(4)}, tmp_path / "model.safetensors")
+    raw = (tmp_path / "model.safetensors").read_bytes()
+    assert writer.written == {tmp_path / "model.safetensors": (len(raw), hashlib.sha256(raw).hexdigest())}
+
+
+def test_an_export_writes_shards_off_its_main_thread_and_publishes_nothing_after_a_failed_write(
+        tmp_path, monkeypatch, dense_only):
+    import errno
+    import threading
+
+    _, _, run = dense_only
+    on_main, save = [], export_serving.save_serving_shard
+
+    def observed(payload, destination):
+        on_main.append(threading.current_thread() is threading.main_thread())
+        return save(payload, destination)
+
+    monkeypatch.setattr(export_serving, "save_serving_shard", observed)
+    run(tmp_path / "out")
+    assert on_main == [False]
+
+    def failed(payload, destination):
+        raise OSError(errno.EIO, "Input/output error")
+
+    monkeypatch.setattr(export_serving, "save_serving_shard", failed)
+    with pytest.raises(OSError, match="Input/output error"):
+        run(tmp_path / "failed")
+    assert not [name for name in ("model.safetensors.index.json", "tessera_serving_manifest.json", "config.json")
+                if (tmp_path / "failed" / name).exists()]
+
+
+def test_a_dense_cache_takes_the_digest_mode_of_its_export(tmp_path, monkeypatch, dense_only):
+    """tessera#3157: a default dense cache binds sizes and meta identities, digests no tensor,
+    serves a default export and is refused by a release one; a release cache binds sha256."""
+    from tessera import tensor_digest
+
+    _, _, run = dense_only
+
+    def refuse(value):
+        raise AssertionError("an internal export digested a tensor")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(tensor_digest, "digest_host_tensor", refuse)
+        run(tmp_path / "fast", "--encode-dense-only")
+        run(tmp_path / "fast-packed", "--dense-cache", tmp_path / "fast" / "manifest.json")
+    fast = _read(tmp_path / "fast" / "manifest.json")
+    assert fast["source"]["file_digest"] == "st_size"
+    assert {record["identity"]["source"]["algorithm"] for record in fast["units"].values()} == {
+        tensor_digest.FAST_ALGORITHM}
+    with pytest.raises(SystemExit, match="--verify-digests.*binds its source by size"):
+        run(tmp_path / "refused", "--dense-cache", tmp_path / "fast" / "manifest.json", "--verify-digests")
+    run(tmp_path / "release", "--encode-dense-only", "--verify-digests")
+    release = _read(tmp_path / "release" / "manifest.json")
+    assert "file_digest" not in release["source"]
+    assert {record["identity"]["source"]["algorithm"] for record in release["units"].values()} == {
+        tensor_digest.ALGORITHM}
+    run(tmp_path / "release-packed", "--dense-cache", tmp_path / "release" / "manifest.json")
+    assert ((tmp_path / "release-packed" / "model.safetensors").read_bytes()
+            == (tmp_path / "fast-packed" / "model.safetensors").read_bytes())
 
 
 class _Handle:
