@@ -735,3 +735,28 @@ def test_swap_vocab_accepts_default_cuda_export_without_target_platform(tmp_path
 def test_cuda_fp4_registration_runs_before_vllm_stubs(_register_cuda_fp4_op, runtime_modules):
     assert _register_cuda_fp4_op is False
     assert "vllm" in sys.modules and getattr(sys.modules["vllm"], "__file__", None) is None
+
+
+def test_mx_tied_vocab_price(tmp_path, monkeypatch):
+    encode = export_serving.encode_linear_planes
+    monkeypatch.setattr(export_serving, "encode_linear_planes", lambda *a, **kw: encode(*a, **kw, scale_refit=0))
+    records = []
+    for width in (None, 128):
+        root = tmp_path / str(width)
+        root.mkdir()
+        spec = CHOICES[3] if width is None else dict(CHOICES[3], scale_group_k=width)
+        _, out = export_checkpoint(root, monkeypatch, spec, "sm_121")
+        record = json.loads((out / "tessera_serving_manifest.json").read_text())["modules"][OWNER]
+        records.append(record)
+        side = json.loads((out / "config.json").read_text())["quantization_config"]["config_groups"]
+        scheme, = [g["scheme"] for g in side.values() if OWNER in g["targets"]]
+        assert scheme["plane"] == ("MX" if width else "CHANNEL")
+        assert scheme.get("scale_group_k") == record["roles"][0].get("scale_group_k") == width
+        member, = parse_fused(load_file(out / "model.safetensors")[WIRE].numpy().tobytes())
+        meta = export_serving.parse_unit_metadata(inline_unit(out, member))
+        assert meta.manifest.scale_plane.kind.name == scheme["plane"]
+        if width:
+            assert meta.manifest.geometry.group_weights == width
+    channel, mx = records
+    assert mx["resident_bytes_resident_mode"] == channel["resident_bytes_resident_mode"] - 128 * (4 - 2)
+    assert mx["resident_bytes_by_rank"] == [b - 64 * (4 - 2) for b in channel["resident_bytes_by_rank"]]

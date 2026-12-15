@@ -1179,3 +1179,19 @@ def test_a_merge_accepts_a_pre_2747_qwen4_part_and_refuses_disagreeing_parts():
     assert serving_parts.merged_mtp_draft_layers(glm, [1]) == 1
     with pytest.raises(ValueError, match="MTP draft depths"):
         serving_parts.merged_mtp_draft_layers(glm, [0])
+
+
+def test_mx_t2_price():
+    layouts = [dict(expert=0, group=group, projection=p, rows=256, cols=256, window_bits=14, rates=(4,) * 256)
+               for group, names in MOE_GROUP_PROJECTIONS.items() for p in names]
+    cls = dict(start=0, end=1, q256={"w13": [1024, 1024], "w2": [1024]})
+    price = partial(export.routed_stack_resident_bytes, "TESSERA_FP8", 1, layouts,
+                    expert_classes=[cls], native_library="tessera_regdirect_routed", activation_contract=export.FP8_T2)
+    channel, overhead = price()
+    cls["scale_group_k"] = {"w13": [128, 128], "w2": [256]}
+    for layout in layouts:
+        layout["scale_group_k"] = cls["scale_group_k"][layout["group"]][0]
+    assert price() == (channel - 3 * 256 * 4 + 256 * (2 + 2 + 1), overhead)
+    layouts[0]["scale_group_k"] = 32
+    with pytest.raises(ValueError, match="scale_group_k"):
+        price()
