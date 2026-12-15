@@ -1482,6 +1482,10 @@ def test_mx_serving_export(tmp_path, monkeypatch, cpu_trellis_patch, batch, ks):
     assert [c["scale_group_k"] for c in record["expert_classes"]] == [
         {"w13": [k, k], "w2": [128]} for k in ks]
     assert schemes[dense]["scale_group_k"] == modules[dense]["roles"][0]["scale_group_k"] == 128
+    weight = tensors[dense + ".weight"]
+    recipe = export.cached_input_identity(None, weight, dense + ".weight", None, E4M3_GRID, 1024,
+                                          scale_group_k=128, scale_refit=0)["recipe"]
+    assert recipe["plane"] == "mx" and recipe["scale_group_k"] == 128
     validate_explicit_plan(plan, modules, groups)
     for target in (dense, STACK):
         assert schemes[target]["plane"] == "MX"
@@ -1511,6 +1515,7 @@ def test_mx_serving_export(tmp_path, monkeypatch, cpu_trellis_patch, batch, ks):
 def _check_mx_rank_bytes(monkeypatch, scheme, record, payload, tables, ks):
     from tessera import routed_fused as rf
     from tessera.expert_parallel import ep_declared_slots, ep_slice_expert_classes
+    from tessera.planes import PlaneKind
     from tessera.serving import moe_route
     from tessera.serving.residency import resident_storage_bytes
     from tessera.unit_codec import served_table_sha256
@@ -1520,7 +1525,7 @@ def _check_mx_rank_bytes(monkeypatch, scheme, record, payload, tables, ks):
     declared = validate_tessera_moe_scheme(scheme, STACK, platform="sm_121")
     ids, classes = declared["expert_ids"], declared["expert_classes"]
     library = declared["native_library"]
-    layouts, wires = [], {}
+    layouts, wires, scales = [], {}, {}
     for role in record["roles"]:
         slot, name = role["storage_expert"], role["role"]
         group, index = {"gate_proj": ("w13", 0), "up_proj": ("w13", 1), "down_proj": ("w2", 0)}[name]
@@ -1529,6 +1534,8 @@ def _check_mx_rank_bytes(monkeypatch, scheme, record, payload, tables, ks):
                                         scale_group_k=classes[slot]["scale_group_k"][group])[index]
         (_, parsed), = moe_route._compact_role_units(wire.numpy().tobytes(), desc, STACK, "cpu", tables)
         meta = parsed.metadata
+        scales[name, slot] = torch.frombuffer(bytearray(meta.chunks[PlaneKind.SCALE_BASE]),
+                                                dtype=torch.uint8).reshape(meta.rows, -1)
         layouts.append(dict(expert=slot, group=group, projection=name, rows=meta.rows, cols=meta.columns,
                             rates=tuple(meta.rates), window_bits=meta.manifest.window_bits,
                             scale_group_k=meta.manifest.geometry.group_weights, table_sha256=served_table_sha256(meta)))
@@ -1549,13 +1556,17 @@ def _check_mx_rank_bytes(monkeypatch, scheme, record, payload, tables, ks):
         parts = (owner.gate, owner.up, owner.down)
         assert before + sum(p.word_off.nbytes + p.run_off.nbytes for p in parts) == owner.resident_bytes()
         held = []
-        for part, widths in zip(parts, ([ks[i] for i in slots], [ks[i] for i in slots], [128] * n)):
+        for name, part in zip(("gate_proj", "up_proj", "down_proj"), parts):
+            down = name == "down_proj"
+            widths = [128] * n if down else [ks[i] for i in slots]
             size = sum(part.rows * (part.cols // k) for k in widths)
             mixed = len(set(widths)) > 1
             assert part.scale_all.numel() == 0 and part.scale_group_k == widths[0]
             assert part.expert_scale_group_ks == (tuple(widths) if mixed else None)
             assert part.mx_scale_all.shape == ((size,) if mixed else (n, size // n))
             assert part.mx_scale_all.untyped_storage().nbytes() == size
+            expected = [scales[name, i].chunk(tp, dim=int(down))[-1].reshape(-1) for i in slots]
+            assert torch.equal(part.mx_scale_all.flatten(), torch.cat(expected))
             with pytest.raises(GrammarError, match="MX"):
                 part(None, None, None)
             held.extend((part.words_all, part.init_all, part.has_init, part.mx_scale_all))

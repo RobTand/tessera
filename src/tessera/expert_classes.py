@@ -9,7 +9,10 @@ import re
 from collections.abc import Mapping
 
 from .e2m1_scale_groups import E2M1_SCALE_GROUPS
+from .manifest import MX_SCALE_GROUP_KS
 from .structure import MOE_GROUP_ROLES
+
+_CLASS_WIDTHS = tuple(sorted(set(E2M1_SCALE_GROUPS).union(MX_SCALE_GROUP_KS)))
 
 _OPTIONAL_PROFILES = ("table_keys", "scale_group_k")
 
@@ -46,8 +49,8 @@ def _profile(values, field, target):
                 raise ValueError(f"{target}: table_keys.{group} requires lowercase SHA-256 hex digests")
             result[group] = list(row)
         elif field == "scale_group_k":
-            if any(type(k) is not int or k not in E2M1_SCALE_GROUPS for k in row):
-                raise ValueError(f"{target}: scale_group_k.{group} requires integers in {E2M1_SCALE_GROUPS}")
+            if any(type(k) is not int or k not in _CLASS_WIDTHS for k in row):
+                raise ValueError(f"{target}: scale_group_k.{group} requires integers in {_CLASS_WIDTHS}")
             if group == "w13" and row[0] != row[1]:
                 raise ValueError(f"{target}: scale_group_k.w13 must match for gate and up, got {row}")
             result[group] = list(row)

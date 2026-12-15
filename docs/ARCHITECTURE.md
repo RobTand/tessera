@@ -10388,7 +10388,9 @@ all experts must use the same width for a given projection.
 one width or a flat array for different widths. The flat array joins
 expert planes in storage order without padding. Python holds the widths.
 The FP32 scale tensors are empty. Dense MX also omits the second row
-scale buffer. No compressed-tensors stock twin represents this plane.
+scale buffer. A tied vocabulary holds one plane for both operations.
+The two-term routed price replaces each FP32 row scale with the actual
+block bytes. No compressed-tensors stock twin represents this plane.
 
 Gate C compares MX with CHANNEL at fixed body rates or matched body plus
 scale rates. It charges CHANNEL at `32 * 256 // cols` and MX at

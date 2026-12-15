@@ -539,6 +539,7 @@ ts_py_library(
         ":__init__",
         ":e2m1_scale_groups",
         ":grammar",
+        ":manifest",
         ":structure",
     ],
 )

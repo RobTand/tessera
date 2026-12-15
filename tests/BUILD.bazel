@@ -7916,6 +7916,7 @@ ts_py_library(
         "//src/tessera:fused",
         "//src/tessera:moe_execution",
         "//src/tessera:moe_layout",
+        "//src/tessera:planes",
         "//src/tessera:routed_fused",
         "//src/tessera:serving/__init__",
         "//src/tessera:serving/contract",

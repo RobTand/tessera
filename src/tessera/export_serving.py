@@ -201,7 +201,8 @@ from tessera.serving.scheme import (  # noqa: E402
     MOE_SOURCE_OUT_FIRST_CHUNKED, MOE_SOURCE_UNPACKED,
     attested_cells, checked_activation_map, dense_scale_groups, require_mx_classes,
     refuse_a_family_with_no_expert_route, refuse_unserveable_wire,
-    require_head_admission, require_head_source_shape, require_lane_compatibility, validate_tessera_moe_scheme)
+    require_head_admission, require_head_source_shape, require_lane_compatibility,
+    validate_tessera_moe_scheme, validate_tessera_scheme)
 from tessera.stock import (  # noqa: E402
     FLOAT_QUANTIZED, MIXED_PRECISION, NVFP4_PACK_QUANTIZED, materialize_stock,
     _po2, require_untransformed, share_global, stock_bytes, vllm_fp4_predicate)
@@ -209,7 +210,7 @@ from tessera.shared_alphabet import SIDECAR_NAME, checkpoint_sidecar, stored_uni
 from tessera.unit_artifact import parse_unit_artifact  # noqa: E402
 from tessera.unit_codec import parse_unit_metadata, served_table_sha256  # noqa: E402
 from tessera.checkpoint_identity import read_serving_manifest, sha256_files, unique_json_pairs  # noqa: E402
-from tessera.resident_pricing import dense_fused_roles_eligible, mx_scale_bytes, pricing_backend
+from tessera.resident_pricing import dense_fused_roles_eligible, mx_scale_bytes, pricing_backend  # noqa: E402
 from tessera.manifest import ScalePlaneKind  # noqa: E402
 from tessera.serving_parts import (  # noqa: E402
     _leaf, BODY_LAYER, RDNA_TILE_ROWS, SCHEMA as PART_SCHEMA, dense_resident_bytes_resident_mode,
@@ -1790,10 +1791,16 @@ def _mx_layout(manifest):
     return {}
 
 
+def _fragment_scale_delta(layout):
+    """The register-direct price includes one FP32 scale per output row."""
+    k = layout.get("scale_group_k")
+    return 0 if k is None else mx_scale_bytes(layout["rows"], layout["cols"], k) - 4 * layout["rows"]
+
+
 def _routed_unit_bytes(family, layout, activation_contract=None, *, backend: str = "cuda"):
     if activation_contract == FP8_T2:
         from tessera.fragment_geometry import regdirect_unit_bytes
-        return regdirect_unit_bytes(layout, backend=backend)
+        return regdirect_unit_bytes(layout, backend=backend) + _fragment_scale_delta(layout)
     from tessera.window_geometry import TILE_ROWS
 
     return routed_window_unit_resident_bytes(
@@ -1880,6 +1887,22 @@ def routed_stack_resident_bytes(family: str, experts: int, layouts, *,
                                             ("activation_contract", activation_contract)) if value is not None}
     module_activation_contract(family, fields, "routed stack")
     routed_native_library(family, fields, "routed stack")
+    from tessera.expert_classes import normalize_expert_classes
+
+    if family == FP8 and layouts:
+        layouts = tuple(layouts)
+        if any("scale_group_k" in c for c in expert_classes or ()) or any("scale_group_k" in p for p in layouts):
+            classes = normalize_expert_classes(expert_classes, experts)
+            widths = [c.get("scale_group_k", {}) for c in classes for _ in range(c["start"], c["end"])]
+            for part in layouts:
+                group = part["group"]
+                i = MOE_GROUP_PROJECTIONS[group].index(part["projection"])
+                k = part.get("scale_group_k")
+                if type(k) is not int or group not in widths[part["expert"]] or widths[part["expert"]][group][i] != k:
+                    raise ValueError("layout scale_group_k differs from expert_classes")
+            if is_rdna_pricing_backend(backend):
+                gate = next(p for p in layouts if p["group"] == "w13")
+                require_mx_classes(classes, gate["cols"], gate["rows"], "routed stack", backend)
     if family == NVFP4 and not is_rdna_pricing_backend(backend):
         return _e2m1_stack_resident_bytes(
             experts, layouts, expert_classes=expert_classes, activation_contract=activation_contract,
@@ -1910,9 +1933,9 @@ def routed_stack_resident_bytes(family: str, experts: int, layouts, *,
     if activation_contract == FP8_T2:
         from tessera.fragment_geometry import regdirect_stack_resident_bytes
 
-        return regdirect_stack_resident_bytes(experts, layouts, tp_size=tp_size, tp_rank=tp_rank, backend=backend)
-    from tessera.expert_classes import normalize_expert_classes
-
+        units, stack = regdirect_stack_resident_bytes(
+            experts, layouts, tp_size=tp_size, tp_rank=tp_rank, backend=backend)
+        return units + sum(map(_fragment_scale_delta, layouts)), stack
     classes = normalize_expert_classes(expert_classes, experts)
     if not layouts:
         return 0, 0
@@ -1967,6 +1990,9 @@ def reprice_routed_tables(manifest: dict, read_wire, *, shared_tables=None) -> d
             raise ValueError(f"{name}: manifest grid {record['grid']!r} belongs to family "
                              f"{family_for(grid)!r}, not {record['family']!r}")
         classes = normalize_expert_classes(record["expert_classes"], record["experts"])
+        if record["family"] == FP8 and "scale_group_k" in classes[0]:
+            for token in (manifest.get("target_platform"), *record.get("activation_operators", ())):
+                require_mx_classes(classes, record["hidden_size"], record["intermediate_size"], name, token)
         if record["family"] in (FP8, BF16):
             w13_cols = (int(record["hidden_size"]) if "hidden_size" in record
                         else next((int(r["cols"]) for r in record["roles"] if r["group"] == "w13"), None))
@@ -3138,6 +3164,44 @@ def encode_dense_role(weight, tensor, name, grid, q256, *, activation, device, v
         channel_sigma=recipe.channel_sigma, verify=verify, **extra)
 
 
+def _encode_mx_vocab(weight, plan, k, *, fit_tp, verify, shared_tables):
+    """One tied wire backs both the vocabulary gather and the output projection."""
+    from tessera.window_geometry import TILE_ROWS
+
+    rows, cols = weight.shape
+    role = "embed_tokens"
+    fields = dict(family=FP8, grid=plan.grid.name, q256=plan.q256, activation_contract=plan.operator)
+    common = dict(fields, structure=plan.structure, tp_axis="column", rows=rows, plane="MX")
+    if plan.activation_operators:
+        common["activation_operators"] = plan.activation_operators
+    dense_scale_groups(dict(common, scale_group_k=k), cols, 1, platform=plan.platform)
+    exported, unit, _ = encode_dense_role(weight, plan.weight_name, plan.weight_name, plan.grid, plan.q256,
+                                          activation=None, device=weight.device, verify=verify, scale_group_k=k)
+    meta = parse_unit_metadata(exported.blob)
+    member = stored_unit(exported.blob, meta.body, shared_tables)
+    blob = pack_fused([(role, rows, member)])
+    scheme = dict(common, columns=cols, body=meta.body.name, roles=[[role, rows]], wire_bytes=len(blob),
+                  scale_group_k=k)
+    if plan.native_library is not None:
+        scheme["native_library"] = plan.native_library
+    validate_tessera_scheme(scheme, plan.owner, platform=plan.platform)
+    layout = dict(cols=cols, rates=unit.rates, window_bits=unit.window_bits, **_mx_layout(meta.manifest),
+                  tile_rows=TILE_ROWS if plan.backend == "cuda" else RDNA_TILE_ROWS)
+
+    def price(count):
+        return dense_resident_bytes_resident_mode(
+            FP8, count, cols, native_roles=[dict(layout, rows=count)], backend=plan.backend, tied_vocab=True,
+            activation_contract=plan.operator, native_library=plan.native_library if plan.backend == "cuda" else None)
+
+    entry = dict(fields, role=role, tensor=plan.weight_name, rows=rows, cols=cols, **_mx_layout(meta.manifest),
+                 blob_bytes=len(member), wire_bytes=exported.exact_bytes, wire_bpp=float(exported.bpp))
+    # plan_embedding has checked that the tied ranks are equal and unpadded.
+    record = dict(common, cols=cols, roles=[entry], container_bytes=len(blob), checkpoint_tensor_bytes=len(blob),
+                  wire_bytes=exported.exact_bytes, resident_bytes_resident_mode=price(rows),
+                  resident_bytes_by_rank=[price(rows // fit_tp)] * fit_tp)
+    return torch.frombuffer(bytearray(blob), dtype=torch.uint8), scheme, record, None
+
+
 def sync_directory(path):
     fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
     try:
@@ -3672,7 +3736,7 @@ def _main(resources):
                          "checkpoint's shared WINDOW tables (tessera#2934), and an exported shard "
                          "keeps its source name; rename the source shard")
     source_tensor_names = {name for names in shards.values() for name in names}
-    embedding = None
+    embedding = embedding_k = None
     selected_embeddings = [name for name in sorted(selected_names) if is_embedding_weight(name)]
     if len(selected_embeddings) > 1:
         raise SystemExit(f"multiple embedding targets selected: {selected_embeddings}")
@@ -3687,6 +3751,10 @@ def _main(resources):
                                            platform=args.target_platform, weight_name=embedding_weight)
             except (ValueError, GrammarError) as exc:
                 raise SystemExit(f"{embedding_weight}: {exc}") from exc
+            if choice["grid"] == "E4M3" and "scale_group_k" in choice:
+                if embedding.structure != "tied_vocab" or args.stock_twin is not None:
+                    raise SystemExit(f"{embedding_weight}: MX requires tied_vocab without --stock-twin")
+                embedding_k = choice["scale_group_k"]
             if embedding.structure == "tied_vocab" and (args.partition or cached_export or required_lanes):
                 raise SystemExit(f"{embedding_weight}: tied_vocab does not support --partition, "
                                  "--cached-units, --cached-expert-units or --require-lane")
@@ -4169,6 +4237,8 @@ def _main(resources):
                 reason = e2m1_shape_reason(part.rows, part_cols)
                 if reason is not None:
                     raise SystemExit(f"{module} role {part.role}: {reason}")
+        if plan[members[0]][0].name == "E4M3" and members[0] in dense_widths:
+            axis = module_axes[module]
         if axis is not None and args.fit_tp_size > 1:
             bindings = _activation_bindings(dense_activations[members[0]], args.target_platform)
             for token, operator in bindings.items():
@@ -4797,7 +4867,11 @@ def _main(resources):
                 if embedding is not None and name == embedding.weight_name:
                     module = module_of(name)
                     try:
-                        if cached_embedding:
+                        if embedding_k is not None:
+                            blob, scheme, record, reference = _encode_mx_vocab(
+                                tensor.to(args.device), embedding, embedding_k, fit_tp=args.fit_tp_size,
+                                verify=not args.no_verify, shared_tables=shared_tables)
+                        elif cached_embedding:
                             producer = producer_for(embedding.owner)
                             expected = input_identity(producer, tensor, name, None, embedding.grid, embedding.q256)
                             raw, receipt, observed = intake.take(None, name, embedding.owner)
@@ -4813,7 +4887,7 @@ def _main(resources):
                                 tensor.to(args.device), embedding, verify=not args.no_verify,
                                 fit_tp=args.fit_tp_size, stock_twin=twin is not None, input_global_scale=embedding_scale,
                                 shared_tables=shared_tables)
-                    except GrammarError as exc:
+                    except (GrammarError, ValueError) as exc:
                         raise SystemExit(f"{embedding.weight_name}: {exc}") from exc
                     shard_payload[module + ".wire_bytes"] = blob
                     if embedding_scale is not None:

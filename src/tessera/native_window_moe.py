@@ -38,9 +38,8 @@ layer's; this adapter returns the routed-expert result ``[T, rows]`` bf16.
 """
 from __future__ import annotations
 
-from itertools import accumulate
-
 import dataclasses
+from itertools import accumulate
 from typing import Sequence
 
 import torch
@@ -435,9 +434,12 @@ class WindowUnitAxis:
                 raise GrammarError("a window axis cannot mix CHANNEL and MX")
         if ks := self._scale_group_ks.get(part):
             k = ks[expert]
-            if ((unit.half != k or scale_group_reason(unit.cols, unit.half)
-                 or unit.scale_plane.numel() != unit.rows * (unit.cols // k) // 2)
-                    if lut_unit else unit.scale_group_k != k):
+            if lut_unit:
+                mismatch = (unit.half != k or scale_group_reason(unit.cols, unit.half)
+                            or unit.scale_plane.numel() != unit.rows * (unit.cols // k) // 2)
+            else:
+                mismatch = unit.scale_group_k != k
+            if mismatch:
                 raise GrammarError(f"{part} expert {expert}: scale plane disagrees with scale_group_k={k}")
         slot = self._slots.get(part) or self._alloc(part, unit)
         rep = unit.rep

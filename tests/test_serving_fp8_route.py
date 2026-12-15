@@ -512,6 +512,8 @@ def test_mx_compact_role_cuts_and_binding():
         wire = roles[0][1]
         full = prepare_window_compact(wire, device="cpu")
         if not k:
+            legacy, _, _ = encode_linear_planes(weight, name="x.weight", grid=E4M3_GRID, q256=1024, scale_refit=0)
+            assert encoded.blob == legacy.blob
             axis.put("weight", i, full)
             continue
         assert full.scale.numel() == 0 and full.scale_group_k == k

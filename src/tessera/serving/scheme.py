@@ -1038,6 +1038,8 @@ def checked_activation_map(family, fields, target, contract=None):
 
 
 def _mx_widths(platform):
+    if platform is None:
+        return MX_SCALE_GROUP_KS
     return MX_BLACKWELL_TIER_KS if mx_tier(platform) == "blackwell" else MX_FP8_TIER_KS
 
 
@@ -1102,6 +1104,8 @@ def validate_tessera_scheme(scheme: Mapping, target: str, *, lm_head: bool = Fal
         checked_activation_map(family, scheme, target)
     declared["activation_contract"] = module_activation_contract(family, scheme, target, platform=platform)
     if declared["plane"] == "MX":
+        if structure == STRUCTURE_EMBEDDING:
+            raise ValueError(f"{target}: embedding_gather cannot execute E4M3 MX")
         widths = dense_scale_groups(scheme, declared["columns"], len(declared["roles"]), platform=platform)
         declared.update(role_scale_group_k=widths, scale_group_k=widths[0] if len(set(widths)) == 1 else widths)
     elif family == TESSERA_FP8 and "scale_group_k" in scheme:
@@ -1459,6 +1463,8 @@ def parse_compact_blob_for_scheme(blob: bytes, scheme: Mapping, target: str,
     function and the module stays torch-free at import.)
     """
     declared = validate_tessera_scheme(scheme, target, lm_head=lm_head, platform=platform)
+    if declared["structure"] == STRUCTURE_TIED_VOCAB and declared["plane"] == "MX" and str(device).startswith("cuda"):
+        raise ValueError(f"{target}: the tied vocabulary launcher cannot execute E4M3 MX")
     return _parse_container(blob, declared, target, device, declared["wire_bytes"], compact=True,
                             shared_tables=shared_tables, rdna=rdna)
 
