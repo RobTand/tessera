@@ -1255,7 +1255,8 @@ def wire_owner_controls(tmp_path_factory):
         if encode_body:
             plan[body] = CHOICE
         with pytest.MonkeyPatch.context() as patch:
-            part = run_export(src, patch, plan, "--q256", "768", *PART_ARGV)
+            # Edited and re-stamped by sha256 below (tessera#3157).
+            part = run_export(src, patch, plan, "--q256", "768", *PART_ARGV, "--verify-digests")
         merge_control(part, src)
         controls[encode_body] = src, part
     return controls, weight
