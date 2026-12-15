@@ -20,11 +20,11 @@ import torch
 
 from ..activation_operators import FP8_T2, require_full_activation_k
 from ..errors import GrammarError
-from ..expert_classes import inverse_expert_ids, storage_expert_ids
+from ..expert_classes import inverse_expert_ids
 from ..expert_parallel import ep_declared_slots, ep_map_from_layer, ep_slice_expert_classes, require_ep_rank
 from ..moe_execution import ResearchSelectedMoeConfig
 from ..moe_layout import W13_PROJECTIONS, validate_moe_wire_lengths
-from .padding_mask import local_routed_inputs, require_routing_shape
+from .padding_mask import local_routed_inputs, require_routing_shape, storage_expert_ids
 from .rdna_routing import RdnaRoutingMethod, ResidentRdnaMoE, routing_model_config
 from .residency import named_resident_tensors
 from .scheme import (MODE_RESIDENT, MODES, MOE_GROUP_SHARDS, MOE_GROUPS, ROUTES, TESSERA_BF16, TESSERA_FP8,

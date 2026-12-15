@@ -476,6 +476,9 @@ def prepare_rdna_a4_moe_from_units(
             reason = _target.rdna_unit_refusal(unit, family="e2m1")
             if reason is not None:
                 raise ValueError(f"{context} expert {e} {role_name}: {reason}")
+            expected_half = down_units[0].half if role_name == "down_proj" else gate_units[0].half
+            if unit.half != expected_half:
+                raise ValueError(f"{context} expert {e} {role_name}: RDNA requires scale_group_k={expected_half}")
             if (int(unit.rows), int(unit.cols), int(unit.window_bits)) != (exp_r, exp_c, exp_wb):
                 raise ValueError(
                     f"{context} expert {e} {role_name}: shape/window {(unit.rows, unit.cols, unit.window_bits)} "

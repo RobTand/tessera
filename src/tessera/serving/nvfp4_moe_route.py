@@ -103,6 +103,8 @@ class _ExpertIntake:
         self.plans = {g: _packed_group_shard_plan(declared, g, target, tp_rank, tp_size)
                       for g in MOE_GROUPS}
         self.roles = {g: expert_role_declarations(declared["groups"][g]) for g in MOE_GROUPS}
+        self._scales = [c.get("scale_group_k", {}) for c in declared["expert_classes"]
+                        for _ in range(c["start"], c["end"])]
         self._scratch: dict = {}
         self._memo: dict = {}
 
@@ -122,7 +124,8 @@ class _ExpertIntake:
                 f"{len(self.declared['expert_classes'])} (tessera#2726 adds them on CUDA only)")
         declared_role = expert_role_declarations(self.declared["groups"][group], expert=expert,
                                                  logical=self.declared["expert_ids"][expert],
-                                                 stack=self.declared["source_target"])[index]
+                                                 stack=self.declared["source_target"],
+                                                 scale_group_k=self._scales[expert].get(group))[index]
         validated = parse_compact_tessera_expert_blob(
             blob, declared_role, f"{self.target} {group} expert {expert}",
             device=device, memo=self._memo, shared_tables=checkpoint_shared_tables(), rdna=on_rdna)
@@ -172,7 +175,7 @@ def _window_bundles(axes, experts, expert_classes):
             perm_all=slot["perm"], rows=slot["rows"], cols=slot["cols"],
             experts=experts, window_bits=slot["window_bits"], family="e2m1",
             scale_plane_all=slot["scale_plane"], scale_lut_all=slot["scale_lut"],
-            global_all=slot["global_scale"], half=slot["half"],
+            global_all=slot["global_scale"], half=slot["half"], expert_halves=slot.get("expert_halves"),
             word_layout=str(slot.get("word_layout", "legacy")))
 
     return PackedWindowMoeBundles(gate=bundle("w13", "gate_proj"),
@@ -278,8 +281,10 @@ def build_tessera_nvfp4_moe_method(scheme: Mapping, prefix: str, mode: str, laye
                     f"{full_intermediate} at TP{self._tp_size}. Runtime padding or a cut "
                     "the sidecar's geometry does not divide into is refused.")
             local = full_intermediate // self._tp_size
+            from ..expert_classes import class_scale_group_reason
             from .dispatch_spec import e2m1_rank_shape_reason
-            reason = e2m1_rank_shape_reason(hidden, full_intermediate, self._tp_size)
+            reason = (class_scale_group_reason(self._local_classes, hidden, local)
+                      or e2m1_rank_shape_reason(hidden, full_intermediate, self._tp_size))
             if reason is not None:
                 raise ValueError(f"tessera target {prefix!r} rank {self._tp_rank}: {reason}")
             n_rows = 2 * local
@@ -330,12 +335,15 @@ def build_tessera_nvfp4_moe_method(scheme: Mapping, prefix: str, mode: str, laye
             # A mixed stack (more than one class) declares each expert's word
             # and run counts at the CUDA lane's cut tail; RDNA refuses it at intake.
             word_runs = _mixed_axis_word_runs(declared, self._intake.plans, tail=TAIL_TUPLES, slots=self._slots) or {}
-            self._axes = {
-                group_name: WindowUnitAxis(
-                    experts, [role["roles"][0][0] for role in self._intake.roles[group_name]],
-                    family="e2m1", word_runs=word_runs.get(group_name))
-                for group_name in MOE_GROUPS
-            }
+            self._axes = {}
+            for group in MOE_GROUPS:
+                parts = [role["roles"][0][0] for role in self._intake.roles[group]]
+                widths = None
+                if "scale_group_k" in self._local_classes[0]:
+                    widths = {part: [c["scale_group_k"][group][i] for c in self._local_classes
+                                     for _ in range(c["start"], c["end"])] for i, part in enumerate(parts)}
+                self._axes[group] = WindowUnitAxis(experts, parts, family="e2m1",
+                                                   word_runs=word_runs.get(group), scale_group_ks=widths)
             layer.tessera_mode = mode
             layer.tessera_family = family
             layer.tessera_structure = declared["structure"]

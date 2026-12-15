@@ -445,3 +445,25 @@ def test_no_prismaquant_import_under_src():
         if re.search(r"^\s*(?:from|import)\s+prismaquant\b", text, re.MULTILINE):
             offenders.append(path.relative_to(ROOT).as_posix())
     assert not offenders, offenders
+
+
+def test_per_class_scale_plan_fields():
+    from tessera.serving_plan import split_serving_plan, validate_serving_plan
+
+    unit = STACK + ".1.down_proj"
+    choice = dict(grid="E2M1x2", q256=512, scale_group_k=256)
+    plan = {STACK: dict(choice, unit_scale_group_k={unit: 64}), TENSOR: dict(choice, grid="E2M1")}
+    assert split_serving_plan(plan) == (None, plan)
+    for grid in ("E4M3", "BF16"):
+        for field in ({"scale_group_k": 16}, {"unit_scale_group_k": {unit: 16}}):
+            with pytest.raises(ValueError, match="scale_group_k"):
+                validate_serving_plan({STACK: dict(grid=grid, q256=512, **field)})
+    for bad in (None, True, 32., "16", 48, 512):
+        with pytest.raises(ValueError, match="scale_group_k"):
+            validate_serving_plan({TENSOR: dict(choice, scale_group_k=bad)})
+        with pytest.raises(ValueError, match="unit_scale_group_k"):
+            validate_serving_plan({STACK: dict(choice, unit_scale_group_k={unit: bad})})
+    for name, values in ((TENSOR, {}), (STACK, []), (STACK, {unit + ".weight": 16}),
+                         (STACK, {STACK + ".x": 16}), (STACK, {"other.1.down_proj": 16})):
+        with pytest.raises(ValueError, match="unit_scale_group_k"):
+            validate_serving_plan({name: dict(choice, unit_scale_group_k=values)})

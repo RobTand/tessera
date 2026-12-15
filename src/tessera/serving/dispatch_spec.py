@@ -49,13 +49,8 @@ TESSERA_SCHEME_KEY = "family"
 #: ``cached_unit`` read without importing this plugin layer.
 #: The expert groups live there too: ``expert_classes`` reads them below this layer.
 from ..structure import (  # noqa: E402,F401
-    MOE_GROUP_ROLES, MOE_GROUP_SHARDS, MOE_GROUPS, STRUCTURE_DENSE, STRUCTURE_ROUTED_MOE, STRUCTURES)
+    MOE_GROUP_ROLES, MOE_GROUP_SHARDS, MOE_GROUPS, MOE_SHARD_PROJECTIONS, STRUCTURE_DENSE, STRUCTURE_ROUTED_MOE, STRUCTURES)
 
-#: The canonical wire role for each runtime shard. Source checkpoints may
-#: spell their tensors with either vocabulary, but wire roles are descriptive.
-#: The exporter and sidecar reader share this table so a self-consistent pair
-#: of sidecar and blobs cannot reinterpret the runtime's gate/up row order.
-MOE_SHARD_PROJECTIONS = {"w1": "gate_proj", "w3": "up_proj", "w2": "down_proj"}
 MOE_GROUP_PROJECTIONS = {
     group: tuple(MOE_SHARD_PROJECTIONS[shard] for shard in shards)
     for group, shards in MOE_GROUP_SHARDS.items()

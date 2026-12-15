@@ -30,6 +30,12 @@ MOE_GROUP_SHARDS: dict[str, tuple[str, ...]] = {"w13": ("w1", "w3"), "w2": ("w2"
 #: runtime loads into it.
 MOE_GROUP_ROLES: dict[str, int] = {g: len(s) for g, s in MOE_GROUP_SHARDS.items()}
 
+#: The canonical wire role for each runtime shard. Source checkpoints may
+#: spell their tensors with either vocabulary, but wire roles are descriptive.
+#: The exporter and sidecar reader share this table so a self-consistent pair
+#: of sidecar and blobs cannot reinterpret the runtime's gate/up row order.
+MOE_SHARD_PROJECTIONS = {"w1": "gate_proj", "w3": "up_proj", "w2": "down_proj"}
+
 ROUTED_UNIT_ASSIGNMENT = {
     "schema": "tessera.routed-unit-assignment.v1",
     "plannable_unit": "expert_projection",

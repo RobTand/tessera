@@ -181,6 +181,8 @@ def units_from_grouped_bundle(bundle, context: str) -> list:
     from ..kernel_window_gemv import Repacked, WindowGemvUnit, default_plan
     from ..window_geometry import TILE_ROWS
 
+    if getattr(bundle, "expert_halves", None) is not None:
+        raise ValueError(f"{context}: RDNA requires uniform scale_group_k within each projection")
     layout = str(getattr(bundle, "word_layout", "legacy"))
     if layout != "legacy":
         raise GrammarError(f"{context}: RDNA repacking requires legacy word layout, got {layout!r}")

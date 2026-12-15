@@ -6,7 +6,6 @@ import pytest
 
 torch = pytest.importorskip("torch")
 
-from tessera.expert_classes import storage_expert_ids
 from tessera.serving import padding_mask
 
 
@@ -26,13 +25,13 @@ def test_local_routed_inputs_preserve_live_rows_and_zero_padding(monkeypatch):
     inputs = (x, ids, weights)
     values, selected, scales = padding_mask.local_routed_inputs(moe, *inputs)
     assert values.tolist() == [[1.], [0.], [3.]]
-    assert storage_expert_ids(torch.tensor([1, 0]), selected).tolist() == [[0], [1], [1]]
+    assert padding_mask.storage_expert_ids(torch.tensor([1, 0]), selected).tolist() == [[0], [1], [1]]
     assert scales.tolist() == [[0.5], [0.], [1.]]
 
     mask[1] = False
     _, selected, _ = padding_mask.local_routed_inputs(moe, *inputs)
     with pytest.raises((IndexError, RuntimeError)):
-        storage_expert_ids(torch.tensor([1, 0]), selected)
+        padding_mask.storage_expert_ids(torch.tensor([1, 0]), selected)
 
     for enabled, dp_size in ((False, 1), (True, 2)):
         envs.VLLM_MOE_SKIP_PADDING = enabled

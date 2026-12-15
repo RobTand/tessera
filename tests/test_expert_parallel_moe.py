@@ -451,3 +451,79 @@ def test_rank_price_matches_held_storage(kind):
             load(kind, method, layer, range(rank * n, (rank + 1) * n))
             assert sum(price(ep_size=size, ep_rank=rank, expert_ids=scheme["expert_ids"])) == (
                 resident_storage_bytes(method.resident_tensors(layer)))
+
+
+@pytest.mark.parametrize("kind", ["nvfp4", NVFP4_T2])
+@pytest.mark.parametrize("mixed_rates", [False, True])
+def test_per_class_scale_rank_bytes(monkeypatch, kind, mixed_rates):
+    from tessera.export_serving import _e2m1_stack_resident_bytes
+    from tessera.serving import rdna_target
+
+    base, _ = checkpoint(kind)
+    ks = [(256, 16), (64, 128), (16, 256)]
+    if not mixed_rates:
+        ks.reverse()
+    classes, layouts, wires = [], [], {}
+    scheme = dict(base, expert_ids=list(range(EXPERTS)), groups={}, expert_classes=classes)
+    for (start, end), (gate, down), q in zip(((0, 4), (4, 6), (6, 8)), ks, (256, 512, 768)):
+        rate = q if mixed_rates else 512
+        classes.append(dict(start=start, end=end, q256={"w13": [rate, rate], "w2": [rate]},
+                            scale_group_k={"w13": [gate, gate], "w2": [down]}))
+        for slot in range(start, end):
+            for group, _, shard, name, rows, cols in ROLES:
+                k = down if group == "w2" else gate
+                blob = window_blob(rate, rows=rows, cols=cols, name=unit_id(slot, shard), seed=slot, half=k)
+                wires[slot, shard] = pack_fused([(name, rows, blob)])
+                wire, = parse_compact_expert(wires[slot, shard], device="cpu")
+                meta = wire.metadata
+                layouts.append(dict(expert=slot, group=group, projection=name, rows=rows, cols=cols,
+                                    half=k, rates=tuple(meta.rates), window_bits=meta.manifest.window_bits,
+                                    table_sha256=served_table_sha256(meta)))
+    for group, desc in base["groups"].items():
+        stride = max(len(w) for (_, s), w in wires.items() if (s == "w2") == (group == "w2"))
+        rates = [c["q256"][group] for c in classes for _ in range(c["start"], c["end"])]
+        scheme["groups"][group] = dict(desc, q256=rates if mixed_rates else 512, wire_stride=stride)
+    monkeypatch.setitem(globals(), "checkpoint", lambda _: (scheme, wires))
+    for ep, rank, tp in [(1, 0, 1), (2, 0, 1), (2, 1, 1)] + ([(1, 0, 2)] if kind == "nvfp4" else []):
+        method, layer = build(kind, ep, rank, tp)
+        n = EXPERTS // ep
+        owned = range(rank * n, (rank + 1) * n)
+        load(kind, method, layer, owned)
+        owner = layer.tessera_routed_fused
+        local = [c for c in classes if c["start"] in owned]
+        assert len(owner.classes) == len(local)
+        shifts = {16: 0, 64: 2, 128: 3, 256: 4}
+        for view, desc in zip(owner.classes, local):
+            k = desc["scale_group_k"]
+            assert (view.scale_shift_gate_up, view.scale_shift_down) == (
+                shifts[k["w13"][0]], shifts[k["w2"][0]])
+        for part, group in (("gate", "w13"), ("up", "w13"), ("down", "w2")):
+            bundle = getattr(owner, part)
+            offset = 0
+            for view, desc in zip(owner.classes, local):
+                width = HIDDEN * INTERMEDIATE // tp // (2 * desc["scale_group_k"][group][0])
+                plane = getattr(view, part).plane
+                assert plane.shape == (view.end - view.start, width)
+                assert plane.data_ptr() == bundle.scale_plane_all.data_ptr() + offset
+                offset += plane.numel()
+            assert bundle.scale_plane_all.numel() == offset
+            assert bundle.scale_plane_all.ndim == (2 if len(local) == 1 else 1)
+        price = sum(_e2m1_stack_resident_bytes(EXPERTS, layouts, expert_classes=classes,
+                    ep_size=ep, ep_rank=rank, tp_size=tp, activation_contract=scheme.get("activation_contract")))
+        assert price == resident_storage_bytes(method.resident_tensors(layer))
+        assert price == owner.resident_bytes() + (4 * n if len(local) > 1 else 0)
+    method, _ = build(kind, 1)
+    with monkeypatch.context() as patch:
+        patch.setattr(rdna_target, "is_rdna_device", lambda _: True)
+        with pytest.raises(GrammarError, match="RDNA.*one expert class"):
+            method._intake.take("w13", 0, 0, wires[0, "w1"], "cpu")
+    bad = window_blob(classes[0]["q256"]["w2"][0], rows=HIDDEN, cols=INTERMEDIATE,
+                      name=unit_id(0, "w2"), half=32)
+    with pytest.raises(ValueError, match="scale_group_k"):
+        method._intake.take("w2", 0, 0, pack_fused([("down_proj", HIDDEN, bad)]), "cpu")
+    if kind == "nvfp4":
+        scheme["groups"]["w13"].update(rows=1536, roles=[["gate_proj", 768], ["up_proj", 768]])
+        scheme["groups"]["w2"].update(columns=768)
+        method, layer = make_method(kind, 1, tp=2)
+        with pytest.raises(ValueError, match="scale_group_k.*384"):
+            method.create_weights(layer, EXPERTS, HIDDEN, 384, torch.bfloat16)

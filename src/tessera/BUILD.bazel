@@ -538,6 +538,7 @@ ts_py_library(
     ],
     deps = [
         ":__init__",
+        ":e2m1_scale_groups",
         ":grammar",
         ":structure",
     ],
@@ -596,6 +597,7 @@ ts_py_library(
         ":checkpoint_identity",
         ":container",
         ":control",
+        ":e2m1_scale_groups",
         ":e2m1_scales",
         ":embedding_export",
         ":encoder_identity",
@@ -1300,6 +1302,7 @@ ts_py_library(
     ],
     deps = [
         ":__init__",
+        ":e2m1_scale_groups",
         ":errors",
         ":expert_classes",
         ":kernel_window_gemv",
@@ -1683,6 +1686,7 @@ ts_py_library(
     ],
     deps = [
         ":__init__",
+        ":e2m1_scale_groups",
         ":e4m3_operands",
         ":errors",
         ":expert_classes",
@@ -2565,6 +2569,7 @@ ts_py_library(
         ":__init__",
         ":compact_prep",
         ":errors",
+        ":expert_classes",
         ":moe_layout",
         ":native_window_moe",
         ":routed_fused_e2m1",
@@ -3103,6 +3108,7 @@ ts_py_library(
     deps = [
         ":__init__",
         ":alphabet",
+        ":e2m1_scale_groups",
         ":errors",
         ":export",
         ":metadata",

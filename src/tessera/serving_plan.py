@@ -17,9 +17,9 @@ this repository parsing the producer's own records (#599).  The schema:
 ``BF16``); ``q256`` is an integer rung; ``source_layout`` is OPTIONAL, one of
 the three closed conventions when present, and meaningful only on a stack
 entry. ``unit_q256`` is an optional stack mapping of canonical projected
-names to positive integer rungs. Mixed schedules are research-only on the
-WINDOW E4M3/BF16 routes until a lane qualification packet admits them;
-the exporter refuses mixed NVFP4 schedules before writing bytes.
+names to positive integer rungs. E2M1 entries can select a weight group
+width with ``scale_group_k``. A stack can override it per projection with
+``unit_scale_group_k``. CUDA NVFP4 serves one schedule per class.
 Each grid entry can select an ``activation_contract`` or a closed ``activation_operators`` map. Omission
 selects the family's legacy operator. Fused members share one operator,
 and one routed stack selects the operator for both GEMMs.
@@ -46,8 +46,11 @@ writing a plan, without importing an entry point -- and ``family_for``, the
 grid-to-family statement that rule and the exporter share.
 """
 
+import re
+
+from .e2m1_scale_groups import E2M1_SCALE_GROUPS
 from .metadata import TESSERA_BF16, TESSERA_FP8, TESSERA_NVFP4, module_activation_contract, module_activation_selection
-from .structure import (ROUTED_UNIT_ASSIGNMENT as ROUTED_UNIT_ASSIGNMENT, STRUCTURE_DENSE,
+from .structure import (MOE_SHARD_PROJECTIONS, ROUTED_UNIT_ASSIGNMENT as ROUTED_UNIT_ASSIGNMENT, STRUCTURE_DENSE,
                         TP_AXES as TP_AXES, declared_tp_axis)
 
 #: The schema identity a plan object declares, or is validated against.
@@ -65,7 +68,8 @@ PRODUCER_ANNOTATIONS = "producer_annotations"
 STACK_SUFFIX = ".experts"
 
 _PASSTHROUGH = ("PASSTHROUGH", "BF16")
-_OWNED_FIELDS = ("grid", "q256", "source_layout", "unit_q256", "activation_contract", "activation_operators", "tp_axis")
+_OWNED_FIELDS = ("grid", "q256", "source_layout", "unit_q256", "scale_group_k", "unit_scale_group_k",
+                 "activation_contract", "activation_operators", "tp_axis")
 
 _SOURCE_LAYOUTS = ("unpacked_per_expert", "out_first_chunked", "in_first_interleaved")
 
@@ -95,6 +99,13 @@ def split_serving_plan(document) -> tuple[str | None, dict]:
     validate_serving_plan(document)
     entries = dict(document)
     return entries.pop(SCHEMA_KEY, None), entries
+
+
+def planned_scale_group_k(spec, tensor):
+    """Keep omitted scales on the legacy wire. An override map defaults to K16."""
+    if "unit_scale_group_k" in spec:
+        return spec["unit_scale_group_k"].get(tensor.removesuffix(".weight"), spec.get("scale_group_k", 16))
+    return spec.get("scale_group_k")
 
 
 def validate_serving_plan(entries) -> None:
@@ -174,18 +185,30 @@ def validate_serving_plan(entries) -> None:
                     f"has an invalid entry {name!r}: tp_axis is a dense field; a "
                     f"{STACK_SUFFIX} stack cuts each expert on its own fixed axes")
             declared_tp_axis(spec, name)
-        unit_rates = spec.get("unit_q256")
-        if "unit_q256" in spec:
+        if "scale_group_k" in spec or "unit_scale_group_k" in spec:
+            if grid.name not in ("E2M1", "E2M1x2"):
+                raise ValueError(f"{name!r}: scale_group_k requires E2M1 or E2M1x2")
+            k = spec.get("scale_group_k", 16)
+            if type(k) is not int or k not in E2M1_SCALE_GROUPS:
+                raise ValueError(f"{name!r}: scale_group_k must be an integer in {E2M1_SCALE_GROUPS}")
+        for field in ("unit_q256", "unit_scale_group_k"):
+            if field not in spec:
+                continue
             if not isinstance(name, str) or not name.endswith(STACK_SUFFIX):
-                raise ValueError(f"{name!r}: unit_q256 is a routed stack field")
-            if not isinstance(unit_rates, dict):
-                raise ValueError(f"{name!r}: unit_q256 must be an object")
-            for unit, rung in unit_rates.items():
-                if (not isinstance(unit, str) or not unit.startswith(name + ".")
-                        or unit.endswith(".weight") or type(rung) is not int or rung <= 0):
-                    raise ValueError(
-                        f"{name!r}: unit_q256[{unit!r}] must name a canonical projected "
-                        f"unit with a positive integer rung, got {rung!r}")
+                raise ValueError(f"{name!r}: {field} is a routed stack field")
+            if not isinstance(spec[field], dict):
+                raise ValueError(f"{name!r}: {field} must be an object")
+            for unit, value in spec[field].items():
+                valid = (isinstance(unit, str) and unit.startswith(name + ".")
+                         and not unit.endswith(".weight") and type(value) is int and value > 0)
+                if valid and field == "unit_scale_group_k":
+                    expert, _, role = unit[len(name) + 1:].partition(".")
+                    valid = (re.fullmatch(r"0|[1-9][0-9]*", expert) and value in E2M1_SCALE_GROUPS
+                             and (role in MOE_SHARD_PROJECTIONS or role in MOE_SHARD_PROJECTIONS.values()))
+                if not valid:
+                    expected = "a positive integer rung" if field == "unit_q256" else f"a width in {E2M1_SCALE_GROUPS}"
+                    raise ValueError(f"{name!r}: {field}[{unit!r}] must name a canonical projected "
+                                     f"unit with {expected}, got {value!r}")
 
 
 def dense_rank_shape(rows: int, cols: int, tp_axis: "str | None", tp_size: int) -> tuple[int, int]:
