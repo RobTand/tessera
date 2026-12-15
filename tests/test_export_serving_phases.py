@@ -193,6 +193,10 @@ def test_dense_handoff_across_processes(tmp_path, monkeypatch):
         producer.setattr(sys, "argv", ["export", *_args(src, bundle, plan, "--encode-dense-only",
                                                          *calibration, *digest_cache)])
         export_serving.main()
+        # A release dense cache binds the dense unit's H by content (tessera#3157).
+        producer.setattr(sys, "argv", ["export", *_args(src, tmp_path / "release-dense", plan, "--encode-dense-only",
+                                                         *calibration, *digest_cache, "--verify-digests")])
+        export_serving.main()
     manifest_path = bundle / "manifest.json"
     original_manifest = manifest_path.read_text()
     records = _read(manifest_path)["units"]
@@ -287,10 +291,16 @@ def test_dense_handoff_across_processes(tmp_path, monkeypatch):
 
     hessian_bytes = hessian.read_bytes()
     # The default dense cache names H by dtype, shape and size and binds its capture by
-    # provenance (tessera#3157); the sha256 expert cache binds H content, so edit an expert's.
+    # provenance (tessera#3157): a changed H of one capture is refused by the caches that
+    # bind H content, the sha256 expert cache and a release dense cache.
     hessians[f"{stack}.0.w1"][0, 0] *= 2
     torch.save({"H": hessians, "provenance": provenance}, hessian)
     refuse("changed-calibration", "calibration identity mismatch")
+    hessian.write_bytes(hessian_bytes)
+    changed = torch.load(hessian)
+    changed["H"][dense.removesuffix(".weight")][0, 0] *= 2
+    torch.save(changed, hessian)
+    refuse("changed-dense-calibration", "calibration identity mismatch", tmp_path / "release-dense" / "manifest.json")
     hessian.write_bytes(hessian_bytes)
 
     def fail_write(*args, **kwargs):
