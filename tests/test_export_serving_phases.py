@@ -459,15 +459,10 @@ def test_dense_cache_binds_the_planned_index(tmp_path, monkeypatch, dense_only):
     assert not (output / "config.json").exists()
 
 
-@pytest.mark.parametrize(("mode", "match"), [
-    ("release", "source shard digest mismatch"),     # hashed again through the staged descriptor
-    ("inherited", "source shard identity mismatch"),  # not the file the source pass hashed
-    ("size", "source changed during export"),         # the path moved after the shard's last read
-])
-def test_dense_cache_verifies_the_shard_it_opens(tmp_path, monkeypatch, dense_only, dense_bundle,
-                                                  release_dense_bundle, mode, match):
+def _swap_the_staged_shard(tmp_path, monkeypatch, dense_only, bundle, *flags):
+    """Pack ``bundle`` while the first open of the source shard after binding reads a replacement."""
     src, tensors, run = dense_only
-    bundle = copytree(dense_bundle if mode == "size" else release_dense_bundle, tmp_path / "dense")
+    bundle = copytree(bundle, tmp_path / "dense")
     shard = src / "model.safetensors"
     replacement = tmp_path / "replacement.safetensors"
     tensors["model.layers.0.input_layernorm.weight"].zero_()
@@ -495,9 +490,29 @@ def test_dense_cache_verifies_the_shard_it_opens(tmp_path, monkeypatch, dense_on
                         lambda path, **kwargs: open_shard(str(opened(path)), **kwargs))
     monkeypatch.setattr(Path, "open", lambda path, *args, **kwargs: open_path(opened(path), *args, **kwargs))
     output = tmp_path / "packed"
-    with pytest.raises(ValueError, match=match):
-        run(output, "--dense-cache", bundle / "manifest.json", *(("--verify-digests",) if mode == "release" else ()))
-    assert not (output / "config.json").exists()
+    try:
+        run(output, "--dense-cache", bundle / "manifest.json", *flags)
+    finally:
+        assert not (output / "config.json").exists()
+
+
+def test_dense_cache_verifies_the_shard_it_opens(tmp_path, monkeypatch, dense_only, release_dense_bundle):
+    """A release hashes the staged descriptor again (tessera#3157 keeps it)."""
+    with pytest.raises(ValueError, match="source shard digest mismatch"):
+        _swap_the_staged_shard(tmp_path, monkeypatch, dense_only, release_dense_bundle, "--verify-digests")
+
+
+def test_a_sha256_cache_without_the_flag_stages_the_hashed_file(tmp_path, monkeypatch, dense_only,
+                                                                release_dense_bundle):
+    """tessera#3157: no second read, but the staged descriptor must be the file the source pass hashed."""
+    with pytest.raises(ValueError, match="source shard identity mismatch"):
+        _swap_the_staged_shard(tmp_path, monkeypatch, dense_only, release_dense_bundle)
+
+
+def test_a_size_cache_refuses_a_swapped_shard_after_its_last_read(tmp_path, monkeypatch, dense_only, dense_bundle):
+    """tessera#3157: a same-size replacement passes size staging; the path check after the read refuses it."""
+    with pytest.raises(ValueError, match="source changed during export"):
+        _swap_the_staged_shard(tmp_path, monkeypatch, dense_only, dense_bundle)
 
 
 def test_cached_export_reads_the_source_shard_itself(tmp_path, monkeypatch, dense_only):
