@@ -2777,10 +2777,14 @@ def split_by_shared_schedule(prepared, shared=None):
     return list(groups.values())
 
 
-def _frame_expert(unit, exported, shared_tables):
-    """Price the table and layout from the same verified wire."""
+def _frame_expert(unit, exported, shared_tables, observed_wire=None):
+    """Price the table and layout from the same verified wire.
+
+    ``observed_wire`` is a cached wire's observation: the strip reuses the
+    container check it already holds instead of parsing the blob again.
+    """
     metadata = parse_unit_metadata(exported.blob)
-    member = stored_unit(exported.blob, metadata.manifest.body, shared_tables)
+    member = stored_unit(exported.blob, metadata.manifest.body, shared_tables, observed_wire=observed_wire)
     blob = pack_fused([(unit["projection"], exported.rows, member)])
     payload = torch.frombuffer(bytearray(blob), dtype=torch.uint8)
     manifest = metadata.manifest
@@ -4790,7 +4794,7 @@ def _main(resources):
             exported = ExportedUnit(unit["tensor"], accepted.blob, unit["rows"], unit["cols"],
                                     unit_q256, accepted.wire_bytes)
             tables = {}
-            return _frame_expert(unit, exported, tables), cache_record, tables
+            return _frame_expert(unit, exported, tables, observed), cache_record, tables
 
         def intake_estimate(unit):
             if isinstance(unit, str):
