@@ -585,6 +585,75 @@ def test_a_plain_archive_returns_a_graph_free_h_and_releases_its_mapping(referen
     assert len(mapped) == 1 and mapped[0]() is None
 
 
+@pytest.mark.parametrize('field, value', [
+    ('max_abs', torch.ones(2)), ('max_abs', True),
+    ('name', torch.ones(2)), ('source', torch.ones(2)), ('count', torch.ones(2)),
+    ('inputs', torch.ones(2)), ('hessian', torch.ones(2)),
+], ids=['max_abs-tensor', 'max_abs-bool', 'name', 'source', 'count', 'inputs', 'hessian'])
+def test_wrong_typed_archive_metadata_is_refused_by_name(reference, field, value):
+    """#3166 R1: ``max_abs`` was compared before its type was checked, so a
+    tensor raised a bare ``RuntimeError`` and ``True`` equalled a census 1.0.
+    Every payload field is typed before it is compared; the other five cases
+    are controls that were already refused by name."""
+    handoff, _, _, canonical, _ = reference
+    _resave(canonical.parent/'inputs/a.pt', lambda p: p.update({field: value}))
+    with ReferenceHessians(handoff, canonical_capture=CANONICAL_CAPTURE) as owner:
+        with pytest.raises(GrammarError, match='^a: canonical H source'):
+            owner['a']
+        assert owner.receipt()['live_payloads'] == 0
+
+
+@pytest.mark.parametrize('failure', ['missing', 'unreadable'])
+def test_an_archive_that_cannot_be_opened_or_read_is_refused_by_name(reference, monkeypatch, failure):
+    """#3166 R1: an archive that is gone, or whose read fails, raised a bare
+    ``OSError`` that named no unit."""
+    import errno
+    handoff, _, _, canonical, _ = reference
+    path = canonical.parent/'inputs/a.pt'
+
+    def unreadable(*args):
+        raise OSError(errno.EIO, 'injected read failure')
+
+    with ReferenceHessians(handoff, canonical_capture=CANONICAL_CAPTURE,
+                           verify_digests=failure == 'unreadable') as owner:
+        if failure == 'missing':
+            path.unlink()
+        else:
+            monkeypatch.setattr(os, 'pread', unreadable)
+        with pytest.raises(GrammarError, match='^a: canonical H source does not load: .*'
+                                               '(No such file|injected read failure)'):
+            owner['a']
+        assert owner.receipt()['live_payloads'] == 0
+
+
+@pytest.mark.parametrize('refused', [False, True], ids=['served', 'refused'])
+def test_failed_page_advice_masks_no_refusal_and_keeps_no_descriptor(reference, monkeypatch, refused):
+    """#3166 R1: ``posix_fadvise`` ran in the ``finally`` before the close, so
+    its failure hid a refusal and left the archive descriptor open.  Page
+    advice now runs only on the success path, and the close always runs."""
+    import errno
+    handoff, _, H, canonical, _ = reference
+    if refused:
+        flip_stored(canonical.parent/'inputs/a.pt')
+    opened, init = [], hessian_capture._HeldFile.__init__
+
+    def tracked(self, *args, **kwargs):
+        opened.append(self)
+        init(self, *args, **kwargs)
+
+    def advice(*args):
+        raise OSError(errno.EINVAL, 'injected advice failure')
+
+    with ReferenceHessians(handoff, canonical_capture=CANONICAL_CAPTURE) as owner:
+        monkeypatch.setattr(hessian_capture._HeldFile, '__init__', tracked)
+        monkeypatch.setattr(os, 'posix_fadvise', advice)
+        with pytest.raises(GrammarError if refused else OSError,
+                           match='differs from its commitment' if refused else 'injected advice failure'):
+            owner['a']
+        assert [item.path.name for item in opened] == ['a.pt'] and opened[0].fd is None
+        assert owner.receipt()['verified_units'] == [] and owner.receipt()['live_payloads'] == 0
+
+
 @pytest.mark.parametrize('edit', [
     lambda p:p.update(capture_sha256='0'*64),
     lambda p:p['rows'][0].update(capture_sha256='0'*64),
