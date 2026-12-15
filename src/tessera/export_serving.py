@@ -2624,7 +2624,8 @@ def pack_cached_expert_unit(blob: bytes, record: dict, expected_identity: dict, 
 def cached_input_identity(producer, weight, unit_name, unit, grid, q256, *,
                           activation=None, row_slice=None, parent_rows=None, source_plane_sha256=None,
                           source_identity: dict | None = None, scale_refit: int | None = None,
-                          scale_grid: str | None = None, scale_group_k: int | None = None):
+                          scale_grid: str | None = None, scale_group_k: int | None = None,
+                          verify_digests: bool = True):
     """Derive original inputs under the exact producer that wrote the receipt.
 
     The structure is the one this exporter serves the unit AS: a projected
@@ -2637,6 +2638,10 @@ def cached_input_identity(producer, weight, unit_name, unit, grid, q256, *,
     not (a routed E2M1x2 stack below the cap) no such producer ever wrote the
     served wire, so its receipt is refused by name rather than compared
     against a block it could not have stamped.
+
+    ``verify_digests=False`` asks for the internal identity (tessera#3157)
+    from a producer that takes it; one that does not stamps sha256, and a
+    cache bound by size then refuses it by its source identity.
     """
     import inspect
     from tessera import cached_unit
@@ -2669,6 +2674,9 @@ def cached_input_identity(producer, weight, unit_name, unit, grid, q256, *,
             source_identity = cached_unit.checked_source_identity(weight, source_identity)
             if "source_identity" in params or variadic:
                 kwargs["source_identity"] = source_identity
+    if not verify_digests and (producer is None or "verify_digests" in params or any(
+            p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())):
+        kwargs["verify_digests"] = False
     if "structure" in params:
         kwargs["structure"] = structure
     elif served_recipe(grid, q256, structure, scale_group_k=scale_group_k) != served_recipe(grid, q256):
@@ -4660,14 +4668,16 @@ def _main(resources):
         else:
             with open_source(other) as scale_handle:
                 scale = scale_handle.get_tensor(key)
-        if cached_export:
+        if cached_export and args.verify_digests:
             plane_digests[name] = source_plane_digest(weight, scale, spec)
         return read_source_weight(weight, scale, spec)
 
     def input_identity(producer, weight, name, unit, grid, q256, **kwargs):
         key = unit["source_tensor"] if unit is not None else name
-        digest = plane_digests[key] if key in source_weights else None
-        return cached_input_identity(producer, weight, name, unit, grid, q256, source_plane_sha256=digest, **kwargs)
+        # An internal identity binds no source plane digest either (tessera#3157).
+        digest = plane_digests[key] if key in source_weights and args.verify_digests else None
+        return cached_input_identity(producer, weight, name, unit, grid, q256, source_plane_sha256=digest,
+                                     verify_digests=args.verify_digests, **kwargs)
 
     sharded_source = len(shards) > 1
     shards = {shard: kept for shard, names in shards.items()

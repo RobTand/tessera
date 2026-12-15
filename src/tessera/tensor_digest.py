@@ -4,6 +4,9 @@ import hashlib
 import json
 
 ALGORITHM = "sha256.dtype_shape_contiguous.v1"
+#: An internal export's identity (tessera#3157): dtype, shape and byte count,
+#: no value read. Its own name, so it never compares equal to a sha256 one.
+FAST_ALGORITHM = "meta.dtype_shape_nbytes.v1"
 
 
 def _contiguous_tensor_hasher(dtype, shape):
@@ -65,6 +68,12 @@ def host_fingerprint(value) -> int:
     if raw.nbytes % 4 == 0:
         return int(raw.view(np.int32).sum(dtype=np.int64))
     return int(raw.sum(dtype=np.int64))
+
+
+def fast_tensor_identity(tensor) -> dict:
+    """The ``FAST_ALGORITHM`` identity: no copy, no hash, no value read."""
+    return {"algorithm": FAST_ALGORITHM, "dtype": str(tensor.dtype), "shape": list(tensor.shape),
+            "nbytes": tensor.numel() * tensor.element_size()}
 
 
 def tensor_identity(tensor) -> dict:

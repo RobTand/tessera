@@ -214,7 +214,7 @@ def encoding_input_identity(weight, unit_name: str, grid, q256: int, *,
                             scale_group_k: int | None = None,
                             scale_plane: ScalePlaneKind | None = None,
                             row_slice: "tuple[int, int] | None" = None,
-                            parent_rows: "int | None" = None) -> dict:
+                            parent_rows: "int | None" = None, verify_digests: bool = True) -> dict:
     """Source/H/settings identity shared by dense and projected campaign units.
 
     This function imposes no source-layout or runtime topology. A caller using
@@ -227,6 +227,11 @@ def encoding_input_identity(weight, unit_name: str, grid, q256: int, *,
     Both E2M1x2 structures use WINDOW L14. The receipt carries no separate
     structure key because the wire fields state the same recipe.
     E4M3 uses CHANNEL unless a block width selects MX.
+
+    ``verify_digests=False`` is an internal export's identity (tessera#3157):
+    the weight and a plain-mapping H are named by
+    ``tensor_digest.fast_tensor_identity`` -- dtype, shape and size, no
+    value read -- under an algorithm a sha256 identity never equals.
     """
     if not isinstance(unit_name, str) or not unit_name:
         raise ValueError("encoding input identity requires a unit name")
@@ -243,6 +248,7 @@ def encoding_input_identity(weight, unit_name: str, grid, q256: int, *,
         if weight.shape[0] != row_slice[1]:
             raise ValueError(f"{name}: weight rows {weight.shape[0]} differ from row_slice {row_slice!r}")
     scales = scale_identity(grid, weight.shape, scale_refit, scale_grid, scale_group_k, scale_plane=scale_plane)
+    identify = tensor_digest.tensor_identity if verify_digests else tensor_digest.fast_tensor_identity
     calibration = None
     if activation is not None:
         hessians = activation.hessians
@@ -250,7 +256,7 @@ def encoding_input_identity(weight, unit_name: str, grid, q256: int, *,
             raise ValueError(f"{name}: cached unit has no exact Hessian key")
         # A reference owner reads and verifies a unit once across formats.
         hessian = (hessians.verified_identity(name) if isinstance(hessians, REFERENCE_OWNER_TYPES)
-                   else tensor_digest.tensor_identity(hessians[name]))
+                   else identify(hessians[name]))
         if hessian["shape"] != [weight.shape[1], weight.shape[1]]:
             raise ValueError(f"{name}: cached unit Hessian shape disagrees with columns")
         settings = activation._unit_config_block()
@@ -260,8 +266,7 @@ def encoding_input_identity(weight, unit_name: str, grid, q256: int, *,
         calibration = _calibration(activation, name, settings, hessian,
                                    row_slice=row_slice, parent_rows=parent_rows)
     recipe = _recipe(grid, q256, structure, scales)
-    source = (tensor_digest.tensor_identity(weight) if source_identity is None
-              else checked_source_identity(weight, source_identity))
+    source = identify(weight) if source_identity is None else checked_source_identity(weight, source_identity)
     return _json_copy({"schema": ENCODING_INPUT_SCHEMA, "unit": name,
                        "source": source, "calibration": calibration,
                        "recipe": recipe,
@@ -327,7 +332,8 @@ def unit_input_identity(weight, projection: dict, grid, q256: int, *,
                         structure: str = STRUCTURE_DENSE,
                         source_identity: dict | None = None,
                         scale_refit: int | None = None, scale_grid: str | None = None,
-                        scale_group_k: int | None = None, scale_plane: ScalePlaneKind | None = None) -> dict:
+                        scale_group_k: int | None = None, scale_plane: ScalePlaneKind | None = None,
+                        verify_digests: bool = True) -> dict:
     """Add an explicit producer projection to the common encoding inputs.
 
     ``projection.tensor`` is the logical producer tensor name WITH ``.weight``;
@@ -348,7 +354,8 @@ def unit_input_identity(weight, projection: dict, grid, q256: int, *,
     identity = encoding_input_identity(weight, projection["tensor"], grid, q256,
                                        activation=activation, structure=structure,
                                        source_identity=source_identity, scale_refit=scale_refit,
-                                       scale_grid=scale_grid, scale_group_k=scale_group_k, scale_plane=scale_plane)
+                                       scale_grid=scale_grid, scale_group_k=scale_group_k, scale_plane=scale_plane,
+                                       verify_digests=verify_digests)
     return _json_copy({**identity, "schema": INPUT_SCHEMA,
                        "projection": {key: projection[key] for key in sorted(required)}})
 
@@ -767,7 +774,7 @@ class CachedUnitBundle:
             # the bundle's whole-checkpoint identity must vouch for each.
             whole = manifest["source"]
             if (not isinstance(whole, dict)
-                    or set(whole) != {"config_sha256", "auxiliary_sha256", "files", "tensors"}
+                    or set(whole) - {"file_digest"} != {"config_sha256", "auxiliary_sha256", "files", "tensors"}
                     or not isinstance(whole["files"], dict) or not isinstance(whole["tensors"], dict)
                     or set(whole["files"]) != set(whole["tensors"].values())):
                 raise ValueError("cached unit bundle source is not a whole-checkpoint identity")
