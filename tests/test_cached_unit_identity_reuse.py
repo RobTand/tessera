@@ -595,20 +595,32 @@ def test_hout_subset_refuses_unpinned_changed_or_invalid_files(tmp_path, monkeyp
 
 def test_a_fast_identity_names_its_algorithm_and_digests_no_tensor(reference, monkeypatch):
     """tessera#3157: an internal identity binds dtype, shape and size of the weight and of
-    H, under its own algorithm name, so it can never be read as a sha256 identity."""
+    H, under its own algorithm name, so it can never be read as a sha256 identity. The
+    refusal is in place before a fresh source is built, so no capture seal can hide a
+    digest of H, and the receipt says the identity was taken from metadata."""
     _handoff, payload, H, _inputs = reference
-    source = ActivationSource(H, payload["provenance"], refit_objective="hessian", ldlq_sigma=None)
     grid, q256 = FORMATS[0]
     projection = dict(tensor="a.weight", source_tensor="a.weight", source_layout="fixture",
                       source_slice=[0, 8], expert=0, projection="gate", group=0, rows=8, cols=4)
-    digested = encoding_input_identity(WEIGHT, "a.weight", grid, q256, activation=source)
+
+    def fresh():
+        return ActivationSource(H, payload["provenance"], refit_objective="hessian", ldlq_sigma=None)
 
     def refuse(value):
         raise AssertionError("a fast identity digested a tensor")
 
-    monkeypatch.setattr(tensor_digest, "digest_host_tensor", refuse)
-    fast = encoding_input_identity(WEIGHT, "a.weight", grid, q256, activation=source, verify_digests=False)
-    projected = unit_input_identity(WEIGHT, projection, grid, q256, activation=source, verify_digests=False)
+    with monkeypatch.context() as patch:
+        patch.setattr(tensor_digest, "digest_host_tensor", refuse)
+        source = fresh()
+        fast = encoding_input_identity(WEIGHT, "a.weight", grid, q256, activation=source, verify_digests=False)
+        projected = unit_input_identity(WEIGHT, projection, grid, q256, activation=source, verify_digests=False)
+        identities = CachedUnitIdentity(
+            lambda w, name, unit, g, q, *, activation, **options: encoding_input_identity(
+                w, name, g, q, activation=activation, verify_digests=False, **options),
+            fresh(), mode="committed", verify_digests=False)
+        assert identities(WEIGHT, "a.weight", None, grid, q256) == fast
+        assert identities.record()["established"] == "metadata"
+    digested = encoding_input_identity(WEIGHT, "a.weight", grid, q256, activation=fresh())
     assert fast["source"] == projected["source"] == tensor_digest.fast_tensor_identity(WEIGHT) == {
         "algorithm": tensor_digest.FAST_ALGORITHM, "dtype": "torch.float32", "shape": [8, 4], "nbytes": 128}
     assert fast["calibration"]["hessian"] == tensor_digest.fast_tensor_identity(H["a"])

@@ -1933,3 +1933,100 @@ def test_a_size_bound_export_and_merge_record_no_digest_receipt(tmp_path, monkey
     manifest = parts.merge_serving_parts(paths, tmp_path / "merged", source,
                                          source_digest_cache=SourceDigestCache(cache, source=source))
     assert "source_proof" not in manifest
+
+
+def test_a_release_part_hashes_the_shard_it_serves_whatever_its_digest_cache_holds(tmp_path, monkeypatch):
+    """tessera#3157 R2: a warm source digest cache serves the stamp without a read; a release
+    still hashes the shard through the descriptor it reads."""
+    from tessera.source_digest_cache import SourceDigestCache
+
+    exporter, source, _ = _dense_partition_source(tmp_path)
+    known = {"model.safetensors": hashlib.sha256((source / "model.safetensors").read_bytes()).hexdigest()}
+    monkeypatch.setattr(SourceDigestCache, "sha256", lambda self, path: known[Path(path).name])
+    staged, stage = [], exporter.VerifiedShards._stage
+
+    def observed(self, shard):
+        staged.append((shard, exporter._STAMP_KIND[self.stamp]))
+        return stage(self, shard)
+
+    monkeypatch.setattr(exporter.VerifiedShards, "_stage", observed)
+    cache = tmp_path / "digests"
+    cache.mkdir()
+    out = tmp_path / "export0"
+    monkeypatch.setattr("sys.argv", ["export", str(source), str(out), "--grid", "E4M3",
+        "--q256", "1024", "--layers", "0", "--device", "cpu", "--partition", "0/2",
+        "--partition-runtime-image", "test/image@sha256:" + "b" * 64,
+        "--source-digest-cache", str(cache), "--verify-digests"])
+    exporter.main()
+    assert staged == [("model.safetensors", "digest")]
+
+
+def test_a_size_part_whose_header_misstates_a_tensor_is_refused(tmp_path):
+    """tessera#3157 R2: a size part's header must describe its bytes as safe_open reads them."""
+    source, paths = _size_parts(tmp_path)
+    shard = paths[1] / "model.safetensors"
+    raw = shard.read_bytes()
+    header = struct.unpack_from("<Q", raw)[0]
+    mutated = raw[:8 + header].replace(b'"shape": [1]', b'"shape": [2]', 1) + raw[8 + header:]
+    assert len(mutated) == len(raw) and mutated != raw
+    shard.write_bytes(mutated)
+    match = "partition 1: .*model.safetensors.*BF16 shape \\[2\\]"
+    with pytest.raises(ValueError, match=match):
+        parts.validate_serving_part(paths[1], source)
+    with pytest.raises(ValueError, match=match):
+        parts.merge_serving_parts(paths, tmp_path / "merged", source)
+
+
+def test_the_part_table_check_reads_no_wire_plane_region(tmp_path, monkeypatch):
+    """tessera#3157 R2: the shared-table check reads each wire's fused member table and each
+    member's container header and manifest, never a member's plane region."""
+    from tessera.checkpoint_files import tensor_header
+    from tessera.container import parse_head
+    from tessera.fused_frame import parse_fused
+
+    source, paths, _plan = _moe_plan_parts(tmp_path, count=1)
+    path = paths[0]
+    shard = path / "model.safetensors"
+    start, header = tensor_header(shard)
+    raw = shard.read_bytes()
+    planes = []
+    for name, entry in header.items():
+        if name == "__metadata__" or entry["dtype"] != "U8":
+            continue
+        lo, hi = entry["data_offsets"]
+        members = parse_fused(raw[start + lo:start + hi])
+        offset = start + hi - sum(len(member.blob) for member in members)
+        for member in members:
+            planes.append((offset + parse_head(member.blob).region_offset, offset + len(member.blob)))
+            offset += len(member.blob)
+    assert planes and all(begin < end for begin, end in planes)
+    reads, real_open = [], Path.open
+
+    class Recorded:
+        def __init__(self, handle):
+            self._handle = handle
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return self._handle.__exit__(*exc)
+
+        def read(self, size=-1):
+            begin = self._handle.tell()
+            data = self._handle.read(size)
+            reads.append((begin, begin + len(data)))
+            return data
+
+        def __getattr__(self, name):
+            return getattr(self._handle, name)
+
+    monkeypatch.setattr(Path, "open", lambda self, *args, **kwargs: (
+        Recorded(real_open(self, *args, **kwargs)) if self == shard else real_open(self, *args, **kwargs)))
+    manifest = json.loads((path / "tessera_serving_manifest.json").read_text())
+    config = json.loads((path / "tessera_part_config.json").read_text())
+    index = json.loads((path / "model.safetensors.index.json").read_text())
+    parts._part_tables(0, path, manifest, config["quantization_config"], index["weight_map"])
+    assert reads
+    assert not [(read, plane) for read in reads for plane in planes
+                if read[0] < plane[1] and plane[0] < read[1]], (reads, planes)

@@ -880,6 +880,57 @@ def test_cached_mixed_dense_partitions(tmp_path, monkeypatch):
     assert torch.equal(safetensors_torch.load_file(cached / "model.safetensors")[key], fresh)
 
 
+def test_a_size_bound_cached_part_refuses_a_source_replaced_after_binding(tmp_path, monkeypatch):
+    """tessera#3157 R2: a cached part bound by size records each source shard's file
+    identity, so a same-size replacement after the cache is bound is refused at staging."""
+    from export_serving_support import mixed_dense_checkpoint
+    from tessera import cached_unit
+    from tessera.fused import parse_fused
+    from tessera.serving.dense_ownership import Member
+
+    out, module, tensors = mixed_dense_checkpoint(tmp_path, monkeypatch)
+    monkeypatch.setattr(export, "encode_linear_planes", partial(export.encode_linear_planes, scale_refit=0))
+    export.main()
+    key = module + ".wire_bytes"
+    fresh = safetensors_torch.load_file(out / "model.safetensors")[key]
+    records = {}
+    for member in parse_fused(fresh.numpy().tobytes()):
+        leaf, _, index = member.name.partition(".")
+        tensor = module.rsplit(".", 1)[0] + "." + leaf + ".weight"
+        weight = tensors[tensor]
+        start = int(index or 0) * 32
+        inputs = cached_unit.encoding_input_identity(weight[start:start + 32], tensor, export.grid_for("BF16"),
+                                                     1024 if index else 896, verify_digests=False)
+        identity = cached_unit.dense_role_input_identity(inputs, Member(member.name, tensor, start, 32),
+                                                         len(weight), input_global_scale=None)
+        blob = inline_unit(out, member)
+        (tmp_path / (member.name + ".wire")).write_bytes(blob)
+        records[identity["unit"]] = cached_unit.make_unit_record(blob, identity, filename=member.name + ".wire")
+    src = tmp_path / "src"
+    bundle = tmp_path / "bundle.json"
+    bundle.write_text(json.dumps(dict(schema=cached_unit.CACHE_SCHEMA, units=records,
+                                      source=parts.source_identity(src, verify_digests=False))))
+    changed = {name: value.clone() for name, value in safetensors_torch.load_file(src / "model.safetensors").items()}
+    first = sorted(changed)[0]
+    changed[first].view(-1)[0] += 1
+    safetensors_torch.save_file(changed, tmp_path / "replacement.safetensors")
+    assert (tmp_path / "replacement.safetensors").stat().st_size == (src / "model.safetensors").stat().st_size
+    bind = cached_unit.CachedUnitBundle
+
+    def bind_then_replace(*args, **kwargs):
+        accepted = bind(*args, **kwargs)
+        (tmp_path / "replacement.safetensors").replace(src / "model.safetensors")
+        return accepted
+
+    monkeypatch.setattr(cached_unit, "CachedUnitBundle", bind_then_replace)
+    cached = tmp_path / "cached"
+    monkeypatch.setattr(sys, "argv", [*sys.argv[:2], str(cached), *sys.argv[3:], "--cached-units", str(bundle),
+                                      *PART_ARGV])
+    with pytest.raises(ValueError, match="source shard identity mismatch"):
+        export.main()
+    assert not (cached / "tessera_serving_manifest.json").exists()
+
+
 @pytest.mark.parametrize("destination", ["part", "stock-twin", "existing-wire", "existing-twin", "index-wire", "index-twin"])
 def test_split_fused_roles_write_only_indexed_shards(tmp_path, monkeypatch, destination):
     partition = destination == "part"
