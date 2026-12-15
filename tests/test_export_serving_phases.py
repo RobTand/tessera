@@ -286,7 +286,9 @@ def test_dense_handoff_across_processes(tmp_path, monkeypatch):
     shard.write_bytes(shard_bytes)
 
     hessian_bytes = hessian.read_bytes()
-    hessians[dense.removesuffix(".weight")][0, 0] *= 2
+    # The default dense cache names H by dtype, shape and size and binds its capture by
+    # provenance (tessera#3157); the sha256 expert cache binds H content, so edit an expert's.
+    hessians[f"{stack}.0.w1"][0, 0] *= 2
     torch.save({"H": hessians, "provenance": provenance}, hessian)
     refuse("changed-calibration", "calibration identity mismatch")
     hessian.write_bytes(hessian_bytes)
