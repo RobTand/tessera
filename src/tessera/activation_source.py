@@ -1460,7 +1460,7 @@ class ActivationSource:
         """The canonical source commitment for opt-in indexed H inputs."""
         return self.hessians.binding() if isinstance(self.hessians, REFERENCE_OWNER_TYPES) else None
 
-    def config_block(self) -> dict:
+    def config_block(self, *, seal: bool = True) -> dict:
         """The ``activation_aware`` block the exported config records.
 
         Every field here is compared by the merge guard, and the whole block
@@ -1468,8 +1468,10 @@ class ActivationSource:
         the weights alone.  ``hessian`` is the capture's own provenance with
         the sealed ``capture_sha256`` stamped beside it, because the three
         token fields alone cannot certify two captures identical (#214).
+        ``seal=False`` (an export bound by size, tessera#3157) states the
+        provenance alone and digests no H.
         """
-        block = self._unit_config_block()
+        block = self._unit_config_block(seal=seal)
         if self.hout_diags is not None:
             if self._hout[1] is None:
                 raise GrammarError("whole-checkpoint hout_diag_sha256 requires a trusted hout_diags index")
@@ -1481,8 +1483,11 @@ class ActivationSource:
                     "weights alone -- it needs this Hessian.",
         }
 
-    def _unit_config_block(self) -> dict:
-        """A cache key binds the unit's own vector separately from these shared settings."""
+    def _unit_config_block(self, *, seal: bool = True) -> dict:
+        """A cache key binds the unit's own vector separately from these shared settings.
+
+        ``seal=False`` omits ``capture_sha256``, so no H is digested (tessera#3157).
+        """
         return {
             "ldlq_sigma": self.ldlq_sigma,
             # An int is written as the int it always was, so a stated-block
@@ -1510,7 +1515,7 @@ class ActivationSource:
             "refit_gauss_seidel": (bool(self.refit_gauss_seidel)
                                    if isinstance(self.refit_gauss_seidel, bool)
                                    else dict(self.refit_gauss_seidel)),
-            "hessian": dict(self.provenance, capture_sha256=self.capture_sha256()),
+            "hessian": dict(self.provenance, **({"capture_sha256": self.capture_sha256()} if seal else {})),
         }
 
 

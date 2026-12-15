@@ -5432,8 +5432,13 @@ exactly as before.
   and a plain-mapping H by `tensor_digest.fast_tensor_identity`: dtype, shape
   and byte count, under the algorithm `meta.dtype_shape_nbytes.v1`. A sha256
   identity never equals such an identity, so a unit of one kind never matches
-  the other. An FP8 source then has no `plane_sha256`. The exporter's own
-  dense cache (`--encode-dense-only`) is written in the run's mode.
+  the other. An FP8 source then has no `plane_sha256`. An internal identity
+  takes a reference owner's sealed commitment, seals no capture
+  (`_unit_config_block(seal=False)`) and digests no H; its receipt states
+  `established: metadata` for a plain mapping and `committed` for a reference
+  owner. A cached run bound by size states the capture's provenance in
+  `activation_aware` without `capture_sha256`. The exporter's own dense cache
+  (`--encode-dense-only`) is written in the run's mode.
 - **Limits of size mode.** A size stamp does not detect a same-size rewrite of a
   source or output shard. It also does not detect two checkpoints with the
   same config, tokenizer, inventory and shard sizes, such as a fine-tune and

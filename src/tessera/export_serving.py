@@ -4581,7 +4581,7 @@ def _main(resources):
             path = getattr(args, key)
             options[key + "_sha256"] = sha256_file(path) if path else None
         if args.hout_diags is not None:
-            options["hout_diag_sha256"] = activation.config_block()["hout_diag_sha256"]
+            options["hout_diag_sha256"] = activation.config_block(seal=args.verify_digests)["hout_diag_sha256"]
         options["input_scales_sha256"] = input_scales_sha256
         if cache_path is not None:
             options[cache_scope + "_sha256"] = cached_manifest_sha256
@@ -4740,10 +4740,10 @@ def _main(resources):
         binding = {"plan_sha256": plan_snapshot.sha256 if plan_snapshot is not None else None,
                    "input_scales_sha256": input_scales_sha256, "layers": args.layers,
                    "default_grid": default_grid.name, "default_q256": args.q256}
+        dense_digests = binds_sha256(dense_document) if dense_document is not None else args.verify_digests
         dense_identity = CachedUnitIdentity(
-            functools.partial(input_identity, None, verify_digests=binds_sha256(dense_document)
-                              if dense_document is not None else args.verify_digests),
-            activation, mode=args.cached_hessian_identity)
+            functools.partial(input_identity, None, verify_digests=dense_digests),
+            activation, mode=args.cached_hessian_identity, verify_digests=dense_digests)
 
         def identity_for(weight, module, part, grid, q256):
             total_rows = plan[part.tensor][2]
@@ -4780,7 +4780,7 @@ def _main(resources):
                          for seal, bound in cached_units.producer_packages.items()}
             cached_identity = ProducerCachedUnitIdentities(
                 cached_units, producers, functools.partial(input_identity, verify_digests=binds_sha256(cached_manifest)),
-                activation, mode=args.cached_hessian_identity)
+                activation, mode=args.cached_hessian_identity, verify_digests=binds_sha256(cached_manifest))
         else:
             if args.cached_producer_package is not None:
                 from tessera.historical_producer import load_historical_producer
@@ -4788,7 +4788,7 @@ def _main(resources):
                     args.cached_producer_package, args.cached_producer_source_sha256)
             cached_identity = CachedUnitIdentity(
                 functools.partial(input_identity, historical_producer, verify_digests=binds_sha256(cached_manifest)),
-                activation, mode=args.cached_hessian_identity)
+                activation, mode=args.cached_hessian_identity, verify_digests=binds_sha256(cached_manifest))
 
     # Check the donor values from the same snapshot as the partition digest.
     if cached_units is not None:
@@ -5634,7 +5634,10 @@ def _main(resources):
         "plan": plan_snapshot.published() if plan_snapshot is not None else None,
         "plan_sha256": plan_snapshot.sha256 if plan_snapshot is not None else None,
         "input_scales_from": str(args.input_scales) if args.input_scales else None,
-        "activation_aware": None if activation is None else activation.config_block(),
+        # A cached run bound by size states the capture's provenance and seals no
+        # H (tessera#3157); an encode reads and seals every H it uses anyway.
+        "activation_aware": None if activation is None else activation.config_block(
+            seal=args.verify_digests or not cached_export),
         # What the SERVING gate decided, in the artifact rather than in a shell
         # history: which contract version bounded it, whether the run carried
         # the override, and the verbatim refusal for every wire written anyway.

@@ -231,7 +231,8 @@ def encoding_input_identity(weight, unit_name: str, grid, q256: int, *,
     ``verify_digests=False`` is an internal export's identity (tessera#3157):
     the weight and a plain-mapping H are named by
     ``tensor_digest.fast_tensor_identity`` -- dtype, shape and size, no
-    value read -- under an algorithm a sha256 identity never equals.
+    value read -- under an algorithm a sha256 identity never equals; a
+    reference owner's H by its sealed commitment; and no capture is sealed.
     """
     if not isinstance(unit_name, str) or not unit_name:
         raise ValueError("encoding input identity requires a unit name")
@@ -254,12 +255,13 @@ def encoding_input_identity(weight, unit_name: str, grid, q256: int, *,
         hessians = activation.hessians
         if name not in hessians:
             raise ValueError(f"{name}: cached unit has no exact Hessian key")
-        # A reference owner reads and verifies a unit once across formats.
-        hessian = (hessians.verified_identity(name) if isinstance(hessians, REFERENCE_OWNER_TYPES)
-                   else identify(hessians[name]))
+        # A reference owner reads and verifies a unit once across formats; an
+        # internal identity takes its sealed commitment and reads no H.
+        hessian = ((hessians.verified_identity(name) if verify_digests else hessians.commitment(name))
+                   if isinstance(hessians, REFERENCE_OWNER_TYPES) else identify(hessians[name]))
         if hessian["shape"] != [weight.shape[1], weight.shape[1]]:
             raise ValueError(f"{name}: cached unit Hessian shape disagrees with columns")
-        settings = activation._unit_config_block()
+        settings = activation._unit_config_block(seal=verify_digests)
         # Paths and prose are not calibration identity. Every numerical setting
         # in the owner's config remains, including trailing objectives/sweeps.
         settings["hessian"] = {key: activation.provenance[key] for key in HESSIAN_IDENTITY}
@@ -390,14 +392,20 @@ class CachedUnitIdentity:
         ``calibration.settings``, which is unit-independent (it is the
         owner's shared settings, without the per-unit row weights).
 
+    ``metadata``
+        an internal identity (``verify_digests=False``, tessera#3157) of a
+        plain mapping: H is named by dtype, shape and size, and no byte of it
+        is digested.  An internal identity of a reference owner takes the
+        sealed commitment and is recorded as ``committed``.
+
     Only a checked reference owner has commitments; a plain mapping is
-    digested whatever was asked, and no activation means no calibration
-    block at all.  ``record()`` says which happened, so a receipt never
+    digested whatever was asked unless the identity is internal, and no
+    activation means no calibration block at all.  ``record()`` says which happened, so a receipt never
     implies bytes were compared when they were not.  Safe to call from
     several threads once witnessed; the witness itself is serialised.
     """
 
-    def __init__(self, derive, activation, *, mode: str = "committed"):
+    def __init__(self, derive, activation, *, mode: str = "committed", verify_digests: bool = True):
         import threading
 
         if mode not in HESSIAN_IDENTITY_MODES:
@@ -412,7 +420,10 @@ class CachedUnitIdentity:
             self.established = None
         else:
             reference = isinstance(activation.hessians, REFERENCE_OWNER_TYPES)
-            self.established = mode if reference else "digested"
+            # An internal identity (tessera#3157) takes a reference owner's
+            # commitment and a plain mapping's metadata; it digests no H.
+            self.established = ((mode if verify_digests else "committed") if reference
+                                else "digested" if verify_digests else "metadata")
             if reference:
                 owner = activation.hessians
                 if isinstance(owner, ReferenceHessianCollection):
@@ -1069,14 +1080,14 @@ def _bound_document(bound):
 class ProducerCachedUnitIdentities:
     """Keep each historical factory and its H commitment witness separate."""
 
-    def __init__(self, bundle, producers, derive, activation, *, mode="committed"):
+    def __init__(self, bundle, producers, derive, activation, *, mode="committed", verify_digests=True):
         self.bundle, self.producers = bundle, producers
         if set(producers) != set(bundle.producer_packages):
             raise ValueError("cached unit identity producers differ from the bound bundle")
         self.identities = {
             seal: CachedUnitIdentity(
                 lambda *args, _producer=producer, **kwargs: derive(_producer, *args, **kwargs),
-                activation, mode=mode)
+                activation, mode=mode, verify_digests=verify_digests)
             for seal, producer in producers.items()}
         self.established = "per_producer"
 
