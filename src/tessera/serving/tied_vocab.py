@@ -95,14 +95,24 @@ def _gather_ext(device, library):
 
 
 def _gather_columns(ids, words, table, init, has_init, wscale, runs, bdesc, rows, tile_words, library):
-    from ..routed_fused import LIBRARIES, TABLE_ENTRIES, library_mma8
+    """The role's columns, and the MX scale shift when ``wscale`` is a UE8M0 ``[rows, K_blocks]`` plane."""
+    from ..routed_fused import LIBRARIES, TABLE_ENTRIES, _mx_shift_for_width, library_mma8
 
     if library not in LIBRARIES:
         raise ValueError(f"CUDA gather library must be one of {sorted(LIBRARIES)}, got {library!r}")
     table_dtype = torch.uint8 if library_mma8(library) else torch.int16
-    return validate_fused_gather_metadata(
+    mx = isinstance(wscale, torch.Tensor) and wscale.dtype == torch.uint8
+    blocks = wscale.shape[-1] if mx and wscale.ndim == 2 else 0
+    scale = ("wscale", wscale, (rows, blocks), torch.uint8) if mx else ("wscale", wscale, (1, rows), torch.float32)
+    cols = validate_fused_gather_metadata(
         ids, rows, tile_words, words, init, has_init, runs, bdesc,
-        lambda cols: [("table", table, (1, TABLE_ENTRIES), table_dtype), ("wscale", wscale, (1, rows), torch.float32)])
+        lambda cols: [("table", table, (1, TABLE_ENTRIES), table_dtype), scale])
+    if not mx:
+        return cols, None
+    if library != "e4m3mma" or not blocks or cols % blocks:
+        raise ValueError(f"CUDA MX gather needs e4m3mma and whole UE8M0 blocks per row, got {library!r} "
+                         f"and {blocks} blocks for {cols} columns")
+    return cols, _mx_shift_for_width(cols, cols // blocks)
 
 
 @torch.library.custom_op(FUSED_GATHER_SYMBOL, mutates_args=())
@@ -115,24 +125,31 @@ def _fused_gather(ids: torch.Tensor, words: torch.Tensor, table: torch.Tensor, i
     ``[0, rows)`` gives a zero row and reads no plane.  One launch, no host synchronisation.
     """
     from ..routed_fused import library_mma8
+    from ..wire import mx_scales_from_plane
 
-    cols = _gather_columns(ids, words, table, init, has_init, wscale, runs, bdesc, rows, tile_words, library)
+    cols, shift = _gather_columns(ids, words, table, init, has_init, wscale, runs, bdesc, rows, tile_words, library)
 
     def native(flat, out):
-        _gather_ext(words.device, library).dense_gather(
-            flat, out, words, table, init, has_init, wscale, runs, bdesc, rows, tile_words)
+        if shift is None:
+            _gather_ext(words.device, library).dense_gather(
+                flat, out, words, table, init, has_init, wscale, runs, bdesc, rows, tile_words)
+        else:
+            _gather_ext(words.device, library).dense_gather_mx(
+                flat, out, words, table, init, has_init, wscale, runs, bdesc, rows, tile_words, shift)
 
     def reference(_tiles, index):
         view = torch.float8_e4m3fn if library_mma8(library) else torch.float16 if library == "e4m3" else torch.bfloat16
         states = fused_window_states(words, init, has_init, runs, bdesc, tile_words, index)
-        return table.reshape(-1).view(view).float()[states] * wscale.reshape(-1)[index, None]
+        scale = (wscale.reshape(-1)[index, None] if shift is None
+                 else mx_scales_from_plane(wscale[index]).repeat_interleave(32 << shift, dim=-1))
+        return table.reshape(-1).view(view).float()[states] * scale
 
     return gather_rows(ids, rows, cols, native, reference)
 
 
 @_fused_gather.register_fake
 def _fused_gather_fake(ids, words, table, init, has_init, wscale, runs, bdesc, rows, tile_words, library):
-    cols = _gather_columns(ids, words, table, init, has_init, wscale, runs, bdesc, rows, tile_words, library)
+    cols, _ = _gather_columns(ids, words, table, init, has_init, wscale, runs, bdesc, rows, tile_words, library)
     return ids.new_empty((*ids.shape, cols), dtype=torch.bfloat16)
 
 
@@ -316,8 +333,11 @@ def prepare_tied_vocab(blob, scheme, cut, device, scale, *, shared_tables=None):
                          f"but the device is {'RDNA' if on_rdna else 'not RDNA'}; re-export for this platform")
     if on_rdna:
         rdna_target.require_rdna_device(device, VOCAB_OWNER)
-    (name, wire), = parse_compact_blob_for_scheme(blob, scheme, VOCAB_OWNER, device=device,
-                                                shared_tables=shared_tables)
+    from .backend import probed_platform_token
+
+    (name, wire), = parse_compact_blob_for_scheme(
+        blob, scheme, VOCAB_OWNER, device=device, shared_tables=shared_tables,
+        platform=probed_platform_token(device) if scheme.get("plane") == "MX" else None)
     meta = wire.metadata
     require_no_post_decode_transforms(release_positions=meta.release_positions,
                                       diagonals=meta.has_diagonals, rotation=meta.rotation)
@@ -347,8 +367,9 @@ def prepare_tied_vocab(blob, scheme, cut, device, scale, *, shared_tables=None):
         unit = prepare_window_compact(wire, rows=cut, device=device, family=family)
         # One-term E4M3 takes the tied method's own codes and scales (_unfloored_fp8), not vLLM's quantizer.
         role = rf.prepare_dense_role(prepare_window_gemm(unit, quantizer=None), two_term=two_term,
-                                     prequantized=not two_term)
-        _require_gather_entry(_gather_ext(device, role.library), "dense_gather", role.library)
+                                     prequantized=not two_term, native_library=priced, target=VOCAB_OWNER)
+        _require_gather_entry(_gather_ext(device, role.library),
+                              "dense_gather" if role.mx_scale is None else "dense_gather_mx", role.library)
         return FusedVocabulary(role, two_term=two_term)
     from .rdna_window_dispatch import prepare_rdna_window_dense
     unit = prepare_window_compact(wire, rows=cut, device=device)

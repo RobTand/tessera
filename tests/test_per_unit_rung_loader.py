@@ -537,3 +537,24 @@ def test_head_only_accepts_the_bare_weight_when_its_mapping_is_known():
     assert read("lm_head.weight")
     with pytest.raises(ValueError, match="unit_id"):
         read("other.lm_head.weight")
+
+
+def test_mx_intake_reads_legacy_words(monkeypatch):
+    """The E4M3 MX entry points read legacy words (#3147): MX never takes the piece-major layout,
+    and an explicit request for it refuses by name."""
+    from tessera.serving import flags
+
+    scheme = _moe(plane="MX", hidden=256, inter=256)
+    for descriptor in scheme["expert_classes"]:
+        descriptor["scale_group_k"] = {"w13": [128, 128], "w2": [256]}
+    declared = validate_tessera_moe_scheme(scheme, "m")
+    flags.reset_for_tests(moe_route.ENV_PIECE_MAJOR)
+    try:
+        monkeypatch.setenv(moe_route.ENV_PIECE_MAJOR, "1")
+        with pytest.raises(ValueError, match="TESSERA_ROUTED_PIECE_MAJOR.*E4M3 MX"):
+            moe_route._RankLocalPackedIntake(declared, "m", torch.device("cpu"), 0, 1)
+        flags.reset_for_tests(moe_route.ENV_PIECE_MAJOR)
+        monkeypatch.delenv(moe_route.ENV_PIECE_MAJOR)
+        assert moe_route._RankLocalPackedIntake(declared, "m", torch.device("cpu"), 0, 1)._piece_major is False
+    finally:
+        flags.reset_for_tests(moe_route.ENV_PIECE_MAJOR)

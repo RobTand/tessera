@@ -1463,8 +1463,6 @@ def parse_compact_blob_for_scheme(blob: bytes, scheme: Mapping, target: str,
     function and the module stays torch-free at import.)
     """
     declared = validate_tessera_scheme(scheme, target, lm_head=lm_head, platform=platform)
-    if declared["structure"] == STRUCTURE_TIED_VOCAB and declared["plane"] == "MX" and str(device).startswith("cuda"):
-        raise ValueError(f"{target}: the tied vocabulary launcher cannot execute E4M3 MX")
     return _parse_container(blob, declared, target, device, declared["wire_bytes"], compact=True,
                             shared_tables=shared_tables, rdna=rdna)
 

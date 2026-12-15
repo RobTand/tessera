@@ -52,6 +52,7 @@ def cpu_repack(monkeypatch, platform="gfx1201"):
         return pack_bitstream(torch.tensor(data).T, meta.rates)
 
     monkeypatch.setattr(compact_prep, "_repack_window_compact", repack)
+    monkeypatch.setattr("tessera.serving.backend.probed_platform_token", lambda *args, **kwargs: platform)
     rdna = platform.startswith("gfx")
     monkeypatch.setattr(rdna_target, "is_rdna_device", lambda *args: rdna)
     if rdna:
@@ -59,7 +60,7 @@ def cpu_repack(monkeypatch, platform="gfx1201"):
         monkeypatch.setattr(rdna_a4_dispatch, "_warm_a4_extensions", lambda *args: None)
         monkeypatch.setattr(rdna_window_dispatch, "_warm_window_extensions", lambda *args: None)
     else:
-        library = SimpleNamespace(dense_gather=None, dense_gather_fp4=None)
+        library = SimpleNamespace(dense_gather=None, dense_gather_fp4=None, dense_gather_mx=None)
         monkeypatch.setattr(routed_fused, "_ext", lambda *args: library)
         monkeypatch.setattr(routed_fused_e2m1, "_ext", lambda *args: library)
         monkeypatch.setattr(routed_fused, "fused_dense_window_supported", lambda *args, **kwargs: None)
@@ -67,14 +68,18 @@ def cpu_repack(monkeypatch, platform="gfx1201"):
 
 
 def fp8_logits(blob, x, terms):
-    """Decode wire codes on CPU and apply the row scales after the activation dot."""
+    """Decode wire codes on CPU and apply the row scales after the activation dot.
+
+    An MX plane scales each block by a power of two inside the dot, which is exact."""
     from tessera.decode import unit_scale_field
+    from tessera.manifest import ScalePlaneKind
     from tessera.unit_artifact import parse_unit_artifact, reconstruct_unit
 
     parsed = parse_unit_artifact(blob)
     rows, cols = parsed.unit.body_bits.shape
     weights = reconstruct_unit(parsed.unit, parsed.forests, parsed.code, scale=torch.ones(rows, cols))
-    scales = unit_scale_field(parsed.unit, rows, cols)[:, 0]
+    field = unit_scale_field(parsed.unit, rows, cols)
+    weights, scales = (weights * field, 1.0) if parsed.unit.scale_plane is ScalePlaneKind.MX else (weights, field[:, 0])
     residual = x.cpu().float()
     dot = torch.zeros(len(x), rows)
     for _ in range(terms):

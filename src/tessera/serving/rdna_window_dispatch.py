@@ -7,6 +7,7 @@ from typing import List, Optional, Sequence
 import torch
 
 from .. import rdna_regdirect, rdna_regdirect_bf16
+from ..errors import GrammarError
 from ..rdna_regdirect_launch import (
     LANE_RDNA_REGDIRECT,
     RDNA_DENSE_BF16_PAIR,
@@ -412,6 +413,9 @@ class PreparedRdnaWindowDenseModule:
                 self.__stacks = tuple(stacks)
         else:
             self.__stacks = tuple(stacks)
+        scale_dtypes = {stack.scales.dtype for stack in self.__stacks if getattr(stack, "scales", None) is not None}
+        if len(scale_dtypes) > 1:
+            raise GrammarError("one RDNA dense module cannot mix CHANNEL and E4M3 MX roles")
         self.__role_rows = tuple(int(r) for r in role_rows)
         self.__window_bits = tuple(int(w) for w in window_bits)
         self.__rows = sum(self.__role_rows)
@@ -472,7 +476,14 @@ class PreparedRdnaWindowDenseModule:
         del m
         return self.__launch_pair
 
+    @property
+    def is_mx(self) -> bool:
+        """The stacks carry E4M3 MX block scales instead of FP32 row scales."""
+        return self.__stacks[0].scales.dtype == torch.uint8
+
     def row_scale(self) -> torch.Tensor:
+        if self.is_mx:
+            raise GrammarError("an E4M3 MX module has UE8M0 block scales, not an FP32 row scale")
         return torch.cat([stack.scales.reshape(-1) for stack in self.__stacks]).contiguous()
 
     def apply(self, x: torch.Tensor, a_scale: Optional[torch.Tensor] = None) -> torch.Tensor:
@@ -534,6 +545,9 @@ def prepare_rdna_window_dense(
         raise ValueError(f"{context}: two-term activations are supported for e4m3 only, got {family!r}")
     if not role_units:
         raise ValueError(f"{context}: at least one role is required")
+    kinds = {getattr(unit, "mx_scale", None) is not None for _name, unit in role_units}
+    if len(kinds) > 1:
+        raise GrammarError(f"{context}: one RDNA dense module cannot mix CHANNEL and E4M3 MX roles")
 
     names, role_rows, wbits = [], [], []
     columns = None

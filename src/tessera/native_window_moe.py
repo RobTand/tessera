@@ -645,8 +645,6 @@ class PackedWindowMoeBundles:
             raise GrammarError(
                 "e2m1 bundles require FusedRoutedE2M1MoE.from_bundles with checkpoint "
                 "gs13 and gs2; the FP8/BF16 class dispatcher is not a W4A4 substitute")
-        if self.gate.mx_scale_all is not None:
-            raise GrammarError("the routed WINDOW launcher cannot execute E4M3 MX")
         cached = self.__dict__.get("_adapter")
         if cached is not None:
             return cached

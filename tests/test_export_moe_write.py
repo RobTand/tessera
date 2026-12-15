@@ -1529,6 +1529,7 @@ def test_mx_serving_export(tmp_path, monkeypatch, cpu_trellis_patch, batch, ks):
 
 
 def _check_mx_rank_bytes(monkeypatch, scheme, record, payload, tables, ks):
+    from routed_window_classes_support import allow_cpu
     from tessera import routed_fused as rf
     from tessera.expert_parallel import ep_declared_slots, ep_slice_expert_classes
     from tessera.planes import PlaneKind
@@ -1538,6 +1539,8 @@ def _check_mx_rank_bytes(monkeypatch, scheme, record, payload, tables, ks):
 
     monkeypatch.setattr(moe_route, "_require_cuda_load", lambda *_: None)
     monkeypatch.setattr(moe_route, "checkpoint_shared_tables", lambda: tables)
+    # Only the CUDA build and the device admission are replaced; the class dispatcher is built.
+    allow_cpu(monkeypatch)
     declared = validate_tessera_moe_scheme(scheme, STACK, platform="sm_121")
     ids, classes = declared["expert_ids"], declared["expert_classes"]
     library = declared["native_library"]
@@ -1589,16 +1592,18 @@ def _check_mx_rank_bytes(monkeypatch, scheme, record, payload, tables, ks):
             held.extend(rf.projection_tables(part)[:2])
         _, banks = rf.class_table_banks([rf.compose_table(p, library) for p in parts], n, local)
         held.extend(t for bank in banks for t in bank)
-        if inverse is not None:
-            held.append(torch.tensor(inverse, dtype=torch.int32))
+        extra = [] if inverse is None else [torch.tensor(inverse, dtype=torch.int32)]
+        held.extend(extra)
         price = sum(export.routed_stack_resident_bytes("TESSERA_FP8", len(ids), layouts,
                     expert_classes=classes, expert_ids=ids, native_library=library,
                     ep_size=ep, ep_rank=rank, tp_size=tp, tp_rank=tp - 1))
         assert price == resident_storage_bytes((str(i), t) for i, t in enumerate(held))
         if ep == tp == 1:
             assert price == record["resident_bytes_resident_mode"]
-        with pytest.raises(GrammarError, match="MX"):
-            owner.adapter()
+        # The CUDA class dispatcher serves the MX planes it was priced for: priced == served.
+        served = owner.native_owner()
+        assert all(w.dtype == torch.uint8 for w in served.adapter().operands["wscales"])
+        assert resident_storage_bytes([*served.named_tensors(), *(("inverse", t) for t in extra)]) == price
 
 
 def test_mx_stack_fit():

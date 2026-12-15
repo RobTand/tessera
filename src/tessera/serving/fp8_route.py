@@ -419,8 +419,10 @@ def build_tessera_fp8_method(scheme, prefix: str, mode: str):
             its load-time ``materialize_fp8`` agreement) stays as the test
             oracle and is no longer reached from a serve.
             """
-            if two_term and e4m3_prefill.enabled():
-                raise RuntimeError(f"{prefix}: {e4m3_prefill.FLAG}=1 is not supported with {operator}")
+            mx = declared.get("plane") == "MX"
+            if (two_term or mx) and e4m3_prefill.enabled():
+                raise RuntimeError(f"{prefix}: {e4m3_prefill.FLAG}=1 is not supported with "
+                                   f"{'E4M3 MX' if mx else operator}")
             blob = layer.wire_bytes.data
             if blob.device.type != "cpu":
                 blob = blob.cpu()
@@ -432,7 +434,7 @@ def build_tessera_fp8_method(scheme, prefix: str, mode: str):
             roles = parse_compact_blob_for_scheme(
                 blob.contiguous().numpy().tobytes(), scheme, prefix, device=device,
                 shared_tables=checkpoint_shared_tables(),
-                platform=probed_platform_token(device) if declared.get("plane") == "MX" else None)
+                platform=probed_platform_token(device) if mx else None)
             prepared = prepare_dense_native_module(
                 roles, layer.tessera_shard_plan, family=TESSERA_FP8, device=device, two_term=two_term,
                 native_library=declared.get("native_library"))
@@ -465,10 +467,12 @@ def build_tessera_fp8_method(scheme, prefix: str, mode: str):
             layer.tessera_lane_reason = prepared.lane_reason
             layer.tessera_roles = prepared.role_names
             # The per-row scale, derived from the wire, never loaded beside it;
-            # the same fp32 expression the reference decoder applies.
-            layer.register_buffer("scale_b",
-                                  prepared.row_scale().view(1, layer.tessera_rows).contiguous(),
-                                  persistent=False)
+            # the same fp32 expression the reference decoder applies.  An MX
+            # module's UE8M0 blocks stay in its fused roles, and the price holds no row scale.
+            if not mx:
+                layer.register_buffer("scale_b",
+                                      prepared.row_scale().view(1, layer.tessera_rows).contiguous(),
+                                      persistent=False)
             if not two_term:
                 if prepared.lane == LANE_RDNA_REGDIRECT:
                     native_ops._require_platform_backs(

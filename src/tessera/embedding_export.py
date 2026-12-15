@@ -24,7 +24,7 @@ from .fused import pack_fused
 from .serving.contract import classify_construction, construction_entry
 from .serving.dispatch_spec import e2m1_shape_reason, fused_dense_shape_reason
 from .serving.scheme import (STRUCTURE_EMBEDDING, _refuse_an_unreadable_rung, checked_activation_map,
-                             require_embedding_shape, validate_tessera_scheme)
+                             dense_scale_groups, require_embedding_shape, validate_tessera_scheme)
 from .serving_parts import dense_resident_bytes_resident_mode
 from .serving_plan import family_for
 from .unit_artifact import parse_unit_metadata, read_unit_artifact
@@ -130,6 +130,8 @@ def plan_embedding(src, shards, config, spec, fit_tp, *, platform=None, weight_n
     library = None
     if tied:
         width, _, _ = tied_partition(rows, fit_tp, 0, grid.name)
+        if grid.name == "E4M3" and "scale_group_k" in spec:
+            dense_scale_groups(fields, columns, 1, platform=platform)
         for token in bindings or (platform,):
             route = pricing_backend(token)
             _require_tied_serving(family, width, columns, rates, route)
@@ -140,6 +142,10 @@ def plan_embedding(src, shards, config, spec, fit_tp, *, platform=None, weight_n
                     f"{owner}: CUDA tied_vocab requires sm_{CUDA_PLUGIN_MIN_CAPABILITY} or later, got {token!r}"
                 )
             library = library_for(TIED_LIBRARY_FAMILY[family], token=token)
+            if grid.name == "E4M3" and "scale_group_k" in spec and library != "e4m3mma":
+                raise ValueError(
+                    f"{owner}: CUDA E4M3 MX tied_vocab requires native_library 'e4m3mma', got {library!r}"
+                )
         if platform is None and bindings and library is None:
             backend = pricing_backend(next(iter(bindings)))
     return EmbeddingPlan(grid, q256, recipe, structure, operator, backend, library,

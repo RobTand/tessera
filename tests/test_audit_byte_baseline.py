@@ -1003,8 +1003,12 @@ def _shared(params, group):
             for p in params]
 
 
+#: E4M3 MX tied vocabularies (#3147): one-term and two-term, at each tier's widths.
+MX_CHOICES = [("sm_121", dict(CHOICES[3], scale_group_k=128)), ("gfx1201", dict(CHOICES[1], scale_group_k=256))]
+
+
 @pytest.mark.parametrize("platform,choice", _shared(
-    [(p, c) for p in ("gfx1201", "sm_121") for c in CHOICES] + [("sm_121", c) for c in TWO_RUN],
+    [(p, c) for p in ("gfx1201", "sm_121") for c in CHOICES] + [("sm_121", c) for c in TWO_RUN] + MX_CHOICES,
     lambda p, c: "tied-bf16" if c is CHOICES[0] else f"tied-e4m3-{p}" if c in (CHOICES[1], CHOICES[3]) else None))
 def test_tied_vocab_written_and_resident_bytes(tmp_path, monkeypatch, choice, platform):
     from tessera.embedding_export import plan_embedding, encode_embedding
@@ -1013,11 +1017,21 @@ def test_tied_vocab_written_and_resident_bytes(tmp_path, monkeypatch, choice, pl
     from tessera.serving.residency import resident_storage_bytes
     from tessera.unit_artifact import parse_unit_metadata
 
-    config = CONFIG if platform.startswith("gfx") else CUDA_CONFIG
+    config = CONFIG if platform.startswith("gfx") and "scale_group_k" not in choice else CUDA_CONFIG
     weight = source(tmp_path, config)
     plan = plan_embedding(tmp_path, {"model.safetensors": [KEY]}, config, choice, 2, platform=platform)
-    data, scheme, record, ref = encode_embedding(weight, plan, verify=True, fit_tp=2, stock_twin=True,
-                                                 **w4a4_scale(choice))
+    if "scale_group_k" in choice:
+        # The exporter writes an MX tied vocabulary through its own encoder; it has no stock twin.
+        from tessera import export_serving
+        from tessera.unit_artifact import read_unit_artifact
+
+        data, scheme, record, _ = export_serving._encode_mx_vocab(weight, plan, choice["scale_group_k"], fit_tp=2,
+                                                                  verify=True, shared_tables=None)
+        ref = read_unit_artifact(parse_fused(data.numpy().tobytes())[0].blob).bfloat16()
+    else:
+        data, scheme, record, ref = encode_embedding(weight, plan, verify=True, fit_tp=2, stock_twin=True,
+                                                     **w4a4_scale(choice))
+    assert (scheme.get("plane") == "MX") == ("scale_group_k" in choice)
     blob = data.numpy().tobytes()
     assert len(blob) == scheme["wire_bytes"] == record["container_bytes"]
     assert scheme["structure"] == record["structure"] == "tied_vocab"
@@ -1420,6 +1434,110 @@ def test_dense_fused_and_triton_written_and_resident_bytes(monkeypatch, case):
             activation_contract=contract, lane="triton",
         )
         assert triton_priced == triton_actual
+
+
+@pytest.mark.parametrize("backend,two_term,k", [
+    ("sm_121", False, 32), ("sm_121", False, 128), ("sm_121", True, 256),
+    ("gfx1201", False, 128), ("gfx1201", True, 256), ("gfx1201", False, 64)])
+def test_dense_mx_written_and_resident_bytes(monkeypatch, backend, two_term, k):
+    """Core Principle 1 for E4M3 MX dense modules (#3147): CUDA serves real MX wires on LANE_FUSED and
+    gfx1201 on RDNA register-direct, each with the UE8M0 plane and no FP32 row scale, at the price
+    ``serving_parts`` charges.  MX never keeps a Triton lane: every condition the fused or RDNA
+    reader cannot serve refuses by name."""
+    from tessera import routed_fused as rf
+    from tessera.alphabet import E4M3_GRID
+    from tessera.fused import pack_fused
+    from tessera.rdna_regdirect_launch import LANE_RDNA_REGDIRECT
+    from tessera.resident_pricing import RDNA_TILE_ROWS
+    from tessera.serving import native_ops, native_window
+    from tessera.serving.native_window import LANE_FUSED, prepare_dense_native_module
+    from tessera.serving.residency import resident_storage_bytes
+    from tessera.serving.scheme import parse_compact_blob_for_scheme
+    from tessera.serving.sharding import plan_shard
+    from tessera.serving_parts import dense_resident_bytes_resident_mode
+    from tessera.window_geometry import TILE_ROWS
+
+    rows, cols, rdna = 16, 512, backend.startswith("gfx")
+    contract = "e4m3_per_row_unfloored_t2" if two_term else "fp8_per_token_dynamic"
+    gen = torch.Generator().manual_seed(3147 + k)
+    roles_spec = [("gate_proj", rows), ("up_proj", rows)]
+    blob = pack_fused([(name, n, encode_linear(torch.randn(n, cols, generator=gen) * 0.02, name=name, grid=E4M3_GRID,
+                                               q256=1024, scale_group_k=k, verify=False).blob)
+                       for name, n in roles_spec])
+    scheme = {"family": "TESSERA_FP8", "grid": "E4M3", "body": "WINDOW", "plane": "MX", "scale_group_k": k,
+              "q256": 1024, "rows": 2 * rows, "columns": cols, "wire_bytes": len(blob),
+              "roles": [[n, r] for n, r in roles_spec], "activation_contract": contract}
+    real_supported = rf.fused_dense_window_supported
+    cpu_repack(monkeypatch, backend)
+    monkeypatch.setattr(native_window, "_warm_rdna_window_extensions", lambda *a: None)
+    monkeypatch.setattr(native_ops, "require_native_fp8_quant", lambda *a: None)
+    monkeypatch.setattr(rf, "smem_reason", lambda *a: None)
+    monkeypatch.setattr("tessera.serving.backend.probed_platform_token", lambda *a, **kw: backend)
+    monkeypatch.delenv(rf.ENV_TOGGLE_DENSE, raising=False)
+    monkeypatch.setenv(rf.ENV_E4M3_MMA, "auto")
+
+    class _Cuda:
+        """A CUDA device the CPU planes compare equal to, so the real admission reads them."""
+        type, index = "cuda", 0
+
+        def __eq__(self, other):
+            return True
+
+        __hash__ = object.__hash__
+
+    monkeypatch.setattr(rf, "fused_dense_window_supported",
+                        lambda bundle, **kw: real_supported(types.SimpleNamespace(**vars(bundle), device=_Cuda()), **kw))
+    compact = parse_compact_blob_for_scheme(blob, scheme, "audit.mx", device="cpu")
+    plan = plan_shard("audit.mx", roles=roles_spec, columns=cols, out_partitions=[r for _, r in roles_spec],
+                      in_size=cols, tp_rank=0, tp_size=1, input_size=cols, output_size=2 * rows)
+
+    def prepare(**kw):
+        return prepare_dense_native_module(compact, plan, family="TESSERA_FP8", device="cpu", two_term=two_term, **kw)
+
+    if rdna and k not in (128, 256):
+        with pytest.raises(ValueError, match="E4M3 MX refuses role 'gate_proj'.*128, 256"):
+            prepare()
+        return
+    library = None if rdna else "e4m3mma"
+    prepared = prepare(native_library=library)
+    assert prepared.lane == (LANE_RDNA_REGDIRECT if rdna else LANE_FUSED) and prepared.is_mx
+    with pytest.raises(GrammarError, match="MX"):
+        prepared.row_scale()
+    with pytest.raises(ValueError, match="decode-once"):
+        prepared.attach_decoded(None)
+    layouts = [{"rows": rows, "cols": cols, "rates": tuple(wire.metadata.rates), "window_bits": 14,
+                "tile_rows": RDNA_TILE_ROWS if rdna else TILE_ROWS, "scale_group_k": k} for _, wire in compact]
+    priced = dense_resident_bytes_resident_mode("TESSERA_FP8", 2 * rows, cols, native_roles=layouts,
+                                                backend=backend if rdna else "cuda", activation_contract=contract,
+                                                native_library=library)
+    assert priced == resident_storage_bytes(prepared.named_tensors()) == prepared.packed_bytes()
+    assert sum(t.numel() for name, t in prepared.named_tensors() if t.dtype == torch.uint8
+               and name.endswith(("wscale", "scales"))) == 2 * rows * (cols // k)
+    if rdna:
+        return
+    # Every condition the fused MX reader refuses is a refusal, never the Triton GEMM.
+    who = "two-term dense FP8" if two_term else "audit.mx: E4M3 MX"
+    with monkeypatch.context() as patch:
+        patch.setenv(rf.ENV_TOGGLE_DENSE, "0")
+        with pytest.raises(ValueError, match=f"{who} refuses.*TESSERA_DENSE_FUSED"):
+            prepare()
+    with monkeypatch.context() as patch:
+        patch.setenv(rf.ENV_E4M3_MMA, "f16")
+        with pytest.raises(ValueError, match=f"{who} refuses.*e4m3mma"):
+            prepare()
+    with monkeypatch.context() as patch:
+        patch.setattr("tessera.serving.backend.probed_platform_token", lambda *a, **kw: "sm_90")
+        if k < 128:
+            with pytest.raises(ValueError, match=f"{who} refuses.*sm_90.*128.*256"):
+                prepare()
+        else:
+            assert prepare().is_mx
+    with monkeypatch.context() as patch:
+        def unavailable(*_a):
+            raise RuntimeError("compiler failure")
+        patch.setattr(rf, "_ext", unavailable)
+        with pytest.raises(RuntimeError, match=f"{who} refuses.*compiler failure"):
+            prepare()
 
 
 def test_window_completion_uses_one_zero_and_preserves_wire_bytes():

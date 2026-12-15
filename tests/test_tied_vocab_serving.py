@@ -40,11 +40,11 @@ def _register_cuda_fp4_op():
     return vllm_stubbed
 
 
-def export_checkpoint(tmp_path, monkeypatch, spec, platform, scale=1.0, weight_scale=1.0, options=()):
+def export_checkpoint(tmp_path, monkeypatch, spec, platform, scale=1.0, weight_scale=1.0, options=(), config=None):
     """Export a source tied vocabulary for TP2 at ``platform``; return the source and output directories."""
     src, out = tmp_path / "source", tmp_path / "out"
     src.mkdir()
-    weight = source(src, CONFIG if platform.startswith("gfx") else CUDA_CONFIG)
+    weight = source(src, config or (CONFIG if platform.startswith("gfx") else CUDA_CONFIG))
     if weight_scale != 1.0:
         save_file({KEY: (weight.float() * weight_scale).bfloat16(), "model.norm.weight": weight[0].clone()},
                   src / "model.safetensors")
@@ -81,9 +81,17 @@ def test_tied_vocab_refuses_cached_expert_units(tmp_path, monkeypatch):
     assert not (tmp_path / "out").exists()
 
 
+#: E4M3 MX tied vocabularies (#3147): one-term on CUDA and two-term on gfx1201, two blocks per row.
+MX_TIED = [(dict(CHOICES[3], scale_group_k=128), "sm_121"), (dict(CHOICES[1], scale_group_k=128), "gfx1201")]
+
+
 @pytest.fixture
 def exported(tmp_path, monkeypatch, request):
     index, platform = request.param if isinstance(request.param, tuple) else (request.param, "gfx1201")
+    if isinstance(index, dict):
+        encode = export_serving.encode_linear_planes
+        monkeypatch.setattr(export_serving, "encode_linear_planes", lambda *a, **kw: encode(*a, **kw, scale_refit=0))
+        return export_checkpoint(tmp_path, monkeypatch, index, platform, config=CUDA_CONFIG)[1]
     src, out = export_checkpoint(tmp_path, monkeypatch, CHOICES[index % len(CHOICES)], platform)
     if index == len(CHOICES):
         from tessera.vocab_swap import swap_vocab
@@ -93,7 +101,7 @@ def exported(tmp_path, monkeypatch, request):
     return out
 
 
-@pytest.mark.parametrize("exported", [(i, p) for p in ("gfx1201", "sm_121") for i in range(len(CHOICES) + 1)],
+@pytest.mark.parametrize("exported", [(i, p) for p in ("gfx1201", "sm_121") for i in range(len(CHOICES) + 1)] + MX_TIED,
                          indirect=True)
 def test_lfm_tie_and_load(exported, runtime_modules, monkeypatch):
     from vllm import config
@@ -119,6 +127,12 @@ def test_lfm_tie_and_load(exported, runtime_modules, monkeypatch):
     unit_blob = inline_unit(exported, parse_fused(payload[WIRE].numpy().tobytes())[0])
     decoded = read_unit_artifact(unit_blob)
     ref = decoded.bfloat16()
+    if manifest["modules"][OWNER].get("plane") == "MX":
+        from tessera.unit_artifact import parse_unit_artifact
+
+        # A wrong block index must change some row: at least one row holds two exponents.
+        plane = parse_unit_artifact(unit_blob).unit.scale_base.reshape(len(decoded), -1)
+        assert plane.shape[1] > 1 and bool((plane.amax(1) > plane.amin(1)).any())
     hf = SimpleNamespace(**dict(CONFIG, hidden_size=cols))
     model = SimpleNamespace(hf_config=hf, hf_text_config=hf, model=str(exported))
     current = SimpleNamespace(model_config=model, parallel_config=SimpleNamespace(pipeline_parallel_size=1))
@@ -126,7 +140,9 @@ def test_lfm_tie_and_load(exported, runtime_modules, monkeypatch):
     lane.reset_for_tests()
     monkeypatch.setenv("TESSERA_SERVE_MODE", "resident")
     rdna = platform.startswith("gfx")
-    live = torch.cuda.is_available() and (is_rdna_device("cuda:0") if rdna else probed_platform_token(0, torch) == platform)
+    live = torch.cuda.is_available() and (
+        probed_platform_token(0, torch) == platform and (is_rdna_device("cuda:0") if rdna else True)
+    )
     device = torch.device("cuda:0" if live else "cpu")
     if device.type == "cpu":
         from tessera.serving import telemetry
@@ -579,8 +595,8 @@ def test_every_library_entry_the_tied_owners_call_is_registered():
     root = Path(__file__).resolve().parents[1] / "src" / "tessera"
     called = set(re.findall(r"_ext\([^)]*\)\.(\w+)\(", (root / "serving" / "tied_vocab.py").read_text()))
     source = (root / "serving" / "csrc" / "routed_fused_window.cu").read_text()
-    defined = set(re.findall(r'(?:m\.def\(|bind_fp4\(m, )"(\w+)"', source))
-    assert len(called) == 2 and called <= defined, sorted(called - defined)
+    defined = set(re.findall(r'(?:m\.def\(|bind_(?:fp4|mx)\(m, )"(\w+)"', source))
+    assert len(called) == 3 and called <= defined, sorted(called - defined)
 
 
 def test_cuda_tied_vocab_plan_enforces_plugin_min_capability(tmp_path):
@@ -770,3 +786,118 @@ def test_mx_tied_vocab_price(tmp_path, monkeypatch):
     channel, mx = records
     assert mx["resident_bytes_resident_mode"] == channel["resident_bytes_resident_mode"] - 128 * (4 - 2)
     assert mx["resident_bytes_by_rank"] == [b - 64 * (4 - 2) for b in channel["resident_bytes_by_rank"]]
+
+
+def test_cuda_mx_gather_metadata():
+    """The CUDA gather reads a UE8M0 [rows, K_blocks] plane on e4m3mma and refuses any other (#3147)."""
+    from tessera.errors import GrammarError
+    from tessera.routed_fused import TABLE_ENTRIES
+    from tessera.serving.tied_vocab import _gather_columns
+
+    rows, cols, tile = 64, 512, 4096
+    ids = torch.tensor([0, 63])
+
+    def columns(wscale, library="e4m3mma", table_dtype=torch.uint8):
+        return _gather_columns(ids, torch.zeros(1, tile, dtype=torch.int32), torch.zeros(1, TABLE_ENTRIES, dtype=table_dtype),
+                               torch.zeros(1, cols, dtype=torch.int32), torch.zeros(1, dtype=torch.int32), wscale,
+                               torch.zeros(1, 8, dtype=torch.int32), torch.zeros(1, cols // 32, 12, dtype=torch.int32),
+                               rows, tile, library)
+
+    assert columns(torch.ones(1, rows)) == (cols, None)
+    for shift, k in enumerate((32, 64, 128, 256)):
+        assert columns(torch.zeros(rows, cols // k, dtype=torch.uint8)) == (cols, shift)
+    plane = torch.zeros(rows, 4, dtype=torch.uint8)
+    with pytest.raises(ValueError, match="CUDA MX gather needs e4m3mma"):
+        columns(plane, "e4m3", torch.int16)
+    for bad in (plane[:-1], plane[:, :3].contiguous(), plane.reshape(1, -1), plane.T.contiguous()):
+        with pytest.raises((ValueError, GrammarError)):
+            columns(bad)
+    with pytest.raises(GrammarError, match="scale_group_k"):
+        columns(torch.zeros(rows, 1, dtype=torch.uint8))
+
+
+def test_mx_tied_vocab_parses_at_the_probed_platform(tmp_path, monkeypatch):
+    """A K32 MX tied vocabulary serves on Blackwell and refuses by width at parse on sm_90 (#3147)."""
+    from tessera.serving.tied_vocab import prepare_tied_vocab
+    from tessera.shared_alphabet import SIDECAR_NAME, read_shared_tables
+
+    encode = export_serving.encode_linear_planes
+    monkeypatch.setattr(export_serving, "encode_linear_planes", lambda *a, **kw: encode(*a, **kw, scale_refit=0))
+    _, out = export_checkpoint(tmp_path, monkeypatch, dict(CHOICES[3], scale_group_k=32), "sm_121")
+    side = json.loads((out / "config.json").read_text())["quantization_config"]["config_groups"]
+    scheme, = [group["scheme"] for group in side.values() if OWNER in group["targets"]]
+    blob = load_file(out / "model.safetensors")[WIRE].numpy().tobytes()
+    tables = read_shared_tables(out / SIDECAR_NAME)
+    for platform in ("sm_121", "sm_90"):
+        with monkeypatch.context() as patch:
+            cpu_repack(patch, platform)
+            if platform == "sm_121":
+                prepared = prepare_tied_vocab(blob, scheme, (0, 64), torch.device("cpu"), None, shared_tables=tables)
+                assert prepared.role.mx_scale is not None
+            else:
+                with pytest.raises(ValueError, match=r"scale_group_k must be in \(128, 256\).*got 32"):
+                    prepare_tied_vocab(blob, scheme, (0, 64), torch.device("cpu"), None, shared_tables=tables)
+
+
+def test_swap_vocab_writes_the_mx_plane_it_is_asked_for(tmp_path, monkeypatch):
+    """A vocabulary swap honours an E4M3 MX width as the exporter does, rather than writing CHANNEL (#3147)."""
+    from tessera.serving.residency import resident_storage_bytes
+    from tessera.serving.tied_vocab import prepare_tied_vocab
+    from tessera.shared_alphabet import SIDECAR_NAME, read_shared_tables
+    from tessera.vocab_swap import swap_vocab
+
+    encode = export_serving.encode_linear_planes
+    monkeypatch.setattr(export_serving, "encode_linear_planes", lambda *a, **kw: encode(*a, **kw, scale_refit=0))
+    src, out = export_checkpoint(tmp_path, monkeypatch, CHOICES[0], "sm_121", options=("--fit-tp-size", "1"))
+    swapped = tmp_path / "swapped"
+    swap_vocab(out, src / "model.safetensors", swapped, dict(CHOICES[3], scale_group_k=128), device="cpu")
+    group, = json.loads((swapped / "config.json").read_text())["quantization_config"]["config_groups"].values()
+    record = json.loads((swapped / "tessera_serving_manifest.json").read_text())["modules"][OWNER]
+    assert group["scheme"]["plane"] == record["plane"] == "MX"
+    assert group["scheme"]["scale_group_k"] == record["roles"][0]["scale_group_k"] == 128
+    wire = load_file(swapped / "model.safetensors")[WIRE]
+    tables = read_shared_tables(swapped / SIDECAR_NAME)
+    member, = parse_fused(wire.numpy().tobytes())
+    cpu_repack(monkeypatch, "sm_121")
+    prepared = prepare_tied_vocab(wire.numpy().tobytes(), group["scheme"], (0, 128), wire.device, None,
+                                  shared_tables=tables)
+    assert resident_storage_bytes(prepared.named_tensors()) == record["resident_bytes_resident_mode"]
+    assert torch.equal(prepared.gather(torch.arange(128)),
+                       read_unit_artifact(member.blob, shared_tables=tables).bfloat16())
+
+
+def test_swap_vocab_refuses_cuda_mx_with_f16_library(tmp_path, monkeypatch):
+    """CUDA E4M3 MX tied_vocab refuses TESSERA_FUSED_E4M3_MMA=f16 before publication (#3147)."""
+    from tessera.routed_fused import ENV_E4M3_MMA
+    from tessera.vocab_swap import swap_vocab
+
+    encode = export_serving.encode_linear_planes
+    monkeypatch.setattr(export_serving, "encode_linear_planes", lambda *a, **kw: encode(*a, **kw, scale_refit=0))
+    src, out = export_checkpoint(tmp_path, monkeypatch, CHOICES[0], "sm_121", options=("--fit-tp-size", "1"))
+    swapped = tmp_path / "swapped_f16"
+    monkeypatch.setenv(ENV_E4M3_MMA, "f16")
+    with pytest.raises(ValueError, match="CUDA E4M3 MX tied_vocab requires native_library 'e4m3mma'"):
+        swap_vocab(out, src / "model.safetensors", swapped, dict(CHOICES[3], scale_group_k=128), device="cpu")
+    assert not swapped.exists()
+
+
+def test_tied_vocab_mx_refuses_gfx1151(tmp_path, monkeypatch):
+    """gfx1151 has no E4M3 MX tier and refuses tied_vocab MX at planning and parse (#3147)."""
+    from tessera.embedding_export import plan_embedding
+    from tessera.serving.tied_vocab import prepare_tied_vocab
+    from tessera.shared_alphabet import SIDECAR_NAME, read_shared_tables
+
+    encode = export_serving.encode_linear_planes
+    monkeypatch.setattr(export_serving, "encode_linear_planes", lambda *a, **kw: encode(*a, **kw, scale_refit=0))
+    src, out = export_checkpoint(tmp_path, monkeypatch, dict(CHOICES[1], scale_group_k=128), "gfx1201",
+                                 config=CUDA_CONFIG)
+    with pytest.raises(ValueError, match="gfx1151"):
+        plan_embedding(src, {"model.safetensors": [KEY]}, CUDA_CONFIG, dict(CHOICES[1], scale_group_k=128), 2,
+                       platform="gfx1151")
+    side = json.loads((out / "config.json").read_text())["quantization_config"]["config_groups"]
+    scheme, = [group["scheme"] for group in side.values() if OWNER in group["targets"]]
+    blob = load_file(out / "model.safetensors")[WIRE].numpy().tobytes()
+    tables = read_shared_tables(out / SIDECAR_NAME)
+    cpu_repack(monkeypatch, "gfx1151")
+    with pytest.raises(ValueError, match="gfx1151"):
+        prepare_tied_vocab(blob, scheme, (0, 64), torch.device("cpu"), None, shared_tables=tables)

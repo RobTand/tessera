@@ -503,15 +503,16 @@ class _RankLocalPackedIntake:
         self._scratch = {}
         rungs = stack_effective_rungs(declared)
         self._non_uniform = len(rungs) > 1
+        mx = declared.get("plane") == "MX"
         requested = _piece_major_requested()
-        if self._non_uniform and requested:
+        if (self._non_uniform or mx) and requested:
             raise ValueError(
-                f"{target}: {ENV_PIECE_MAJOR} supports one-run rate-4 stacks only; "
-                "a non-uniform class stack must use the common packed word layout")
-        # Only the native E4M3 MMA reader accepts piece-major words.
+                f"{target}: {ENV_PIECE_MAJOR} supports one-run rate-4 CHANNEL stacks only; "
+                "a non-uniform class stack or E4M3 MX must use the common packed word layout")
+        # Only the native E4M3 MMA reader accepts piece-major words, and its MX entry reads legacy words.
         # The first wire load supplies the device that selects the reader.
         self._piece_major = (declared.get("activation_contract") != FP8_T2 and rungs == [1024]
-                             and family == TESSERA_FP8 and
+                             and family == TESSERA_FP8 and not mx and
                              latched_bool(ENV_PIECE_MAJOR, default=True, meaning="the routed piece-major layout"))
         if len(self.roles['w13']) != 2:
             raise ValueError(f"{target}: routed w13 must carry gate and up")
@@ -800,6 +801,40 @@ def _require_rdna_routed_t2_stack(hidden, intermediate, classes):
                     )
 
 
+def _routed_owner(prepared, *, two_term, top_k, prefix):
+    """``(native, packed)`` owners of a loaded stack: RDNA register-direct, resident CUDA
+    two-term or the CUDA class dispatcher.  E4M3 MX serves on RDNA and on the class dispatcher."""
+    from . import rdna_target as rd_target
+
+    if rd_target.is_rdna_device(prepared.device):
+        from . import rdna_window_dispatch as rd_win
+
+        def warm(device, fam):
+            from .. import rdna_quant, rdna_regdirect, rdna_regdirect_bf16
+
+            probe = torch.empty(1, device=device, dtype=torch.bfloat16)
+            if fam == "value":
+                rdna_regdirect_bf16._extension(probe)
+            else:
+                rdna_quant._extension(probe)
+                rdna_regdirect._extension(probe)
+
+        owner = rd_win.prepare_rdna_window_moe_from_packed(prepared, two_term=two_term, context=prefix, warm=warm)
+    elif two_term:
+        if any(getattr(getattr(prepared, role, None), "mx_scale_all", None) is not None
+               for role in ("gate", "up", "down")):
+            raise GrammarError(f"{prefix}: the resident CUDA two-term routed launcher cannot execute E4M3 MX")
+        from ..regdirect_op import ResidentRegDirect
+
+        owner = ResidentRegDirect(prepared, top_k)
+    else:
+        return prepared.adapter(), prepared.native_owner()
+    if two_term:
+        from .short_conv_profile import install_short_conv_profile_output
+        install_short_conv_profile_output()
+    return owner, owner
+
+
 def _require_regdirect_stack(declared, prefix, mode, moe, research_selected):
     from ..fragment_geometry import require_routed_stack
     from .backend import backend
@@ -1079,37 +1114,8 @@ def build_tessera_moe_method(scheme: Mapping, prefix: str, mode: str, layer, *,
             self._research_phase = 'failed'
             intake, self._rank_local_intake = self._rank_local_intake, None
             prepared = intake.finish(self._w13_len, self._w2_len)
-            from . import rdna_target as rd_target
-            from . import rdna_window_dispatch as rd_win
-
-            if (any(getattr(getattr(prepared, role, None), "mx_scale_all", None) is not None
-                    for role in ("gate", "up", "down")) and (two_term or rd_target.is_rdna_device(prepared.device))):
-                raise GrammarError(f"{prefix}: this routed launcher cannot execute E4M3 MX")
-            if rd_target.is_rdna_device(prepared.device):
-                def _warm_rdna(device, fam):
-                    from .. import rdna_quant, rdna_regdirect, rdna_regdirect_bf16
-
-                    probe = torch.empty(1, device=device, dtype=torch.bfloat16)
-                    if fam == "value":
-                        rdna_regdirect_bf16._extension(probe)
-                    else:
-                        rdna_quant._extension(probe)
-                        rdna_regdirect._extension(probe)
-
-                self._native = self._packed = rd_win.prepare_rdna_window_moe_from_packed(
-                    prepared, two_term=two_term, context=prefix, warm=_warm_rdna)
-                if two_term:
-                    from .short_conv_profile import install_short_conv_profile_output
-                    install_short_conv_profile_output()
-            elif two_term:
-                from ..regdirect_op import ResidentRegDirect
-                from .short_conv_profile import install_short_conv_profile_output
-
-                self._native = self._packed = ResidentRegDirect(prepared, self.moe.experts_per_token)
-                install_short_conv_profile_output()
-            else:
-                self._native = prepared.adapter()
-                self._packed = prepared.native_owner()
+            self._native, self._packed = _routed_owner(prepared, two_term=two_term,
+                                                       top_k=self.moe.experts_per_token, prefix=prefix)
             self._finish_experts(self._packed.device)
             del layer.w13_wire, layer.w2_wire
             layer.tessera_w13_wire_len = layer.tessera_w2_wire_len = None

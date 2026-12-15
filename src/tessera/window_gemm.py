@@ -255,6 +255,10 @@ class PreparedWindowGemm:
     #: ``WORD_LAYOUT_*``), carried from the unit's own repack so a single-unit
     #: bundle never silently strips a re-laid body to the legacy default.
     word_layout: str = "legacy"
+    #: E4M3 MX: UE8M0 ``[rows, cols // scale_group_k]`` in original column
+    #: order, with an empty ``scale``.  Only the fused E4M3 MMA reader serves it.
+    mx_scale: "torch.Tensor | None" = None
+    scale_group_k: "int | None" = None
 
     @property
     def device(self) -> torch.device:
@@ -262,6 +266,8 @@ class PreparedWindowGemm:
 
     def __call__(self, x: torch.Tensor, a_scale: "torch.Tensor | None" = None,
                  out: "torch.Tensor | None" = None) -> torch.Tensor:
+        if self.mx_scale is not None:
+            raise GrammarError("the compact Triton dense GEMM cannot execute E4M3 MX")
         from .kernel_window_gemv import require_legacy_word_layout
         require_legacy_word_layout(self.word_layout, "the compact Triton dense GEMM")
         if x.dim() != 2 or x.shape[1] != self.cols or x.device != self.device:
@@ -421,9 +427,10 @@ def prepare_window_gemm(
         raise GrammarError(f"window_gemm serves the value and e4m3 families, got {unit.family!r}")
     require_block_sizes(block_m, block_n, block_k)
     device = unit.rep.words.device
-    scale = unit.scale
-    if scale.numel() != unit.rows:
-        raise GrammarError(f"the unit's scale has {scale.numel()} entries for {unit.rows} rows")
+    scale, mx = unit.scale, unit.mx_scale
+    if scale.numel() != (0 if mx is not None else unit.rows):
+        raise GrammarError(f"the unit's scale has {scale.numel()} entries for {unit.rows} rows"
+                           + (" and an E4M3 MX plane" if mx is not None else ""))
     # constants are frozen contiguous here so the hot path never re-strides
     scale = scale.to(torch.float32).contiguous()
     words = unit.rep.words.contiguous()
@@ -516,6 +523,8 @@ def prepare_window_gemm(
         block_k=block_k,
         quantizer=quantizer if unit.family == "e4m3" else "native",
         word_layout=str(getattr(unit.rep, "word_layout", "legacy")),
+        mx_scale=None if mx is None else mx.contiguous(),
+        scale_group_k=None if mx is None else int(unit.scale_group_k),
     )
 
 

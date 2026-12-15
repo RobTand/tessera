@@ -629,13 +629,14 @@ def prepare_grouped_window_gemm(
     ``window_bits`` must agree across the stack, and so must the block sizes.
 
     The row scale multiplies the fp32 accumulator after the dot on both
-    families; the FP8 family keeps its per-token A quant beside it.
+    families; the FP8 family keeps its per-token A quant beside it.  An E4M3
+    MX stack keeps each expert's UE8M0 plane instead: one ``[E, N * K_blocks]``
+    plane at one width, or one flat plane when the widths differ.  Only the
+    fused routed lane reads it; calling the bundle refuses.
     """
     units = list(units)
     if not units:
         raise GrammarError("a grouped stack needs at least one expert")
-    if any(unit.mx_scale is not None for unit in units):
-        raise GrammarError("the grouped Triton GEMM cannot execute E4M3 MX")
     prepared = []
     for e, unit in enumerate(units):
         row = None if initial_state is None else initial_state[e]
@@ -663,12 +664,21 @@ def prepare_grouped_window_gemm(
     if max(word_sizes) > torch.iinfo(torch.int32).max:
         raise GrammarError("total_words exceeds the int32 word count for one expert")
     word_off = torch.tensor([0, *word_sizes[:-1]], dtype=torch.int64).cumsum(0)
-    return PreparedGroupedWindowGemm(
+    if len({p.mx_scale is None for p in prepared}) > 1:
+        raise GrammarError("a grouped stack cannot mix CHANNEL and E4M3 MX experts")
+    mx, ks = None, None
+    if first.mx_scale is not None:
+        ks = tuple(p.scale_group_k for p in prepared)
+        planes = [p.mx_scale.reshape(-1) for p in prepared]
+        mx = torch.stack(planes) if len(set(ks)) == 1 else torch.cat(planes)
+    return prepare_grouped_window_gemm_from_soa(
         words_all=torch.cat([p.words for p in prepared]).contiguous(),
         table_all=torch.stack([p.table for p in prepared]).contiguous(),
         codes_all=torch.stack([p.codes for p in prepared]).contiguous(),
         native_all=torch.stack([p.native for p in prepared]).contiguous(),
-        scale_all=torch.stack([p.scale for p in prepared]).contiguous(),
+        scale_all=(torch.stack([p.scale for p in prepared]).contiguous() if mx is None
+                   else torch.zeros(0, dtype=torch.float32, device=device)),
+        mx_scale_all=mx, scale_group_k=None if ks is None else ks[0], expert_scale_group_ks=ks,
         runs_all=torch.cat([p.runs for p in prepared]).contiguous(),
         init_all=torch.stack([p.init_perm for p in prepared]).contiguous(),
         has_init=torch.tensor([1 if p.has_init else 0 for p in prepared],

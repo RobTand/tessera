@@ -140,6 +140,15 @@ def rdna_unit_refusal(unit, *, family: str) -> str | None:
     else:
         if getattr(unit, "family", None) != family or getattr(unit, "arity", 1) != 1:
             return f"expected family {family!r} with arity 1"
+        mx = getattr(unit, "mx_scale", None)
+        if mx is not None:
+            from ..manifest import MX_FP8_TIER_KS
+
+            k, rows, cols = getattr(unit, "scale_group_k", None), int(unit.rows), int(unit.cols)
+            if k not in MX_FP8_TIER_KS or cols % k:
+                return f"RDNA MX needs scale_group_k in {MX_FP8_TIER_KS} dividing {cols} columns, got {k!r}"
+            if mx.dtype != torch.uint8 or tuple(mx.shape) != (rows, cols // k) or not mx.is_contiguous():
+                return f"RDNA MX requires contiguous uint8 [{rows}, {cols // k}]"
     return None
 
 
@@ -183,6 +192,9 @@ def units_from_grouped_bundle(bundle, context: str) -> list:
 
     if getattr(bundle, "expert_halves", None) is not None:
         raise ValueError(f"{context}: RDNA requires uniform scale_group_k within each projection")
+    mx_all = getattr(bundle, "mx_scale_all", None)
+    if mx_all is not None and bundle.expert_scale_group_ks is not None:
+        raise GrammarError(f"{context}: RDNA requires one MX scale_group_k per projection")
     layout = str(getattr(bundle, "word_layout", "legacy"))
     if layout != "legacy":
         raise GrammarError(f"{context}: RDNA repacking requires legacy word layout, got {layout!r}")
@@ -266,9 +278,11 @@ def units_from_grouped_bundle(bundle, context: str) -> list:
                 codes_e = bundle.codes_all[e].contiguous()
                 native_e = bundle.native_all[e].contiguous()
                 table_e = torch.empty(0, dtype=torch.bfloat16, device=words_e.device)
+            mx = None if mx_all is None else mx_all[e].view(rows, -1)
             units.append(WindowGemvUnit(
-                rep=rep, table=table_e, scale=bundle.scale_all[e].contiguous(),
+                rep=rep, table=table_e, scale=bundle.scale_all if mx is not None else bundle.scale_all[e].contiguous(),
                 window_bits=wb, plan=plan, codes_of_state=codes_e, native=native_e,
                 family=family, initial_state=init_orig, row_offset=row_offset,
+                mx_scale=mx, scale_group_k=None if mx is None else int(bundle.scale_group_k),
             ))
     return units

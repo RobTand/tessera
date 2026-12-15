@@ -10390,7 +10390,8 @@ tied vocabulary widths against the source columns and each declared
 platform before it encodes a shard. A dense MX
 module gives one width or a list in role order. CHANNEL has no width.
 The loader checks each MX width against `geometry.group_weights`.
-Blackwell accepts all four widths. Ada, Hopper, gfx1201 and Apple M5
+Blackwell metadata admits all four widths; `routed_fused` executes K32
+and K64 on `sm_120` and `sm_121`. Ada, Hopper, gfx1201 and Apple M5
 accept K128 and K256. The platform token grammar covers CUDA and ROCm.
 Each declared activation platform must accept every width. On gfx1201
 all experts must use the same width for a given projection.
@@ -10424,9 +10425,33 @@ window body: the trellis's shared history leaves codes there, and the floor
 word bounds them at `448 * 2^-127`, finite. Both are recorded as negative
 results, not asserted as contracts.
 
-The v89 serving contract has no MX execution route. The loaders prepare
-MX units and refuse launchers that require CHANNEL. GPU residency and
-served KL against a BF16 teacher at matched bytes remain unmeasured.
+MX serves on these lanes ([issue 3147](https://github.com/RobTand/tessera/issues/3147)):
+
+- Dense T1 and T2 on CUDA use the fused `e4m3mma` lane.
+- Dense T1 and T2 on gfx1201 use RDNA register-direct.
+- Routed T1 on CUDA uses the fused class dispatcher, with one width or
+  one width for each class.
+- Routed T1 and T2 on gfx1201 use RDNA register-direct, with one width for
+  each projection.
+- The tied vocabulary gathers and projects from one MX plane on CUDA
+  (`dense_gather_mx` on `e4m3mma`) and on gfx1201.
+
+MX never falls back to a Triton GEMM. These conditions are refused by name:
+
+- Routed T2 on CUDA. `ResidentRegDirect` has no MX kernel.
+- A call to the compact Triton dense or grouped GEMM, and a dense module on
+  the Triton lane. `TESSERA_DENSE_FUSED=0`, a refused fused admission, a
+  role that RDNA refuses and a failed native build therefore refuse MX.
+- K32 and K64 on Ada, Hopper and gfx1201. gfx1151 has no MX tier.
+- CHANNEL and MX roles in one dense module or one grouped stack.
+- `TESSERA_E4M3_DECODE_ONCE=1` and `TESSERA_ROUTED_PIECE_MAJOR=1`. The MX
+  entry points read legacy words.
+- The embedding gather and the compressed-tensors stock twin.
+
+A dense MX module registers no `scale_b` buffer, and its `row_scale()`
+refuses. The resident price charges no FP32 row scale for it. The runtime
+contract stays at v89: no launch symbol or decoder name changed. Served KL
+against a BF16 teacher at matched bytes remains unmeasured.
 
 ## 4. Allocation and the uniform gate
 

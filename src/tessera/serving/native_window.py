@@ -312,6 +312,8 @@ class PreparedDenseNativeModule:
         fused = tuple(fused_roles) if fused_roles is not None else ()
         if (lane == LANE_FUSED) != bool(fused):
             raise ValueError("the fused lane carries one prepared kernel role per module role")
+        if lane == LANE_TRITON and any(getattr(r.bundle, "mx_scale", None) is not None for r in raw_roles):
+            raise GrammarError("the compact Triton dense GEMM cannot execute E4M3 MX")
         if fused and (len(fused) != len(raw_roles)
                       or any(f.rows != r.rows for f, r in zip(fused, raw_roles))):
             raise ValueError("the fused roles do not match the module's roles row for row")
@@ -369,6 +371,11 @@ class PreparedDenseNativeModule:
         """The decode-once E4M3 copy (``e4m3_prefill.DecodedE4M3``), or ``None``."""
         return self.__decoded
 
+    @property
+    def is_mx(self) -> bool:
+        """The fused roles carry E4M3 MX block scales instead of FP32 row scales."""
+        return any(f.mx_scale is not None for f in self.__fused)
+
     def attach_decoded(self, decoded) -> None:
         """Hold ``decoded`` (made from THIS module) and serve large M from it.
 
@@ -379,8 +386,8 @@ class PreparedDenseNativeModule:
 
         if is_rdna_device(self.__device):
             raise ValueError("decode-once E4M3 prefill is not supported on RDNA")
-        if self.__two_term:
-            raise ValueError("two-term dense FP8 cannot attach a decode-once copy")
+        if self.__two_term or self.is_mx:
+            raise ValueError("two-term dense FP8 and E4M3 MX cannot attach a decode-once copy")
         if self.__family != "e4m3":
             raise ValueError(f"a decode-once copy serves the E4M3 family, not {self.__family!r}")
         if self.__decoded is not None:
@@ -435,8 +442,10 @@ class PreparedDenseNativeModule:
         The same expression the reference decoder applies
         (``scale_rows * global`` in fp32), carried here for the route record
         and the retained reference checks.  The served GEMM applies it on the
-        fp32 accumulator after the dot.
+        fp32 accumulator after the dot.  E4M3 MX has block scales and no row scale.
         """
+        if self.is_mx:
+            raise GrammarError("an E4M3 MX module has UE8M0 block scales, not an FP32 row scale")
         if self.__lane == LANE_FUSED:
             return torch.cat([f.wscale.reshape(-1) for f in self.__fused]).contiguous()
         return torch.cat([role.bundle.scale for role in self.__roles]).contiguous()
@@ -618,9 +627,9 @@ def prepare_dense_native_module(
     No reference decode runs here; the expanded reference preparations remain
     the test oracle.
 
-    CUDA requires the fused lane for a priced library or two-term FP8.
+    CUDA requires the fused lane for a priced library, two-term FP8 or E4M3 MX.
     Other CUDA modules can use Triton if admission or the native build fails.
-    RDNA selects its own lane from the wire.
+    RDNA selects its own lane from the wire. Two-term FP8 and E4M3 MX cannot use Triton there.
     """
     from .. import window_gemm as wg
     from . import rdna_target as rd_target
@@ -652,15 +661,17 @@ def prepare_dense_native_module(
             raise ValueError(f"role {name!r} has {unit.cols} input columns, the module {columns}")
         raw_units.append((wire.name or name, unit))
 
-    if any(unit.mx_scale is not None for _, unit in raw_units):
-        raise GrammarError(f"{plan.prefix}: the dense WINDOW launchers cannot execute E4M3 MX")
+    kinds = {unit.mx_scale is not None for _, unit in raw_units}
+    if len(kinds) > 1:
+        raise GrammarError(f"{plan.prefix}: one dense module cannot mix CHANNEL and E4M3 MX roles")
+    required = "two-term dense FP8" if two_term else "E4M3 MX" if True in kinds else None
     rdna_refusal = None
     if on_rdna:
         for role_name, unit in raw_units:
             reason = rd_target.rdna_unit_refusal(unit, family=window_family)
             if reason is not None:
-                if two_term:
-                    raise ValueError(f"two-term dense FP8 refuses role {role_name!r}: {reason}")
+                if required:
+                    raise ValueError(f"{required} refuses role {role_name!r}: {reason}")
                 rdna_refusal = f"role {role_name!r}: {reason}"
                 break
         if rdna_refusal is None:
@@ -713,12 +724,13 @@ def _warm_rdna_window_extensions(device: torch.device, family: str) -> None:
 
 
 def _decide_lane(roles, window_family: str, *, two_term=False, native_library=None, target=None):
-    """Select one lane for all roles. Only unpinned one-term modules can use Triton."""
+    """Select one lane for all roles. Only unpinned one-term CHANNEL modules can use Triton."""
     from .. import routed_fused as rf
 
     options = {"two_term": True} if two_term else {}
+    mx = any(role.bundle.mx_scale is not None for role in roles)
     required = (f"{target}: priced native_library={native_library!r}" if native_library is not None
-                else "two-term dense FP8" if two_term else None)
+                else "two-term dense FP8" if two_term else f"{target}: E4M3 MX" if mx else None)
     for role in roles:
         reason = rf.fused_dense_window_supported(role.bundle, **options)
         if reason is not None:
