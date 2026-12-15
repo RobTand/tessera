@@ -387,13 +387,23 @@ def _lane_tree(lanes: torch.Tensor) -> torch.Tensor:
     return lanes.squeeze(-1)
 
 
+def _fixed_sum(values: torch.Tensor) -> torch.Tensor:
+    """Sum in one order on every device: add the tail onto the first lanes, then halve.
+
+    Every step is an elementwise add.  torch's reductions split a long sum by
+    the device's SM or CU count (tessera#3149).
+    """
+    flat = values.reshape(-1)
+    return _lane_tree(_sum_rows(flat, _last_pow2(max(flat.numel(), 1))))
+
+
 def _lut_cost(targets: torch.Tensor, weights: torch.Tensor, table: torch.Tensor) -> torch.Tensor:
     """Weighted error in the same order as the native and Triton swap kernels."""
     gap = (targets[:, None] - table[None, :]).abs().amin(dim=1)
     terms = (weights * gap) * gap
     n = terms.numel()
     if n < _MIN_VECTORISED:
-        return _lane_tree(_sum_rows(terms, _last_pow2(max(n, 1))))
+        return _fixed_sum(terms)
 
     plan = sum_plan(n)
     end = n - plan.tail
