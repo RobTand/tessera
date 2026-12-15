@@ -413,7 +413,8 @@ class PreparedRdnaWindowDenseModule:
                 self.__stacks = tuple(stacks)
         else:
             self.__stacks = tuple(stacks)
-        if len({stack.scales.dtype for stack in self.__stacks}) > 1:
+        scale_dtypes = {stack.scales.dtype for stack in self.__stacks if getattr(stack, "scales", None) is not None}
+        if len(scale_dtypes) > 1:
             raise GrammarError("one RDNA dense module cannot mix CHANNEL and E4M3 MX roles")
         self.__role_rows = tuple(int(r) for r in role_rows)
         self.__window_bits = tuple(int(w) for w in window_bits)
