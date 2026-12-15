@@ -23,6 +23,7 @@ if __package__:
     from .checkpoint_identity import (  # noqa: F401 -- this module's public names before #1588
         OUTPUT_PART_SCHEMA, SOURCE_PART_SCHEMA, SOURCE_ROSTER_FIELDS, SourceSnapshot, _HashAhead, _leaf,
         file_size, output_part_identity, output_part_stamp, prove_source_part, read_serving_manifest,
+        safetensors_names,
         require_json, sha256_file, sha256_files, source_identity, source_inventory,
         source_part_identity, source_roster_identity, stamps_sha256, tensor_names, unique_json_pairs,
         write_serving_manifest)
@@ -1339,7 +1340,11 @@ def _prove_part_contents(rank, count, path, part, manifest, index, whole, source
         payload = path / filename
         if (hash_file or file_size)(payload) != stamped[filename]:
             raise ValueError(f"partition {rank}: output {mode} mismatch: {filename}")
-        for name in tensor_names(payload):
+        try:
+            names = safetensors_names(payload)
+        except ValueError as exc:
+            raise ValueError(f"partition {rank}: {exc}") from exc
+        for name in names:
             if name in actual:
                 raise ValueError(f"tensor appears in two files: {name}")
             actual[name] = filename

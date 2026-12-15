@@ -5416,7 +5416,10 @@ exactly as before.
   written before this change is proved as before. `validate_serving_part` and
   `merge_serving_parts` read the mode from the part: a size part's source
   shards and output shards are proved by size, and its outputs by their header
-  inventory, with no payload read. With `verify_digests=True` (a release) they
+  inventory, with no payload read. In both modes each output header must
+  describe its bytes as `safe_open` reads them (`checkpoint_identity.safetensors_names`:
+  known dtype, integer shape, offsets that hold exactly that shape and tile the
+  payload to the end of the file). With `verify_digests=True` (a release) they
   refuse a size part. They also refuse a part whose seal, source stamp and
   output field disagree. `merged_from` records each part's `output_sha256` or
   `output_sizes`. A release part's output sha256 is taken once, on the shard

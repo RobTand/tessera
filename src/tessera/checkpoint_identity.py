@@ -11,6 +11,7 @@ import errno
 import fcntl
 import hashlib
 import json
+import math
 import os
 import re
 import stat
@@ -23,7 +24,7 @@ from pathlib import Path
 
 from .checkpoint_files import (
     _leaf, auxiliary_files, checkpoint_names, read_serving_manifest as read_serving_manifest,
-    source_inventory as inventory_files, tensor_names, unique_json_pairs as unique_json_pairs,
+    source_inventory as inventory_files, tensor_header, tensor_names, unique_json_pairs as unique_json_pairs,
 )
 
 
@@ -182,6 +183,54 @@ def file_size(path: Path) -> int:
     if not stat.S_ISREG(status.st_mode):
         raise ValueError(f"{path}: not a regular file")
     return status.st_size
+
+
+#: Bits per element of each safetensors dtype (the dtypes ``safe_open`` reads).
+_SAFETENSORS_BITS = {"BOOL": 8, "U8": 8, "I8": 8, "F8_E5M2": 8, "F8_E4M3": 8, "F8_E8M0": 8,
+                     "U16": 16, "I16": 16, "F16": 16, "BF16": 16, "U32": 32, "I32": 32, "F32": 32,
+                     "U64": 64, "I64": 64, "F64": 64, "C64": 64, "F4": 4, "F6_E2M3": 6, "F6_E3M2": 6}
+
+
+def safetensors_names(path: Path) -> set:
+    """The tensor names of a safetensors file whose header describes its bytes exactly.
+
+    The checks ``safe_open`` makes, on the header alone (tessera#3157): every
+    entry has exactly a known dtype, a non-negative integer shape and
+    ``[begin, end]`` offsets that hold exactly the bytes of that shape, and the
+    entries tile the payload from its first byte to the end of the file with
+    no gap and no overlap. A duplicate key is refused as ``tensor_header``
+    refuses it. Refuses by path and name; reads no tensor byte.
+    """
+    start, header = tensor_header(path)
+    spans = []
+    for name, entry in header.items():
+        if name == "__metadata__":
+            if not isinstance(entry, dict) or any(not isinstance(v, str) for v in entry.values()):
+                raise ValueError(f"{path}: __metadata__ must map strings to strings")
+            continue
+        if not isinstance(entry, dict) or set(entry) != {"dtype", "shape", "data_offsets"}:
+            raise ValueError(f"{path}: {name}: a tensor entry holds exactly dtype, shape and data_offsets")
+        dtype, shape, offsets = entry["dtype"], entry["shape"], entry["data_offsets"]
+        if (not isinstance(dtype, str) or dtype not in _SAFETENSORS_BITS
+                or not isinstance(shape, list) or any(type(n) is not int or n < 0 for n in shape)
+                or not isinstance(offsets, list) or len(offsets) != 2
+                or any(type(n) is not int for n in offsets) or not 0 <= offsets[0] <= offsets[1]):
+            raise ValueError(f"{path}: {name}: malformed safetensors entry {entry!r}")
+        bits = math.prod(shape) * _SAFETENSORS_BITS[dtype]
+        if bits % 8 or offsets[1] - offsets[0] != bits // 8:
+            raise ValueError(f"{path}: {name}: data_offsets hold {offsets[1] - offsets[0]} bytes and "
+                             f"its {dtype} shape {shape} needs {bits / 8:g}")
+        spans.append((offsets[0], offsets[1], name))
+    cursor = 0
+    for begin, end, name in sorted(spans):
+        if begin != cursor:
+            raise ValueError(f"{path}: {name}: tensor bytes start at {begin}, not at {cursor}; "
+                             "a safetensors payload has no gap and no overlap")
+        cursor = end
+    if start + cursor != os.stat(path).st_size:
+        raise ValueError(f"{path}: the tensors end at byte {start + cursor} and the file at "
+                         f"{os.stat(path).st_size}")
+    return {name for _, _, name in spans}
 
 
 def stamps_sha256(identity: dict) -> bool:
