@@ -1055,7 +1055,8 @@ def _part_digests(rank, part, release) -> bool:
         raise ValueError(f"partition {rank}: a part sealed with verify_digests={sealed} carries "
                          f"{carried}; it needs exactly {field}")
     stamp = part["identity"].get("source")
-    if not isinstance(stamp, dict) or stamps_sha256(stamp) != sealed:
+    # A stamp that is no source-part block is refused by prove_source_part, by name.
+    if isinstance(stamp, dict) and stamps_sha256(stamp) != sealed:
         raise ValueError(f"partition {rank}: its source stamp does not bind shards the way "
                          f"its seal (verify_digests={sealed}) does")
     if release and not sealed:
