@@ -89,11 +89,15 @@ def shared_chunks(manifest: Manifest, chunks: dict, tables, table_bytes) -> dict
     return chunks
 
 
-def _respell(manifest: Manifest, region: bytes, count: int, content_digest: bytes,
+def _respell(manifest: Manifest, region, count: int, content_digest: bytes,
              shared: "bytes | None") -> bytes:
-    """``manifest`` over ``region``, its ALPHABET plane ``count`` bytes, re-priced and re-hashed."""
+    """``manifest`` over ``region`` (any bytes-like, never copied), its ALPHABET plane
+    ``count`` bytes, re-priced and re-hashed: the whole region once, which is also the
+    full terminal's digest, and a shorter terminal's prefix on its own (tessera#3157)."""
     index = manifest.plane_order.index(PlaneKind.ALPHABET)
     params = manifest.geometry.quantizable_params
+    region = memoryview(region)
+    whole = hashlib.sha256(region).digest()
     delta = len(region) - max(terminal.exact_bytes for terminal in manifest.terminals)
     terminals = []
     for terminal in manifest.terminals:
@@ -102,12 +106,12 @@ def _respell(manifest: Manifest, region: bytes, count: int, content_digest: byte
         counts[index] = count
         terminals.append(replace(terminal, plane_elements=tuple(counts), exact_bytes=exact,
                                  exact_bpp=Fraction(8 * exact, params),
-                                 payload_digest=hashlib.sha256(region[:exact]).digest()))
+                                 payload_digest=whole if exact == len(region)
+                                 else hashlib.sha256(region[:exact]).digest()))
     planes = tuple(replace(plane, counts=(count,), content_digest=content_digest)
                    if plane.kind is PlaneKind.ALPHABET else plane for plane in manifest.planes)
     return serialize(replace(manifest, planes=planes, terminals=tuple(terminals),
-                             payload_digest=hashlib.sha256(region).digest(),
-                             shared_alphabet_sha256=shared), region)
+                             payload_digest=whole, shared_alphabet_sha256=shared), region)
 
 
 def _complete(blob: bytes, observed_wire=None):
@@ -133,9 +137,10 @@ def strip_shared_alphabet(blob: bytes, *, observed_wire: ObservedWire | None = N
                                          for t in manifest.terminals):
         raise SchemaError("the ALPHABET plane must lead the region whole and unpadded in "
                           "every terminal to be shared")
-    table = bytes(art.plane_region[:total])
-    stripped = _respell(manifest, bytes(art.plane_region[total:]), 0,
-                        hashlib.sha256(b"").digest(), alphabet.content_digest)
+    region = memoryview(art.plane_region)
+    table = bytes(region[:total])
+    stripped = _respell(manifest, region[total:], 0, hashlib.sha256(b"").digest(),
+                        alphabet.content_digest)
     return stripped, alphabet.content_digest.hex(), table
 
 
