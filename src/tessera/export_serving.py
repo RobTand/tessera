@@ -4887,7 +4887,7 @@ def _main(resources):
                                 tensor.to(args.device), embedding, verify=not args.no_verify,
                                 fit_tp=args.fit_tp_size, stock_twin=twin is not None, input_global_scale=embedding_scale,
                                 shared_tables=shared_tables)
-                    except (GrammarError, ValueError) as exc:
+                    except GrammarError as exc:
                         raise SystemExit(f"{embedding.weight_name}: {exc}") from exc
                     shard_payload[module + ".wire_bytes"] = blob
                     if embedding_scale is not None:
