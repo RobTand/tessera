@@ -320,6 +320,160 @@ def test_a_metric_refit_needs_its_blocks_inside_a_row():
 
 
 # --------------------------------------------------------------------------
+# tessera#3149: the accept test between candidate planes.  A candidate's total
+# ``sum A c^2 - 2 B c`` carries the dead constant ``-sum B^2 / A``, so a
+# strictly better table whose gain is below one float32 ulp of that total read
+# as equal -- or, summed in another order on another device, as worse.
+# --------------------------------------------------------------------------
+
+#: E4M3 scales.  Both tables hold every big block's scale and 2.0; only the
+#: old one holds 1.0 and only the new one 1.125.
+_OLD_LUT = (1.0, 2.0, 32.0, 40.0, 48.0, 56.0, 64.0, 72.0,
+            80.0, 88.0, 96.0, 104.0, 112.0, 120.0, 128.0, 144.0)
+_NEW_LUT = (1.125,) + _OLD_LUT[1:]
+#: Per row: a big block whose target is a shared entry, then a small block.
+#: The last small target is 2^-16 past the 1.0/1.125 midpoint, so the new
+#: table is better there by exactly 2^-18 and equal on every other block.
+_WITNESS_ROWS = ((32.0, 2.0), (40.0, 2.0), (48.0, 2.0), (56.0, 1.0625 + 2.0 ** -16))
+
+
+def _witness(half, order):
+    """One nonzero unit per block, so ``A = 1`` and ``B = target`` exactly in
+    any summation order.  Returns the refit's inputs and its targets."""
+    rows = [_WITNESS_ROWS[i] for i in order]
+    work, units = torch.zeros(len(rows), 2 * half), torch.zeros(len(rows), 2 * half)
+    for r, (big, small) in enumerate(rows):
+        work[r, 0], work[r, half] = big, small
+        units[r, 0] = units[r, half] = 1.0
+    targets = [t for row in rows for t in row]
+    landed = [_nearest_entry(t, _OLD_LUT) for t in targets]
+    index = torch.tensor([_OLD_LUT.index(c) for c in landed], dtype=torch.uint8)
+    return work, units, index, torch.tensor(landed), targets
+
+
+def _nearest_entry(t, table):
+    return min(table, key=lambda c: abs(c - t))
+
+
+def _lut_bytes(table):
+    return torch.tensor(table).to(torch.float8_e4m3fn).view(torch.uint8)
+
+
+def _exact_cost(targets, table):
+    """The plane's parabola in rational arithmetic: the oracle, not the code."""
+    from fractions import Fraction
+
+    total = Fraction(0)
+    for t in map(Fraction, targets):
+        c = Fraction(_nearest_entry(t, table))
+        total += c * c - 2 * t * c
+    return total
+
+
+def _accept(work, units, half, index, eff, metric):
+    """Run one refit with the fresh fit replaced by ``_NEW_LUT``.
+
+    Sending the table through the step generator leaves the accept test the
+    only policy under test; ``_fit_lut`` and its own cost are not involved.
+    """
+    from tessera.encode import _refit_scales_lut_steps
+
+    h = None if metric == "plain" else torch.ones(work.shape[1])
+    gen = _refit_scales_lut_steps(work, units, half, _lut_bytes(_OLD_LUT), index, eff, 1.0,
+                                  metric=h)
+    next(gen)
+    with pytest.raises(StopIteration) as stop:
+        gen.send((_lut_bytes(_NEW_LUT), torch.tensor(_NEW_LUT), 1.0))
+    return stop.value.value
+
+
+@pytest.mark.parametrize("metric", ["plain", "h^1"])
+@pytest.mark.parametrize("half", [16, 32, 64, 128, 256])
+def test_a_better_table_below_one_float32_ulp_of_the_total_is_taken(half, metric):
+    """tessera#3149, mechanism (a).  The gain is exact and nonzero, and both
+    float32 totals round to one value in every summation order, so the old
+    strict ``new < old`` kept the worse table.  The factored float64 change
+    of the one moved block sees it."""
+    import math
+    from fractions import Fraction
+
+    work, units, index, eff, targets = _witness(half, range(len(_WITNESS_ROWS)))
+    old, new = _exact_cost(targets, _OLD_LUT), _exact_cost(targets, _NEW_LUT)
+    assert new - old == -Fraction(1, 2 ** 18)
+    assert abs(new - old) < math.ulp(float(old)) * 2.0 ** 29 / 2, "not below float32's half ulp"
+    t = torch.tensor(targets)
+    totals = [(c * c - 2 * t * c).sum() for c in
+              (torch.tensor([_nearest_entry(x, lut) for x in targets]) for lut in (_OLD_LUT, _NEW_LUT))]
+    assert torch.equal(totals[0], totals[1]), "a float32 total can see this gain"
+
+    got_bytes, _, got_eff = _accept(work, units, half, index, eff, metric)
+    assert torch.equal(got_bytes, _lut_bytes(_NEW_LUT))
+    assert got_eff.tolist() == [_nearest_entry(x, _NEW_LUT) for x in targets]
+
+
+@pytest.mark.parametrize("metric", ["plain", "h^1"])
+@pytest.mark.parametrize("half", [16, 32, 64, 128, 256])
+def test_the_accept_decision_is_the_exact_one_in_every_block_order(half, metric):
+    """tessera#3149, mechanism (b).  A device's reduction order is an order
+    of the blocks; every order of the witness's rows must land on the plane
+    the rational oracle picks, and the gain is held far above what a float64
+    change can misjudge so the property is not luck."""
+    import math
+    from itertools import permutations
+
+    for order in permutations(range(len(_WITNESS_ROWS))):
+        work, units, index, eff, targets = _witness(half, order)
+        old, new = _exact_cost(targets, _OLD_LUT), _exact_cost(targets, _NEW_LUT)
+        assert abs(new - old) > 2.0 ** 20 * math.ulp(float(old))
+        want = _NEW_LUT if new < old else _OLD_LUT
+        got_bytes, _, got_eff = _accept(work, units, half, index, eff, metric)
+        assert torch.equal(got_bytes, _lut_bytes(want)), order
+        assert got_eff.tolist() == [_nearest_entry(x, want) for x in targets], order
+
+
+@pytest.mark.parametrize("metric", ["plain", "h^1"])
+def test_a_nan_change_never_takes_the_new_table(metric):
+    """No mask hides a NaN: a block that keeps its scale still carries its
+    ``A`` and ``B`` into the change, so a NaN there keeps the incumbent."""
+    work, units, index, eff, _ = _witness(16, range(len(_WITNESS_ROWS)))
+    units[0, 0] = float("nan")
+    got_bytes, got_index, _ = _accept(work, units, 16, index, eff, metric)
+    assert torch.equal(got_bytes, _lut_bytes(_OLD_LUT))
+    assert torch.equal(got_index, index)
+
+
+def test_the_fixed_sum_is_one_pairwise_tree_on_every_device():
+    """The order is the declared tree and every add is an IEEE float64 add,
+    so any device computes these exact floats: the oracle is plain Python."""
+    import math
+
+    from tessera import encode as enc
+
+    def tree(xs):
+        lanes = [0.0] * (1 << (max(len(xs), 1).bit_length() - 1))
+        for i, x in enumerate(xs):
+            lanes[i % len(lanes)] += x
+        while len(lanes) > 1:
+            lanes = [a + b for a, b in zip(lanes[:len(lanes) // 2], lanes[len(lanes) // 2:])]
+        return lanes[0]
+
+    g = torch.Generator().manual_seed(3149)
+    for n in (0, 1, 2, 3, 5, 8, 127, 128, 129, 1000):
+        x = torch.randn(n, generator=g, dtype=torch.float64) * 1e6
+        got = enc._fixed_sum(x)
+        assert got.dtype == torch.float64 and got.ndim == 0
+        assert got.item() == tree(x.tolist()), n
+    view = torch.randn(5, 3, generator=g, dtype=torch.float64).T
+    kept = view.clone()
+    assert enc._fixed_sum(view).item() == tree(view.reshape(-1).tolist())
+    assert torch.equal(view, kept), "the sum wrote into its input"
+    exact = torch.tensor([2.0 ** 53, 1.0, -(2.0 ** 53), 1.0], dtype=torch.float64)
+    assert enc._fixed_sum(exact).item() == 2.0
+    for poison in ([1.0, float("nan"), 2.0], [float("inf"), float("-inf")]):
+        assert math.isnan(enc._fixed_sum(torch.tensor(poison, dtype=torch.float64)).item())
+
+
+# --------------------------------------------------------------------------
 # End to end, through the exporter's own entry point.
 # --------------------------------------------------------------------------
 
