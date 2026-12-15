@@ -1792,6 +1792,7 @@ ts_py_test(
     library = ":test_adjimp_fractional_rates_lib",
     data = [
         "//src/tessera:identity.py",
+        "//src/tessera:metadata.py",
         "//src/tessera:projection.py",
     ],
     deps = [
@@ -1811,6 +1812,7 @@ ts_py_test(
     library = ":test_adjimp_fractional_rates_lib",
     data = [
         "//src/tessera:identity.py",
+        "//src/tessera:metadata.py",
         "//src/tessera:projection.py",
     ],
     deps = [
@@ -3868,6 +3870,7 @@ ts_py_test(
     library = ":test_cached_producer_lib",
     data = [
         "//src/tessera:identity.py",
+        "//src/tessera:metadata.py",
         "//src/tessera:projection.py",
     ],
     deps = [
@@ -3889,6 +3892,7 @@ ts_py_test(
     library = ":test_cached_producer_lib",
     data = [
         "//src/tessera:identity.py",
+        "//src/tessera:metadata.py",
         "//src/tessera:projection.py",
     ],
     deps = [
@@ -3940,6 +3944,7 @@ ts_py_test(
     library = ":test_cached_unit_identity_reuse_lib",
     data = [
         "//src/tessera:identity.py",
+        "//src/tessera:metadata.py",
         "//src/tessera:projection.py",
     ],
     lane = "torch",
@@ -3955,6 +3960,7 @@ ts_py_test(
     library = ":test_cached_unit_identity_reuse_lib",
     data = [
         "//src/tessera:identity.py",
+        "//src/tessera:metadata.py",
         "//src/tessera:projection.py",
     ],
     lane = "bytes",
@@ -3989,6 +3995,7 @@ ts_py_test(
     library = ":test_cached_unit_reader_gamut_lib",
     data = [
         "//src/tessera:identity.py",
+        "//src/tessera:metadata.py",
         "//src/tessera:projection.py",
     ],
     deps = [
@@ -4008,6 +4015,7 @@ ts_py_test(
     library = ":test_cached_unit_reader_gamut_lib",
     data = [
         "//src/tessera:identity.py",
+        "//src/tessera:metadata.py",
         "//src/tessera:projection.py",
     ],
     deps = [
@@ -6555,6 +6563,7 @@ ts_py_test(
     library = ":test_embedding_export_lib",
     data = [
         "//src/tessera:identity.py",
+        "//src/tessera:metadata.py",
         "//src/tessera:projection.py",
     ],
     deps = [
@@ -6574,6 +6583,7 @@ ts_py_test(
     library = ":test_embedding_export_lib",
     data = [
         "//src/tessera:identity.py",
+        "//src/tessera:metadata.py",
         "//src/tessera:projection.py",
     ],
     deps = [
@@ -6611,6 +6621,7 @@ ts_py_test(
     library = ":test_embedding_gather_lib",
     data = [
         "//src/tessera:identity.py",
+        "//src/tessera:metadata.py",
         "//src/tessera:projection.py",
     ],
     deps = [
@@ -6630,6 +6641,7 @@ ts_py_test(
     library = ":test_embedding_gather_lib",
     data = [
         "//src/tessera:identity.py",
+        "//src/tessera:metadata.py",
         "//src/tessera:projection.py",
     ],
     deps = [
@@ -8133,6 +8145,7 @@ ts_py_test(
     data = [
         "//:files/docs/measurements/numerics",
         "//src/tessera:identity.py",
+        "//src/tessera:metadata.py",
         "//src/tessera:projection.py",
     ],
     deps = [
@@ -8154,6 +8167,7 @@ ts_py_test(
     data = [
         "//:files/docs/measurements/numerics",
         "//src/tessera:identity.py",
+        "//src/tessera:metadata.py",
         "//src/tessera:projection.py",
     ],
     deps = [
@@ -8174,6 +8188,7 @@ ts_py_test(
     data = [
         "//:files/docs/measurements/numerics",
         "//src/tessera:identity.py",
+        "//src/tessera:metadata.py",
         "//src/tessera:projection.py",
     ],
     deps = [
@@ -8195,6 +8210,7 @@ ts_py_test(
     data = [
         "//:files/docs/measurements/numerics",
         "//src/tessera:identity.py",
+        "//src/tessera:metadata.py",
         "//src/tessera:projection.py",
     ],
     deps = [
@@ -8247,6 +8263,7 @@ ts_py_test(
     data = [
         "//:files/docs/measurements/numerics",
         "//src/tessera:identity.py",
+        "//src/tessera:metadata.py",
         "//src/tessera:projection.py",
     ],
     deps = [
@@ -8268,6 +8285,7 @@ ts_py_test(
     data = [
         "//:files/docs/measurements/numerics",
         "//src/tessera:identity.py",
+        "//src/tessera:metadata.py",
         "//src/tessera:projection.py",
     ],
     deps = [
@@ -8344,6 +8362,7 @@ ts_py_test(
     library = ":test_export_serving_phases_lib",
     data = [
         "//src/tessera:identity.py",
+        "//src/tessera:metadata.py",
         "//src/tessera:projection.py",
     ],
     deps = [
@@ -8364,6 +8383,7 @@ ts_py_test(
     library = ":test_export_serving_phases_lib",
     data = [
         "//src/tessera:identity.py",
+        "//src/tessera:metadata.py",
         "//src/tessera:projection.py",
     ],
     deps = [
@@ -10192,6 +10212,7 @@ ts_py_test(
     library = ":test_glm_routed_owner_publication_lib",
     data = [
         "//src/tessera:identity.py",
+        "//src/tessera:metadata.py",
         "//src/tessera:projection.py",
     ],
     deps = [
@@ -10211,6 +10232,7 @@ ts_py_test(
     library = ":test_glm_routed_owner_publication_lib",
     data = [
         "//src/tessera:identity.py",
+        "//src/tessera:metadata.py",
         "//src/tessera:projection.py",
     ],
     deps = [
@@ -11126,6 +11148,7 @@ ts_py_test(
     library = ":test_hessian_reference_capture_lib",
     data = [
         "//src/tessera:identity.py",
+        "//src/tessera:metadata.py",
         "//src/tessera:projection.py",
     ],
     deps = [
@@ -11145,6 +11168,7 @@ ts_py_test(
     library = ":test_hessian_reference_capture_lib",
     data = [
         "//src/tessera:identity.py",
+        "//src/tessera:metadata.py",
         "//src/tessera:projection.py",
     ],
     deps = [
@@ -14060,6 +14084,7 @@ ts_py_test(
     library = ":test_merge_guard_lib",
     data = [
         "//src/tessera:identity.py",
+        "//src/tessera:metadata.py",
         "//src/tessera:projection.py",
     ],
     deps = [
@@ -14080,6 +14105,7 @@ ts_py_test(
     library = ":test_merge_guard_lib",
     data = [
         "//src/tessera:identity.py",
+        "//src/tessera:metadata.py",
         "//src/tessera:projection.py",
     ],
     deps = [
@@ -15383,6 +15409,7 @@ ts_py_test(
     library = ":test_mx_scale_groups_lib",
     data = [
         "//src/tessera:identity.py",
+        "//src/tessera:metadata.py",
         "//src/tessera:projection.py",
     ],
     lane = "torch",
@@ -15398,6 +15425,7 @@ ts_py_test(
     library = ":test_mx_scale_groups_lib",
     data = [
         "//src/tessera:identity.py",
+        "//src/tessera:metadata.py",
         "//src/tessera:projection.py",
     ],
     lane = "bytes",
@@ -21473,6 +21501,7 @@ ts_py_test(
     library = ":test_reuse_authority_boundary_lib",
     data = [
         "//src/tessera:identity.py",
+        "//src/tessera:metadata.py",
         "//src/tessera:projection.py",
     ],
     lane = "torch",
@@ -21488,6 +21517,7 @@ ts_py_test(
     library = ":test_reuse_authority_boundary_lib",
     data = [
         "//src/tessera:identity.py",
+        "//src/tessera:metadata.py",
         "//src/tessera:projection.py",
     ],
     lane = "bytes",
@@ -21560,6 +21590,7 @@ ts_py_test(
     library = ":test_rooted_cached_bundle_lib",
     data = [
         "//src/tessera:identity.py",
+        "//src/tessera:metadata.py",
         "//src/tessera:projection.py",
     ],
     deps = [
@@ -21580,6 +21611,7 @@ ts_py_test(
     library = ":test_rooted_cached_bundle_lib",
     data = [
         "//src/tessera:identity.py",
+        "//src/tessera:metadata.py",
         "//src/tessera:projection.py",
     ],
     deps = [
@@ -23228,6 +23260,7 @@ ts_py_test(
     library = ":test_seal_prefetch_lib",
     data = [
         "//src/tessera:identity.py",
+        "//src/tessera:metadata.py",
         "//src/tessera:projection.py",
     ],
     lane = "torch",
@@ -23243,6 +23276,7 @@ ts_py_test(
     library = ":test_seal_prefetch_lib",
     data = [
         "//src/tessera:identity.py",
+        "//src/tessera:metadata.py",
         "//src/tessera:projection.py",
     ],
     lane = "bytes",
@@ -24684,6 +24718,7 @@ ts_py_test(
     library = ":test_served_recipe_receipt_lib",
     data = [
         "//src/tessera:identity.py",
+        "//src/tessera:metadata.py",
         "//src/tessera:projection.py",
     ],
     deps = [
@@ -24703,6 +24738,7 @@ ts_py_test(
     library = ":test_served_recipe_receipt_lib",
     data = [
         "//src/tessera:identity.py",
+        "//src/tessera:metadata.py",
         "//src/tessera:projection.py",
     ],
     deps = [
@@ -26416,6 +26452,7 @@ ts_py_library(
     deps = [
         "//src/tessera:__init__",
         "//src/tessera:alphabet",
+        "//src/tessera:checkpoint_files",
         "//src/tessera:checkpoint_identity",
         "//src/tessera:container",
         "//src/tessera:export",
@@ -26801,6 +26838,7 @@ ts_py_test(
     data = [
         "//:files/docs/measurements/numerics",
         "//src/tessera:identity.py",
+        "//src/tessera:metadata.py",
         "//src/tessera:projection.py",
     ],
     lane = "torch",
@@ -26817,6 +26855,7 @@ ts_py_test(
     data = [
         "//:files/docs/measurements/numerics",
         "//src/tessera:identity.py",
+        "//src/tessera:metadata.py",
         "//src/tessera:projection.py",
     ],
     lane = "bytes",
@@ -27395,6 +27434,7 @@ ts_py_test(
     library = ":test_source_descriptor_and_g2_lib",
     data = [
         "//src/tessera:identity.py",
+        "//src/tessera:metadata.py",
         "//src/tessera:projection.py",
     ],
     deps = [
@@ -27414,6 +27454,7 @@ ts_py_test(
     library = ":test_source_descriptor_and_g2_lib",
     data = [
         "//src/tessera:identity.py",
+        "//src/tessera:metadata.py",
         "//src/tessera:projection.py",
     ],
     deps = [
