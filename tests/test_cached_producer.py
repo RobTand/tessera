@@ -21,7 +21,7 @@ from tessera.fused import parse_fused
 from tessera.historical_producer import load_historical_producer
 from tessera.moe_execution import ResearchSelectedMoeConfig
 from reuse_authority_fixture import CANONICAL_CAPTURE, PATH as AUTHORITY_PATH
-from hessian_reference_support import build_reference
+from hessian_reference_support import build_reference, flip_stored
 
 from cached_producer_support import (
     _api, _distinct_producer, _exporter, _projection, _record, DIM, encoded, STACK, TENSOR,
@@ -1038,7 +1038,7 @@ def test_calibrated_cached_cli_accepts_exact_reference_collection_and_priced_bin
     ("changed_settings", "calibration"), ("changed_provenance", "calibration"),
     ("changed_source", "source"), ("wrong_source_slice", "projection"),
     ("changed_blob", "sha256"), ("wrong_recipe", "recipe"),
-    ("changed_reference_payload", "checksum"), ("wrong_expert", "projection"),
+    ("changed_reference_payload", "differs from its commitment"), ("wrong_expert", "projection"),
     ("missing_dense", "coverage"), ("missing_expert", "coverage"),
 ])
 def test_calibrated_packed_cached_cli_refuses_mismatched_inputs(
@@ -1077,12 +1077,11 @@ def test_calibrated_packed_cached_cli_refuses_mismatched_inputs(
         raw = bytearray(path.read_bytes()); raw[-1] ^= 1; path.write_bytes(raw)
     elif problem == "changed_reference_payload":
         # The digested path reads every H payload and refuses the flipped
-        # byte; the committed path consumes no unwitnessed payload by design
+        # bit; the committed path consumes no unwitnessed payload by design
         # (test_committed_intake_consumes_only_the_witness_payload).
         case["argv"].extend(["--cached-hessian-identity", "digested"])
         canonical = json.loads((case["handoff"].parent / "capture_manifest.json").read_text())
-        path = case["handoff"].parent / canonical["entries"][name]["path"]
-        raw = bytearray(path.read_bytes()); raw[-1] ^= 1; path.write_bytes(raw)
+        flip_stored(case["handoff"].parent / canonical["entries"][name]["path"])
     elif problem == "wrong_expert": record["identity"]["projection"]["source_slice"]["expert"] = 1
     elif problem == "wrong_recipe": record["identity"]["recipe"]["q256"] = 1280
     elif problem == "missing_dense": del case["manifest"]["units"][next(iter(case["logical"]))]
@@ -1299,11 +1298,10 @@ def test_committed_intake_consumes_only_the_witness_payload(tmp_path, calibrated
     case = _calibrated_packed_export(root, calibrated_wires, monkeypatch, "out_first_chunked")
     target = witness if flipped == "witness" else other
     canonical = json.loads((case["handoff"].parent / "capture_manifest.json").read_text())
-    path = case["handoff"].parent / canonical["entries"][target]["path"]
-    raw = bytearray(path.read_bytes()); raw[-1] ^= 1; path.write_bytes(raw)
+    flip_stored(case["handoff"].parent / canonical["entries"][target]["path"])
     consumed, _returned, _peak, _owners = _observe_h_consumption(monkeypatch)
     if flipped == "witness":
-        with pytest.raises(GrammarError, match="checksum"):
+        with pytest.raises(GrammarError, match="differs from its commitment"):
             case["exporter"].main()
         return
     case["exporter"].main()

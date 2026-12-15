@@ -14,7 +14,7 @@ from tessera.export import HESSIAN_IDENTITY
 from tessera.hessian_capture import COLLECTION_SCHEMA, ReferenceHessians
 from tessera.manifest import RotationState, ScalePlaneKind
 from reuse_authority_fixture import CANONICAL_CAPTURE
-from hessian_reference_support import PROVENANCE, build_reference, write_json
+from hessian_reference_support import PROVENANCE, build_reference, flip_stored, write_json
 
 PLANES = (ScalePlaneKind.LUT, ScalePlaneKind.CHANNEL, ScalePlaneKind.S6B)
 
@@ -304,7 +304,7 @@ def test_cache_separates_shapes_devices_and_rotations(dense, monkeypatch):
         with pytest.raises(GrammarError, match=r"H is \(4, 4\) for 8 input features"):
             get(width=8)
         (inputs / "a.pt").write_bytes(b"changed")
-        with pytest.raises(GrammarError, match="checksum"):
+        with pytest.raises(GrammarError, match="does not load"):
             get(device="meta")
         _same(get(), original)
 
@@ -435,16 +435,13 @@ def test_a_held_unit_serves_its_verified_bytes_and_the_next_read_refuses_a_chang
         "a.weight", 4, "cpu", scale_plane=ScalePlaneKind.CHANNEL)
     reads = _reads(monkeypatch)
     source.for_unit("a.weight", 4, "cpu", scale_plane=ScalePlaneKind.LUT)
-    path = inputs / "a.pt"
-    raw = bytearray(path.read_bytes())
-    raw[-1] ^= 1
-    path.write_bytes(raw)
+    flip_stored(inputs / "a.pt")
     _same(source.for_unit("a.weight", 4, "cpu", scale_plane=ScalePlaneKind.CHANNEL), want)
     source.for_unit("b.weight", 4, "cpu", scale_plane=ScalePlaneKind.CHANNEL)
     _same(source.for_unit("a.weight", 4, scale_plane=ScalePlaneKind.CHANNEL), want)
     source.for_unit("b", 4, scale_plane=ScalePlaneKind.CHANNEL)
     source.for_unit("b", 4, rotation=RotationState.R_IN_ONLY, scale_plane=ScalePlaneKind.CHANNEL)
-    with pytest.raises(GrammarError, match="checksum"):
+    with pytest.raises(GrammarError, match="differs from its commitment"):
         source.for_unit("a.weight", 4, "cpu", scale_plane=ScalePlaneKind.CHANNEL)
     assert reads == ["a", "b", "b", "a"]
     source.hessians.close()

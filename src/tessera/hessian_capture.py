@@ -326,11 +326,17 @@ class ReferenceHessians(Mapping):
     A lookup owns at most one capped source mapping and one returned H copy;
     the existing tensor identity helper also stages at most one H-sized byte
     string. Caller-owned H values and encoder workspaces are additional.
+
+    A disk load compares the H it returns with its commitment, and that digest
+    is the one the capture seal reads.  The archive's own SHA-256, which also
+    covers inputs X that nothing consumes, is the audit
+    ``verify_digests=True`` adds (tessera#3160).
     """
-    def __init__(self, path, *, canonical_capture=None):
+    def __init__(self, path, *, canonical_capture=None, verify_digests=False):
         self._gate = _ReaderGate('Hessian reference owner')
         self._held = []
         self._canonical_capture = normalize_canonical_capture(canonical_capture)
+        self._verify_digests = verify_digests
         self._verified = set()
         self._identity_unit = self._identity_file = None
         self._resident = None
@@ -721,11 +727,15 @@ class ReferenceHessians(Mapping):
             held = _HeldFile(path, cap=self._policy['max_file_bytes'])
             payload = H = X = tensor = None
             try:
-                held.read(expected=entry['sha256'])
+                if self._verify_digests:
+                    held.read(expected=entry['sha256'])
                 self._live_payloads = 1
-                # Torch maps the authenticated held object, never a second pathname.
-                payload = torch.load(f'/proc/self/fd/{held.fd}', map_location='cpu',
-                                     weights_only=True, mmap=True)
+                # Torch maps the held object, never a second pathname.
+                try:
+                    payload = torch.load(f'/proc/self/fd/{held.fd}', map_location='cpu',
+                                         weights_only=True, mmap=True)
+                except Exception as error:  # unauthenticated archive bytes
+                    raise GrammarError(f'{name}: canonical H source does not load: {error}') from error
                 if not isinstance(payload, dict) or set(payload) != {
                         'inputs', 'hessian', 'name', 'source', 'count', 'max_abs'}:
                     raise GrammarError(f'{name}: canonical H source has unexpected owners')
@@ -791,7 +801,7 @@ class ReferenceHessians(Mapping):
                 loaded_entries=self._reads, source_read_bytes=self._read_bytes,
                 peak_file_bytes=self._peak_file, peak_hessian_bytes=self._peak_h,
                 live_payloads=self._live_payloads, closed=self._gate.closed,
-                resident_bound=self._resident_was_bound,
+                verify_digests=self._verify_digests, resident_bound=self._resident_was_bound,
                 resident_units_observed=sorted(self._resident_observed))
 
     def close(self):
@@ -820,7 +830,7 @@ class ReferenceHessianCollection(Mapping):
     consumption.  The collection owns and closes every child descriptor.
     """
 
-    def __init__(self, path, *, canonical_capture=None):
+    def __init__(self, path, *, canonical_capture=None, verify_digests=False):
         self._gate = _ReaderGate('Hessian reference collection')
         self._held = None
         self._children = []
@@ -848,7 +858,8 @@ class ReferenceHessianCollection(Mapping):
                         not isinstance(reference['path'], str) or not _sha(reference['sha256'])):
                     raise GrammarError('Hessian collection requires exact child path/SHA-256 bindings')
                 names.append(reference['path'])
-                child = ReferenceHessians(reference['path'], canonical_capture=canonical_capture)
+                child = ReferenceHessians(reference['path'], canonical_capture=canonical_capture,
+                                          verify_digests=verify_digests)
                 self._children.append(child)
                 if child.document_sha256 != reference['sha256']:
                     raise GrammarError(f"Hessian collection child checksum differs: {reference['path']}")

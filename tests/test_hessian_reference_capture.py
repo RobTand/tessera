@@ -25,7 +25,7 @@ from tessera import hessian_capture
 from tessera.hessian_capture import ReferenceHessianCollection, ReferenceHessians, capture_sha256_from_units
 from tessera.manifest import ScalePlaneKind
 from reuse_authority_fixture import CANONICAL_CAPTURE
-from hessian_reference_support import POLICY, PROVENANCE, build_reference, reference, write_json
+from hessian_reference_support import POLICY, PROVENANCE, build_reference, flip_stored, reference, write_json
 from hessian_resident_binding_support import bound_source, counted, encode_kwargs
 
 
@@ -457,12 +457,69 @@ def test_each_consumption_reauthenticates_source(reference, mode):
     if mode=='missing': path.unlink()
     elif mode=='oversize': path.write_bytes(b'x'*(POLICY['max_file_bytes']+1))
     else:
-        raw=bytearray(path.read_bytes());raw[-1]^=1;path.write_bytes(raw)
+        flip_stored(path)
     with pytest.raises((GrammarError,OSError)):
         source.hessians['a']
     assert source.hessians.receipt()['loaded_entries']==1
     assert source.hessians.receipt()['live_payloads']==0
     source.hessians.close()
+
+
+def test_a_default_load_takes_the_h_digest_and_no_file_digest(reference, monkeypatch):
+    """tessera#3160: a disk load hashed the whole ``.pt`` and then the H it
+    returns.  The H digest is the one the seal reads (``_require_sealed_unit``
+    takes it as ``verified_sha256``); the file digest also covered the inputs
+    X, which nothing consumes.  A default load takes the H digest only, and
+    ``verify_digests=True`` takes both."""
+    handoff, _, H, *_ = reference
+    files, digested = [], []
+    read, identity = hessian_capture._HeldFile.read, tensor_digest.tensor_identity
+
+    def read_counted(self, **options):
+        files.append(self.path.name)
+        return read(self, **options)
+
+    def identity_counted(tensor):
+        digested.append(tuple(tensor.shape))
+        return identity(tensor)
+
+    monkeypatch.setattr(hessian_capture._HeldFile, 'read', read_counted)
+    monkeypatch.setattr(tensor_digest, 'tensor_identity', identity_counted)
+    for options, file_digests in (({}, []), ({'verify_digests': True}, ['a.pt'])):
+        with ReferenceHessians(handoff, canonical_capture=CANONICAL_CAPTURE, **options) as owner:
+            files.clear(), digested.clear()
+            torch.testing.assert_close(owner['a'], H['a'], rtol=0, atol=0)
+            assert files == file_digests and digested == [(4, 4)], (options, files, digested)
+            receipt = owner.receipt()
+            assert receipt['verified_units'] == ['a'] and receipt['verify_digests'] is bool(options)
+
+
+@pytest.mark.parametrize('verify', [False, True])
+def test_a_flipped_h_bit_refuses_in_either_mode(reference, verify):
+    handoff, _, _, canonical, _ = reference
+    flip_stored(canonical.parent/'inputs/a.pt')
+    with ReferenceHessians(handoff, canonical_capture=CANONICAL_CAPTURE, verify_digests=verify) as owner:
+        with pytest.raises(GrammarError, match='checksum mismatch' if verify else 'differs from its commitment'):
+            owner['a']
+        assert owner.receipt()['verified_units'] == []
+
+
+@pytest.mark.parametrize('kind, fixture, unit', [
+    (ReferenceHessians, 'reference', lambda f: f[3].parent/'inputs/a.pt'),
+    (ReferenceHessianCollection, 'collection', lambda f: f[1][0].parent/'capture/inputs/a.pt')])
+def test_verify_digests_refuses_an_unconsumed_byte_a_default_load_accepts(kind, fixture, unit, request):
+    """The file digest authenticates the whole archive, including inputs X
+    that no caller consumes; the H commitment authenticates what a load
+    returns.  ``verify_digests=True`` is the audit that takes both, and a
+    collection hands it to every child."""
+    built = request.getfixturevalue(fixture)
+    flip_stored(unit(built), 'inputs')
+    with kind(built[0], canonical_capture=CANONICAL_CAPTURE) as owner:
+        torch.testing.assert_close(owner['a'], torch.eye(4)*3, rtol=0, atol=0)
+    with kind(built[0], canonical_capture=CANONICAL_CAPTURE, verify_digests=True) as owner:
+        with pytest.raises(GrammarError, match='checksum mismatch'):
+            owner['a']
+        assert owner.receipt()['verified_units'] == []
 
 
 @pytest.mark.parametrize('edit', [
@@ -516,9 +573,9 @@ def test_for_unit_and_cached_wire_identity_consume_verified_h(reference):
     from tessera.manifest import ScalePlaneKind
     source.for_unit('a.weight',4,'cpu',scale_plane=ScalePlaneKind.CHANNEL)
     assert source.hessians.receipt()['loaded_entries']==1
-    path=canonical.parent/'inputs/a.pt';raw=bytearray(path.read_bytes());raw[-1]^=1;path.write_bytes(raw)
-    with pytest.raises(GrammarError,match='checksum'):
-        encoding_input_identity(torch.ones(4,4),'a',SimpleNamespace(name='unused_before_checksum'),256,activation=source)
+    flip_stored(canonical.parent/'inputs/a.pt')
+    with pytest.raises(GrammarError,match='differs from its commitment'):
+        encoding_input_identity(torch.ones(4,4),'a',SimpleNamespace(name='unused_before_the_h_digest'),256,activation=source)
     source.hessians.close()
 
 
