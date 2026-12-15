@@ -43,8 +43,10 @@ LDS_BYTES = 64 * 1024
 #: source constant that bounds every request that reaches it.  A launch argument outside the
 #: set fails, and each bound is read from the source, so raising the constant raises the audit.
 DYNAMIC_LDS = {
-    "window_viterbi.cu": ({"dyn_bytes", "kBf16SmemBytes"},          # dyn_bytes is kBf16SmemBytes or 0
+    "window_viterbi.cu": ({"dyn_bytes", "kBf16SmemBytes"},
                           ((r"viterbi_a1_kernelINS_6A1SpecILi\d+ELi\d+ELi\d+ELb1E", "kBf16SmemBytes"),
+                           (r"viterbi_fan_kernelINS_7FanSpecILi2ELi2ELi1E", "kIndexedFanSmemBytes"),
+                           (r"9SingleFanINS_7FanSpecILi2ELi([12])ELi\1ELi\d+EEELb1E", "kIndexedFanSmemBytes"),
                            (r"viterbi_wide_kernel", "kBf16SmemBytes"))),
     "tcq_viterbi.cu": ({"dyn", "static_cast<size_t>(supers * 16 * 8)", "static_cast<size_t>(supers * 8 * 8)"},
                        ((r"tcq_viterbi_general_kernel", "kSmemScratchBytes"),        # dyn is per_col <= it
