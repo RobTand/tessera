@@ -473,6 +473,39 @@ def test_the_fixed_sum_is_one_pairwise_tree_on_every_device():
         assert math.isnan(enc._fixed_sum(torch.tensor(poison, dtype=torch.float64)).item())
 
 
+@pytest.mark.parametrize("site", ["pack", "plain", "h^1"])
+@pytest.mark.parametrize("half", [16, 32, 64, 128, 256])
+def test_the_per_block_sums_are_one_tree_on_every_device(half, site):
+    """The fit's targets and weights rest on per-block sums -- the pack's
+    energy, the refits' ``A`` and ``B``.  ``torch.sum`` orders them by device
+    and CPU instruction set, so a CPU encode and a GPU encode differed there.
+    Each sum must be the declared halving tree of float32 adds, read off the
+    fit request the step yields."""
+    from tessera.encode import _pack_scales_lut_steps, _refit_scales_lut_steps
+
+    def tree(x):
+        while x.shape[-1] > 1:
+            x = x[..., :x.shape[-1] // 2] + x[..., x.shape[-1] // 2:]
+        return x[..., 0]
+
+    work, units, _, table, index, eff, glob = _lut_fixture(seed=half, rows=64, cols=2 * half, half=half)
+    blocks = work.reshape(-1, half)
+    if site == "pack":
+        req = next(_pack_scales_lut_steps(work, half))
+        assert torch.equal(req.weights, tree((blocks / req.targets[:, None]) ** 2))
+        return
+    h = torch.rand(2 * half, generator=torch.Generator().manual_seed(half)) + 0.1
+    m = torch.ones_like(h) if site == "plain" else h
+    U, M = units.reshape(-1, half), m.repeat(64).reshape(-1, half)
+    A, B = tree(U * U * M), tree(blocks * U * M)
+    req = next(_refit_scales_lut_steps(work, units, half, table, index, eff, glob,
+                                       metric=None if site == "plain" else h))
+    live = (A > 0) & (B > 0)
+    assert int(live.sum()) > blocks.shape[0] // 4
+    assert torch.equal(req.weights[live], A[live])
+    assert torch.equal(req.targets[live], (B / A)[live])
+
+
 # --------------------------------------------------------------------------
 # End to end, through the exporter's own entry point.
 # --------------------------------------------------------------------------
