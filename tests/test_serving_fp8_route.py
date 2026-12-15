@@ -486,7 +486,7 @@ def test_mx_dense_platform_intersection():
         validate_tessera_scheme(dict(portable, scale_group_k=32), "x", platform="sm_121")
 
 
-def test_mx_compact_role_cuts_and_binding():
+def test_mx_compact_role_cuts_and_binding(monkeypatch):
     from dataclasses import replace
 
     from tessera.alphabet import E4M3_GRID
@@ -536,6 +536,8 @@ def test_mx_compact_role_cuts_and_binding():
         plan = plan_shard("x", roles=s["roles"], columns=512, in_size=256, out_partitions=[32],
                           tp_rank=1, tp_size=2, input_size=512, output_size=32)
         # MX requires the fused CUDA lane: a CPU role refuses by name instead of keeping Triton.
+        # The one-term bundle attests vLLM's quantizer first, which a host without vLLM lacks.
+        monkeypatch.setattr(native_ops, "require_native_fp8_quant", lambda *a: None)
         with pytest.raises(ValueError, match="x: E4M3 MX refuses role 'weight'.*CUDA"):
             prepare_dense_native_module(roles, plan, family=TESSERA_FP8, device="cpu")
 
@@ -559,6 +561,8 @@ def test_mx_dense_route_holds_no_row_scale_and_refuses_decode_once(monkeypatch):
     monkeypatch.setattr(route, "prepare_dense_native_module", lambda *a, **k: prepared)
     monkeypatch.setattr(native_ops, "require_native_fp8_quant", lambda *a: None)
     monkeypatch.setattr(backend, "probed_platform_token", lambda *a, **k: "sm_121")
+    # The route record latches the platform; restore it so later tests read their own device.
+    monkeypatch.setattr(telemetry, "_PLATFORM", "sm_121")
     for decode_once in ("0", "1"):
         flags.reset_for_tests(e4m3_prefill.FLAG)
         monkeypatch.setenv(e4m3_prefill.FLAG, decode_once)
@@ -576,7 +580,8 @@ def test_mx_dense_route_holds_no_row_scale_and_refuses_decode_once(monkeypatch):
 def _live_gfx1201():
     from tessera.serving.backend import probed_platform_token
 
-    if not (CUDA and torch.version.hip) or probed_platform_token(torch.device("cuda:0"), torch) != "gfx1201":
+    if not (torch.cuda.is_available() and torch.version.hip) or \
+            probed_platform_token(torch.device("cuda:0"), torch) != "gfx1201":
         pytest.skip("requires a live ROCm gfx1201 device, the RDNA MX tier")
 
 
