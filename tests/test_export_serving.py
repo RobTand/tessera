@@ -931,7 +931,7 @@ def test_split_fused_roles_write_only_indexed_shards(tmp_path, monkeypatch, dest
         assert written == set(index["weight_map"].values())
         assert index["metadata"]["total_size"] == sum((folder / s).stat().st_size for s in written)
     if partition:
-        assert set(manifest["export_partition"]["output_sha256"]) == written
+        assert set(manifest["export_partition"]["output_sizes"]) == written
         parts.merge_serving_parts([out], tmp_path / "merged", src)
 
 
