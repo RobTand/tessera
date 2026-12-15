@@ -835,3 +835,30 @@ def test_mx_tied_vocab_parses_at_the_probed_platform(tmp_path, monkeypatch):
             else:
                 with pytest.raises(ValueError, match=r"scale_group_k must be in \(128, 256\).*got 32"):
                     prepare_tied_vocab(blob, scheme, (0, 64), torch.device("cpu"), None, shared_tables=tables)
+
+
+def test_swap_vocab_writes_the_mx_plane_it_is_asked_for(tmp_path, monkeypatch):
+    """A vocabulary swap honours an E4M3 MX width as the exporter does, rather than writing CHANNEL (#3147)."""
+    from tessera.serving.residency import resident_storage_bytes
+    from tessera.serving.tied_vocab import prepare_tied_vocab
+    from tessera.shared_alphabet import SIDECAR_NAME, read_shared_tables
+    from tessera.vocab_swap import swap_vocab
+
+    encode = export_serving.encode_linear_planes
+    monkeypatch.setattr(export_serving, "encode_linear_planes", lambda *a, **kw: encode(*a, **kw, scale_refit=0))
+    src, out = export_checkpoint(tmp_path, monkeypatch, CHOICES[0], "sm_121", options=("--fit-tp-size", "1"))
+    swapped = tmp_path / "swapped"
+    swap_vocab(out, src / "model.safetensors", swapped, dict(CHOICES[3], scale_group_k=128), device="cpu")
+    group, = json.loads((swapped / "config.json").read_text())["quantization_config"]["config_groups"].values()
+    record = json.loads((swapped / "tessera_serving_manifest.json").read_text())["modules"][OWNER]
+    assert group["scheme"]["plane"] == record["plane"] == "MX"
+    assert group["scheme"]["scale_group_k"] == record["roles"][0]["scale_group_k"] == 128
+    wire = load_file(swapped / "model.safetensors")[WIRE]
+    tables = read_shared_tables(swapped / SIDECAR_NAME)
+    member, = parse_fused(wire.numpy().tobytes())
+    cpu_repack(monkeypatch, "sm_121")
+    prepared = prepare_tied_vocab(wire.numpy().tobytes(), group["scheme"], (0, 128), wire.device, None,
+                                  shared_tables=tables)
+    assert resident_storage_bytes(prepared.named_tensors()) == record["resident_bytes_resident_mode"]
+    assert torch.equal(prepared.gather(torch.arange(128)),
+                       read_unit_artifact(member.blob, shared_tables=tables).bfloat16())

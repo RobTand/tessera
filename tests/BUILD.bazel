@@ -29493,6 +29493,7 @@ ts_py_library(
         "//src/tessera:serving/lane",
         "//src/tessera:serving/native_window",
         "//src/tessera:serving/rdna_target",
+        "//src/tessera:serving/residency",
         "//src/tessera:serving/scheme",
         "//src/tessera:serving/storage",
         "//src/tessera:serving/telemetry",
