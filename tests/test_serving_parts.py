@@ -1748,8 +1748,9 @@ def _payload_hash_spy(monkeypatch, refuse=False):
         hashed.append(Path(path))
         return real(path)
 
-    for module in (checkpoint_identity, parts, import_module("tessera.export_serving"),
-                   import_module("tessera.export")):
+    # The exporter modules need torch; a test that drives them has imported them.
+    for module in (checkpoint_identity, parts, *(sys.modules[name] for name in (
+            "tessera.export_serving", "tessera.export") if name in sys.modules)):
         monkeypatch.setattr(module, "sha256_file", spy)
     return hashed
 
