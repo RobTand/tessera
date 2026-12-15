@@ -2764,6 +2764,7 @@ ts_py_library(
         ":e2m1_scale_groups",
         ":errors",
         ":kernel_window_gemv",
+        ":manifest",
         ":rdna_regdirect_launch",
         ":serving/__init__",
         ":serving/backend",
@@ -2779,6 +2780,7 @@ ts_py_library(
     ],
     deps = [
         ":__init__",
+        ":errors",
         ":rdna_fragment_wire",
         ":rdna_quant",
         ":rdna_regdirect",
@@ -2984,6 +2986,7 @@ ts_py_library(
         ":routed_fused",
         ":routed_fused_e2m1",
         ":serving/__init__",
+        ":serving/backend",
         ":serving/embedding",
         ":serving/native_ops",
         ":serving/native_window",
@@ -2998,6 +3001,7 @@ ts_py_library(
         ":vocab_gather",
         ":vocab_geometry",
         ":window_gemm",
+        ":wire",
     ],
 )
 

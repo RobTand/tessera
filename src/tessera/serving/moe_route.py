@@ -503,15 +503,16 @@ class _RankLocalPackedIntake:
         self._scratch = {}
         rungs = stack_effective_rungs(declared)
         self._non_uniform = len(rungs) > 1
+        mx = declared.get("plane") == "MX"
         requested = _piece_major_requested()
-        if self._non_uniform and requested:
+        if (self._non_uniform or mx) and requested:
             raise ValueError(
-                f"{target}: {ENV_PIECE_MAJOR} supports one-run rate-4 stacks only; "
-                "a non-uniform class stack must use the common packed word layout")
-        # Only the native E4M3 MMA reader accepts piece-major words.
+                f"{target}: {ENV_PIECE_MAJOR} supports one-run rate-4 CHANNEL stacks only; "
+                "a non-uniform class stack or E4M3 MX must use the common packed word layout")
+        # Only the native E4M3 MMA reader accepts piece-major words, and its MX entry reads legacy words.
         # The first wire load supplies the device that selects the reader.
         self._piece_major = (declared.get("activation_contract") != FP8_T2 and rungs == [1024]
-                             and family == TESSERA_FP8 and
+                             and family == TESSERA_FP8 and not mx and
                              latched_bool(ENV_PIECE_MAJOR, default=True, meaning="the routed piece-major layout"))
         if len(self.roles['w13']) != 2:
             raise ValueError(f"{target}: routed w13 must carry gate and up")
@@ -802,14 +803,10 @@ def _require_rdna_routed_t2_stack(hidden, intermediate, classes):
 
 def _routed_owner(prepared, *, two_term, top_k, prefix):
     """``(native, packed)`` owners of a loaded stack: RDNA register-direct, resident CUDA
-    two-term or the CUDA class dispatcher."""
+    two-term or the CUDA class dispatcher.  E4M3 MX serves on RDNA and on the class dispatcher."""
     from . import rdna_target as rd_target
 
-    rdna = rd_target.is_rdna_device(prepared.device)
-    if (any(getattr(getattr(prepared, role, None), "mx_scale_all", None) is not None
-            for role in ("gate", "up", "down")) and (two_term or rdna)):
-        raise GrammarError(f"{prefix}: this routed launcher cannot execute E4M3 MX")
-    if rdna:
+    if rd_target.is_rdna_device(prepared.device):
         from . import rdna_window_dispatch as rd_win
 
         def warm(device, fam):
@@ -824,6 +821,9 @@ def _routed_owner(prepared, *, two_term, top_k, prefix):
 
         owner = rd_win.prepare_rdna_window_moe_from_packed(prepared, two_term=two_term, context=prefix, warm=warm)
     elif two_term:
+        if any(getattr(getattr(prepared, role, None), "mx_scale_all", None) is not None
+               for role in ("gate", "up", "down")):
+            raise GrammarError(f"{prefix}: the resident CUDA two-term routed launcher cannot execute E4M3 MX")
         from ..regdirect_op import ResidentRegDirect
 
         owner = ResidentRegDirect(prepared, top_k)

@@ -7,6 +7,7 @@ from typing import List, Optional, Sequence
 import torch
 
 from .. import rdna_regdirect, rdna_regdirect_bf16
+from ..errors import GrammarError
 from ..rdna_regdirect_launch import (
     LANE_RDNA_REGDIRECT,
     RDNA_DENSE_BF16_PAIR,
@@ -472,7 +473,14 @@ class PreparedRdnaWindowDenseModule:
         del m
         return self.__launch_pair
 
+    @property
+    def is_mx(self) -> bool:
+        """The stacks carry E4M3 MX block scales instead of FP32 row scales."""
+        return self.__stacks[0].scales.dtype == torch.uint8
+
     def row_scale(self) -> torch.Tensor:
+        if self.is_mx:
+            raise GrammarError("an E4M3 MX module has UE8M0 block scales, not an FP32 row scale")
         return torch.cat([stack.scales.reshape(-1) for stack in self.__stacks]).contiguous()
 
     def apply(self, x: torch.Tensor, a_scale: Optional[torch.Tensor] = None) -> torch.Tensor:
