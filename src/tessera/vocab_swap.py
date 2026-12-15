@@ -98,9 +98,15 @@ def swap_vocab(src, bf16, out, spec, *, device, input_global_scale=None):
             raise ValueError("this activation contract does not use input_global_scale")
         weight = handle.get_tensor(EMBEDDING_WEIGHT)
         source_fact = _tensor_fact(weight)
-        blob, scheme, record, _ = encode_embedding(weight.to(device), plan, verify=True, fit_tp=tp, stock_twin=False,
-                                                   input_global_scale=None if scale is None else scale.item(),
-                                                   shared_tables=shared)
+        if spec["grid"] == "E4M3" and "scale_group_k" in spec:
+            from .export_serving import _encode_mx_vocab
+
+            blob, scheme, record, _ = _encode_mx_vocab(weight.to(device), plan, spec["scale_group_k"], fit_tp=tp,
+                                                       verify=True, shared_tables=shared)
+        else:
+            blob, scheme, record, _ = encode_embedding(
+                weight.to(device), plan, verify=True, fit_tp=tp, stock_twin=False,
+                input_global_scale=None if scale is None else scale.item(), shared_tables=shared)
 
     additions = {OWNER + ".wire_bytes": blob}
     if scale is not None:
