@@ -71,11 +71,12 @@ from ..grammar import require_column_groups, vocab_parallel_rows
 from ..metadata import (
     BF16_ACTIVATION_CONTRACT, FP8_ACTIVATION_CONTRACT, FP8_T1_UNFLOORED, FP8_T2, NVFP4_ACTIVATION_CONTRACT, NVFP4_T2,
     DECODE_ONCE_MIN_M, FUSED, GLM_FUSED, QWEN4_FUSED, TESSERA_FAMILIES, decide_lane_requirements,
-    dense_native_library, module_activation_contract, module_activation_operators, routed_native_library,
+    dense_native_library, module_activation_contract, module_activation_operators, mx_tier, route_planes, routed_native_library,
 )
 from ..rdna_regdirect_launch import RDNA_REGDIRECT_PLATFORMS
 from ..shared_alphabet import checkpoint_shared_tables
 from ..e2m1_scale_groups import scale_group_reason
+from ..manifest import MX_BLACKWELL_TIER_KS, MX_FP8_TIER_KS, MX_SCALE_GROUP_KS
 from .dispatch_spec import (
     A4_DENSE_GEMM_SYMBOL, A4_GROUPED_GEMM_SYMBOL,
     DENSE_WINDOW_FP8_F16, DENSE_WINDOW_FP8_T2, DENSE_WINDOW_FP8_E4M3MMA_T2, FUSED_WINDOW_DENSE_T2_SYMBOL,
@@ -551,7 +552,7 @@ def refuse_unserveable_wire(grid: str, q256: int, body: str, plane: str,
                 f"allowable rungs of their run tables. Re-plan the stack on a covered rung, "
                 f"or serve the rung and publish the cell. " + still_legal)
     expected_plane = ROUTES[route]["plane"]
-    if plane != expected_plane:
+    if plane not in route_planes(route):
         raise ValueError(
             f"tessera export {target!r}: {route} decodes the {expected_plane} scale plane to its "
             f"{ROUTES[route]['tile']} tile; this wire carries the {plane!r} plane, which has no "
@@ -785,7 +786,8 @@ def _validate_group(group: Mapping, family: str, target: str, *, byte_field: str
         raise ValueError(
             f"tessera target {target!r}: {family} holds {route['grid_kind']} grid "
             f"{route['grids']}, got {grid!r}")
-    if group.get("plane") != route["plane"]:
+    plane = group.get("plane")
+    if plane not in route_planes(family):
         raise ValueError(
             f"tessera target {target!r}: {family} decodes the {route['plane']} scale plane to its "
             f"{route['tile']} tile; plane {group.get('plane')!r} has no {route['short']} tile")
@@ -842,7 +844,7 @@ def _validate_group(group: Mapping, family: str, target: str, *, byte_field: str
                                            f"{target} expert {e} role {name!r}")
         rows_uniform = all(row == matrix[0] for row in matrix[1:])
         out = {
-            "family": family, "grid": grid, "body": body, "plane": route["plane"],
+            "family": family, "grid": grid, "body": body, "plane": plane,
             # The declared shape, normalised: an int when the WHOLE stack is
             # one rung (as every checkpoint before #967 is), else the FIRST
             # expert's row as a per-role list.  ``role_q256`` is that row: the
@@ -863,7 +865,7 @@ def _validate_group(group: Mapping, family: str, target: str, *, byte_field: str
         _refuse_an_unreadable_rung(family, grid, rung, f"{target} role {name!r}")
     uniform = len(set(rungs)) == 1
     return {
-        "family": family, "grid": grid, "body": body, "plane": route["plane"],
+        "family": family, "grid": grid, "body": body, "plane": plane,
         # The declared shape, normalised: an int when the module is uniform (as
         # every checkpoint before #37 is), the per-role list when it is not.
         # ``role_q256`` is the monomorphic one a consumer should read.
@@ -1035,6 +1037,39 @@ def checked_activation_map(family, fields, target, contract=None):
     return bindings
 
 
+def _mx_widths(platform):
+    if platform is None:
+        return MX_SCALE_GROUP_KS
+    return MX_BLACKWELL_TIER_KS if mx_tier(platform) == "blackwell" else MX_FP8_TIER_KS
+
+
+def _require_mx_width(k, columns, allowed=MX_SCALE_GROUP_KS):
+    if type(k) is not int or k not in allowed or columns <= 0 or columns % k:
+        raise ValueError(f"MX scale_group_k must be in {allowed} and divide {columns} columns, got {k!r}")
+
+
+def dense_scale_groups(scheme, columns, count, *, platform=None):
+    """Bind each MX role to whole column blocks on all declared platforms."""
+    raw = scheme.get("scale_group_k")
+    widths = raw if isinstance(raw, list) else [raw] * count
+    if len(widths) != count:
+        raise ValueError("MX requires one scale_group_k per role")
+    for k in widths:
+        for token in (platform, *scheme.get("activation_operators", ())):
+            _require_mx_width(k, columns, _mx_widths(token))
+    return widths
+
+
+def require_mx_classes(classes, hidden, intermediate, target, platform):
+    from ..expert_classes import class_scale_group_reason
+
+    allowed = _mx_widths(platform)
+    if reason := class_scale_group_reason(classes, hidden, intermediate, allowed=allowed):
+        raise ValueError(f"{target} {platform}: {reason}")
+    if platform == "gfx1201" and any(len({c["scale_group_k"][g][0] for c in classes}) > 1 for g in MOE_GROUPS):
+        raise ValueError(f"{target}: RDNA requires one MX scale_group_k per projection")
+
+
 def validate_tessera_scheme(scheme: Mapping, target: str, *, lm_head: bool = False,
                             platform: str | None = None) -> dict:
     """Resolve a declared Tessera scheme without parsing the blob.
@@ -1068,6 +1103,13 @@ def validate_tessera_scheme(scheme: Mapping, target: str, *, lm_head: bool = Fal
     if "activation_operators" in scheme or structure == STRUCTURE_TIED_VOCAB:
         checked_activation_map(family, scheme, target)
     declared["activation_contract"] = module_activation_contract(family, scheme, target, platform=platform)
+    if declared["plane"] == "MX":
+        if structure == STRUCTURE_EMBEDDING:
+            raise ValueError(f"{target}: embedding_gather cannot execute E4M3 MX")
+        widths = dense_scale_groups(scheme, declared["columns"], len(declared["roles"]), platform=platform)
+        declared.update(role_scale_group_k=widths, scale_group_k=widths[0] if len(set(widths)) == 1 else widths)
+    elif family == TESSERA_FP8 and "scale_group_k" in scheme:
+        raise ValueError(f"{target}: CHANNEL does not take scale_group_k")
     if structure == STRUCTURE_DENSE and "native_library" in scheme:
         declared["native_library"] = dense_native_library(family, scheme, target)
     if structure == STRUCTURE_TIED_VOCAB:
@@ -1188,9 +1230,17 @@ def validate_tessera_moe_scheme(scheme: Mapping, target: str, *, platform: str |
     metadata = normalize_expert_metadata(
         scheme.get("expert_ids"), scheme.get("expert_classes"), matrices, target=target)
     classes = metadata["expert_classes"]
-    if "scale_group_k" in classes[0]:
+    if "scale_group_k" in scheme or any("scale_group_k" in g for g in groups.values()):
+        raise ValueError(f"{target}: routed scale_group_k belongs in expert_classes")
+    if shared["plane"] == "MX":
+        if "scale_group_k" not in classes[0]:
+            raise ValueError(f"{target}: MX requires scale_group_k on every expert class")
+        for token in (platform, *scheme.get("activation_operators", ())):
+            require_mx_classes(classes, declared_groups["w13"]["columns"], declared_groups["w2"]["columns"],
+                               target, token)
+    elif "scale_group_k" in classes[0]:
         if family != TESSERA_NVFP4:
-            raise ValueError(f"{target}: scale_group_k requires TESSERA_NVFP4")
+            raise ValueError(f"{target}: scale_group_k requires TESSERA_NVFP4 or TESSERA_FP8 with plane MX")
         if reason := class_scale_group_reason(classes, declared_groups["w13"]["columns"], declared_groups["w2"]["columns"]):
             raise ValueError(f"{target}: {reason}")
     if family in (TESSERA_FP8, TESSERA_BF16) and shared["body"] == "WINDOW":
@@ -1325,7 +1375,7 @@ def _parse_container(blob: bytes, declared: Mapping, target: str, device="cpu",
     source = declared.get("source_target")
     expected = _dense_unit_ids(source, declared["roles"]) if source is not None else None
     parsed = []
-    for member, member_q256 in zip(members, declared["role_q256"]):
+    for index, (member, member_q256) in enumerate(zip(members, declared["role_q256"])):
         if compact:
             unit = parse_compact_wire(member.blob, device=device, name=member.name, memo=memo,
                                       shared_tables=shared_tables)
@@ -1350,6 +1400,13 @@ def _parse_container(blob: bytes, declared: Mapping, target: str, device="cpu",
             if reason := scale_group_reason(geometry.columns, geometry.half_weights):
                 raise ValueError(f"{target}: {member.name} {reason}")
         _require_role_facts(actual, _role_expected(declared, member, member_q256), target, member.name)
+        if actual["plane"] == "MX":
+            widths = declared.get("role_scale_group_k")
+            k = widths[index] if widths is not None else declared.get("scale_group_k")
+            _require_mx_width(k, geometry.columns)
+            if geometry.group_weights != k:
+                raise ValueError(f"{target}: {member.name} wire group_weights={geometry.group_weights} "
+                                 f"differs from declared scale_group_k={k}")
         unit_id = manifest.branch.unit_id
         if "logical_expert" in declared:
             _require_expert_identity(unit_id, declared["logical_expert"], member.name,
@@ -1406,6 +1463,8 @@ def parse_compact_blob_for_scheme(blob: bytes, scheme: Mapping, target: str,
     function and the module stays torch-free at import.)
     """
     declared = validate_tessera_scheme(scheme, target, lm_head=lm_head, platform=platform)
+    if declared["structure"] == STRUCTURE_TIED_VOCAB and declared["plane"] == "MX" and str(device).startswith("cuda"):
+        raise ValueError(f"{target}: the tied vocabulary launcher cannot execute E4M3 MX")
     return _parse_container(blob, declared, target, device, declared["wire_bytes"], compact=True,
                             shared_tables=shared_tables, rdna=rdna)
 

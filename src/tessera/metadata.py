@@ -632,6 +632,19 @@ ROUTES: dict[str, dict] = {
 TESSERA_FAMILIES = tuple(ROUTES)
 
 
+def route_planes(family):
+    return ("CHANNEL", "MX") if family == TESSERA_FP8 else (ROUTES[family]["plane"],)
+
+
+def mx_tier(platform):
+    """An offline declaration without a device accepts every wire width."""
+    if platform is None or platform in ("sm_100", "sm_103", "sm_120", "sm_121"):
+        return "blackwell"
+    if platform in ("sm_89", "sm_90", "gfx1201", "M5", "metal"):
+        return "fp8"
+    raise ValueError(f"platform {platform!r} does not support E4M3 MX")
+
+
 REGDIRECT_LIBRARY = "tessera_regdirect_routed"
 _WINDOW_LIBRARIES = {TESSERA_FP8: ("e4m3mma", "e4m3"), TESSERA_BF16: ("value",), TESSERA_NVFP4: ()}
 

@@ -561,7 +561,7 @@ def test_no_consumer_falls_through_to_another_plane_s_layout():
         materialize_mxfp8(channel, E4M3_GRID, None)
 
 
-def test_the_exporter_spells_mx_without_enabling_a_serving_route():
+def test_the_exporter_spells_mx_and_serving_requires_the_wire_width():
     """The checkpoint config names the plane. The serving contract stays frozen."""
     w = _weights()
     exported = encode_linear(w, grid=E4M3_GRID, q256=6 * 256, scale_plane=MX, scale_refit=1)
@@ -580,8 +580,10 @@ def test_the_exporter_spells_mx_without_enabling_a_serving_route():
     dense = {"family": S.TESSERA_FP8, "grid": "E4M3", "body": "WINDOW", "plane": "MX",
              "rows": 16, "columns": 256, "q256": 6 * 256, "wire_bytes": len(exported.blob),
              "roles": [["weight", 16]]}
-    with pytest.raises(ValueError, match="has no FP8 tile"):
+    with pytest.raises(ValueError, match="scale_group_k"):
         S.validate_tessera_scheme(dense, "d")
+    k = art.manifest.geometry.group_weights
+    assert S.validate_tessera_scheme(dict(dense, scale_group_k=k), "d")["role_scale_group_k"] == [k]
 
 
 # ------------------------------------------------- the other planes' bytes

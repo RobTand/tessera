@@ -234,3 +234,37 @@ def test_per_class_scale_profiles_and_ep():
     scheme["expert_classes"][0]["scale_group_k"] = {"w13": [16, 16], "w2": [16]}
     with pytest.raises(ValueError, match="scale_group_k.*NVFP4"):
         validate_tessera_moe_scheme(scheme, "FP8")
+
+
+def test_mx_class_widths_and_platforms():
+    from tessera.expert_classes import build_expert_metadata, class_scale_group_reason
+    from tessera.expert_parallel import ep_slice_expert_classes
+    from tessera.manifest import MX_SCALE_GROUP_KS
+
+    widths = [256, 128, 32, 64]
+    scales = {"w13": [[k, k] for k in widths], "w2": [[128]] * 4}
+    q = {"w13": [[1024, 1024]] * 4, "w2": [[1024]] * 4}
+    data = build_expert_metadata(q, scale_group_k=scales)
+    classes = data["expert_classes"]
+    assert data["expert_ids"] == [2, 3, 1, 0]
+    assert class_scale_group_reason(classes, 256, 128, allowed=MX_SCALE_GROUP_KS) is None
+    assert class_scale_group_reason(classes, 256, 64, allowed=MX_SCALE_GROUP_KS)
+    local, _, _ = ep_slice_expert_classes(classes, data["expert_ids"], {0: 0, 1: 1})
+    assert [c["scale_group_k"]["w13"] for c in local] == [[128, 128], [256, 256]]
+    scheme = dict(_scheme(), experts=4, plane="MX", **data)
+    scheme["groups"]["w13"].update(rows=512, columns=256, roles=[["gate_proj", 256], ["up_proj", 256]])
+    scheme["groups"]["w2"].update(rows=256, columns=256, roles=[["down_proj", 256]])
+    assert validate_tessera_moe_scheme(scheme, "s", platform="sm_121")["expert_classes"] == classes
+    for k in (16, 32):
+        classes[0]["scale_group_k"]["w13"] = [k, k]
+        with pytest.raises(ValueError, match="scale_group_k"):
+            validate_tessera_moe_scheme(scheme, "s", platform="sm_90")
+    scheme.update(experts=2, expert_ids=[1, 0], expert_classes=local)
+    assert validate_tessera_moe_scheme(scheme, "s", platform="sm_90")["plane"] == "MX"
+    with pytest.raises(ValueError, match="RDNA"):
+        validate_tessera_moe_scheme(scheme, "s", platform="gfx1201")
+    scheme.update(expert_ids=[0, 1], expert_classes=[dict(local[0], end=2)])
+    assert validate_tessera_moe_scheme(scheme, "s", platform="gfx1201")["plane"] == "MX"
+    del scheme["expert_classes"][0]["scale_group_k"]
+    with pytest.raises(ValueError, match="scale_group_k"):
+        validate_tessera_moe_scheme(scheme, "s")

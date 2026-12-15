@@ -17,9 +17,10 @@ this repository parsing the producer's own records (#599).  The schema:
 ``BF16``); ``q256`` is an integer rung; ``source_layout`` is OPTIONAL, one of
 the three closed conventions when present, and meaningful only on a stack
 entry. ``unit_q256`` is an optional stack mapping of canonical projected
-names to positive integer rungs. E2M1 entries can select a weight group
+names to positive integer rungs. E2M1 and E4M3 entries can select a weight group
 width with ``scale_group_k``. A stack can override it per projection with
-``unit_scale_group_k``. CUDA NVFP4 serves one schedule per class.
+``unit_scale_group_k``. E4M3 overrides require an explicit MX width for the stack.
+CUDA NVFP4 serves one schedule per class.
 Each grid entry can select an ``activation_contract`` or a closed ``activation_operators`` map. Omission
 selects the family's legacy operator. Fused members share one operator,
 and one routed stack selects the operator for both GEMMs.
@@ -50,6 +51,7 @@ import re
 
 from .e2m1_scale_groups import E2M1_SCALE_GROUPS
 from .metadata import TESSERA_BF16, TESSERA_FP8, TESSERA_NVFP4, module_activation_contract, module_activation_selection
+from .manifest import MX_SCALE_GROUP_KS
 from .structure import (MOE_SHARD_PROJECTIONS, ROUTED_UNIT_ASSIGNMENT as ROUTED_UNIT_ASSIGNMENT, STRUCTURE_DENSE,
                         TP_AXES as TP_AXES, declared_tp_axis)
 
@@ -102,8 +104,10 @@ def split_serving_plan(document) -> tuple[str | None, dict]:
 
 
 def planned_scale_group_k(spec, tensor):
-    """Keep omitted scales on the legacy wire. An override map defaults to K16."""
+    """Only NVFP4 permits an override map with an implicit K16 baseline."""
     if "unit_scale_group_k" in spec:
+        if spec.get("grid") == "E4M3" and "scale_group_k" not in spec:
+            raise ValueError("E4M3 unit_scale_group_k requires a stack scale_group_k")
         return spec["unit_scale_group_k"].get(tensor.removesuffix(".weight"), spec.get("scale_group_k", 16))
     return spec.get("scale_group_k")
 
@@ -186,11 +190,12 @@ def validate_serving_plan(entries) -> None:
                     f"{STACK_SUFFIX} stack cuts each expert on its own fixed axes")
             declared_tp_axis(spec, name)
         if "scale_group_k" in spec or "unit_scale_group_k" in spec:
-            if grid.name not in ("E2M1", "E2M1x2"):
-                raise ValueError(f"{name!r}: scale_group_k requires E2M1 or E2M1x2")
+            if grid.name not in ("E2M1", "E2M1x2", "E4M3"):
+                raise ValueError(f"{name!r}: scale_group_k requires E2M1, E2M1x2 or E4M3")
+            allowed = MX_SCALE_GROUP_KS if grid.name == "E4M3" else E2M1_SCALE_GROUPS
             k = spec.get("scale_group_k", 16)
-            if type(k) is not int or k not in E2M1_SCALE_GROUPS:
-                raise ValueError(f"{name!r}: scale_group_k must be an integer in {E2M1_SCALE_GROUPS}")
+            if type(k) is not int or k not in allowed:
+                raise ValueError(f"{name!r}: scale_group_k must be an integer in {allowed}")
         for field in ("unit_q256", "unit_scale_group_k"):
             if field not in spec:
                 continue
@@ -203,10 +208,10 @@ def validate_serving_plan(entries) -> None:
                          and not unit.endswith(".weight") and type(value) is int and value > 0)
                 if valid and field == "unit_scale_group_k":
                     expert, _, role = unit[len(name) + 1:].partition(".")
-                    valid = (re.fullmatch(r"0|[1-9][0-9]*", expert) and value in E2M1_SCALE_GROUPS
+                    valid = (re.fullmatch(r"0|[1-9][0-9]*", expert) and value in allowed
                              and (role in MOE_SHARD_PROJECTIONS or role in MOE_SHARD_PROJECTIONS.values()))
                 if not valid:
-                    expected = "a positive integer rung" if field == "unit_q256" else f"a width in {E2M1_SCALE_GROUPS}"
+                    expected = "a positive integer rung" if field == "unit_q256" else f"a width in {allowed}"
                     raise ValueError(f"{name!r}: {field}[{unit!r}] must name a canonical projected "
                                      f"unit with {expected}, got {value!r}")
 
@@ -232,7 +237,7 @@ def family_for(grid) -> str:
 
 
 def module_scheme_key(grid, q256: int, structure: str = STRUCTURE_DENSE, *,
-                      activation_contract: str | None = None) -> tuple:
+                      activation_contract: str | None = None, scale_group_k=None) -> tuple:
     """The facts every role of one vLLM-fused module must agree on.
 
     NOT ``(grid, q256)`` (#37).  vLLM builds one quant method per module, so
@@ -255,7 +260,7 @@ def module_scheme_key(grid, q256: int, structure: str = STRUCTURE_DENSE, *,
     # torch-free side of that boundary (CI ``pure``) -- the key needs the
     # served recipe only here, never at import time.
     from .export import served_recipe
-    recipe = served_recipe(grid, q256, structure)
+    recipe = served_recipe(grid, q256, structure, scale_group_k=scale_group_k)
     family = family_for(grid)
     fields = {} if activation_contract is None else {"activation_contract": activation_contract}
     return (family, grid.name, recipe.body.name, recipe.scale_plane.name,

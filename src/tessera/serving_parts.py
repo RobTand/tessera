@@ -28,7 +28,7 @@ if __package__:
         write_serving_manifest)
     from .resident_pricing import (
         DENSE_BF16_RATE_MAX, DENSE_FUSED_LIBRARIES, DENSE_NATIVE_LANES, DenseLaneError, DenseLibraryError,
-        E2M1_TAIL_TUPLES, FUSED_DENSE_MIN_COLS,
+        E2M1_TAIL_TUPLES, FUSED_DENSE_MIN_COLS, require_mx_scale_group_for_tier,
         FUSED_DENSE_ROW_QUANTUM, FUSED_RATE_MAX, NATIVE_TILE_ROWS, NATIVE_WINDOW_BITS,
         RDNA_PRICING_PLATFORMS, RDNA_TILE_ROWS, ROUTED_FUSED_BDESC_INTS, ROUTED_FUSED_BLOCK_COLS,
         ROUTED_FUSED_RUN_PAIR_INTS, _require_native_window_bits, dense_fused_role_refusal,
@@ -316,7 +316,7 @@ def dense_resident_bytes_resident_mode(family: str, rows: int, cols: int,
     retiring Triton-only ``table``/``codes``/``native``/``runs``/``perm``.  Roles
     refused by ``LANE_FUSED`` (or with ``lane="triton"`` or RDNA Triton fallback)
     price ``PreparedWindowGemm`` on ``LANE_TRITON``.  The route retains a second
-    concatenated fp32 row-scale buffer beside the frozen module.
+    concatenated FP32 row-scale buffer only for CHANNEL. MX has one byte per block.
 
     The old expanded tensor formula is available only for an explicitly named
     reference decoder; missing native layout must never silently price it.
@@ -328,6 +328,14 @@ def dense_resident_bytes_resident_mode(family: str, rows: int, cols: int,
         raise DenseLaneError(f"unknown dense native lane {lane!r}; expected one of {DENSE_NATIVE_LANES}")
     scale_bytes = static_input_scale_bytes(family, activation_contract, "tied_vocab" if tied_vocab else None)
     on_rdna = is_rdna_pricing_backend(backend)
+    mx = native_roles and any(r.get("scale_group_k") is not None for r in native_roles)
+    if mx:
+        from .metadata import mx_tier
+
+        if family != "TESSERA_FP8" or decoder != "native":
+            raise ValueError("MX scale_group_k requires native TESSERA_FP8")
+        for role in native_roles:
+            require_mx_scale_group_for_tier(role.get("scale_group_k"), mx_tier(backend if on_rdna else None))
     if on_rdna:
         if decoder != "native":
             raise ValueError(f"RDNA dense resident accounting supports decoder='native', got {decoder!r}")
@@ -409,7 +417,8 @@ def dense_resident_bytes_resident_mode(family: str, rows: int, cols: int,
                              f"got {native_library!r}")
         element = fused_table_element_bytes(family, native_library)
         return sum(routed_window_unit_resident_bytes(family, r["rows"], r["cols"], r["rates"], backend=backend,
-                                                     window_bits=r["window_bits"], tile_rows=r["tile_rows"])
+                                                     window_bits=r["window_bits"], tile_rows=r["tile_rows"],
+                                                     scale_group_k=r.get("scale_group_k"))
                    + lut_launch_bytes(r["window_bits"], r["cols"], element, backend) for r in native_roles)
     if decoder == "torch_window":
         if lane is not None:
@@ -450,8 +459,10 @@ def dense_resident_bytes_resident_mode(family: str, rows: int, cols: int,
         price, options = dense_fused_role_resident_bytes, dict(native_library=native_library, backend=backend)
     else:
         price, options = dense_triton_role_resident_bytes, {}
-    return rows * 4 + sum(price(family, count, width, rates, window_bits=bits, tile_rows=tile, **options)
-                          for count, width, rates, bits, tile in parsed_roles)
+    return (0 if mx else rows * 4) + sum(
+        price(family, count, width, rates, window_bits=bits, tile_rows=tile,
+              scale_group_k=role.get("scale_group_k"), **options)
+        for (count, width, rates, bits, tile), role in zip(parsed_roles, native_roles))
 
 
 def routed_window_part_resident_bytes(experts: int, *, backend: str = "cuda") -> int:
@@ -857,7 +868,7 @@ def validate_explicit_plan(plan, modules: dict, config_groups: dict, *, source_t
             f"missing declared={sorted(planned_stacks - set(stack_schemes))}, "
             f"extra declared={sorted(set(stack_schemes) - planned_stacks)}")
     from .serving.scheme import MOE_GROUP_PROJECTIONS, validate_tessera_moe_scheme
-    from .serving.scheme import expert_role_declarations
+    from .serving.scheme import dense_scale_groups, expert_role_declarations
 
     for name, spec in requested.items():
         wanted_grid, wanted_rung = spec["grid"], spec["q256"]
@@ -955,6 +966,17 @@ def validate_explicit_plan(plan, modules: dict, config_groups: dict, *, source_t
         if target not in schemes:
             raise ValueError(f"explicit plan {name}: missing config scheme for {target}")
         scheme = schemes[target]
+        if wanted_grid == "E4M3":
+            plane = "MX" if "scale_group_k" in spec else "CHANNEL"
+            if scheme.get("plane", "CHANNEL") != plane or record.get("plane", "CHANNEL") != plane:
+                raise ValueError(f"explicit plan {name}: expected plane {plane}")
+            if name not in planned_stacks:
+                if plane == "MX":
+                    widths = dense_scale_groups(scheme, scheme["columns"], len(record["roles"]))
+                    if any(not _same_json(r.get("scale_group_k"), k) for r, k in zip(record["roles"], widths)):
+                        raise ValueError(f"explicit plan {name}: scheme scale_group_k differs from emitted roles")
+                elif "scale_group_k" in scheme:
+                    raise ValueError(f"explicit plan {name}: CHANNEL cannot declare scale_group_k")
         spec_for_operator = (
             dict(spec, structure=record["structure"])
             if "structure" in record and "structure" not in spec

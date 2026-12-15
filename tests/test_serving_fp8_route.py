@@ -455,3 +455,85 @@ def test_fused_compile_identity_tracks_the_prepared_operands(monkeypatch):
     a = identity("e4m3mma", torch.uint8, "sm_121")
     assert a != identity("e4m3", torch.int16, "sm_121")
     assert a != identity("e4m3mma", torch.uint8, "sm_120")
+
+
+def test_mx_dense_platform_intersection():
+    from tessera.metadata import FP8_ACTIVATION_CONTRACT
+
+    s = _scheme(plane="MX", roles=[["gate_proj", 128], ["up_proj", 128]])
+    for platform in (None, "sm_100", "sm_120", "sm_121"):
+        declared = validate_tessera_scheme(dict(s, scale_group_k=[32, 64]), "x", platform=platform)
+        assert declared["plane"] == "MX" and declared["role_scale_group_k"] == [32, 64]
+    for platform in ("sm_89", "sm_90", "gfx1201", "M5", "metal"):
+        for k in (128, 256):
+            d = validate_tessera_scheme(dict(s, scale_group_k=k), "x", platform=platform)
+            assert d["role_scale_group_k"] == [k, k]
+        for k in (32, 64):
+            with pytest.raises(ValueError, match="scale_group_k"):
+                validate_tessera_scheme(dict(s, scale_group_k=[128, k]), "x", platform=platform)
+    for platform in ("sm_80", "sm_86", "gfx1151", "sm_999"):
+        with pytest.raises(ValueError, match="MX"):
+            validate_tessera_scheme(dict(s, scale_group_k=256), "x", platform=platform)
+    for bad in (None, True, 128., 16, [128], [128, 16], "128"):
+        with pytest.raises(ValueError, match="scale_group_k"):
+            validate_tessera_scheme(dict(s, scale_group_k=bad), "x")
+    for bad in (s, _scheme(scale_group_k=128), dict(s, columns=192, scale_group_k=128)):
+        with pytest.raises(ValueError, match="scale_group_k"):
+            validate_tessera_scheme(bad, "x")
+    portable = dict(s, activation_operators=dict.fromkeys(("sm_121", "gfx1201"), FP8_ACTIVATION_CONTRACT))
+    validate_tessera_scheme(dict(portable, scale_group_k=128), "x", platform="sm_121")
+    with pytest.raises(ValueError, match="scale_group_k"):
+        validate_tessera_scheme(dict(portable, scale_group_k=32), "x", platform="sm_121")
+
+
+def test_mx_compact_role_cuts_and_binding():
+    from dataclasses import replace
+
+    from tessera.alphabet import E4M3_GRID
+    from tessera.compact_prep import prepare_window_compact
+    from tessera.errors import GrammarError
+    from tessera.export import encode_linear_planes
+    from tessera.fused_frame import pack_fused
+    from tessera.native_window_moe import WindowUnitAxis
+    from tessera.serving.native_window import prepare_dense_native_module
+    from tessera.serving.scheme import parse_compact_blob_for_scheme
+    from tessera.serving.sharding import plan_shard
+
+    weight = torch.randn(32, 512, generator=torch.Generator().manual_seed(3147))
+    axis = WindowUnitAxis(2, ("weight",), family="e4m3")
+    for i, k in enumerate((None, 128)):
+        encoded, unit, _ = encode_linear_planes(weight, name="x.weight", grid=E4M3_GRID, q256=1024,
+                                                scale_group_k=k, scale_refit=0)
+        blob = pack_fused([("weight", 32, encoded.blob)])
+        s = _scheme(rows=32, columns=512, wire_bytes=len(blob))
+        if k:
+            s.update(plane="MX", scale_group_k=k)
+        roles = parse_compact_blob_for_scheme(blob, s, "x", device="cpu")
+        wire = roles[0][1]
+        full = prepare_window_compact(wire, device="cpu")
+        if not k:
+            legacy, _, _ = encode_linear_planes(weight, name="x.weight", grid=E4M3_GRID, q256=1024, scale_refit=0)
+            assert encoded.blob == legacy.blob
+            axis.put("weight", i, full)
+            continue
+        assert full.scale.numel() == 0 and full.scale_group_k == k
+        assert torch.equal(full.mx_scale, unit.scale_base.reshape(32, 4))
+        cut = prepare_window_compact(wire, rows=(16, 32), cols=(256, 512), device="cpu")
+        assert torch.equal(cut.mx_scale, full.mx_scale[16:, 2:])
+        assert cut.mx_scale.untyped_storage().nbytes() == 32
+        with pytest.raises(GrammarError):
+            prepare_window_compact(wire, cols=(64, 320), device="cpu")
+        with pytest.raises(GrammarError):
+            prepare_window_compact(wire, family="value", device="cpu")
+        for kwargs in (dict(scale_group_k=16), dict(scale=torch.ones(32)), dict(mx_scale=full.mx_scale.int()),
+                       dict(mx_scale=full.mx_scale[:, :2]), dict(mx_scale=None)):
+            with pytest.raises(GrammarError):
+                replace(full, **kwargs)
+        with pytest.raises(GrammarError):
+            axis.put("weight", i, full)
+        with pytest.raises(ValueError, match="group_weights.*scale_group_k"):
+            parse_compact_blob_for_scheme(blob, dict(s, scale_group_k=256), "x", device="cpu")
+        plan = plan_shard("x", roles=s["roles"], columns=512, in_size=256, out_partitions=[32],
+                          tp_rank=1, tp_size=2, input_size=512, output_size=32)
+        with pytest.raises(GrammarError, match="MX"):
+            prepare_dense_native_module(roles, plan, family=TESSERA_FP8, device="cpu")

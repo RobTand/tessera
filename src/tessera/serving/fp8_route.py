@@ -1,7 +1,7 @@
 """The Tessera FP8 dense route with packed windows and resident prefill.
 
-The compact reader loads the E4M3 WINDOW body and CHANNEL scale plane.
-Every module retains its packed words, lookup tables and fp32 row scales.
+The compact reader loads E4M3 WINDOW with CHANNEL or MX scales.
+Only CHANNEL can enter the current kernels. It retains FP32 row scales.
 The checkpoint selects vLLM's per-token E4M3 quantizer or the fused two-term row quantizer.
 Two-term activations require resident weights and the fused WINDOW kernel.
 The route records the symbol and decoder that each forward uses.
@@ -44,7 +44,7 @@ from . import e4m3_prefill
 from .native_window import prepare_dense_native_module
 from .residency import layer_resident_tensors
 from .scheme import (DECODE_ONCE_DENSE_SYMBOL, FUSED_WINDOW_DENSE_SYMBOL, ROUTES, TESSERA_FP8, WINDOW_GEMM_SYMBOL,
-                     checkpoint_shared_tables, parse_compact_blob_for_scheme, require_full_activation_k,
+                     checkpoint_shared_tables, dense_scale_groups, parse_compact_blob_for_scheme, require_full_activation_k,
                      validate_tessera_scheme, window_fp8_two_term)
 from .sharding import AXIS_COLUMNS, plan_shard_for_layer, require_axis_supported
 from .telemetry import (DECODER_NATIVE_FUSED_WINDOW_DENSE,
@@ -387,6 +387,8 @@ def build_tessera_fp8_method(scheme, prefix: str, mode: str):
             # its own TP coordinates and its declared KV replication decide
             # whether a wire is the module or one rank's share; the tile's
             # numbers alone cannot tell the two apart (tessera#303).
+            if declared.get("plane") == "MX":
+                dense_scale_groups(scheme, input_size_per_partition, len(declared["roles"]))
             plan = plan_shard_for_layer(prefix, layer, roles=declared["roles"], columns=columns,
                                         input_size_per_partition=input_size_per_partition,
                                         output_partition_sizes=output_partition_sizes,
@@ -425,9 +427,12 @@ def build_tessera_fp8_method(scheme, prefix: str, mode: str):
             device = layer.wire_bytes.device
             if device.type != "cuda":
                 device = torch.device("cuda")
+            from .backend import probed_platform_token
+
             roles = parse_compact_blob_for_scheme(
                 blob.contiguous().numpy().tobytes(), scheme, prefix, device=device,
-                shared_tables=checkpoint_shared_tables())
+                shared_tables=checkpoint_shared_tables(),
+                platform=probed_platform_token(device) if declared.get("plane") == "MX" else None)
             prepared = prepare_dense_native_module(
                 roles, layer.tessera_shard_plan, family=TESSERA_FP8, device=device, two_term=two_term,
                 native_library=declared.get("native_library"))

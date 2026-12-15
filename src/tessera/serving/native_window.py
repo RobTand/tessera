@@ -76,6 +76,8 @@ import torch
 
 from ..compact_prep import DENSE_WINDOW_RATE_MAX, prepare_window_compact
 from .. import routed_window_op  # noqa: F401 - Register tessera::routed_window_classes with Torch.
+from ..errors import GrammarError
+from ..metadata import route_planes
 from ..kernel_buffers import require_resolved
 from ..unit_codec import CompactWire
 from .backend import uses_fp16_e4m3_operands
@@ -570,7 +572,7 @@ def _require_route_unit(route: str, name: str, metadata) -> None:
             f"(tessera.serving.scheme.ROUTES[{route!r}]); this unit carries "
             f"{metadata.body.name}, which has no in-forward decoder here")
     plane = metadata.manifest.scale_plane.kind.name
-    if plane != entry["plane"]:
+    if plane not in route_planes(route):
         raise ValueError(
             f"role {name!r}: {route} takes the {entry['plane']} plane "
             f"(tessera.serving.scheme.ROUTES[{route!r}]); this unit carries "
@@ -650,6 +652,8 @@ def prepare_dense_native_module(
             raise ValueError(f"role {name!r} has {unit.cols} input columns, the module {columns}")
         raw_units.append((wire.name or name, unit))
 
+    if any(unit.mx_scale is not None for _, unit in raw_units):
+        raise GrammarError(f"{plan.prefix}: the dense WINDOW launchers cannot execute E4M3 MX")
     rdna_refusal = None
     if on_rdna:
         for role_name, unit in raw_units:
@@ -711,7 +715,6 @@ def _warm_rdna_window_extensions(device: torch.device, family: str) -> None:
 def _decide_lane(roles, window_family: str, *, two_term=False, native_library=None, target=None):
     """Select one lane for all roles. Only unpinned one-term modules can use Triton."""
     from .. import routed_fused as rf
-    from ..errors import GrammarError
 
     options = {"two_term": True} if two_term else {}
     required = (f"{target}: priced native_library={native_library!r}" if native_library is not None

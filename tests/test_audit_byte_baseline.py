@@ -1562,3 +1562,20 @@ def test_mx_widths_price_the_materialized_words():
         assert torch.equal(decode.mxfp8_dequantize(tile, scales),
                            decode.reconstruct_unit(parsed.unit, E4M3_GRID, None))
     assert len(profiles) == len(manifest.MX_SCALE_GROUP_KS)
+
+
+def test_mx_dense_resident_plane_replaces_both_channel_scales():
+    from tessera.serving_parts import dense_resident_bytes_resident_mode
+
+    role = dict(rows=256, cols=512, rates=(4,) * 512, window_bits=14, tile_rows=512)
+    for backend, lane, tied in (("cuda", "fused", False), ("cuda", "triton", False),
+                                ("cuda", None, True), ("gfx1201", None, False), ("gfx1201", None, True)):
+        def price(roles):
+            return dense_resident_bytes_resident_mode("TESSERA_FP8", 256 * len(roles), 512,
+                    native_roles=roles if backend == "cuda" else [dict(r, tile_rows=64) for r in roles],
+                    backend=backend, tied_vocab=tied, native_library="e4m3mma" if backend == "cuda" else None, lane=lane)
+        mx = dict(role, scale_group_k=256)
+        assert price([mx]) == price([role]) - (1 if tied else 2) * 256 * 4 + 256 * 2
+        if not tied:
+            with pytest.raises(ValueError, match="scale_group_k"):
+                price([mx, role])
