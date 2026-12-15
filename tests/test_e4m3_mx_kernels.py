@@ -171,14 +171,19 @@ def test_mx_load_refuses_non_mma8_library_and_mismatched_scale_group_k(torch, mo
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *a: (12, 1))
     monkeypatch.delenv("TESSERA_FUSED_E4M3_MMA", raising=False)
     monkeypatch.delenv("TESSERA_DENSE_FUSED", raising=False)
-    monkeypatch.setattr(rf, "smem_reason", lambda *a, **k: None)
-    monkeypatch.setattr(rf, "_ext", lambda *a, **k: pytest.fail("must refuse before _ext"))
+    ext_calls = []
+
+    def _forbid_ext(*a, **k):
+        ext_calls.append((a, k))
+        pytest.fail("must refuse before _ext")
+
+    monkeypatch.setattr(rf, "_ext", _forbid_ext)
 
     # FusedDenseWindowRole.mx_scale must tolerate wscale=None without AttributeError.
     none_role = rf.FusedDenseWindowRole("e4m3", 128, 512, None, None, None, None, None, None, None, 32768, 8)
     assert none_role.mx_scale is None
 
-    # Dense MX positive control, then native_library="e4m3" refusal at support and prepare boundaries.
+    # Dense MX positive control, then real-smem_reason native_library="e4m3" refusals before _ext.
     runs = torch.tensor([[4, 0, 512, 0]], dtype=torch.int32)
     dense = SimpleNamespace(
         word_layout="legacy", family="e4m3", device=dev, window_bits=14, quantizer="native",
@@ -187,18 +192,27 @@ def test_mx_load_refuses_non_mma8_library_and_mismatched_scale_group_k(torch, mo
         init_perm=torch.zeros(512, dtype=torch.int32), has_init=False,
         mx_scale=torch.full((128, 4), 127, dtype=torch.uint8), scale_group_k=128, scale=None,
         codes=torch.zeros(16384, dtype=torch.uint8), native=torch.full((256,), 0x38, dtype=torch.uint8))
-    assert rf.fused_dense_window_supported(dense) is None
+    with monkeypatch.context() as mp:
+        mp.setattr(rf, "smem_reason", lambda *a, **k: None)
+        assert rf.fused_dense_window_supported(dense) is None
     assert "e4m3" in rf.fused_dense_window_supported(dense, native_library="e4m3")
+    assert not ext_calls
     with pytest.raises((GrammarError, ValueError), match="e4m3"):
         rf.prepare_dense_role(dense, native_library="e4m3")
     with monkeypatch.context() as mp:
         mp.setenv("TESSERA_FUSED_E4M3_MMA", "f16")
+        # Real smem_reason stays active: MX refusal must fire before smem_reason loads _ext("e4m3").
         assert "e4m3mma" in rf.fused_dense_window_supported(dense, native_library="e4m3")
+        with pytest.raises(GrammarError, match="e4m3mma"):
+            rf.prepare_dense_role(dense, native_library="e4m3")
+        assert not ext_calls
         mp.setattr(rf, "fused_dense_window_supported", lambda *_a, **_k: None)
         with pytest.raises(GrammarError, match="e4m3mma"):
             rf.prepare_dense_role(dense, native_library="e4m3")
+        assert not ext_calls
 
-    # Routed MX positive control, then scale_group_k mismatch and native_library="e4m3" refusals.
+    # Routed MX positive control, mixed-width class view (K128/K256), scale_group_k mismatch, and e4m3 refusal.
+    monkeypatch.setattr(rf, "smem_reason", lambda *a, **k: None)
     @dataclass
     class _Routed:
         word_layout: str = "legacy"
@@ -231,6 +245,22 @@ def test_mx_load_refuses_non_mma8_library_and_mismatched_scale_group_k(torch, mo
 
     routed = _Routed()
     assert rf.fused_routed_window_supported(routed, routed, routed) is None
+    mixed = _Routed(
+        device=torch.device("cpu"), experts=2,
+        words_all=torch.zeros(2, 32768, dtype=torch.int32),
+        word_off=torch.tensor([0, 32768], dtype=torch.int64),
+        total_words=torch.tensor([32768, 32768], dtype=torch.int64),
+        runs_all=runs.repeat(2, 1), run_off=torch.tensor([0, 1, 2], dtype=torch.int64),
+        perm_all=torch.arange(512, dtype=torch.int32).repeat(2, 1),
+        tile_words=torch.tensor([32768, 32768], dtype=torch.int64),
+        init_all=torch.zeros(2, 512, dtype=torch.int32), has_init=torch.zeros(2, dtype=torch.int32),
+        mx_scale_all=torch.full((512 * 4 + 512 * 2,), 127, dtype=torch.uint8),
+        scale_group_k=128, expert_scale_group_ks=(128, 256),
+        codes_all=torch.zeros(2, 16384, dtype=torch.uint8),
+        native_all=torch.full((2, 256), 0x38, dtype=torch.uint8))
+    class1 = replace(rf.grouped_class_view(mixed, 1, 2), device=dev)
+    assert class1.scale_group_k == 256
+    assert rf.fused_routed_window_supported(class1, class1, class1) is None
     bad_routed = replace(routed, scale_group_k=256)
     assert "scale_group_k" in rf.fused_routed_window_supported(bad_routed, bad_routed, bad_routed)
     assert "e4m3" in rf.fused_routed_window_supported(routed, routed, routed, native_library="e4m3")

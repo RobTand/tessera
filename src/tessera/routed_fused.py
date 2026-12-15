@@ -1199,6 +1199,8 @@ def grouped_class_view(bundle, start: int, end: int):
             count, bundle.rows, -1)
         if getattr(bundle, "expert_scale_group_ks", None) is not None:
             changes["expert_scale_group_ks"] = widths[start:end]
+        if any(f.name == "scale_group_k" for f in dataclasses.fields(bundle)):
+            changes["scale_group_k"] = widths[start]
     if (halves := getattr(bundle, "expert_halves", None)) is not None:
         plane = bundle.scale_plane_all
         if (len(halves) != e or any(scale_group_reason(bundle.cols, k) for k in halves)
@@ -1718,9 +1720,6 @@ def fused_dense_window_supported(bundle, *, two_term: bool = False, prequantized
         library = library_for_device(fam, bundle.device, native_library=native_library, target=target)
     except (GrammarError, ValueError) as exc:
         return str(exc)
-    why = smem_reason(2, slot_words_for_pair(pair), bundle.device, library)
-    if why is not None:
-        return why
     if bundle.init_perm.dtype != torch.int32 or bundle.init_perm.numel() != cols:
         return "init_perm must be int32 [cols]"
     if (mx := getattr(bundle, "mx_scale", None)) is not None:
@@ -1730,6 +1729,9 @@ def fused_dense_window_supported(bundle, *, two_term: bool = False, prequantized
             return str(exc)
     elif bundle.scale.dtype != torch.float32 or bundle.scale.numel() != rows:
         return "scale must be fp32 [rows]"
+    why = smem_reason(2, slot_words_for_pair(pair), bundle.device, library)
+    if why is not None:
+        return why
     if fam == "value":
         if bundle.table.dtype != torch.bfloat16 or bundle.table.numel() != TABLE_ENTRIES:
             return f"the value table must be bf16 [{TABLE_ENTRIES}]"
@@ -1845,6 +1847,10 @@ def prepare_dense_role(bundle, *, two_term: bool = False, prequantized: bool = F
     ``prequantized`` admits a one-term E4M3 role whose caller passes its own E4M3 codes and scales,
     so the role needs no activation quantizer of its own."""
     options = {name: True for name, on in (("two_term", two_term), ("prequantized", prequantized)) if on}
+    if native_library is not None:
+        options["native_library"] = native_library
+    if target is not None:
+        options["target"] = target
     reason = fused_dense_window_supported(bundle, **options)
     if reason is not None:
         raise GrammarError(f"the fused dense identity refuses this role: {reason}")
