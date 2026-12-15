@@ -1839,9 +1839,7 @@ def test_a_merge_refuses_parts_of_two_digest_modes(tmp_path):
 @pytest.mark.parametrize("forgery", ["sizes_under_sha256_seal", "sha256_under_size_seal",
                                      "both", "neither", "sha256_stamp_under_size_seal"])
 def test_a_part_whose_digest_fields_disagree_with_its_seal_is_refused(tmp_path, forgery):
-    source, paths = _fixture(tmp_path)
-    if forgery != "sizes_under_sha256_seal":
-        source, paths = _size_parts(tmp_path / "size")
+    source, paths = _fixture(tmp_path) if forgery == "sizes_under_sha256_seal" else _size_parts(tmp_path)
     path = paths[0]
     size = (path / "model.safetensors").stat().st_size
     digest = parts.sha256_file(path / "model.safetensors")
