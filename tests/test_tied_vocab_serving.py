@@ -770,3 +770,31 @@ def test_mx_tied_vocab_price(tmp_path, monkeypatch):
     channel, mx = records
     assert mx["resident_bytes_resident_mode"] == channel["resident_bytes_resident_mode"] - 128 * (4 - 2)
     assert mx["resident_bytes_by_rank"] == [b - 64 * (4 - 2) for b in channel["resident_bytes_by_rank"]]
+
+
+def test_cuda_mx_gather_metadata():
+    """The CUDA gather reads a UE8M0 [rows, K_blocks] plane on e4m3mma and refuses any other (#3147)."""
+    from tessera.errors import GrammarError
+    from tessera.routed_fused import TABLE_ENTRIES
+    from tessera.serving.tied_vocab import _gather_columns
+
+    rows, cols, tile = 64, 512, 4096
+    ids = torch.tensor([0, 63])
+
+    def columns(wscale, library="e4m3mma", table_dtype=torch.uint8):
+        return _gather_columns(ids, torch.zeros(1, tile, dtype=torch.int32), torch.zeros(1, TABLE_ENTRIES, dtype=table_dtype),
+                               torch.zeros(1, cols, dtype=torch.int32), torch.zeros(1, dtype=torch.int32), wscale,
+                               torch.zeros(1, 8, dtype=torch.int32), torch.zeros(1, cols // 32, 12, dtype=torch.int32),
+                               rows, tile, library)
+
+    assert columns(torch.ones(1, rows)) == (cols, None)
+    for shift, k in enumerate((32, 64, 128, 256)):
+        assert columns(torch.zeros(rows, cols // k, dtype=torch.uint8)) == (cols, shift)
+    plane = torch.zeros(rows, 4, dtype=torch.uint8)
+    with pytest.raises(ValueError, match="CUDA MX gather needs e4m3mma"):
+        columns(plane, "e4m3", torch.int16)
+    for bad in (plane[:-1], plane[:, :3].contiguous(), plane.reshape(1, -1), plane.T.contiguous()):
+        with pytest.raises((ValueError, GrammarError)):
+            columns(bad)
+    with pytest.raises(GrammarError, match="scale_group_k"):
+        columns(torch.zeros(rows, 1, dtype=torch.uint8))

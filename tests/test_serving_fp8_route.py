@@ -535,5 +535,39 @@ def test_mx_compact_role_cuts_and_binding():
             parse_compact_blob_for_scheme(blob, dict(s, scale_group_k=256), "x", device="cpu")
         plan = plan_shard("x", roles=s["roles"], columns=512, in_size=256, out_partitions=[32],
                           tp_rank=1, tp_size=2, input_size=512, output_size=32)
-        with pytest.raises(GrammarError, match="MX"):
+        # MX requires the fused CUDA lane: a CPU role refuses by name instead of keeping Triton.
+        with pytest.raises(ValueError, match="x: E4M3 MX refuses role 'weight'.*CUDA"):
             prepare_dense_native_module(roles, plan, family=TESSERA_FP8, device="cpu")
+
+
+def test_mx_dense_route_holds_no_row_scale_and_refuses_decode_once(monkeypatch):
+    """An MX module keeps its UE8M0 blocks in its prepared roles. The route registers no FP32
+    ``scale_b``, which the price does not charge, and refuses the decode-once prefill (#3147)."""
+    from types import SimpleNamespace
+
+    from tessera.errors import GrammarError
+    from tessera.serving import backend, e4m3_prefill, flags
+
+    def block_scales_only():
+        raise GrammarError("an E4M3 MX module has UE8M0 block scales, not an FP32 row scale")
+
+    pair = route.DENSE_LAUNCH
+    prepared = SimpleNamespace(launch_pair=pair, symbol=pair[0], decoder=pair[1], decoded=None, lane="resident",
+                               lane_reason=None, role_names=("weight",), row_scale=block_scales_only)
+    _install_vllm_stubs(monkeypatch)
+    monkeypatch.setattr(route, "parse_compact_blob_for_scheme", lambda *a, **k: ())
+    monkeypatch.setattr(route, "prepare_dense_native_module", lambda *a, **k: prepared)
+    monkeypatch.setattr(native_ops, "require_native_fp8_quant", lambda *a: None)
+    monkeypatch.setattr(backend, "probed_platform_token", lambda *a, **k: "sm_121")
+    for decode_once in ("0", "1"):
+        flags.reset_for_tests(e4m3_prefill.FLAG)
+        monkeypatch.setenv(e4m3_prefill.FLAG, decode_once)
+        method = route.build_tessera_fp8_method(_scheme(plane="MX", scale_group_k=128), "mx", MODE_RESIDENT)
+        layer = _Layer()
+        method.create_weights(layer, 1024, [256], 1024, 256, torch.bfloat16)
+        if decode_once == "1":
+            with pytest.raises(RuntimeError, match="mx: TESSERA_E4M3_DECODE_ONCE=1 is not supported with E4M3 MX"):
+                method.process_weights_after_loading(layer)
+        else:
+            method.process_weights_after_loading(layer)
+            assert layer.tessera_native is prepared and not hasattr(layer, "scale_b")

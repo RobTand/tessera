@@ -2355,3 +2355,93 @@ def test_per_class_scale_rdna_refuses_mixed_widths_before_pack(monkeypatch):
         bad[index] = [bad[index][0], down if index < 2 else gate]
         with pytest.raises(ValueError, match="scale_group_k"):
             rd.prepare_rdna_a4_moe_from_units(*bad, device="cpu", w4a16=True, warm=lambda *_: None)
+
+
+def _mx_unit(rows, cols, k, seed):
+    """A synthetic E4M3 window unit with an MX plane at width ``k`` (``None``: CHANNEL)."""
+    unit = _make_channel_unit(rows, cols, family="e4m3", seed=seed)
+    if k is None:
+        return unit
+    plane = torch.randint(110, 140, (rows, cols // k), generator=torch.Generator().manual_seed(seed), dtype=torch.uint8)
+    return replace(unit, scale=torch.zeros(0), mx_scale=plane, scale_group_k=k)
+
+
+def test_mx_units_pack_into_grouped_and_rdna_stacks_and_refuse_triton(monkeypatch):
+    """E4M3 MX (#3147): the grouped builder keeps one MX plane per stack, RDNA reads it back per
+    expert at one width, and the compact Triton GEMMs refuse it."""
+    from tessera import window_gemm as wg
+    from tessera.errors import GrammarError
+    from tessera.serving import rdna_target as rt, rdna_window_dispatch as rw
+    from tessera.serving.native_window import PreparedDenseNativeModule
+    from tessera.window_gemm_grouped import prepare_grouped_window_gemm
+
+    gate, up, down = ([_mx_unit(256, 256, 128, seed + e) for e in range(2)] for seed in (10, 20, 30))
+    dense = wg.prepare_window_gemm(gate[0], quantizer=None)
+    assert dense.scale.numel() == 0 and dense.scale_group_k == 128 and torch.equal(dense.mx_scale, gate[0].mx_scale)
+    x = torch.zeros(1, 256, dtype=torch.bfloat16)
+    with pytest.raises(GrammarError, match="Triton dense GEMM cannot execute E4M3 MX"):
+        dense(x)
+    with pytest.raises(GrammarError, match="Triton dense GEMM cannot execute E4M3 MX"):
+        PreparedDenseNativeModule([SimpleNamespace(name="w", rows=256, bundle=dense)], rows=256, columns=256,
+                                  device=torch.device("cpu"), family="e4m3")
+
+    stacks = [prepare_grouped_window_gemm(units, quantizer=None) for units in (gate, up, down)]
+    uniform = stacks[0]
+    assert uniform.scale_all.numel() == 0 and uniform.scale_group_k == 128 and uniform.expert_scale_group_ks is None
+    assert torch.equal(uniform.mx_scale_all, torch.stack([u.mx_scale.reshape(-1) for u in gate]))
+    with pytest.raises(GrammarError, match="grouped Triton GEMM cannot execute E4M3 MX"):
+        uniform(x, torch.zeros(1, 1, dtype=torch.int32), torch.ones(1, 1))
+    widths = [gate[0], _mx_unit(256, 256, 256, 40)]
+    mixed = prepare_grouped_window_gemm(widths, quantizer=None)
+    assert mixed.scale_group_k == 128 and mixed.expert_scale_group_ks == (128, 256)
+    assert torch.equal(mixed.mx_scale_all, torch.cat([u.mx_scale.reshape(-1) for u in widths]))
+    with pytest.raises(GrammarError, match="mix CHANNEL and E4M3 MX"):
+        prepare_grouped_window_gemm([gate[0], _mx_unit(256, 256, None, 41)], quantizer=None)
+
+    # RDNA reads the grouped MX plane back per expert at one width, and refuses the widths it cannot read.
+    for unit, back in zip(gate, rt.units_from_grouped_bundle(uniform, "ctx")):
+        assert back.scale.numel() == 0 and back.scale_group_k == 128 and torch.equal(back.mx_scale, unit.mx_scale)
+        assert rt.rdna_unit_refusal(back, family="e4m3") is None
+    with pytest.raises(GrammarError, match="ctx: RDNA requires one MX scale_group_k per projection"):
+        rt.units_from_grouped_bundle(mixed, "ctx")
+    for k in (32, 64):
+        assert "(128, 256)" in rt.rdna_unit_refusal(_mx_unit(256, 256, k, 42), family="e4m3")
+    monkeypatch.setattr(rt, "require_rdna_device", lambda *a: "gfx1201")
+    bundles = SimpleNamespace(gate=stacks[0], up=stacks[1], down=stacks[2], family="e4m3", device=torch.device("cpu"))
+    for two_term in (False, True):
+        packed = rw.prepare_rdna_window_moe_from_packed(bundles, two_term=two_term, warm=lambda *a: None)
+        direct = rw.prepare_rdna_window_moe_from_units(gate, up, down, family="e4m3", device="cpu",
+                                                       two_term=two_term, warm=lambda *a: None)
+        assert packed.w13.scales.dtype == torch.uint8 and tuple(packed.w13.scales.shape) == (2, 2, 256, 2)
+        pairs = list(zip(packed.named_tensors(), direct.named_tensors(), strict=True))
+        assert all(a[0] == b[0] and torch.equal(a[1], b[1]) for a, b in pairs)
+
+
+def test_routed_owner_serves_mx_on_rdna_and_the_class_dispatcher(monkeypatch):
+    """E4M3 MX (#3147) serves on RDNA register-direct and the CUDA class dispatcher; the resident
+    CUDA two-term owner has no MX kernel and refuses by name."""
+    from tessera import regdirect_op
+    from tessera.errors import GrammarError
+    from tessera.serving import moe_route, rdna_target, rdna_window_dispatch, short_conv_profile
+
+    calls = []
+    monkeypatch.setattr(rdna_window_dispatch, "prepare_rdna_window_moe_from_packed",
+                        lambda prepared, **kw: calls.append(kw["two_term"]) or "rdna")
+    monkeypatch.setattr(regdirect_op, "ResidentRegDirect", lambda prepared, top_k: "regdirect", raising=False)
+    monkeypatch.setattr(short_conv_profile, "install_short_conv_profile_output", lambda: None)
+
+    def owner(scale, rdna, two_term):
+        monkeypatch.setattr(rdna_target, "is_rdna_device", lambda device: rdna)
+        bundle = SimpleNamespace(mx_scale_all=scale)
+        stack = SimpleNamespace(gate=bundle, up=bundle, down=bundle, device=torch.device("cpu"),
+                                adapter=lambda: "classes", native_owner=lambda: "owner")
+        return moe_route._routed_owner(stack, two_term=two_term, top_k=2, prefix="m")
+
+    mx = torch.zeros(4, dtype=torch.uint8)
+    for two_term in (False, True):
+        assert owner(mx, True, two_term) == ("rdna", "rdna")
+        assert owner(None, False, two_term) == (("regdirect",) * 2 if two_term else ("classes", "owner"))
+    assert calls == [False, True]
+    assert owner(mx, False, False) == ("classes", "owner")
+    with pytest.raises(GrammarError, match="m: the resident CUDA two-term routed launcher cannot execute E4M3 MX"):
+        owner(mx, False, True)

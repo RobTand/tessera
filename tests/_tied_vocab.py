@@ -52,6 +52,7 @@ def cpu_repack(monkeypatch, platform="gfx1201"):
         return pack_bitstream(torch.tensor(data).T, meta.rates)
 
     monkeypatch.setattr(compact_prep, "_repack_window_compact", repack)
+    monkeypatch.setattr("tessera.serving.backend.probed_platform_token", lambda *args, **kwargs: platform)
     rdna = platform.startswith("gfx")
     monkeypatch.setattr(rdna_target, "is_rdna_device", lambda *args: rdna)
     if rdna:
@@ -59,7 +60,7 @@ def cpu_repack(monkeypatch, platform="gfx1201"):
         monkeypatch.setattr(rdna_a4_dispatch, "_warm_a4_extensions", lambda *args: None)
         monkeypatch.setattr(rdna_window_dispatch, "_warm_window_extensions", lambda *args: None)
     else:
-        library = SimpleNamespace(dense_gather=None, dense_gather_fp4=None)
+        library = SimpleNamespace(dense_gather=None, dense_gather_fp4=None, dense_gather_mx=None)
         monkeypatch.setattr(routed_fused, "_ext", lambda *args: library)
         monkeypatch.setattr(routed_fused_e2m1, "_ext", lambda *args: library)
         monkeypatch.setattr(routed_fused, "fused_dense_window_supported", lambda *args, **kwargs: None)
