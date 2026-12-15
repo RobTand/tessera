@@ -1099,7 +1099,7 @@ def validate_serving_part(path, source, *, partition=None, producer=None, encode
     _prove_part_contents(rank, count, path, part, manifest, index, whole, source, source_config,
                          sha256_file if digests else None, config=config)
     return {"manifest_sha256": sha256_file(path / "tessera_serving_manifest.json"),
-            "source_proof": source_digest_cache.receipt() if source_digest_cache is not None else None}
+            "source_proof": source_digest_cache.receipt() if source_digest_cache is not None and digests else None}
 
 
 def consumed_input_content(path, plan, hessian, authority, scales=None):
@@ -1747,7 +1747,7 @@ def merge_serving_parts(paths, out: Path, source: Path, *, move=False,
     # The published artifact records the whole source this merge proved, not
     # part 0's subset.
     manifest["export_identity"] = {**identity, "source": whole}
-    if source_digest_cache is not None:
+    if source_digest_cache is not None and digests:  # a size pass takes no digest from it
         manifest["source_proof"] = source_digest_cache.receipt()
     moe = manifest["routed_moe"]
     for field in ("modules", "quantized_stacks"):

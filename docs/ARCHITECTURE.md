@@ -5406,7 +5406,9 @@ exactly as before.
   `file_digest: st_size`. A stamp without that key binds by sha256. Config,
   auxiliary files and the tensor inventory are hashed and read in both modes.
   `prove_source_part` proves a size stamp only by a size pass and a sha256
-  stamp only by a sha256 pass, and refuses the other pairing by name.
+  stamp only by a sha256 pass, and refuses the other pairing by name. A size
+  pass takes no digest from `--source-digest-cache`, so a run bound by size
+  records no `source_digest_receipt` and its merge no `source_proof`.
 - **Part.** The run's mode is sealed in the part identity's
   `options.verify_digests`, so parts of two modes do not merge. A part bound by
   size carries `output_sizes`, the size of each shard it wrote, in place of

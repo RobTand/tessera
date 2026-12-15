@@ -3597,7 +3597,8 @@ def _main(resources):
                     help="directory of stat-bound source shard digests for cached or partition export: a shard "
                          "whose inode, size, mtime_ns and ctime_ns match a recorded full read "
                          "is not re-read for the part's source stamp. Reuse is recorded in "
-                         "export_partition.source_digest_receipt, never in the identity.")
+                         "export_partition.source_digest_receipt, never in the identity. A run "
+                         "bound by size (no --verify-digests and no sha256 cache) uses no cache.")
     ap.add_argument("--verify-digests", "--release-manifest", dest="verify_digests", action="store_true",
                     help="a release export (tessera#3157): bind every source and output shard by "
                          "sha256. Without it the export binds shards by their size and reads no "
@@ -4536,6 +4537,8 @@ def _main(resources):
         raise SystemExit("--verify-digests: a release export needs caches bound by sha256, and a "
                          "cache given here binds its source by size")
     args.verify_digests = release or any(map(binds_sha256, caches))
+    if not args.verify_digests:
+        source_digest_cache = None  # it serves sha256 digests, and a size stamp takes none
     # The pass that stamps the source binds each shard it read; the export reads it there.
     fresh_shards = (ShardDigests(source_digest_cache) if args.partition and not cached_export
                     or args.verify_digests and cached_export else None)
