@@ -788,7 +788,7 @@ The routed fused, routed register-direct, and window GEMV extensions use the C++
 An exporter holds an exclusive claim in each output directory until it finishes.
 An uncached whole export checks both the wire and stock-twin directories before it writes checkpoint data.
 A cached export copies no source shard (#2686).
-It opens each shard once and requires that descriptor to be a regular file that matches its stamp. A release (`--verify-digests`) hashes the shard again through that descriptor, as before. Any other run reads no shard twice to verify it (tessera#3157): a run that is sha256 only because of its caches requires the device, inode, size, mtime and ctime of the file that the source pass hashed, and a run bound by size requires the stamped size. It then checks the planned header geometry and gives safetensors the descriptor's `/dev/fd` path, so a rename over the source path cannot change the bytes it reads.
+It opens each shard once and requires that descriptor to be a regular file that matches its stamp. A release (`--verify-digests`) hashes the shard again through that descriptor, as before, and every release stages its source this way: whole or partitioned, cached or not, whatever a source digest cache holds. Any other run reads no shard twice to verify it (tessera#3157): it requires the device, inode, size, mtime and ctime that the source pass recorded when it hashed or sized the shard. It then checks the planned header geometry and gives safetensors the descriptor's `/dev/fd` path, so a rename over the source path cannot change the bytes it reads.
 The reference is not immutable: after the shard's last read, the export refuses a source path whose device, inode, size, mtime or ctime moved since staging.
 A write in the same clock tick as the change before the hash is the gap that `SourceDigestCache.fingerprint` also accepts.
 The shards after the current one that fit in `--cached-intake-window-bytes` stage on a pool while the export uses the current shard.
@@ -5408,7 +5408,14 @@ exactly as before.
   `prove_source_part` proves a size stamp only by a size pass and a sha256
   stamp only by a sha256 pass, and refuses the other pairing by name. A size
   pass takes no digest from `--source-digest-cache`, so a run bound by size
-  records no `source_digest_receipt` and its merge no `source_proof`.
+  records no `source_digest_receipt` and its merge no `source_proof`. A run
+  bound by size still records each source shard's file identity once (one open
+  and `fstat`) and reads the shard through it, so a source replaced during the
+  export is refused, cached or not.
+- **Release.** A release partition seals sha256 as above. A whole release
+  snapshots and hashes its source as a cached whole export does, stages each
+  shard with its digest, and records `release: {source, output_sha256}` in its
+  manifest, and in the stock twin's manifest for the twin's shards.
 - **Part.** The run's mode is sealed in the part identity's
   `options.verify_digests`, so parts of two modes do not merge. A part bound by
   size carries `output_sizes`, the size of each shard it wrote, in place of
@@ -5445,7 +5452,8 @@ exactly as before.
   `activation_aware` without `capture_sha256`. The exporter's own dense cache
   (`--encode-dense-only`) is written in the run's mode.
 - **Limits of size mode.** A size stamp does not detect a same-size rewrite of a
-  source or output shard. It also does not detect two checkpoints with the
+  source shard before the export stamps it, or of an output shard after the
+  export wrote it. It also does not detect two checkpoints with the
   same config, tokenizer, inventory and shard sizes, such as a fine-tune and
   its base. A cache bound by size does not detect a changed weight value, or a
   changed plain-mapping H under the same capture provenance. The sha256 release

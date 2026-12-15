@@ -3343,16 +3343,11 @@ def _payload_sha256(handle, status):
 
 
 def _identity_stamp(handle, status):
-    """The file identity the source pass hashed: no payload read (tessera#3157)."""
+    """The file identity the source pass hashed or sized: no payload read (tessera#3157)."""
     return _file_identity(status)
 
 
-def _size_stamp(handle, status):
-    """The size a source bound by size stamped: no payload read (tessera#3157)."""
-    return status.st_size
-
-
-_STAMP_KIND = {_payload_sha256: "digest", _identity_stamp: "identity", _size_stamp: "size"}
+_STAMP_KIND = {_payload_sha256: "digest", _identity_stamp: "identity"}
 
 
 class VerifiedShards:
@@ -3364,9 +3359,8 @@ class VerifiedShards:
     path, so a rename over the source path cannot swap the bytes. The stamp is
     a release's sha256, hashed again through that descriptor
     (``_payload_sha256``, the default), or, with no second read (tessera#3157),
-    the file identity of the shard that the source pass hashed
-    (``_identity_stamp``) or the size of a source bound by size
-    (``_size_stamp``). The reference is not immutable: ``discard``, after the
+    the file identity that the source pass recorded when it hashed or sized
+    the shard (``_identity_stamp``). The reference is not immutable: ``discard``, after the
     shard's last read, refuses a source path whose identity (device, inode,
     size, mtime, ctime) moved since staging -- an in-place write is refused,
     not prevented.
@@ -3822,7 +3816,7 @@ def _main(resources):
     )
     source_argument = args.src
     source_snapshot = None
-    if not args.partition and cached_export:
+    if not args.partition and (cached_export or args.verify_digests):
         from tessera.serving_parts import SourceSnapshot
         from tessera.source_digest_cache import SourceDigestCache
         args.src = args.src.resolve(strict=True)
@@ -3844,7 +3838,7 @@ def _main(resources):
     for name in stock_heads:
         selected_heads.pop(name, None)
     source_weights = {}
-    inspected_shapes = {} if cached_export else None
+    inspected_shapes = {} if cached_export or args.verify_digests else None
     shards, shapes, expert_shapes, routed_shapes = quantizable(
         args.src, selected=selected_names - stock_heads, config=src_config, snapshot=source_snapshot,
         inspected_shapes=inspected_shapes, head_owners=selected_heads, source_weights=source_weights)
@@ -4558,8 +4552,20 @@ def _main(resources):
     if not args.verify_digests:
         source_digest_cache = None  # it serves sha256 digests, and a size stamp takes none
     # The pass that stamps the source binds each shard it read; the export reads it there.
-    fresh_shards = (ShardDigests(source_digest_cache) if args.partition and not cached_export
-                    or args.verify_digests and cached_export else None)
+    fresh_shards = ShardDigests(source_digest_cache) if args.partition or cached_export or release else None
+
+    def bind_sizes(files):
+        """A size stamp reads no payload: record each shard's file identity once anyway, so a
+        source replaced after it was stamped is refused when it is read (tessera#3157)."""
+        for shard, size in files.items():
+            path = args.src / shard
+            if path in fresh_shards.stamps:
+                continue
+            with path.open("rb") as handle:
+                status = os.fstat(handle.fileno())
+            if not stat.S_ISREG(status.st_mode) or status.st_size != size:
+                raise ValueError(f"source changed during export: {path}")
+            fresh_shards.stamps[path] = _file_identity(status)
     if args.partition:
         options = {key: value for key, value in vars(args).items()
                    if key not in {"src", "out", "partition", "partition_runtime_image",
@@ -4638,15 +4644,8 @@ def _main(resources):
             # across a part written before receipts existed.  No schema
             # bypass, no compatibility shim, no waiver.
             identity["producer"] = producer_receipt
-        if fresh_shards is not None and not args.verify_digests:
-            # A size stamp reads no payload, but the part still reads each shard by
-            # the file identity it stamped, so a replaced source is refused.
-            for shard in read_shards:
-                with (args.src / shard).open("rb") as handle:
-                    status = os.fstat(handle.fileno())
-                if status.st_size != identity["source"]["files"][shard]:
-                    raise ValueError(f"source changed during export: {args.src / shard}")
-                fresh_shards.stamps[args.src / shard] = _file_identity(status)
+        if not args.verify_digests:
+            bind_sizes(identity["source"]["files"])
         identity["encoder_fixture_id"] = encoder_fixture_id().hex()
         partition_record = {"schema": PART_SCHEMA, "index": index, "count": count,
                             "identity": identity, "source_tensors": selected}
@@ -4674,7 +4673,7 @@ def _main(resources):
     historical_producer = None
     cached_identity = None
     dense_cache = None
-    if cached_export:
+    if cached_export or release:
         from tessera.cached_unit import CACHE_SCHEMA, CachedUnitBundle, read_manifest
         from tessera.serving_parts import source_identity
         if source_snapshot is not None:
@@ -4684,6 +4683,8 @@ def _main(resources):
             source_snapshot.require_unchanged()
         else:
             source = partition_record["identity"]["source"]
+        if not args.verify_digests:
+            bind_sizes(source["files"])
         if hashlib.sha256(src_config_bytes).hexdigest() != source["config_sha256"]:
             raise ValueError("source changed during export: config.json")
         inventory = {tensor: shard for shard, names in shards.items() for tensor in names}
@@ -4705,7 +4706,7 @@ def _main(resources):
     for name in encoded & source_weights.keys():
         key, other, _ = source_weights[name]
         source_scales.add(key)
-        if cached_export and other and (not args.encode_dense_only or name in plan):
+        if (cached_export or release) and other and (not args.encode_dense_only or name in plan):
             companions.setdefault(inventory[name], set()).add(other)
     plane_digests = {}
 
@@ -4818,11 +4819,9 @@ def _main(resources):
         """The source shards, each staged against its stamp (tessera#3157)."""
         if release:
             # A release reads each shard again, through the descriptor it serves.
-            return VerifiedShards(args.src, source["files"], inspected_shapes, order, **kwargs)
-        if args.verify_digests:
-            stamps = {shard: fresh_shards.stamps[args.src / shard] for shard in source["files"]}
-            return VerifiedShards(args.src, stamps, inspected_shapes, order, stamp=_identity_stamp, **kwargs)
-        return VerifiedShards(args.src, source["files"], inspected_shapes, order, stamp=_size_stamp, **kwargs)
+            return VerifiedShards(args.src, source["files"], inspected_shapes, order, stamp=_payload_sha256, **kwargs)
+        stamps = {shard: fresh_shards.stamps[args.src / shard] for shard in source["files"]}
+        return VerifiedShards(args.src, stamps, inspected_shapes, order, stamp=_identity_stamp, **kwargs)
 
     if args.encode_dense_only:
         write_dense_cache(resources, args, shards, roles_by_tensor, plan, source, source_snapshot,
@@ -4831,10 +4830,7 @@ def _main(resources):
 
     twin = args.stock_twin
     claim_export_outputs(resources, args.out, twin, fresh=cached_export)
-    if cached_export:
-        verified = staged(sorted(shards), ahead_bytes=args.cached_intake_window_bytes, companions=companions)
-        resources.callback(verified.close)
-    else:
+    if not cached_export:
         for folder in (args.out,) if twin is None else (args.out, twin):
             opposite = folder / (STOCK_TWIN_MANIFEST_NAME if folder == args.out else WIRE_MANIFEST_NAME)
             if opposite.exists() or opposite.is_symlink():
@@ -4849,7 +4845,11 @@ def _main(resources):
                     or (index.exists() and SIDECAR_NAME not in replaceable)
                     or any(path.name not in replaceable for path in checkpoint_files(folder, "*.safetensors"))):
                 raise SystemExit(f"existing checkpoint in {folder}; use a fresh output directory")
-        verified = None
+    # A cached export and every release read each source shard through its stamp (tessera#3157).
+    verified = (staged(sorted(shards), ahead_bytes=args.cached_intake_window_bytes, companions=companions)
+                if cached_export or release else None)
+    if verified is not None:
+        resources.callback(verified.close)
 
     def open_shard(shard):
         if verified is not None:
@@ -5011,7 +5011,7 @@ def _main(resources):
     # Shards publish behind the loop, and a release part's output digests are
     # taken there, once each (tessera#3157).
     shard_writer = resources.enter_context(AsyncShardWriter(
-        sha256=partition_record is not None and args.verify_digests))
+        sha256=release or partition_record is not None and args.verify_digests))
     for shard, names in sorted(shards.items()):
         shard_payload: dict[str, torch.Tensor] = {}
         twin_payload: dict[str, torch.Tensor] = {}
@@ -5754,6 +5754,10 @@ def _main(resources):
             # reused from a recorded read changes no stamped digest.
             partition_record["source_digest_receipt"] = source_digest_cache.receipt()
         manifest["export_partition"] = partition_record
+    elif release:
+        # A whole release states the source it proved and the sha256 of each shard it wrote.
+        manifest["release"] = {"source": source,
+                               "output_sha256": {shard: written[args.out / shard][1] for shard in output_shards}}
     if producer_receipt is not None:
         # Beside the partition stamp: a whole artifact written by a selected
         # producer states the same receipt its parts seal.
@@ -5808,6 +5812,9 @@ def _main(resources):
         twin_resident = sum(r["resident_bytes"] for r in twin_records.values())
         write_serving_manifest(twin / STOCK_TWIN_MANIFEST_NAME, {
             "source": str(source_argument), "git": tessera_commit, "written": time.strftime("%Y-%m-%dT%H:%M:%S"),
+            **({"release": {"source": source, "output_sha256": {
+                shard: written[twin / shard][1] for shard in sorted(set(twin_weight_map.values()))}}}
+               if release else {}),
             "wire_checkpoint": str(args.out), "arm": manifest["arm"] + " (stock twin of the same wires)",
             "vllm_fp4_predicate": twin_fp4_predicate,
             # THE TWIN IS THE ARTIFACT THAT GETS SERVED, so it carries what
