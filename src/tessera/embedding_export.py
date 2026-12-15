@@ -12,11 +12,8 @@ from .e2m1_scales import static_global_ratio
 from .arithmetic_models import validate_platform_token
 from .e4m3_operands import CUDA_PLUGIN_MIN_CAPABILITY, library_for
 from .embedding_layout import EmbeddingLayout
-from .metadata import module_activation_contract, mx_tier, requires_input_global_scale
-from .resident_pricing import (
-    FUSED_RATE_MAX, is_rdna_pricing_backend, pricing_backend, rdna_group_rates,
-    require_mx_scale_group_for_tier,
-)
+from .metadata import module_activation_contract, requires_input_global_scale
+from .resident_pricing import FUSED_RATE_MAX, is_rdna_pricing_backend, pricing_backend, rdna_group_rates
 from .shared_alphabet import stored_unit
 from .structure import STRUCTURE_TIED_VOCAB, declared_tp_axis
 from .vocab_geometry import (VOCAB_OWNER as OWNER, embedding_owner, embedding_partition,
@@ -27,7 +24,7 @@ from .fused import pack_fused
 from .serving.contract import classify_construction, construction_entry
 from .serving.dispatch_spec import e2m1_shape_reason, fused_dense_shape_reason
 from .serving.scheme import (STRUCTURE_EMBEDDING, _refuse_an_unreadable_rung, checked_activation_map,
-                             require_embedding_shape, validate_tessera_scheme)
+                             dense_scale_groups, require_embedding_shape, validate_tessera_scheme)
 from .serving_parts import dense_resident_bytes_resident_mode
 from .serving_plan import family_for
 from .unit_artifact import parse_unit_metadata, read_unit_artifact
@@ -133,13 +130,11 @@ def plan_embedding(src, shards, config, spec, fit_tp, *, platform=None, weight_n
     library = None
     if tied:
         width, _, _ = tied_partition(rows, fit_tp, 0, grid.name)
+        if grid.name == "E4M3" and "scale_group_k" in spec:
+            dense_scale_groups(fields, columns, 1, platform=platform)
         for token in bindings or (platform,):
             route = pricing_backend(token)
             _require_tied_serving(family, width, columns, rates, route)
-            if grid.name == "E4M3" and "scale_group_k" in spec:
-                k = require_mx_scale_group_for_tier(spec["scale_group_k"], mx_tier(token))
-                if columns % k:
-                    raise ValueError(f"{owner}: MX scale_group_k={k} must divide {columns} columns")
             if route != "cuda":
                 continue
             if token is not None and int(token[3:]) < CUDA_PLUGIN_MIN_CAPABILITY:

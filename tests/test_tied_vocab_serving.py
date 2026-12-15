@@ -889,9 +889,10 @@ def test_tied_vocab_mx_refuses_gfx1151(tmp_path, monkeypatch):
 
     encode = export_serving.encode_linear_planes
     monkeypatch.setattr(export_serving, "encode_linear_planes", lambda *a, **kw: encode(*a, **kw, scale_refit=0))
-    src, out = export_checkpoint(tmp_path, monkeypatch, dict(CHOICES[1], scale_group_k=128), "gfx1201")
+    src, out = export_checkpoint(tmp_path, monkeypatch, dict(CHOICES[1], scale_group_k=128), "gfx1201",
+                                 config=CUDA_CONFIG)
     with pytest.raises(ValueError, match="gfx1151"):
-        plan_embedding(src, {"model.safetensors": [KEY]}, CONFIG, dict(CHOICES[1], scale_group_k=128), 2,
+        plan_embedding(src, {"model.safetensors": [KEY]}, CUDA_CONFIG, dict(CHOICES[1], scale_group_k=128), 2,
                        platform="gfx1151")
     side = json.loads((out / "config.json").read_text())["quantization_config"]["config_groups"]
     scheme, = [group["scheme"] for group in side.values() if OWNER in group["targets"]]

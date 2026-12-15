@@ -2524,6 +2524,7 @@ def test_prepare_rdna_window_dense_refuses_mixed_channel_and_mx(monkeypatch, two
     from tessera.serving import rdna_dispatch, rdna_target, rdna_window_dispatch as rw
 
     monkeypatch.setattr(rdna_target, "require_rdna_device", lambda *_: "gfx1201")
+    monkeypatch.setattr(rdna_dispatch, "require_rdna_device", lambda *_: "gfx1201")
     monkeypatch.setattr(rw, "_warm_window_extensions", lambda *_: None)
     channel = _mx_unit(256, 256, None, 31)
     mx = _mx_unit(256, 256, 256, 32)
