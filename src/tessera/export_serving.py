@@ -138,6 +138,7 @@ method per module.
 from __future__ import annotations
 
 import argparse
+from collections import deque
 from concurrent.futures import Future
 from contextlib import ExitStack, closing
 import copy
@@ -259,13 +260,15 @@ class AsyncShardWriter:
     oldest write, and the worker drops each payload as soon as it is written.
     A failed write raises from the next :meth:`submit` and from :meth:`flush`,
     so nothing that names the shards is written after it; leaving the block on
-    an error cancels the writes not yet started. :attr:`written` maps each
-    destination to ``(bytes, sha256)``, the sha256 taken once, on the worker,
-    from the file just published, and ``None`` unless ``sha256`` asks for it.
+    an error cancels the writes not yet started, and a failed write found then
+    is added as a note to the error that left it. :meth:`after` runs a callback
+    on the loop's thread once every write submitted before it is published.
+    :attr:`written` maps each destination to ``(bytes, sha256)``, the sha256
+    taken once, on the worker, from the file just published, and ``None``
+    unless ``sha256`` asks for it.
     """
 
     def __init__(self, *, max_in_flight=2, sha256=False):
-        from collections import deque
         from concurrent.futures import ThreadPoolExecutor
 
         self._pool = ThreadPoolExecutor(1, thread_name_prefix="shard-writer")
@@ -279,14 +282,23 @@ class AsyncShardWriter:
         return destination.stat().st_size, sha256_file(destination) if self._sha256 else None
 
     def _collect(self):
-        destination, future = self._pending.popleft()
+        destination, future, callbacks = self._pending.popleft()
         self.written[destination] = future.result()
+        for callback in callbacks:
+            callback()
 
     def submit(self, payload: dict, destination: Path) -> None:
         """Write ``payload``, which the caller hands over and no longer touches, to ``destination``."""
         while self._pending and (len(self._pending) >= self._max or self._pending[0][1].done()):
             self._collect()
-        self._pending.append((destination, self._pool.submit(self._write, [payload], destination)))
+        self._pending.append((destination, self._pool.submit(self._write, [payload], destination), []))
+
+    def after(self, callback) -> None:
+        """Run ``callback`` once every write submitted so far is published; now if none is pending."""
+        if self._pending:
+            self._pending[-1][2].append(callback)
+        else:
+            callback()
 
     def flush(self) -> dict:
         """Wait for every write and return :attr:`written`; raise the first failed write."""
@@ -303,6 +315,10 @@ class AsyncShardWriter:
                 self.flush()
         finally:
             self._pool.shutdown(wait=True, cancel_futures=True)
+            pending, self._pending = self._pending, deque()
+            for destination, future, _callbacks in pending if value is not None else ():
+                if not future.cancelled() and future.exception() is not None:
+                    value.add_note(f"the shard write to {destination} also failed: {future.exception()!r}")
         return False
 
 
@@ -5387,7 +5403,8 @@ def _main(resources):
         # The writer holds the payloads alone, so each is freed once written.
         del shard_payload, twin_payload, payload
         if verified is not None:
-            verified.finish(shard)
+            # A source shard's last check waits until every output holding its tensors is published.
+            shard_writer.after(functools.partial(verified.finish, shard))
     written = shard_writer.flush()
     if intake is not None:
         if intake.taken != len(intake.tasks):

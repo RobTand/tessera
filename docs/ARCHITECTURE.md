@@ -5454,10 +5454,14 @@ exactly as before.
   (`AsyncShardWriter`). The writer holds at most two submitted payloads, beside
   the one the loop is building, and drops each payload when it has written it. A failed write raises at the next submit and
   at the flush, and the shard loop flushes before it reads an output size or
-  writes the index or a manifest. `shared_alphabet.strip_shared_alphabet`
+  writes the index or a manifest. A source shard's last identity check runs
+  only after the writer has published every output that holds its tensors
+  (`AsyncShardWriter.after`). A write that also failed while the block was
+  left on an error is added as a note to that error. `shared_alphabet.strip_shared_alphabet`
   passes a view of the region, not a copy, and hashes the stripped region once
   for both the manifest and the full terminal. A cached expert's strip reuses
-  the container check of its `ObservedWire`. The wire bytes do not change.
+  the container check of its `ObservedWire`. `container.serialize` still hashes
+  the region it is given, to keep each wire exact. The wire bytes do not change.
 
 Re-stamped 2026-09-13 for the opt-in historical cached-producer intake (§3.2).
 `--cached-producer-package` plus `--cached-producer-source-sha256` binds the
