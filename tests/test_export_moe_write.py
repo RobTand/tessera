@@ -1355,6 +1355,22 @@ def test_unpack_refuses_a_stride_beyond_what_the_lengths_imply():
         unpack_moe_wires(dataclasses.replace(packed, w13_wire=padded))
 
 
+def test_explicit_plan_requires_mx_manifest_plane():
+    from tessera.serving_parts import validate_explicit_plan
+
+    target = "model.layers.0.mlp.down_proj"
+    tensor = target + ".weight"
+    spec = dict(grid="E4M3", q256=1024, scale_group_k=128)
+    plan = {tensor: spec}
+    record = dict(family="TESSERA_FP8", plane="MX", roles=[dict(spec, tensor=tensor)])
+    modules = {target: record}
+    groups = {target: dict(targets=[target], scheme=dict(spec, family="TESSERA_FP8", plane="MX", columns=256))}
+    validate_explicit_plan(plan, modules, groups)
+    del record["plane"]
+    with pytest.raises(ValueError, match="expected plane MX"):
+        validate_explicit_plan(plan, modules, groups)
+
+
 @pytest.mark.parametrize("field", ["class", "routed", "dense"])
 def test_explicit_plan_rejects_unplanned_scale_group_k(field):
     from tessera.serving_parts import validate_explicit_plan

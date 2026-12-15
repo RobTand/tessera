@@ -834,10 +834,11 @@ class WindowGemvUnit:
         from .manifest import MX_SCALE_GROUP_KS
 
         mx, k = self.mx_scale, self.scale_group_k
-        if (self.scale.dtype != torch.float32 or self.scale.device != self.rep.words.device
+        if (not self.scale.is_floating_point() or (mx is not None and self.scale.dtype != torch.float32)
+                or self.scale.device != self.rep.words.device
                 or not self.scale.is_contiguous() or self.scale.is_neg()
                 or self.scale.shape != (self.rows if mx is None else 0,)):
-            raise GrammarError("scale must be contiguous FP32 [rows] for CHANNEL or empty for MX")
+            raise GrammarError("scale must be contiguous floating-point [rows] for CHANNEL or empty FP32 for MX")
         if mx is None:
             if k is not None:
                 raise GrammarError("scale_group_k requires mx_scale")

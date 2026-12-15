@@ -387,7 +387,7 @@ def build_tessera_fp8_method(scheme, prefix: str, mode: str):
             # its own TP coordinates and its declared KV replication decide
             # whether a wire is the module or one rank's share; the tile's
             # numbers alone cannot tell the two apart (tessera#303).
-            if declared["plane"] == "MX":
+            if declared.get("plane") == "MX":
                 dense_scale_groups(scheme, input_size_per_partition, len(declared["roles"]))
             plan = plan_shard_for_layer(prefix, layer, roles=declared["roles"], columns=columns,
                                         input_size_per_partition=input_size_per_partition,
@@ -432,7 +432,7 @@ def build_tessera_fp8_method(scheme, prefix: str, mode: str):
             roles = parse_compact_blob_for_scheme(
                 blob.contiguous().numpy().tobytes(), scheme, prefix, device=device,
                 shared_tables=checkpoint_shared_tables(),
-                platform=probed_platform_token(device) if declared["plane"] == "MX" else None)
+                platform=probed_platform_token(device) if declared.get("plane") == "MX" else None)
             prepared = prepare_dense_native_module(
                 roles, layer.tessera_shard_plan, family=TESSERA_FP8, device=device, two_term=two_term,
                 native_library=declared.get("native_library"))

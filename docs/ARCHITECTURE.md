@@ -10375,7 +10375,10 @@ experts by rate, table keys and widths. Each MX class declares both `w13`
 widths and its `w2` width. Gate and up must agree. Each rank must hold
 whole groups after the TP cut. EP keeps the widths of each local class.
 
-The module declares one `plane` for all roles or classes. A dense MX
+The module declares one `plane` for all roles or classes. An omitted
+`plane` in the scheme or manifest means CHANNEL. The exporter checks
+tied vocabulary widths against the source columns and each declared
+platform before it encodes a shard. A dense MX
 module gives one width or a list in role order. CHANNEL has no width.
 The loader checks each MX width against `geometry.group_weights`.
 Blackwell accepts all four widths. Ada, Hopper, gfx1201 and Apple M5

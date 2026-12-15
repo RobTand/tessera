@@ -737,6 +737,16 @@ def test_cuda_fp4_registration_runs_before_vllm_stubs(_register_cuda_fp4_op, run
     assert "vllm" in sys.modules and getattr(sys.modules["vllm"], "__file__", None) is None
 
 
+@pytest.mark.parametrize("platform,k", [("sm_90", 32), ("gfx1201", 128), ("sm_121", 32)])
+def test_tied_vocab_refuses_invalid_mx_plan_before_encoding(tmp_path, monkeypatch, platform, k):
+    spec = dict(CHOICES[3], scale_group_k=k)
+    if platform == "sm_121":
+        spec["activation_operators"] = dict.fromkeys((platform, "gfx1201"), spec.pop("activation_contract"))
+    with pytest.raises(SystemExit, match=rf"{KEY}: MX scale_group_k .*got {k}"):
+        export_checkpoint(tmp_path, monkeypatch, spec, platform)
+    assert not (tmp_path / "out").exists()
+
+
 def test_mx_tied_vocab_price(tmp_path, monkeypatch):
     encode = export_serving.encode_linear_planes
     monkeypatch.setattr(export_serving, "encode_linear_planes", lambda *a, **kw: encode(*a, **kw, scale_refit=0))

@@ -968,7 +968,7 @@ def validate_explicit_plan(plan, modules: dict, config_groups: dict, *, source_t
         scheme = schemes[target]
         if wanted_grid == "E4M3":
             plane = "MX" if "scale_group_k" in spec else "CHANNEL"
-            if scheme.get("plane", "CHANNEL") != plane or record.get("plane", plane) != plane:
+            if scheme.get("plane", "CHANNEL") != plane or record.get("plane", "CHANNEL") != plane:
                 raise ValueError(f"explicit plan {name}: expected plane {plane}")
             if name not in planned_stacks:
                 if plane == "MX":

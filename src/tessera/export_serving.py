@@ -3749,12 +3749,13 @@ def _main(resources):
             try:
                 embedding = plan_embedding(args.src, shards, src_config, choice, args.fit_tp_size,
                                            platform=args.target_platform, weight_name=embedding_weight)
+                if choice["grid"] == "E4M3" and "scale_group_k" in choice:
+                    if embedding.structure != "tied_vocab" or args.stock_twin is not None:
+                        raise ValueError("MX requires tied_vocab without --stock-twin")
+                    cols = src_config.get("text_config", src_config)["hidden_size"]
+                    embedding_k, = dense_scale_groups(choice, cols, 1, platform=args.target_platform)
             except (ValueError, GrammarError) as exc:
                 raise SystemExit(f"{embedding_weight}: {exc}") from exc
-            if choice["grid"] == "E4M3" and "scale_group_k" in choice:
-                if embedding.structure != "tied_vocab" or args.stock_twin is not None:
-                    raise SystemExit(f"{embedding_weight}: MX requires tied_vocab without --stock-twin")
-                embedding_k = choice["scale_group_k"]
             if embedding.structure == "tied_vocab" and (args.partition or cached_export or required_lanes):
                 raise SystemExit(f"{embedding_weight}: tied_vocab does not support --partition, "
                                  "--cached-units, --cached-expert-units or --require-lane")

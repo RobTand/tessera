@@ -517,8 +517,7 @@ class _RankLocalPackedIntake:
             raise ValueError(f"{target}: routed w13 must carry gate and up")
         word_runs = _mixed_axis_word_runs(declared, self.plans, slots=slots)
         widths = {}
-        self._scales = None
-        if declared["plane"] == "MX":
+        if declared.get("plane") == "MX":
             require_mx_classes(declared["expert_classes"], declared["hidden_size"],
                                declared["intermediate_size"] // tp_size, target, None)
             self._scales = [c["scale_group_k"] for c in declared["expert_classes"]
@@ -544,12 +543,13 @@ class _RankLocalPackedIntake:
             raise ValueError(f'{self.target}: packed intake cannot change device after loading starts')
         self.device = device
         logical_expert = self.declared['expert_ids'][expert]
+        width = dict(scale_group_k=self._scales[expert][group]) if self.declared.get("plane") == "MX" else {}
         target = f'{self.target} {group} expert {logical_expert} (storage {expert})'
         _require_cuda_load(device, target)
         if not self._has_loaded:
             from . import rdna_target as rd_target
 
-            if self._scales and device.type == "cuda":
+            if width and device.type == "cuda":
                 from .backend import probed_platform_token
 
                 require_mx_classes(self.declared["expert_classes"], self.declared["hidden_size"],
@@ -574,9 +574,7 @@ class _RankLocalPackedIntake:
         blob = wire.detach().cpu().contiguous().numpy().tobytes()
         name, unit = _compact_expert_units(
             blob, expert_role_declarations(self.declared['groups'][group], expert=expert,
-                                           logical=self.declared['expert_ids'][expert],
-                                           stack=self.declared['source_target'],
-                                           scale_group_k=self._scales[expert][group] if self._scales else None)[index],
+                                           logical=logical_expert, stack=self.declared['source_target'], **width)[index],
             self.plans[group], target, device=device,
             family=self.routed_family, scratch=self._scratch,
             shared_tables=checkpoint_shared_tables())
@@ -1084,7 +1082,8 @@ def build_tessera_moe_method(scheme: Mapping, prefix: str, mode: str, layer, *,
             from . import rdna_target as rd_target
             from . import rdna_window_dispatch as rd_win
 
-            if prepared.gate.mx_scale_all is not None and (two_term or rd_target.is_rdna_device(prepared.device)):
+            if (any(getattr(getattr(prepared, role, None), "mx_scale_all", None) is not None
+                    for role in ("gate", "up", "down")) and (two_term or rd_target.is_rdna_device(prepared.device))):
                 raise GrammarError(f"{prefix}: this routed launcher cannot execute E4M3 MX")
             if rd_target.is_rdna_device(prepared.device):
                 def _warm_rdna(device, fam):

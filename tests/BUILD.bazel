@@ -29413,6 +29413,7 @@ ts_py_library(
         "test_tied_vocab_serving.py",
     ],
     data = [
+        "//src/tessera:activation_operators.py",
         "//src/tessera:export.py",
         "//src/tessera:serving/csrc/dense_schedule.cuh",
         "//src/tessera:serving/csrc/nvfp4_quant.cuh",
