@@ -303,6 +303,18 @@ def test_the_canonical_region_passes_the_same_check():
     verify_plane_region(_manifest_for(planes, terminal), terminal, region)
 
 
+def test_a_default_serialize_refuses_nonzero_alignment_padding():
+    """A default ``serialize`` hashes nothing (tessera#3160); canonicality is not a digest."""
+    planes, terminal, region = _aligned_artifact()
+    manifest = dataclasses.replace(_manifest_for(planes, terminal),
+                                   payload_digest=hashlib.sha256(region).digest())
+    assert parse(serialize(manifest, region)).plane_region == region
+    tampered = bytearray(region)
+    tampered[len(ALPHABET_BLOB)] = 0xFF  # stale digests: only the layout check can refuse first
+    with pytest.raises(PlaneLayoutError, match="non-zero alignment padding"):
+        serialize(manifest, bytes(tampered))
+
+
 def _manifest_for(planes, terminal):
     geometry = make_geometry()
     rates = bresenham_rate_schedule(root_from_q256(512), geometry.columns)

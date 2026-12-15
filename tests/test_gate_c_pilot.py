@@ -101,7 +101,7 @@ def test_refit_screen(pilot, inputs, tmp_path):
     assert opt["initial_lut_fits"] == opt["importance_score_builds"] == 6
     assert opt["wire_parses"] == opt["wire_hashes"] == 18
     assert fresh["physical_h_reads"] == fresh["factor_builds"] == fresh["initial_lut_fits"] == 18
-    assert fresh["wire_parses"] == 4 * 18 and fresh["wire_hashes"] == 3 * 18
+    assert fresh["wire_parses"] == 4 * 18 and fresh["wire_hashes"] == 2 * 18  # tessera#3160: lazy ObservedWire
     assert pilot.compare(result, result)["summary"]["silent_reassignment_allowed"]
 
 

@@ -5742,8 +5742,10 @@ canonical capture manifest and census, full-census counts, per-unit tensor
 commitments and each priced row's existing v1 capture seal. The aggregate seal
 uses the unchanged `tessera.hessian_capture.v1` grammar. Metadata intake verifies
 commitments; it does not claim unconsumed H payloads have been verified.
-Each unbound tensor lookup verifies the bounded source file and the Hessian
-bytes through a held descriptor, then returns a detached H. In the default
+Each unbound tensor lookup reads the bounded source file through a held
+descriptor, compares the Hessian bytes with their commitment, then returns a
+detached H. The file's own SHA-256 is compared only by an owner built with
+`verify_digests=True`. In the default
 `committed` mode for cached-wire input identity, the reader reads and digests
 one witness unit and checks its identity against the commitment. It then uses
 the stored commitments for the remaining units. An unbound reader retains
@@ -5827,8 +5829,9 @@ seal inline.
 
 Only a private, verified disk read can populate the cache. Plain mappings
 and `with_diagonals` fits bypass it. A resident binding clears the cache on
-the next request. A changed file fails verification on its next physical
-read. `loaded_entries` counts physical reads. `verified_units` names only
+the next request. A changed H fails verification on its next physical
+read. A change outside H fails only an owner built with `verify_digests=True`.
+`loaded_entries` counts physical reads. `verified_units` names only
 the units whose payloads the owner read and verified.
 
 Each source's LRU cache holds at most 16 entries and 2 GiB of tensors. For CUDA
@@ -8928,8 +8931,8 @@ the bytes object against private verifier state. It isolates the checked
 metadata from caller changes and shares the immutable plane bytes. The reader
 discards the binding if decode fails. Dense export releases the handle when
 decode ends, including on failure.
-`container.ObservedWire` binds one SHA-256 and one checked parse to the
-exact immutable bytes object (tessera#3119). Only the parser can supply
+`container.ObservedWire` binds at most one SHA-256, taken on first use, and
+one checked parse to the exact immutable bytes object (tessera#3119). Only the parser can supply
 the checked metadata. `ExportedUnit.observed_wire` exposes the handle after
 the entire batch passes decode verification. Pass it to `make_unit_record`,
 `verify_cached_unit`, `strip_shared_alphabet` or `stored_unit`. A copied
@@ -10574,8 +10577,8 @@ or with a table of another length or another digest, is refused with
 the argument. `strip_shared_alphabet` and `hydrate_shared_alphabet` are exact
 inverses, `hydrate(strip(v1), tables, window_table_bytes) == v1` byte for byte.
 Each one parses its input
-and serializes its output, so neither writes bytes the container did not
-verify. No reader hydrates: that would hash each region three times
+and serializes its output. The container verifies the input's digests and the
+output's layout, and each output digest is taken over the bytes it writes. No reader hydrates: that would hash each region three times
 (tessera#503).
 
 **What a rank reads.** A minor-9 unit's plan has no `alphabet` span, so

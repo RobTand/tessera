@@ -27,7 +27,7 @@ from tessera.errors import GrammarError
 from tessera.hessian_capture import capture_sha256_from_units
 from tessera.wire_recipes import recipe_table
 from reuse_authority_fixture import CANONICAL_CAPTURE
-from hessian_reference_support import build_reference, write_json
+from hessian_reference_support import build_reference, flip_stored, write_json
 
 #: One rung from each recipe range the code states for each grid.
 FORMATS = [(grid, entry.q256_lo) for grid in (grid_for_name("E2M1x2"), E4M3_GRID)
@@ -60,12 +60,6 @@ def _identity(source, grid, q256, unit="a", *, routed=False, weight=WEIGHT):
 
 def _reads(source):
     return source.hessians.receipt()["loaded_entries"]
-
-
-def _flip(path):
-    raw = bytearray(path.read_bytes())
-    raw[-1] ^= 1
-    path.write_bytes(raw)
 
 
 def _replace(path):
@@ -107,18 +101,18 @@ def test_another_unit_or_a_refused_read_ends_the_hold(reference):
     for unit in ("a", "a", "b", "a"):
         _identity(source, *FORMATS[0], unit)
     assert _reads(source) == 3
-    _flip(inputs / "b.pt")
-    with pytest.raises(GrammarError, match="checksum"):
+    flip_stored(inputs / "b.pt")
+    with pytest.raises(GrammarError, match="differs from its commitment"):
         _identity(source, *FORMATS[0], "b")
     _identity(source, *FORMATS[0], "a")
     assert _reads(source) == 4, "the refused read of b must leave nothing held"
     # A held unit's file is not read again; its edit is refused at the next real read.
-    _flip(inputs / "a.pt")
+    flip_stored(inputs / "a.pt")
     _identity(source, *FORMATS[1], "a")
     assert _reads(source) == 4
-    with pytest.raises(GrammarError, match="checksum"):
+    with pytest.raises(GrammarError, match="differs from its commitment"):
         _identity(source, *FORMATS[0], "b")
-    with pytest.raises(GrammarError, match="checksum"):
+    with pytest.raises(GrammarError, match="differs from its commitment"):
         _identity(source, *FORMATS[0], "a")
     receipt = source.hessians.receipt()
     assert receipt["verified_units"] == ["a", "b"] and receipt["live_payloads"] == 0
@@ -409,10 +403,10 @@ def test_metric_hit_does_not_verify_a_sibling_archive(tmp_path):
         assert _reads(source) == 1
         assert owner.receipt()["verified_units"] == ["w1"]
         path = canonical.parent / "inputs" / "w3.pt"
-        _flip(path)
-        with pytest.raises(GrammarError, match="checksum"):
+        flip_stored(path)
+        with pytest.raises(GrammarError, match="differs from its commitment"):
             owner.verified_identity("w3")
-        _flip(path)
+        flip_stored(path)
         for q in (384, 512, 640, 768, 896, 960):
             _identity(source, FORMATS[0][0], q, "w3")
         assert _reads(source) == 2

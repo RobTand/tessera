@@ -140,12 +140,18 @@ SCHEMA_MINORS_READ = tuple(range(SCALE_GRID_SCHEMA_MINOR + 1))
 _HEADER = struct.Struct("<8sHHIII")
 
 
-def serialize(manifest: Manifest, plane_region: bytes) -> bytes:
-    """Emit a full (untruncated) Tessera artifact."""
+def serialize(manifest: Manifest, plane_region: bytes, *, verify_digests: bool = False) -> bytes:
+    """Emit a full (untruncated) Tessera artifact.
+
+    The accounting, layout and canonicality checks always run.  The digests
+    are compared only with ``verify_digests=True``: the builder took each one
+    over these same bytes, and every reader (``parse``) hashes them again
+    before it trusts them, so a default write hashes nothing (tessera#3160).
+    """
     minor = manifest.schema_minor
     manifest_bytes = manifest.encode(minor)
-    digest = hashlib.sha256(plane_region).digest()
-    if digest != manifest.payload_digest:
+    digest = hashlib.sha256(plane_region).digest() if verify_digests else None
+    if verify_digests and digest != manifest.payload_digest:
         raise SchemaError(
             "payload_digest does not match the supplied plane region"
         )
@@ -166,7 +172,7 @@ def serialize(manifest: Manifest, plane_region: bytes) -> bytes:
     )
     # The digest just computed IS the one ``verify_plane_region`` would
     # compute over these same immutable bytes: reuse it, never re-hash.
-    _verify_plane_region(manifest, full, plane_region, digest)
+    _verify_plane_region(manifest, full, plane_region, digest, digests=verify_digests)
     header = _HEADER.pack(
         MAGIC,
         SCHEMA_MAJOR,
@@ -239,10 +245,14 @@ def _verify_plane_region(
     terminal: TerminalRecord,
     plane_region: bytes,
     digest: "bytes | None",
-) -> bytes:
+    *,
+    digests: bool = True,
+) -> "bytes | None":
     """``verify_plane_region``'s body.  ``digest`` is the region's sha256 when
     the caller computed it over these same bytes in the same call
-    (``serialize``); ``None`` hashes here, which is what every reader does."""
+    (``serialize``); ``None`` hashes here, which is what every reader does.
+    ``digests=False`` runs every other check, hashes nothing and returns
+    ``None``: only ``serialize`` passes it."""
     region = memoryview(plane_region)
     order = {kind: index for index, kind in enumerate(manifest.plane_order)}
     failure: dict = {}
@@ -296,7 +306,7 @@ def _verify_plane_region(
                     if span != manifest.max_span:
                         raise SchemaError(f"max_span {manifest.max_span} disagrees with SCALE_REFINE span {span}")
                 count = terminal.plane_elements[order[descriptor.kind]]
-                if count == descriptor.element_count:
+                if digests and count == descriptor.element_count:
                     if hashlib.sha256(chunk).digest() != descriptor.content_digest:
                         raise SchemaError(
                             f"{descriptor.kind.name}: bytes do not match the plane's "
@@ -306,14 +316,14 @@ def _verify_plane_region(
             failure["error"] = exc
 
     worker = None
-    payload_ok = False
+    payload_ok = not digests
     try:
-        if digest is None and len(plane_region) >= _PARALLEL_DIGEST_MIN_BYTES:
+        if digests and digest is None and len(plane_region) >= _PARALLEL_DIGEST_MIN_BYTES:
             worker = threading.Thread(target=_verify_planes, daemon=True)
             worker.start()
-        if digest is None:
+        if digests and digest is None:
             digest = hashlib.sha256(region).digest()
-        payload_ok = digest == terminal.payload_digest
+        payload_ok = payload_ok or digest == terminal.payload_digest
     finally:
         # Unconditional: a failure in the caller's own hash (MemoryError, an
         # interrupt) must not leave the worker running.  No check moves; the
@@ -461,7 +471,7 @@ def _observed_wire_reader():
     bindings = WeakKeyDictionary()
 
     class ObservedWire:
-        """Compute SHA-256 once for this exact immutable bytes object.
+        """Compute SHA-256 at most once, on first use, for this exact immutable bytes object.
 
         The first artifact read verifies the container. Only the parser can
         supply its private metadata. The digest alone proves no decode result.
@@ -477,7 +487,7 @@ def _observed_wire_reader():
                 raise TypeError("observed wire requires an immutable bytes object")
             observation = super().__new__(cls)
             lock = threading.Lock()
-            checked = None
+            checked = digest = None
 
             def artifact():
                 nonlocal checked
@@ -490,12 +500,21 @@ def _observed_wire_reader():
                         return parsed
                 return _copy_checked_artifact(checked)
 
-            bindings[observation] = (blob, hashlib.sha256(blob).hexdigest(), artifact)
+            def sha256():
+                # Lazy: the encoder's own verify makes one per unit, and most
+                # never read the digest (tessera#3160).
+                nonlocal digest
+                with lock:
+                    if digest is None:
+                        digest = hashlib.sha256(blob).hexdigest()
+                    return digest
+
+            bindings[observation] = (blob, sha256, artifact)
             return observation
 
         @property
         def sha256(self) -> str:
-            return bindings[self][1]
+            return bindings[self][1]()
 
     def bound(blob, observation):
         binding = bindings.get(observation) if type(observation) is ObservedWire else None
@@ -504,7 +523,7 @@ def _observed_wire_reader():
         return binding
 
     def observed_digest(blob: bytes, observation: ObservedWire) -> str:
-        return bound(blob, observation)[1]
+        return bound(blob, observation)[1]()
 
     def observed_artifact(blob: bytes, observation: ObservedWire) -> ParsedArtifact:
         return bound(blob, observation)[2]()

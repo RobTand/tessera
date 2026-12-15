@@ -191,6 +191,21 @@ class _HeldFile:
             self.fd = None
 
 
+def _archive_step(name, step):
+    """Run one step on a unit's canonical archive: open, read, load or recheck.
+
+    The archive's bytes are not authenticated by default (tessera#3160), so an
+    OS or loader failure here is this unit's refusal, by name.  It is a helper
+    so the ``try`` that owns the descriptor holds no nested ``try``.
+    """
+    try:
+        return step()
+    except GrammarError:
+        raise
+    except Exception as error:
+        raise GrammarError(f'{name}: canonical H source does not load: {error}') from error
+
+
 class _ReaderGate:
     """Freshness stats that run outside ``lock`` and that ``closing()`` waits for.
 
@@ -326,11 +341,17 @@ class ReferenceHessians(Mapping):
     A lookup owns at most one capped source mapping and one returned H copy;
     the existing tensor identity helper also stages at most one H-sized byte
     string. Caller-owned H values and encoder workspaces are additional.
+
+    A disk load compares the H it returns with its commitment, and that digest
+    is the one the capture seal reads.  The archive's own SHA-256, which also
+    covers inputs X that nothing consumes, is the audit
+    ``verify_digests=True`` adds (tessera#3160).
     """
-    def __init__(self, path, *, canonical_capture=None):
+    def __init__(self, path, *, canonical_capture=None, verify_digests=False):
         self._gate = _ReaderGate('Hessian reference owner')
         self._held = []
         self._canonical_capture = normalize_canonical_capture(canonical_capture)
+        self._verify_digests = verify_digests
         self._verified = set()
         self._identity_unit = self._identity_file = None
         self._resident = None
@@ -718,44 +739,56 @@ class ReferenceHessians(Mapping):
                 return self._resident_unit(name, expected), None
             entry = self._canonical['entries'][name]
             path = Path(self._document['canonical_capture']['path']).parent/entry['path']
-            held = _HeldFile(path, cap=self._policy['max_file_bytes'])
+            held = _archive_step(name, lambda: _HeldFile(path, cap=self._policy['max_file_bytes']))
             payload = H = X = tensor = None
             try:
-                held.read(expected=entry['sha256'])
+                if self._verify_digests:
+                    _archive_step(name, lambda: held.read(expected=entry['sha256']))
                 self._live_payloads = 1
-                # Torch maps the authenticated held object, never a second pathname.
-                payload = torch.load(f'/proc/self/fd/{held.fd}', map_location='cpu',
-                                     weights_only=True, mmap=True)
+                # Torch maps the held object, never a second pathname.
+                payload = _archive_step(name, lambda: torch.load(
+                    f'/proc/self/fd/{held.fd}', map_location='cpu', weights_only=True, mmap=True))
                 if not isinstance(payload, dict) or set(payload) != {
                         'inputs', 'hessian', 'name', 'source', 'count', 'max_abs'}:
                     raise GrammarError(f'{name}: canonical H source has unexpected owners')
                 H, X = payload['hessian'], payload['inputs']
                 columns = expected['shape'][0]
                 rows = min(count, self._canonical['identity']['max_act_rows'])
-                if (payload['name'] != name or payload['source'] != self._canonical_capture[1] or
+                # Every field is typed before it is compared: a tensor or a bool
+                # must never reach ``==`` or ``float``.
+                if (type(payload['name']) is not str or payload['name'] != name or
+                        type(payload['source']) is not str or payload['source'] != self._canonical_capture[1] or
                         type(payload['count']) is not int or payload['count'] != count):
                     raise GrammarError(f'{name}: canonical H source metadata differs from census')
                 max_abs = payload['max_abs']
-                valid_max_abs = (_zero_max_abs(max_abs) if count == 0 else
-                                 max_abs == self._census['max_abs'][name] and
-                                 math.isfinite(float(max_abs)))
+                valid_max_abs = type(max_abs) in (int, float) and (
+                    _zero_max_abs(max_abs) if count == 0 else
+                    max_abs == self._census['max_abs'][name] and math.isfinite(max_abs))
                 if not valid_max_abs:
                     raise GrammarError(f'{name}: canonical H source max_abs differs from census or is invalid')
+                # Plain dense CPU tensors with no grad: a graph on H would keep
+                # the mapped source alive through the clone (#3166).
                 for tensor, shape in ((H, [columns,columns]), (X,[rows,columns])):
-                    if (not isinstance(tensor, torch.Tensor) or tensor.dtype != torch.float32 or
+                    if (type(tensor) is not torch.Tensor or tensor.layout is not torch.strided or
+                            tensor.is_nested or tensor.device.type != 'cpu' or tensor.requires_grad or
+                            tensor.dtype != torch.float32 or
                             list(tensor.shape) != shape or not tensor.is_contiguous() or
                             tensor.storage_offset()*4+tensor.numel()*4 > tensor.untyped_storage().nbytes()):
-                        raise GrammarError(f'{name}: canonical H source geometry or precision changed')
+                        raise GrammarError(f'{name}: canonical H source tensor kind, geometry or precision changed')
                 storages = {t.untyped_storage().data_ptr():t.untyped_storage().nbytes() for t in (H,X)}
                 if sum(storages.values()) > 4*(columns**2+rows*columns):
                     raise GrammarError(f'{name}: canonical H source storage exceeds its geometry')
                 # Detach the returned H from the source mapping before page release.
-                result = H.clone()
+                result = H.detach().clone()
                 if tensor_identity(result) != expected:
                     raise GrammarError(f'{name}: consumed Hessian tensor differs from its commitment')
                 _require_hessian_values(name, result, count, 'consumed')
-                held.check()
+                _archive_step(name, held.check)
                 self.require_current()
+                # Drop the mapping, then its pages.  A refusal skips the advice,
+                # so an advice failure can never hide one.
+                payload = H = X = tensor = None
+                os.posix_fadvise(held.fd, 0, 0, os.POSIX_FADV_DONTNEED)
                 self._verified.add(name)
                 self._reads += 1
                 self._read_bytes += held.stat.st_size
@@ -766,7 +799,6 @@ class ReferenceHessians(Mapping):
             finally:
                 payload = H = X = tensor = None
                 self._live_payloads = 0
-                os.posix_fadvise(held.fd, 0, 0, os.POSIX_FADV_DONTNEED)
                 held.close()
             self._identity_file = path, _signature(held.stat)
             self._identity_unit = name
@@ -791,7 +823,7 @@ class ReferenceHessians(Mapping):
                 loaded_entries=self._reads, source_read_bytes=self._read_bytes,
                 peak_file_bytes=self._peak_file, peak_hessian_bytes=self._peak_h,
                 live_payloads=self._live_payloads, closed=self._gate.closed,
-                resident_bound=self._resident_was_bound,
+                verify_digests=self._verify_digests, resident_bound=self._resident_was_bound,
                 resident_units_observed=sorted(self._resident_observed))
 
     def close(self):
@@ -820,7 +852,7 @@ class ReferenceHessianCollection(Mapping):
     consumption.  The collection owns and closes every child descriptor.
     """
 
-    def __init__(self, path, *, canonical_capture=None):
+    def __init__(self, path, *, canonical_capture=None, verify_digests=False):
         self._gate = _ReaderGate('Hessian reference collection')
         self._held = None
         self._children = []
@@ -848,7 +880,8 @@ class ReferenceHessianCollection(Mapping):
                         not isinstance(reference['path'], str) or not _sha(reference['sha256'])):
                     raise GrammarError('Hessian collection requires exact child path/SHA-256 bindings')
                 names.append(reference['path'])
-                child = ReferenceHessians(reference['path'], canonical_capture=canonical_capture)
+                child = ReferenceHessians(reference['path'], canonical_capture=canonical_capture,
+                                          verify_digests=verify_digests)
                 self._children.append(child)
                 if child.document_sha256 != reference['sha256']:
                     raise GrammarError(f"Hessian collection child checksum differs: {reference['path']}")

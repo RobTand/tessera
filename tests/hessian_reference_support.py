@@ -78,6 +78,19 @@ def build_reference(tmp_path, canonical_capture=CANONICAL_CAPTURE, H=None, *, un
 
 
 
+def flip_stored(path, key='hessian'):
+    """Flip one bit of the tensor ``key`` a canonical ``.pt`` stores; the size stays.
+
+    A default reference load authenticates the H it returns against its
+    commitment and does not hash the archive (tessera#3160), so a test that
+    must see a changed payload refused changes H.
+    """
+    raw = bytearray(path.read_bytes())
+    raw[raw.index(torch.load(path, weights_only=True)[key].numpy().tobytes())] ^= 1
+    path.write_bytes(bytes(raw))
+
+
+
 @pytest.fixture
 def reference(tmp_path):
     return build_reference(tmp_path)
