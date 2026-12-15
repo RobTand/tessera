@@ -69,3 +69,21 @@ def test_the_manifest_digest_is_still_compared_on_a_complete_artifact(artifact):
     )
     with pytest.raises(SchemaError, match="payload digest mismatch on a complete artifact"):
         parse(header + manifest_bytes + region)
+
+
+def test_an_observed_wire_hashes_its_blob_on_first_use_only(artifact, monkeypatch):
+    """``ObservedWire`` hashed the whole blob when it was made, and the
+    encoder's own verify makes one per unit whose digest nothing reads
+    (tessera#3160).  It hashes on first use now, once, and its checked parse
+    still refuses a flipped byte."""
+    _, _, blob = artifact
+    counter = _CountingSha256()
+    monkeypatch.setattr(container.hashlib, "sha256", counter)
+    observation = container.ObservedWire(blob)
+    assert counter.lengths.count(len(blob)) == 0, counter.lengths
+    assert observation.sha256 == _SHA256(blob).hexdigest()
+    assert container._observed_digest(blob, observation) == observation.sha256
+    assert counter.lengths.count(len(blob)) == 1, counter.lengths
+    flipped = blob[:-1] + bytes([blob[-1] ^ 1])
+    with pytest.raises(SchemaError, match="declared payload digest"):
+        container._observed_artifact(flipped, container.ObservedWire(flipped))
