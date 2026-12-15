@@ -24,7 +24,7 @@ def _count(value, field):
 class E4M3Stack:
     wire: object    # RDNAFragmentWire
     tables: object  # uint8 [physical experts, physical projections, 2**L]
-    scales: object  # FP32 [experts, projections, rows]
+    scales: object  # FP32 [E,P,N] or UE8M0 [E,P,N,blocks]
 
     def named_tensors(self):
         for name, plane in zip(("words", "seeds", "kperm", "rate_offsets", "expert_offsets"), self.wire.planes()):
@@ -110,6 +110,37 @@ def _pack_e4m3_tables(tables, device, shared, table_experts, tables_per_expert):
     return torch.stack([t.to(device) for pair in tables[:et] for t in pair[:pt]]).view(et, pt, -1)
 
 
+def _mx_blocks(cols, width):
+    if width not in (128, 256) or cols % width:
+        raise GrammarError(f"RDNA MX w_scale needs whole blocks of 128 or 256 columns, got {cols} / {width}")
+    return cols // width
+
+
+def mx_scale_group_k(cols, blocks):
+    width = cols // blocks if blocks > 0 and cols % blocks == 0 else 0
+    _mx_blocks(cols, width)
+    return width
+
+
+def _scale_width(scale, shape, cols, device):
+    import torch
+
+    if isinstance(scale, torch.Tensor) and scale.device == device and scale.is_contiguous():
+        if scale.dtype == torch.float32 and scale.shape == shape:
+            return None
+        if scale.dtype == torch.uint8 and scale.shape[:-1] == shape and not scale.is_neg():
+            return mx_scale_group_k(cols, scale.shape[-1])
+    raise GrammarError(f"RDNA w_scale needs contiguous float32 {shape} or uint8 {shape} + [MX blocks] on {device}")
+
+
+def validate_scales(seeds, rows, scale):
+    from .rdna_fragment_wire import window_shape
+
+    e, _, p, groups = window_shape(seeds, rows)
+    _scale_width(scale, (e, p, rows), 16 * groups, seeds.device)
+    return 16 * groups
+
+
 def repack_e4m3_stack(experts, *, device=None, tables=None, table_experts=None, tables_per_expert=None):
     """Pack E by P E4M3 WindowGemvUnits into resident Wave32 fragment planes."""
     import torch
@@ -124,6 +155,7 @@ def repack_e4m3_stack(experts, *, device=None, tables=None, table_experts=None, 
     device = first.rep.words.device if device is None else torch.device(device)
     schedules = []
     byte_tables = []
+    planes = []
     for pair in pairs:
         schedule = tuple(pair[0].rep.rates)
         _group_rates(schedule, k)
@@ -136,15 +168,23 @@ def repack_e4m3_stack(experts, *, device=None, tables=None, table_experts=None, 
                 raise GrammarError("E4M3 requires family e4m3 and arity 1")
             if (u.rows, u.cols, u.window_bits) != (n, k, window) or tuple(u.rep.rates) != schedule:
                 raise GrammarError("rows, columns and window_bits must match, with matching rates per pair")
-            if (u.scale.shape != (n,) or u.scale.dtype != torch.float32 or not u.scale.is_contiguous()
-                    or u.scale.device != u.rep.words.device):
-                raise GrammarError("scale must be contiguous FP32 [rows] on the BODY device")
+            mx = getattr(u, "mx_scale", None)
+            scale = u.scale if mx is None else mx
+            width = _scale_width(scale, (n,), k, u.rep.words.device)
+            if mx is not None and (width is None or getattr(u, "scale_group_k", None) not in (None, width)):
+                raise GrammarError("MX scale_group_k disagrees with mx_scale")
+            if planes and scale.shape != planes[0].shape:
+                raise GrammarError("one RDNA stack requires one scale kind and scale_group_k")
+            if width is not None:
+                from .wire import require_legal_scale_base
+                require_legal_scale_base(scale, "RDNA MX w_scale")
+            planes.append(scale)
             if u.row_offset and u.initial_state is None:
                 raise GrammarError("a row cut requires initial_state")
             row_tables.append(served_table(u))
         byte_tables.append(row_tables)
     wire = repack_channel_stack(pairs, schedules, device)
-    scales = torch.stack([u.scale.to(device) for pair in pairs for u in pair]).view(len(pairs), -1, n)
+    scales = torch.stack([s.to(device) for s in planes]).view(len(pairs), len(pairs[0]), *planes[0].shape)
     stack = E4M3Stack(wire, _pack_e4m3_tables(byte_tables, scales.device, tables, table_experts, tables_per_expert), scales)
     _weights(stack.wire, stack.tables)
     return stack
@@ -171,13 +211,14 @@ def lds_bytes(window_bits, tables_per_expert, *, arch, dump=False):
     return size
 
 
-def resident_bytes(rows, rates, *, projection_group, window_bits, experts=None, table_experts=None, tables_per_expert=None):
-    """Price the packed projection stack, including tables and FP32 row scales.
+def resident_bytes(rows, rates, *, projection_group, window_bits, experts=None, table_experts=None,
+                   tables_per_expert=None, mx_k=None):
+    """Price the packed projection stack, including tables and resident scales.
 
     For E experts, P projections, G groups, and T=ceil(N/64), dwords take
     128*T*P*sum(R[e,g]) bytes. Seeds take 32*P*E*G bytes. Permutations and
     rate prefixes take 4*E*(2*G+1) bytes. Expert offsets take 8*(E+1) bytes.
-    Add Et*Pt*2**L table bytes and 4*E*P*N scale bytes. Et=1 or Pt=1 shares
+    Add Et*Pt*2**L table bytes and E*P*N times 4 or K/mx_k scale bytes. Et=1 or Pt=1 shares
     the corresponding table axis. Et=0 charges a table already counted in another layer.
     """
     from .rdna_fragment_wire import _group_rates, _projection_count
@@ -192,8 +233,9 @@ def resident_bytes(rows, rates, *, projection_group, window_bits, experts=None, 
         raise GrammarError("invalid RDNA rows, expert schedules or physical table counts")
     g, tiles = groups.shape[1], (rows + 63) // 64
     rate_sum = int(groups.sum()) * (e // len(groups))
+    scale_bytes = 4 if mx_k is None else _mx_blocks(16 * g, _count(mx_k, "MX scale_group_k"))
     return (128 * tiles * p * rate_sum + 32 * p * e * g + 4 * e * (2 * g + 1) + 8 * (e + 1)
-            + te * nt * _window(window_bits) + 4 * e * p * rows)
+            + te * nt * _window(window_bits) + scale_bytes * e * p * rows)
 
 
 def _extension(x):
@@ -238,15 +280,36 @@ def dump(wire, tables):
     return out
 
 
+def gather_metadata(ids, words, seeds, kperm, rates, offsets, tables, scales, rows, window_bits):
+    """Check the same one-projection geometry for eager, empty and fake gathers."""
+    import torch
+    from .vocab_gather import _check_ids_and_geometry, _check_plane, validate_window_gather_metadata
+
+    if not isinstance(scales, torch.Tensor) or scales.dtype != torch.uint8:
+        return validate_window_gather_metadata(ids, words, seeds, kperm, rates, offsets, tables, scales,
+                                               rows, window_bits, table_dtype=torch.uint8)
+    tiles, size = _check_ids_and_geometry(ids, rows, window_bits)
+    groups = validate_scales(seeds, rows, scales) // 16
+    if seeds.shape[0] != 1 or seeds.shape[2] != 1 or not 0 < groups <= (2**31 - 1) // 16:
+        raise GrammarError("RDNA MX gather requires one expert and one projection")
+    for name, plane, shape, dtype in (
+        ("words", words, (words.numel(),), torch.int32), ("seeds", seeds, seeds.shape, torch.int16),
+        ("kperm", kperm, (1, groups), torch.int32), ("rate_offsets", rates, (1, groups + 1), torch.int32),
+        ("expert_offsets", offsets, (2,), torch.int64), ("tables", tables, (1, 1, size), torch.uint8),
+    ):
+        _check_plane(plane, shape, dtype, ids.device, name)
+    if words.numel() < 32 * tiles * groups:
+        raise GrammarError("RDNA MX gather words do not cover every tile")
+    return tiles, groups
+
+
 def gather(ids, wire, tables, w_scale):
-    """Return BF16 rows ``ids`` of a dense one-projection stack, each E4M3FN value times its row scale."""
+    """Gather BF16 rows with the scale of each original column."""
     import torch
     from .rdna_fragment_wire import decode_rdna_fragment
-    from .vocab_gather import gather_rows, validate_window_gather_metadata
+    from .vocab_gather import gather_rows
 
-    tiles, g = validate_window_gather_metadata(
-        ids, *wire.planes(), tables, w_scale, wire.rows, wire.window_bits, table_dtype=torch.uint8,
-    )
+    tiles, g = gather_metadata(ids, *wire.planes(), tables, w_scale, wire.rows, wire.window_bits)
     w_scale = _resolve_neg(w_scale)
     check_rdna_indices(wire, experts=1, tiles=tiles, projections=1, groups=g, words_per_slot_rate=32)
 
@@ -255,7 +318,13 @@ def gather(ids, wire, tables, w_scale):
 
     def reference(tile_list, rows):
         codes = decode_rdna_fragment(wire.tile_rows(tile_list), tables)[0, 0]
-        return codes.view(torch.float8_e4m3fn).float() * w_scale[0, 0, rows, None]
+        scale = w_scale[0, 0, rows]
+        if scale.dtype == torch.uint8:
+            from .wire import mx_scales_from_plane
+            scale = mx_scales_from_plane(scale).repeat_interleave(16 * g // scale.shape[-1], dim=-1)
+        else:
+            scale = scale[:, None]
+        return codes.view(torch.float8_e4m3fn).float() * scale
 
     return gather_rows(ids, wire.rows, 16 * g, native, reference)
 
@@ -298,11 +367,13 @@ def forward(wire, tables, w_scale, x, a_scale, *, routing=None, a_row_mode=None,
                 or a_scale_lo.device != x.device or a_scale.device != x.device
                 or not a_scale_lo.is_contiguous() or not a_scale.is_contiguous()):
             raise GrammarError("RDNA a_scale_lo must match a_scale with FP32 [rows] or [rows, 1] on x.device and be contiguous")
-    for name, scale in (("a_scale", a_scale), ("w_scale", w_scale)):
-        if not isinstance(scale, torch.Tensor) or scale.dtype != torch.float32:
-            raise GrammarError(f"RDNA {name} needs float32")
+    if not isinstance(a_scale, torch.Tensor) or a_scale.dtype != torch.float32:
+        raise GrammarError("RDNA a_scale needs float32")
+    if not isinstance(w_scale, torch.Tensor) or w_scale.dtype not in (torch.float32, torch.uint8):
+        raise GrammarError("RDNA w_scale needs float32 or MX uint8")
     weights = _weights(wire, tables)
     p = wire.seeds.shape[2]
+    _scale_width(w_scale, (wire.seeds.shape[0], p, wire.rows), x.shape[1], x.device)
     bm = 16
     if routing is None:
         routes, top, route_index = x.shape[0], 1, []

@@ -1495,6 +1495,7 @@ ts_py_library(
         ":serving/residency",
         ":table_plan",
         ":vocab_gather",
+        ":wire",
     ],
 )
 
@@ -1708,6 +1709,7 @@ ts_py_library(
         ":serving/residency",
         ":table_plan",
         ":window_layout",
+        ":wire",
     ],
 )
 

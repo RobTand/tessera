@@ -74,6 +74,9 @@ def prepare_window(unit, *, table=None, tile_seeds=None):
     from .kernel_window_gemv import require_legacy_word_layout
 
     rep = unit.rep
+    if getattr(unit, "mx_scale", None) is not None or (
+            getattr(unit, "family", None) == "e4m3" and getattr(unit.scale, "ndim", 1) == 2):
+        raise GrammarError("rdna_window cannot serve MX scales. Use RDNA E4M3 register-direct.")
     require_legacy_word_layout(rep.word_layout, "rdna_window")
     if getattr(unit, "arity", 1) == 2:
         if unit.half != 16:

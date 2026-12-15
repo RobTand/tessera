@@ -3325,6 +3325,7 @@ ts_py_library(
         "test_e2m1_routed_tail.py",
         "test_e2m1_scale_groups.py",
         "test_e4m3_ladder.py",
+        "test_e4m3_mx_kernels.py",
         "test_e4m3_prefill.py",
         "test_embedding_export.py",
         "test_embedding_gather.py",
@@ -6458,6 +6459,45 @@ ts_py_library(
         "//src/tessera:planes",
         "//src/tessera:trellis",
         "//src/tessera:unit_artifact",
+    ],
+)
+
+ts_py_test(
+    name = "test_e4m3_mx_kernels",
+    path = "tests/test_e4m3_mx_kernels.py",
+    library = ":test_e4m3_mx_kernels_lib",
+    lane = "torch",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_test(
+    name = "test_e4m3_mx_kernels.bytes",
+    path = "tests/test_e4m3_mx_kernels.py",
+    library = ":test_e4m3_mx_kernels_lib",
+    lane = "bytes",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_library(
+    name = "test_e4m3_mx_kernels_lib",
+    srcs = [
+        "test_e4m3_mx_kernels.py",
+    ],
+    deps = [
+        "//src/tessera:__init__",
+        "//src/tessera:errors",
+        "//src/tessera:rdna_fragment_wire",
+        "//src/tessera:rdna_regdirect",
+        "//src/tessera:rdna_window",
+        "//src/tessera:routed_fused",
+        "//src/tessera:serving/__init__",
+        "//src/tessera:serving/rdna_window_dispatch",
     ],
 )
 
@@ -11826,6 +11866,7 @@ ts_py_library(
         "test_e2m1_routed_tail.py",
         "test_e2m1_scale_groups.py",
         "test_e4m3_ladder.py",
+        "test_e4m3_mx_kernels.py",
         "test_e4m3_prefill.py",
         "test_embedding_export.py",
         "test_embedding_gather.py",

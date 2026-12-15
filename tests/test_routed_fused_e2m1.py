@@ -231,9 +231,10 @@ def test_the_dense_split_keeps_two_chunks_per_item():
         assert (cols // fe.BK) // s >= 2 and (cols // fe.BK) // (s + 1) < 2, cols
 
 
-def test_only_the_e2m1_library_takes_the_architecture_specific_target():
+def test_only_block_scaled_mma_libraries_take_the_architecture_specific_target():
     base = rf._cflags("sm_121", True, True)
-    assert not any("FP4" in f for f in base) and not any("121a" in f for f in base)
+    assert not any("FP4" in f for f in base) and "arch=compute_121a,code=sm_121a" in base
+    assert "arch=compute_121,code=sm_121" in rf._cflags("sm_121", True)
     fp4 = rf._cflags("sm_121", False, False, True)
     assert "-DTESSERA_ROUTED_FUSED_FP4=1" in fp4 and any("sm_121a" in f for f in fp4)
 
@@ -1631,7 +1632,7 @@ def test_live_native_scale_planes(shift, routed):
     scales = lut.view(torch.float8_e4m3fn).float()
     weight = scales[(rows + (j[:, None] >> shift)) % 16]
     want = weight * (48 + j).byte().view(torch.float8_e4m3fn).float()[:, None]
-    modes = ((2, want[:, None, :]), (1, want.repeat(1, 2)[:, None, :])) if routed else ((None, want),)
+    modes = ((2, want), (1, want.repeat(1, 2)[:, None, :])) if routed else ((None, want),)
     for mode, expected in modes:
         if mode is not None:
             a["mode"] = mode
