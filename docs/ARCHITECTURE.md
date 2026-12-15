@@ -787,11 +787,11 @@ If either check fails, it names the serving image from the Qwen4 construction en
 The routed fused, routed register-direct, and window GEMV extensions use the C++ standard that the installed Torch build selects.
 An exporter holds an exclusive claim in each output directory until it finishes.
 An uncached whole export checks both the wire and stock-twin directories before it writes checkpoint data.
-A cached export copies no source shard (#2686).
-It opens each shard once, hashes it through that descriptor, and gives safetensors the descriptor's `/dev/fd` path, so a rename over the source path cannot change the bytes it reads.
-The reference is not immutable: after the shard's last read, the export refuses a source path whose device, inode, size, mtime or ctime moved since the hash.
+A cached export copies no source shard (#2686), and it reads no shard twice to verify it (tessera#3157).
+It opens each shard once and requires that descriptor to be a regular file with the identity that the source identity pass stamped: the device, inode, size, mtime and ctime of the file that pass hashed, or, for a source bound by size, the stamped size. It then checks the planned header geometry and gives safetensors the descriptor's `/dev/fd` path, so a rename over the source path cannot change the bytes it reads.
+The reference is not immutable: after the shard's last read, the export refuses a source path whose device, inode, size, mtime or ctime moved since staging.
 A write in the same clock tick as the change before the hash is the gap that `SourceDigestCache.fingerprint` also accepts.
-The shards after the current one that fit in `--cached-intake-window-bytes` hash on a pool while the export uses the current shard.
+The shards after the current one that fit in `--cached-intake-window-bytes` stage on a pool while the export uses the current shard.
 A failed stage is never kept: the shard stages again when it is opened, and the intake opens a shard it could not open again at that shard's first unit.
 A `tessera.cached_units.v1` record names its wire as a leaf next to the manifest or as a normalized absolute path. Pass either spelling as `filename` to `cached_unit.make_unit_record`. A v2 record names a leaf under its declared wire root. A v3 child keeps its own path rules.
 Dense and embedding blob reads use the same ordered intake window as expert reads. A worker opens the blob read-only while the exporter reads source tensors or consumes earlier units. The window uses the recorded blob length for each dense or embedding unit. A dense or embedding blob larger than the window is read on demand. The receipt retains the expert count in `intake.units` and records the number of dense and embedding reads in `intake.blob_only_units` when present. Export closes the pool and its descriptors on success or failure.
@@ -5395,6 +5395,46 @@ second read. Adoption re-takes the fingerprint with `open` plus `fstat`,
 including `st_dev`, and refuses a change; applies the same 300 s quiescence
 rule; and records the owner's `writer.kind` beside an `adopted` block. A
 disagreeing digest is refused as two disagreeing reads are.
+
+Re-stamped 2026-12-15 for the internal digest mode (tessera#3157). An export
+binds a shard by its size unless it is a release. `--verify-digests` (alias
+`--release-manifest`) makes it a release, which binds every shard by sha256
+exactly as before.
+- **Source.** `checkpoint_identity.source_identity` and `source_part_identity`
+  with `verify_digests=False` stamp each shard's size in `files`, read by one
+  `stat` that refuses anything but a regular file, and add
+  `file_digest: st_size`. A stamp without that key binds by sha256. Config,
+  auxiliary files and the tensor inventory are hashed and read in both modes.
+  `prove_source_part` proves a size stamp only by a size pass and a sha256
+  stamp only by a sha256 pass, and refuses the other pairing by name.
+- **Part.** The run's mode is sealed in the part identity's
+  `options.verify_digests`, so parts of two modes do not merge. A part bound by
+  size carries `output_sizes`, the size of each shard it wrote, in place of
+  `output_sha256`. A part with no sealed option binds by sha256, so every part
+  written before this change is proved as before. `validate_serving_part` and
+  `merge_serving_parts` read the mode from the part: a size part's source
+  shards and output shards are proved by size, and its outputs by their header
+  inventory, with no payload read. With `verify_digests=True` (a release) they
+  refuse a size part. They also refuse a part whose seal, source stamp and
+  output field disagree. `merged_from` records each part's `output_sha256` or
+  `output_sizes`. A release part's output sha256 is taken once, on the shard
+  writer, from the file it has just published.
+- **Cached units.** A cached export takes the mode of its caches. When a cache's
+  source identity binds by sha256, the export binds by sha256 whatever the flag
+  says, so every existing cache is proved as before. `--verify-digests` refuses
+  a cache bound by size.
+- **Limits of size mode.** A size stamp does not detect a same-size rewrite of a
+  source or output shard. It also does not detect two checkpoints with the
+  same config, tokenizer, inventory and shard sizes, such as a fine-tune and
+  its base. The sha256 release mode is the proof of content.
+- **Writes and wires.** `save_serving_shard` runs on one worker thread
+  (`AsyncShardWriter`). The writer holds at most two payloads and drops each
+  payload when it has written it. A failed write raises at the next submit and
+  at the flush, and the shard loop flushes before it reads an output size or
+  writes the index or a manifest. `shared_alphabet.strip_shared_alphabet`
+  passes a view of the region, not a copy, and hashes the stripped region once
+  for both the manifest and the full terminal. A cached expert's strip reuses
+  the container check of its `ObservedWire`. The wire bytes do not change.
 
 Re-stamped 2026-09-13 for the opt-in historical cached-producer intake (§3.2).
 `--cached-producer-package` plus `--cached-producer-source-sha256` binds the

@@ -238,7 +238,7 @@ def git_hash() -> str:
 
 
 def export_identity(source: Path, options: dict, runtime_image: str, root: Path,
-                    shards=None, *, digest_cache=None) -> dict:
+                    shards=None, *, digest_cache=None, verify_digests=True) -> dict:
     """What every serving part of one export must agree on, plus its own input.
 
     ``source`` is :func:`source_part_identity` over ``shards`` -- the shards
@@ -246,6 +246,7 @@ def export_identity(source: Path, options: dict, runtime_image: str, root: Path,
     part costs one pass over its own input rather than over the whole
     checkpoint (tessera#495). :func:`merge_serving_parts` takes the whole
     source once and proves every part's stamp against that pass.
+    ``verify_digests=False`` stamps those shards by size (tessera#3157).
     """
     if not re.fullmatch(r"[^\s]+@sha256:[0-9a-f]{64}", runtime_image or ""):
         raise ValueError("partition runtime image must be an exact repository@sha256 digest")
@@ -273,7 +274,8 @@ def export_identity(source: Path, options: dict, runtime_image: str, root: Path,
         digest.update(str(path.relative_to(root)).encode() + b"\0")
         digest.update(path.read_bytes())
         digest.update(b"\0")
-    return {"source": source_part_identity(source, shards, digest_cache=digest_cache),
+    return {"source": source_part_identity(source, shards, digest_cache=digest_cache,
+                                           verify_digests=verify_digests),
             "code_sha256": digest.hexdigest(),
             # The dispatch command pins this image as the READER/runtime the
             # parts are destined to serve on. It is never a claim about the
