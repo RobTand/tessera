@@ -134,11 +134,10 @@ def _weight_scale_bytes(family, rows, cols, k, backend="cuda"):
     return mx_scale_bytes(rows, cols, k)
 
 
-def _stack_layouts(family, layouts, k, backend):
-    _check_mx(family, k, backend)
+def _stack_layouts(layouts, k=None):
     layouts = list(layouts)
-    if family == "TESSERA_FP8" and len({part.get("scale_group_k", k) is None for part in layouts}) > 1:
-        raise ValueError("scale_group_k cannot mix CHANNEL and MX in one routed stack")
+    if len({part.get("scale_group_k", k) is None for part in layouts}) > 1:
+        raise ValueError("scale_group_k cannot mix CHANNEL and MX in one stack")
     return layouts
 
 
@@ -250,20 +249,22 @@ def rdna_regdirect_stack_bytes(
 
 def rdna_roles_eligible(native_roles) -> bool:
     """Return True iff every dense role satisfies RDNA Wave32 register-direct layout."""
-    if not native_roles:
-        return False
-    for role in native_roles:
-        try:
+    try:
+        roles = _stack_layouts(native_roles)
+        for role in roles:
             count = _exact_int(role["rows"], "rows")
             width = _exact_int(role["cols"], "cols")
             bits = _exact_int(role["window_bits"], "window_bits")
             rates = role["rates"]
             if count <= 0 or width <= 0 or len(rates) != width or bits != NATIVE_WINDOW_BITS:
                 return False
+            k = role.get("scale_group_k")
+            if k is not None and width % require_mx_scale_group_for_tier(k, "fp8"):
+                return False
             rdna_group_rates(rates)
-        except (KeyError, TypeError, ValueError):
-            return False
-    return True
+        return bool(roles)
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return False
 
 
 def rdna_dense_resident_bytes(
@@ -296,7 +297,7 @@ def rdna_dense_resident_bytes(
     _check_mx(family, scale_group_k, backend)
     total = 0
     role_rows = 0
-    for role in native_roles:
+    for role in _stack_layouts(native_roles, scale_group_k):
         count = _exact_int(role["rows"], "rows")
         width = _exact_int(role["cols"], "cols")
         rates = role["rates"]
@@ -355,7 +356,8 @@ def rdna_routed_stack_resident_bytes(
     experts = _exact_int(experts, "experts")
     if experts <= 0:
         raise ValueError("a routed stack needs at least one expert")
-    layouts = _stack_layouts(family, layouts, scale_group_k, backend)
+    _check_mx(family, scale_group_k, backend)
+    layouts = _stack_layouts(layouts, scale_group_k)
     if not layouts:
         return 0, 0
     plan = table_plan(routed_table_keys(layouts, experts))
@@ -380,7 +382,7 @@ def rdna_routed_stack_resident_bytes(
             raise ValueError(f"RDNA routed expert {part['expert']} {projection}: rates length {len(rates)} != cols {cols}")
         half = _exact_int(part.get("half", 16), "half") if family == "TESSERA_NVFP4" else 16
         shape = rows, cols, _exact_int(part["window_bits"], "window_bits"), half
-        parts[projection, _exact_int(part["expert"], "expert")] = shape, rates
+        parts[projection, _exact_int(part["expert"], "expert")] = shape, rates, k
 
     def stack(projection):
         shape = parts[projection, 0][0]
@@ -390,8 +392,8 @@ def rdna_routed_stack_resident_bytes(
 
     gate_shape, gate = stack("gate_proj")
     inter, _, bits13, half13 = gate_shape
-    if stack("up_proj") != (gate_shape, gate):
-        raise ValueError("RDNA routed gate_proj and up_proj must share one shape, window_bits, half and rate schedule "
+    if any(parts["gate_proj", e] != parts["up_proj", e] for e in range(experts)):
+        raise ValueError("RDNA gate_proj and up_proj must share shape, window_bits, half, rates and scale_group_k "
                          "per expert")
     (hidden, _, bits2, half2), down = stack("down_proj")
     if shared and bits13 != bits2:
@@ -678,7 +680,8 @@ def lut_stack_resident_bytes(family, experts, layouts, *, tile_rows, table_eleme
     and projections with equal tables share one allocation (tessera#2560).
     """
     require_resident_pricing_backend(backend)
-    layouts = _stack_layouts(family, layouts, scale_group_k, backend)
+    _check_mx(family, scale_group_k, backend)
+    layouts = _stack_layouts(layouts, scale_group_k)
     experts = _exact_int(experts, "experts")
     units = launch = 0
     previous = None

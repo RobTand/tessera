@@ -355,10 +355,12 @@ def require_mx_scale_group_k(k: int) -> int:
 
 def resolve_mx_scale_group(grid, scale_plane, scale_group_k, group, half):
     """Select MX only for an explicit plane or an E4M3 block width."""
-    if scale_plane != ScalePlaneKind.MX and scale_group_k is None:
+    if scale_plane is not None and not isinstance(scale_plane, ScalePlaneKind):
+        raise GrammarError(f"scale_plane must be a ScalePlaneKind, got {scale_plane!r}")
+    if scale_plane is not ScalePlaneKind.MX and scale_group_k is None:
         return scale_plane, group, half
     if grid.name != "E4M3" or grid.arity != 1:
-        raise GrammarError("MX scale_group_k requires E4M3")
+        raise GrammarError("scale_plane=MX and its scale_group_k require E4M3")
     if scale_plane not in (None, ScalePlaneKind.MX):
         raise GrammarError("E4M3 scale_group_k requires scale_plane=MX")
     k = require_mx_scale_group_k(group if scale_group_k is None else scale_group_k)
@@ -393,11 +395,16 @@ def resolve_scale_grid(grid, scale_grid, scale_group_k, group, half):
 
 def resolve_scale_settings(grid, scale_plane, scale_grid, scale_group_k, group, half):
     """The encoder and cache must use the same plane, group, half and LUT grid."""
-    if grid.name == "E4M3" or scale_plane == ScalePlaneKind.MX:
+    mx_k = scale_group_k if grid.name == "E4M3" else None
+    plane, group, half = resolve_mx_scale_group(grid, scale_plane, mx_k, group, half)
+    if plane is ScalePlaneKind.MX:
         if scale_grid is not None:
             raise GrammarError("scale_grid requires E2M1x2 LUT scales")
-        return (*resolve_mx_scale_group(grid, scale_plane, scale_group_k, group, half), None)
-    return (scale_plane, *resolve_scale_grid(grid, scale_grid, scale_group_k, group, half))
+        return plane, group, half, None
+    group, half, spelling = resolve_scale_grid(grid, scale_grid, scale_group_k, group, half)
+    if spelling is not None and plane not in (None, ScalePlaneKind.LUT):
+        raise GrammarError("E2M1x2 scale settings require scale_plane=LUT")
+    return plane, group, half, spelling
 
 
 def lut_span(table: bytes, packed) -> int:

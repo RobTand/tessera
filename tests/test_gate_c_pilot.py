@@ -577,6 +577,12 @@ def test_e4m3_mx_screen(pilot, inputs, tmp_path, target):
         point, = result["summary"]["arms"][r["arm"]]["points"]
         assert point["scale_bytes_saved_vs_channel"] == (18 * 256 * (4 - 256 // k) if k else 0)
     assert pilot.compare(result, dict(result, rows=mx + [control]))["summary"]["silent_reassignment_allowed"]
+    for row in (control, mx[0]):
+        for cols in (0, -256, 256.0, True):
+            bad = deepcopy(row)
+            bad["identity"]["source"]["shape"][1] = cols
+            with pytest.raises(ValueError, match="columns"):
+                pilot.compare(result, dict(result, rows=[bad]))
     mx[0]["scale_group_k"] = 16
     with pytest.raises(ValueError):
         pilot.compare(result, result)

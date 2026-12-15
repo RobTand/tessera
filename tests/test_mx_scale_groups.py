@@ -6,11 +6,59 @@ import json
 import pytest
 
 from tessera import manifest, resident_pricing as price, table_plan
+from tessera.alphabet import BF16_GRID, E4M3_GRID, grid_for_name
 from tessera.errors import GrammarError, ManifestError
 
 FP8 = "TESSERA_FP8"
 KS = (32, 64, 128, 256)
 MX = manifest.ScalePlaneKind.MX
+PAIR = grid_for_name("E2M1x2")
+BAD_PLANES = ("mx", "MX", 3, 2, 99, True)
+
+
+@pytest.mark.parametrize("plane", BAD_PLANES)
+def test_scale_resolvers_require_enum(plane):
+    with pytest.raises(GrammarError, match="scale_plane"):
+        manifest.resolve_mx_scale_group(E4M3_GRID, plane, None, 32, 16)
+    for grid in (E4M3_GRID, PAIR):
+        with pytest.raises(GrammarError, match="scale_plane"):
+            manifest.resolve_scale_settings(grid, plane, None, None, 32, 16)
+
+
+@pytest.mark.parametrize("spelling,k", [(None, 32), ("po2", None)])
+def test_lut_settings_require_lut_plane(spelling, k):
+    for plane in (manifest.ScalePlaneKind.CHANNEL, manifest.ScalePlaneKind.S6B):
+        with pytest.raises(GrammarError, match="scale_plane"):
+            manifest.resolve_scale_settings(PAIR, plane, spelling, k, 32, 16)
+
+
+def test_cache_requires_the_selected_plane():
+    torch = pytest.importorskip("torch")
+    from tessera import cached_unit as cache
+
+    def derive(weight, name, unit, grid, q, **options):
+        return cache.encoding_input_identity(weight, name, grid, q, **options)
+
+    w = torch.zeros(4, 64)
+    p = dict(tensor="x.weight", source_tensor="x.weight", source_layout="dense", source_slice=None,
+             expert=0, projection="gate_proj", group="w13", rows=4, cols=64)
+    kind = manifest.ScalePlaneKind
+    for grid, k, selected, expected, invalid in (
+        (E4M3_GRID, None, kind.CHANNEL, "channel", (kind.S6B, kind.LUT)),
+        (E4M3_GRID, 32, MX, "mx", (kind.CHANNEL, kind.S6B, kind.LUT)),
+        (PAIR, None, kind.LUT, "lut16", (kind.CHANNEL, kind.S6B, MX)),
+        (PAIR, 32, kind.LUT, "lut16", (kind.CHANNEL, kind.S6B, MX)),
+        (BF16_GRID, None, kind.CHANNEL, "channel", (kind.S6B, kind.LUT, MX)),
+    ):
+        for identity, args in ((cache.encoding_input_identity, ("x.weight",)),
+                               (cache.unit_input_identity, (p,)),
+                               (cache.CachedUnitIdentity(derive, None), ("x.weight", None))):
+            control = identity(w, *args, grid, 896, scale_group_k=k)
+            assert control["recipe"]["plane"] == expected
+            assert identity(w, *args, grid, 896, scale_group_k=k, scale_plane=selected) == control
+            for plane in (*BAD_PLANES, *invalid):
+                with pytest.raises(ValueError, match="scale_plane"):
+                    identity(w, *args, grid, 896, scale_group_k=k, scale_plane=plane)
 
 
 def test_mx_tiers_and_byte_geometry():
@@ -32,6 +80,18 @@ def test_mx_tiers_and_byte_geometry():
     for tier, k in (("fp8", 64), ("a16", 256), ("blackwell", 32.)):
         with pytest.raises(ValueError):
             price.require_mx_scale_group_for_tier(k, tier)
+
+
+def test_rdna_mx_roles():
+    role = dict(rows=8, cols=256, window_bits=14, rates=(4,) * 256)
+    mx = dict(role, scale_group_k=128)
+    assert price.rdna_roles_eligible([mx])
+    for k in (32, 64, 128.0):
+        assert not price.rdna_roles_eligible([dict(role, scale_group_k=k)])
+    assert not price.rdna_roles_eligible([dict(mx, cols=192, rates=(4,) * 192)])
+    assert not price.rdna_roles_eligible([role, mx])
+    with pytest.raises(ValueError, match="scale_group_k"):
+        price.rdna_dense_resident_bytes(FP8, 16, 256, [role, mx], backend="gfx1201")
 
 
 def test_mx_dense_and_routed_prices():
@@ -64,12 +124,15 @@ def test_mx_dense_and_routed_prices():
         assert fn(FP8, 2, mixed, **kwargs) == (units - 6 * 32 + 3 * (16 + 8), other)
         with pytest.raises(ValueError, match="scale_group_k"):
             fn(FP8, 2, mixed[:-1] + layouts[-1:], **kwargs)
+    next(p for p in mixed if p["projection"] == "up_proj" and p["expert"] == 0)["scale_group_k"] = 256
+    with pytest.raises(ValueError, match="scale_group_k"):
+        price.rdna_routed_stack_resident_bytes(FP8, 2, mixed, backend="gfx1201",
+                                               table_plan=table_plan.rdna_routed_table_plan)
 
 
 def test_mx_cache_and_legacy_controls():
     torch = pytest.importorskip("torch")
     from tessera import cached_unit, export
-    from tessera.alphabet import BF16_GRID, E2M1_GRID, E4M3_GRID, tuple_grid
     from tessera.wire_recipes import _recipe_kwargs, served_recipe
 
     w = torch.arange(256).view(4, 64).float()
@@ -80,7 +143,7 @@ def test_mx_cache_and_legacy_controls():
     expected = {"E4M3": "a752d5fa505090921c8c6b1628c458e2e97b4527c64fdcfae33f6da889cd1cfb",
                 "E2M1x2": "af875b2e849bd33a12e6750764bcf21c9e8a135077f37f5a1dbe236c733c47d1"}
     legacy = [source.config_block()]
-    for grid in (E4M3_GRID, tuple_grid(E2M1_GRID, 2)):
+    for grid in (E4M3_GRID, PAIR):
         identity = cached_unit.encoding_input_identity(w, name, grid, 896, activation=source)
         del identity["encoder_source_sha256"]  # The package seal tracks every source edit.
         legacy.append(identity)
@@ -123,7 +186,6 @@ def test_mx_cache_and_legacy_controls():
 def test_mx_checkpoint_replay_and_cuts(tmp_path):
     torch = pytest.importorskip("torch")
     from tessera import decode, export
-    from tessera.alphabet import E4M3_GRID
     from tessera.slicing import slice_unit
     from tessera.unit_codec import parse_unit_artifact
 

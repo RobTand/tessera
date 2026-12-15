@@ -121,6 +121,8 @@ def _index(receipt):
             if grid == "E4M3":
                 k = r.get("scale_group_k")
                 cols = r["identity"]["source"]["shape"][1]
+                if type(cols) is not int or cols <= 0:
+                    raise ValueError(f"E4M3 columns must be a positive integer, got {cols!r}")
                 if k is None:
                     valid = recipe.get("plane") == "channel" and "scale_group_k" not in recipe
                 else:

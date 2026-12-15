@@ -179,18 +179,23 @@ def scale_identity(grid, shape, scale_refit, scale_grid, scale_group_k, *, scale
             raise ValueError("scale_refit must be a nonnegative integer")
         if scale_refit != DEFAULT_SCALE_REFIT:
             settings["scale_refit"] = scale_refit
-    if scale_grid is not None or scale_group_k is not None or scale_plane == ScalePlaneKind.MX:
-        try:
-            plane, group, half, spelling = resolve_scale_settings(
-                grid, scale_plane, scale_grid, scale_group_k, DEFAULT_GROUP, DEFAULT_HALF)
-        except GrammarError as error:
-            raise ValueError(str(error)) from error
+    if scale_grid is None and scale_group_k is None and scale_plane is None:
+        return settings
+    try:
+        plane, group, half, spelling = resolve_scale_settings(
+            grid, scale_plane, scale_grid, scale_group_k, DEFAULT_GROUP, DEFAULT_HALF)
+    except GrammarError as error:
+        raise ValueError(str(error)) from error
+    if spelling is not None or plane is ScalePlaneKind.MX:
         k = group if plane is ScalePlaneKind.MX else half
         if len(shape) != 2 or min(shape) <= 0 or shape[0] % grid.arity or shape[1] % k:
             raise ValueError("scale_group_k requires whole column blocks and complete row tuples")
         if spelling is not None:
             settings["scale_grid"] = spelling
         settings["scale_group_k"] = k
+    if scale_plane is not None and scale_plane is not served_recipe(
+            grid, 256, scale_group_k=settings.get("scale_group_k")).scale_plane:
+        raise ValueError(f"scale_plane={scale_plane.name} differs from the served {grid.name} recipe")
     return settings
 
 
