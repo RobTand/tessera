@@ -929,7 +929,7 @@ def validate_explicit_plan(plan, modules: dict, config_groups: dict, *, source_t
                 if declaration["q256"] != want:
                     raise ValueError(f"explicit plan {name}: declared unit rung differs from plan")
                 k = planned_scale_group_k(spec, role.get("tensor", ""))
-                if k is not None and declaration.get("scale_group_k") != k:
+                if not _same_json(declaration.get("scale_group_k"), k):
                     raise ValueError(f"explicit plan {name}: class scale_group_k differs from plan")
         else:
             roles = [r for r in all_roles if r.get("tensor") == name]
@@ -966,7 +966,7 @@ def validate_explicit_plan(plan, modules: dict, config_groups: dict, *, source_t
             raise ValueError(f"explicit plan {name}: manifest or scheme differs from activation_contract {operator!r}")
         for role in roles:
             k = planned_scale_group_k(spec, role.get("tensor", ""))
-            if k is not None and not _same_json(role.get("scale_group_k"), k):
+            if not _same_json(role.get("scale_group_k"), k):
                 raise ValueError(f"explicit plan {name}: emitted role scale_group_k differs from plan")
             overrides = spec.get("unit_q256", {})
             want = (overrides.get(role["tensor"].removesuffix(".weight"), wanted_rung)

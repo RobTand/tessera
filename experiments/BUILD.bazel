@@ -3815,6 +3815,7 @@ ts_py_library(
         "//src/tessera:serving/backend",
         "//src/tessera:serving/lane",
         "//src/tessera:serving/moe_route",
+        "//src/tessera:serving/padding_mask",
         "//src/tessera:serving/scheme",
         ":t8r_speed/declared_inputs",
         ":t8r_speed/paired_k32_qualification",

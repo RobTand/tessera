@@ -1355,6 +1355,35 @@ def test_unpack_refuses_a_stride_beyond_what_the_lengths_imply():
         unpack_moe_wires(dataclasses.replace(packed, w13_wire=padded))
 
 
+@pytest.mark.parametrize("field", ["class", "routed", "dense"])
+def test_explicit_plan_rejects_unplanned_scale_group_k(field):
+    from tessera.serving_parts import validate_explicit_plan
+
+    spec = dict(grid="E2M1x2", q256=896)
+    dense = "model.layers.0.mlp.down_proj"
+    plan = {STACK: spec, dense + ".weight": spec}
+    roles = [dict(spec, expert=0, storage_expert=0, role=p, tensor=f"{STACK}.0.{p}.weight",
+                  wire=f"{STACK}.0.{p}.wire") for p in ("gate_proj", "up_proj", "down_proj")]
+    desc = dict(start=0, end=1, q256={"w13": [896, 896], "w2": [896]})
+    stack = dict(spec, family="TESSERA_NVFP4", structure="routed_moe", experts=1,
+                 expert_ids=[0], expert_classes=[desc])
+    scheme = dict(stack, body="WINDOW", plane="LUT", groups={
+        "w13": dict(rows=512, columns=256, q256=896, wire_stride=4096, roles=[["gate_proj", 256], ["up_proj", 256]]),
+        "w2": dict(rows=256, columns=256, q256=896, wire_stride=4096, roles=[["down_proj", 256]])})
+    modules = {STACK: dict(stack, roles=roles),
+               dense: dict(family="TESSERA_NVFP4", roles=[dict(spec, tensor=dense + ".weight")])}
+    groups = {STACK: dict(targets=[STACK], scheme=scheme),
+              dense: dict(targets=[dense], scheme=dict(family="TESSERA_NVFP4"))}
+    validate_explicit_plan(plan, modules, groups)
+    if field == "class":
+        desc["scale_group_k"] = {"w13": [16, 16], "w2": [16]}
+    else:
+        modules[STACK if field == "routed" else dense]["roles"][0]["scale_group_k"] = 16
+    error = "class" if field == "class" else "emitted role"
+    with pytest.raises(ValueError, match=f"{error} scale_group_k differs from plan"):
+        validate_explicit_plan(plan, modules, groups)
+
+
 @pytest.mark.parametrize("batch", [1, 6])
 def test_per_class_scale_export(tmp_path, monkeypatch, cpu_trellis_patch, batch):
     from tessera.serving_parts import validate_explicit_plan
