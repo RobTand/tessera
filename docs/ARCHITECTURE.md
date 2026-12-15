@@ -286,6 +286,12 @@ Each `perm` entry must be in `[0, cols)`.
 Re-stamped 2026-12-01 for Ampere window dispatch and mHC build targets.
 
 On Ampere, routed and dense E4M3 window kernels widen E4M3FN operands to FP16 before MMA. Automatic selection uses native E4M3 MMA from sm_89. Block-scaled E2M1 requires sm_120a or sm_121a.
+
+The fused E4M3 MMA library accepts MX scales in original column order for dense, routed and row gather operations.
+Each row has one UE8M0 byte per complete block. On sm_120a and sm_121a, block-scaled MMA reads blocks of 32, 64, 128 or 256 columns.
+On sm_89 and sm_90, the kernel scales each FP32 partial sum at the end of a 128- or 256-column block or a K split.
+The MX entry points require legacy words. They use the same activation scales and route weights as CHANNEL.
+Routed T2 uses 32 logical routes per 64-row tile. The wider tile caused register spills on sm_121a.
 The mHC loader targets the active CUDA device from sm_80 and keeps the sm_121a target on GB10.
 
 Re-stamped 2026-12-03 for routed native library pricing ([issue 1933](https://github.com/RobTand/tessera/issues/1933)).
@@ -1359,9 +1365,12 @@ Wave 0 of a later tile reads wave 3 of the previous tile. A prefix of tiles keep
 Other slices store all incoming states in `[E, T, P, G, 4, 16]` so each selected tile can stand alone.
 Only these two shapes are valid. For one tile, the wave count still distinguishes them.
 
-`tessera.rdna_regdirect.resident_bytes` prices words, seeds, permutations, rate prefixes, expert offsets, physical tables and FP32 row scales.
+`tessera.rdna_regdirect.resident_bytes` prices words, seeds, permutations, rate prefixes, expert offsets, physical tables and scales.
 For E experts, P projections, G groups, N rows and T = ceil(N/64), it charges
 `128*T*P*sum(R[e,g]) + 32*E*P*G + 4*E*(2*G+1) + 8*(E+1) + Et*Pt*2**L + 4*E*P*N` bytes.
+For MX, replace the last term with `E*P*N*(16*G/mx_k)` bytes. The UE8M0 plane has shape `[E,P,N,16*G/mx_k]`.
+On gfx1201 and gfx1151, `mx_k` must be 128 or 256 and divide the input width.
+The kernel scales each 16-column WMMA result before accumulation. Both WMMA and gather use the original column from `kperm` to select the scale.
 Compact W4A8 and W4A16 stacks use `32*E*P*G` seed bytes. Full slices use `128*T*E*P*G`.
 The saving approaches one bit per weight as the row count increases.
 Sum rates across experts and groups. Et and Pt count physical tables along each axis.

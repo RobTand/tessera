@@ -28,15 +28,22 @@ struct Params {
     float* carry;
     const uint8_t* x_lo;
     const float* a_scale_lo;
+    const uint8_t* mx_scale;
+    int mx_shift;
 };
 
-template<int P, bool Paired = false>
+__device__ __forceinline__ float mx_value(const Params& p, int64_t row, int block) {
+    const int64_t blocks = (int64_t(p.groups) * 16) >> p.mx_shift;
+    return ue8m0_to_f32(p.mx_scale[row * blocks + block]);
+}
+
+template<int P, bool Paired = false, bool MX_SCALE = false>
 __device__ __forceinline__ uint16_t output(const Params& p, const float (&hi)[P],
                                            [[maybe_unused]] const float (&lo)[P],
                                            int e, int pos, int flat, int n) {
     int row = arow(p, pos, flat);
     float as = p.a_scale[row];
-    const float* scale = p.w_scale + int64_t(e) * P * p.rows + n;
+    const float* scale = MX_SCALE ? nullptr : p.w_scale + int64_t(e) * P * p.rows + n;
     float scaled[P];
     if constexpr (Paired) {
         float as_lo = p.a_scale_lo[row];
@@ -46,12 +53,14 @@ __device__ __forceinline__ uint16_t output(const Params& p, const float (&hi)[P]
             // Keep the high term's zero sign for a zero pair. A NaN residual still propagates.
             if ((as_lo != 0.f && lo[proj] != 0.f) || !isfinite(as_lo) || !isfinite(lo[proj]))
                 dot = __fadd_rn(dot, __fmul_rn(lo[proj], as_lo));
-            scaled[proj] = __fmul_rn(dot, scale[int64_t(proj) * p.rows]);
+            if constexpr (MX_SCALE) scaled[proj] = dot;
+            else scaled[proj] = __fmul_rn(dot, scale[int64_t(proj) * p.rows]);
         }
     } else {
         #pragma unroll
         for (int proj = 0; proj < P; ++proj)
-            scaled[proj] = __fmul_rn(__fmul_rn(hi[proj], as), scale[int64_t(proj) * p.rows]);
+            if constexpr (MX_SCALE) scaled[proj] = __fmul_rn(hi[proj], as);
+            else scaled[proj] = __fmul_rn(__fmul_rn(hi[proj], as), scale[int64_t(proj) * p.rows]);
     }
     float y = scaled[0];
     if constexpr (P == 2) {
@@ -264,7 +273,7 @@ __device__ __forceinline__ auto decode8_r4_prev(uint32_t cur, uint32_t prev_word
 }
 #endif
 
-template<int L, int P, int NT, int MT, bool Dump, bool Paired>
+template<int L, int P, int NT, int MT, bool Dump, bool Paired, bool MX_SCALE = false>
 __device__ __forceinline__ void kernel_impl(Params p, unsigned items) {
 #if defined(TESSERA_RDNA_GFX11) || defined(TESSERA_RDNA_GFX12)
     static_assert(!Paired || !Dump);
@@ -368,6 +377,15 @@ __device__ __forceinline__ void kernel_impl(Params p, unsigned items) {
         const int first_group = Dump ? 0 : int((uint64_t(p.groups) * part) >> part_shift);
         const int last_group = Dump ? p.groups : int((uint64_t(p.groups) * (part + 1)) >> part_shift);
         F32Fragment acc[P][MT] = {};
+        const uint8_t* mx_row = nullptr;
+        int64_t mx_proj_step = 0;
+        if constexpr (MX_SCALE) {
+            const int mx_n = tile * 64 + wave * 16 + Wmma::wmma_c_col(lane);
+            const int clamped_n = mx_n < p.rows ? mx_n : (p.rows > 0 ? p.rows - 1 : 0);
+            const int64_t blocks = (int64_t(p.groups) * 16) >> p.mx_shift;
+            mx_row = p.mx_scale + (int64_t(e) * P * p.rows + clamped_n) * blocks;
+            if constexpr (P > 1) mx_proj_step = int64_t(p.rows) * blocks;
+        }
         int s = first_group, last = last_group;
         while (s < last) {
             int r = prefix[s + 1] - prefix[s], stop = run_end(prefix, s, last, r);
@@ -383,14 +401,18 @@ __device__ __forceinline__ void kernel_impl(Params p, unsigned items) {
                     Activation a[prefetched];
                     History history[P];
                     int64_t col;
+                    uint8_t mx[P];
                 };
                 auto load = [&](int step) {
                     Group g{};
-                    g.col = int64_t(p.kperm[int64_t(e) * p.groups + step]) * 16;
+                    const int grp = p.kperm[int64_t(e) * p.groups + step];
+                    g.col = int64_t(grp) * 16;
                     #pragma unroll
                     for (int proj = 0; proj < P; ++proj) {
                         g.bits[proj] = wire_bits<R, MT == 1 && !Dump>(
                             first + proj * stride + int64_t(step - s) * (32 * R), wave);
+                        if constexpr (MX_SCALE)
+                            g.mx[proj] = mx_row[(P > 1 ? int64_t(proj) * mx_proj_step : 0) + (grp >> (p.mx_shift - 4))];
                         if (seed_step) {
                             const int16_t* seed = static_cast<const int16_t*>(hist_base)
                                 + (int64_t(proj) * p.groups + step) * seed_step + (lane >> 4) * 8;
@@ -431,12 +453,19 @@ __device__ __forceinline__ void kernel_impl(Params p, unsigned items) {
                             auto bytes = m < prefetched ? g.a[m] : load_activation(m, g.col);
                             auto a = activation_operand<act_lut>(bytes, table + NT * size);
                             #pragma unroll
-                            for (int proj = 0; proj < P; ++proj)
-                                acc[proj][m] = RDNA_WMMA(a, b[proj], acc[proj][m]);
+                            for (int proj = 0; proj < P; ++proj) {
+                                if constexpr (MX_SCALE) {
+                                    const float scale = ue8m0_to_f32(g.mx[proj]);
+                                    const F32Fragment tmp = RDNA_WMMA(a, b[proj], F32Fragment{});
+                                    #pragma unroll
+                                    for (int i = 0; i < 8; ++i)
+                                        acc[proj][m][i] = __fadd_rn(acc[proj][m][i], __fmul_rn(tmp[i], scale));
+                                } else acc[proj][m] = RDNA_WMMA(a, b[proj], acc[proj][m]);
+                            }
                         }
                     }
                 };
-                if constexpr (R == 4 && !Dump) {
+                if constexpr (R == 4 && !Dump && !MX_SCALE) {
                     if (!seed_step) {
                         const uint32_t* prev_first = static_cast<const uint32_t*>(hist_base)
                             + (int64_t(prefix[s]) + prev_wave) * 32 + (lane & 16) + 12 + (lane & 3);
@@ -610,7 +639,7 @@ __device__ __forceinline__ void kernel_impl(Params p, unsigned items) {
                             }
                             int flat = p.sorted ? p.sorted[pos] : pos;
                             p.out[int64_t(P == 2 ? pos : flat) * p.rows + n] =
-                                output<P, Paired>(p, hi, lo, e, pos, flat, n);
+                                output<P, Paired, MX_SCALE>(p, hi, lo, e, pos, flat, n);
                         }
                     }
                 }
@@ -622,19 +651,19 @@ __device__ __forceinline__ void kernel_impl(Params p, unsigned items) {
 #endif
 }
 
-template<int L, int P, int NT, int MT, bool Dump>
+template<int L, int P, int NT, int MT, bool Dump, bool MX_SCALE = false>
 __global__ __launch_bounds__(launch_threads) void kernel(Params p, unsigned items) {
-    kernel_impl<L, P, NT, MT, Dump, false>(p, items);
+    kernel_impl<L, P, NT, MT, Dump, false, MX_SCALE>(p, items);
 }
 
-template<int L, int P, int NT, int MT>
+template<int L, int P, int NT, int MT, bool MX_SCALE = false>
 __global__ __launch_bounds__(launch_threads) void kernel_paired(Params p, unsigned items) {
-    kernel_impl<L, P, NT, MT, false, true>(p, items);
+    kernel_impl<L, P, NT, MT, false, true, MX_SCALE>(p, items);
 }
 
 // One wave decodes the 16 rows of the requested row's wave block for one sorted K group. The two
 // lanes of that row widen their eight E4M3FN bytes exactly, scale them and store BF16 in original order.
-template<int L>
+template<int L, bool MX_SCALE = false>
 __global__ __launch_bounds__(gather_threads) void gather_rows_kernel(Params p, GatherArgs g) {
 #if defined(TESSERA_RDNA_GFX11) || defined(TESSERA_RDNA_GFX12)
     gather_rows(g, [&](int row, int slot, uint16_t* out, int lane) -> bool {
@@ -654,7 +683,7 @@ __global__ __launch_bounds__(gather_threads) void gather_rows_kernel(Params p, G
             auto history = load_wave_history<R>(psrc, prev.wave, seed, prev.use_seed, lane, L);
             uint64_t bytes = decode8<L, R>(bits, history, p.tables, lane);
             if ((lane & 15) != (row & 15)) return;
-            const float scale = p.w_scale[row];
+            const float scale = MX_SCALE ? mx_value(p, row, (16 * s.orig) >> p.mx_shift) : p.w_scale[row];
             Vec<uint16_t, 8> values;
             #pragma unroll
             for (int j = 0; j < 8; ++j)
@@ -673,13 +702,14 @@ __global__ __launch_bounds__(gather_threads) void gather_rows_kernel(Params p, G
 }
 
 using GatherKernel = void (*)(Params, GatherArgs);
+template<bool MX_SCALE = false>
 inline GatherKernel gather_kernel_for(int window) {
-    static constexpr GatherKernel variants[] = {gather_rows_kernel<10>, gather_rows_kernel<11>, gather_rows_kernel<12>,
-                                                gather_rows_kernel<13>, gather_rows_kernel<14>};
+    static constexpr GatherKernel variants[] = {gather_rows_kernel<10, MX_SCALE>, gather_rows_kernel<11, MX_SCALE>, gather_rows_kernel<12, MX_SCALE>,
+                                                gather_rows_kernel<13, MX_SCALE>, gather_rows_kernel<14, MX_SCALE>};
     return window >= 10 && window <= 14 ? variants[window - 10] : nullptr;
 }
 
-template<int P, int V>
+template<int P, int V, bool MX_SCALE = false>
 __global__ void reduce_splits(Params p, int splits, unsigned chunks) {
 #if defined(TESSERA_RDNA_GFX11) || defined(TESSERA_RDNA_GFX12)
     if (p.prefix && splits > 1) {
@@ -707,7 +737,7 @@ __global__ void reduce_splits(Params p, int splits, unsigned chunks) {
             float hi[P], lo[P] = {};
             #pragma unroll
             for (int proj = 0; proj < P; ++proj) hi[proj] = acc[proj][j];
-            result[j] = output<P, false>(p, hi, lo, e, pos, flat, n + j);
+            result[j] = output<P, false, MX_SCALE>(p, hi, lo, e, pos, flat, n + j);
         }
         auto dest = p.out + int64_t(P == 2 ? pos : flat) * p.rows + n;
         __builtin_memcpy(__builtin_assume_aligned(dest, sizeof(result)), &result, sizeof(result));
@@ -715,7 +745,7 @@ __global__ void reduce_splits(Params p, int splits, unsigned chunks) {
 #endif
 }
 
-template<int P, int V>
+template<int P, int V, bool MX_SCALE = false>
 __global__ void reduce_splits_paired(Params p, int splits, unsigned chunks) {
 #if defined(TESSERA_RDNA_GFX11) || defined(TESSERA_RDNA_GFX12)
     if (p.prefix && splits > 1) {
@@ -746,7 +776,7 @@ __global__ void reduce_splits_paired(Params p, int splits, unsigned chunks) {
             float h[P], l[P];
             #pragma unroll
             for (int proj = 0; proj < P; ++proj) { h[proj] = hi[proj][j]; l[proj] = lo[proj][j]; }
-            result[j] = output<P, true>(p, h, l, e, pos, flat, n + j);
+            result[j] = output<P, true, MX_SCALE>(p, h, l, e, pos, flat, n + j);
         }
         auto dest = p.out + int64_t(P == 2 ? pos : flat) * p.rows + n;
         __builtin_memcpy(__builtin_assume_aligned(dest, sizeof(result)), &result, sizeof(result));
@@ -756,34 +786,44 @@ __global__ void reduce_splits_paired(Params p, int splits, unsigned chunks) {
 
 using Kernel = void (*)(Params, unsigned);
 
-template<int P, int NT, int MT, bool Dump, bool Paired = false>
+template<int P, int NT, int MT, bool Dump, bool Paired = false, bool MX_SCALE = false>
 inline Kernel window_kernel(int window) {
-    static constexpr Kernel variants[] = {
-        Paired ? kernel_paired<10,P,NT,MT> : kernel<10,P,NT,MT,Dump>,
-        Paired ? kernel_paired<11,P,NT,MT> : kernel<11,P,NT,MT,Dump>,
-        Paired ? kernel_paired<12,P,NT,MT> : kernel<12,P,NT,MT,Dump>,
-        Paired ? kernel_paired<13,P,NT,MT> : kernel<13,P,NT,MT,Dump>,
-        Paired ? kernel_paired<14,P,NT,MT> : kernel<14,P,NT,MT,Dump>,
+    auto entry = [](auto tag) -> Kernel {
+        constexpr int L = decltype(tag)::value;
+        if constexpr (Paired) return kernel_paired<L, P, NT, MT, MX_SCALE>;
+        else return kernel<L, P, NT, MT, Dump, MX_SCALE>;
     };
+    static const Kernel variants[] = {
+        entry(std::integral_constant<int, 10>{}), entry(std::integral_constant<int, 11>{}),
+        entry(std::integral_constant<int, 12>{}), entry(std::integral_constant<int, 13>{}),
+        entry(std::integral_constant<int, 14>{})};
     return variants[window - 10];
 }
 
-template<int P, int NT>
+template<int P, int NT, bool MX_SCALE>
 inline Kernel tile_kernel(int window, int mt, bool dump, bool paired) {
-    if (dump) return paired ? nullptr : window_kernel<P, NT, 1, true>(window);
-    if (mt == 1) return paired ? window_kernel<P, NT, 1, false, true>(window) : window_kernel<P, NT, 1, false>(window);
-    if (mt == 2) return paired ? window_kernel<P, NT, 2, false, true>(window) : window_kernel<P, NT, 2, false>(window);
-    if constexpr (P == 1) if (mt == 4)
-        return paired ? window_kernel<P, NT, 4, false, true>(window) : window_kernel<P, NT, 4, false>(window);
+    if (dump) return paired || MX_SCALE ? nullptr : window_kernel<P, NT, 1, true>(window);
+    auto pick = [&](auto tag) {
+        constexpr int MT = decltype(tag)::value;
+        return paired ? window_kernel<P, NT, MT, false, true, MX_SCALE>(window)
+                      : window_kernel<P, NT, MT, false, false, MX_SCALE>(window);
+    };
+    if (mt == 1) return pick(std::integral_constant<int, 1>{});
+    if (mt == 2) return pick(std::integral_constant<int, 2>{});
+    if constexpr (P == 1) if (mt == 4) return pick(std::integral_constant<int, 4>{});
     return nullptr;
 }
 
-inline Kernel kernel_for(int window, int projections, int tables, int mt, bool dump, bool paired = false) {
+inline Kernel kernel_for(int window, int projections, int tables, int mt, bool dump, bool paired = false, bool mx = false) {
     if (window < 10 || window > 14) return nullptr;
-    if (projections == 1 && tables == 1) return tile_kernel<1, 1>(window, mt, dump, paired);
-    if (projections == 2 && tables == 1) return tile_kernel<2, 1>(window, mt, dump, paired);
-    if (projections == 2 && tables == 2) return tile_kernel<2, 2>(window, mt, dump, paired);
-    return nullptr;
+    auto pick = [&](auto tag) -> Kernel {
+        constexpr bool MX = decltype(tag)::value;
+        if (projections == 1 && tables == 1) return tile_kernel<1, 1, MX>(window, mt, dump, paired);
+        if (projections == 2 && tables == 1) return tile_kernel<2, 1, MX>(window, mt, dump, paired);
+        if (projections == 2 && tables == 2) return tile_kernel<2, 2, MX>(window, mt, dump, paired);
+        return nullptr;
+    };
+    return mx ? pick(std::true_type{}) : pick(std::false_type{});
 }
 
 inline hipError_t resident_workgroups(Kernel entry, int processors, int cu_lds, int bytes, int& count) {
@@ -802,7 +842,8 @@ inline hipError_t launch_reducer(Params p, LaunchShape shape, hipStream_t stream
         unsigned chunks = reducer_chunks(p.rows);
         unsigned grid_x = reducer_grid_x(p.rows, p.routes, V);
         if (!grid_x) return hipErrorInvalidConfiguration;
-        hipLaunchKernelGGL((reduce_splits<P, V>), dim3(grid_x),
+        auto entry = p.mx_scale ? reduce_splits<P, V, true> : reduce_splits<P, V>;
+        hipLaunchKernelGGL(entry, dim3(grid_x),
                            dim3(threads), 0, stream, p, shape.splits, chunks);
         return hipGetLastError();
     };
@@ -819,7 +860,8 @@ inline hipError_t launch_reducer_paired(Params p, LaunchShape shape, hipStream_t
         unsigned chunks = reducer_chunks(p.rows);
         unsigned grid_x = reducer_grid_x(p.rows, p.routes, V);
         if (!grid_x) return hipErrorInvalidConfiguration;
-        hipLaunchKernelGGL((reduce_splits_paired<P, V>), dim3(grid_x),
+        auto entry = p.mx_scale ? reduce_splits_paired<P, V, true> : reduce_splits_paired<P, V>;
+        hipLaunchKernelGGL(entry, dim3(grid_x),
                            dim3(threads), 0, stream, p, shape.splits, chunks);
         return hipGetLastError();
     };
@@ -829,6 +871,8 @@ inline hipError_t launch_reducer_paired(Params p, LaunchShape shape, hipStream_t
 
 inline hipError_t launch(Params p, int projections, int tables, bool dump, hipStream_t stream,
                          LaunchShape shape, int bytes) {
+    if (p.mx_scale && (dump || (p.mx_shift != 7 && p.mx_shift != 8) ||
+                       p.groups % (1 << (p.mx_shift - 4)))) return hipErrorInvalidValue;
     if (!valid_window_seeds(p.rows, p.seed_tiles, p.seed_waves)) return hipErrorInvalidValue;
     if (shape.tiles < 0) return hipErrorInvalidConfiguration;
     if (!shape.tiles) return hipSuccess;
@@ -847,7 +891,7 @@ inline hipError_t launch(Params p, int projections, int tables, bool dump, hipSt
     int carry_planes = dump ? 0 : carry_planes_for(shape.parts, shape.splits, p.prefix != nullptr);
     if (carry_planes > 0 && (!p.carry || reinterpret_cast<uintptr_t>(p.carry) % alignof(float4) != 0))
         return hipErrorInvalidValue;
-    auto entry = kernel_for(p.window, projections, tables, shape.mt, dump, paired);
+    auto entry = kernel_for(p.window, projections, tables, shape.mt, dump, paired, p.mx_scale != nullptr);
     if (!entry) return hipErrorInvalidValue;
     void* args[] = {&p, &shape.items};
     auto status = hipLaunchKernel(reinterpret_cast<const void*>(entry), dim3(shape.blocks, shape.splits),
@@ -899,6 +943,31 @@ DeviceLimits& device_limits(int device) {
     return limits;
 }
 
+void bind_wire(Params& p, const Tensors& wire, const at::Tensor& seeds, const at::Tensor& tables,
+               int rows, int window) {
+    TORCH_CHECK(seeds.size(3) <= INT32_MAX / 16 && seeds.size(0) <= INT32_MAX, "RDNA wire exceeds int32");
+    p.words = wire[0].mutable_data_ptr<int32_t>(); p.seeds = seeds.mutable_data_ptr<int16_t>();
+    p.seed_tiles = int(seeds.size(1)); p.seed_waves = int(seeds.size(4));
+    p.kperm = wire[2].mutable_data_ptr<int32_t>(); p.rate_offsets = wire[3].mutable_data_ptr<int32_t>();
+    p.expert_offsets = wire[4].mutable_data_ptr<int64_t>(); p.tables = tables.mutable_data_ptr<uint8_t>();
+    p.experts = int(seeds.size(0)); p.table_experts = tables.size(0); p.groups = int(seeds.size(3)); p.rows = rows; p.window = window;
+}
+
+void bind_scales(Params& p, const at::Tensor& scale, int projections) {
+    if (scale.scalar_type() == at::kByte) {
+        const int64_t k = 16LL * p.groups;
+        TORCH_CHECK(scale.dim() == 4 && scale.sizes().slice(0, 3) == at::IntArrayRef({p.experts, projections, p.rows})
+                    && ((k % 128 == 0 && scale.size(3) == k / 128) || (k % 256 == 0 && scale.size(3) == k / 256)),
+                    "RDNA MX w_scale must be uint8 [E,P,rows,K / scale_group_k] with scale_group_k 128 or 256");
+        p.mx_shift = scale.size(3) == k / 128 ? 7 : 8;
+        p.mx_scale = scale.mutable_data_ptr<uint8_t>();
+    } else {
+        TORCH_CHECK(scale.scalar_type() == at::kFloat && scale.sizes() == at::IntArrayRef({p.experts, projections, p.rows}),
+                    "RDNA w_scale must be FP32 [E,P,rows] or MX uint8");
+        p.w_scale = scale.mutable_data_ptr<float>();
+    }
+}
+
 void run(const Tensors& wire, const Tensors& inputs, const Tensors& routing, at::Tensor out,
          int rows, int window, int top_k, int a_mode, float limit, int routed_bm) {
     TORCH_CHECK(out.is_cuda() && out.is_contiguous(), "RDNA requires contiguous ROCm output");
@@ -906,16 +975,13 @@ void run(const Tensors& wire, const Tensors& inputs, const Tensors& routing, at:
     const c10::DeviceGuard guard(out.device());
     auto& limits = device_limits(out.device().index());
     require_planes(wire, out); require_planes(inputs, out); require_planes(routing, out);
+    tessera::rdna::require_disjoint_output(out, {&wire, &inputs, &routing});
     tessera::rdna::require_fragment_extents(wire, 6, {4, 16}, rows, window, 32);
     const auto seeds = aligned(wire[1], 16);
     const auto tables = aligned(wire[5], 16);
     int e = seeds.size(0), proj = seeds.size(2), groups = seeds.size(3);
     Params p{};
-    p.words = wire[0].mutable_data_ptr<int32_t>(); p.seeds = seeds.mutable_data_ptr<int16_t>();
-    p.seed_tiles = int(seeds.size(1)); p.seed_waves = int(seeds.size(4));
-    p.kperm = wire[2].mutable_data_ptr<int32_t>(); p.rate_offsets = wire[3].mutable_data_ptr<int32_t>();
-    p.expert_offsets = wire[4].mutable_data_ptr<int64_t>(); p.tables = tables.mutable_data_ptr<uint8_t>();
-    p.experts = e; p.table_experts = tables.size(0); p.groups = groups; p.rows = rows; p.window = window;
+    bind_wire(p, wire, seeds, tables, rows, window);
     p.top_k = top_k; p.a_row_mode = a_mode; p.limit = limit;
     at::Tensor x, x_lo, partials, carry;
     bool dump = inputs.empty();
@@ -930,13 +996,11 @@ void run(const Tensors& wire, const Tensors& inputs, const Tensors& routing, at:
                     a_mode >= 0 && a_mode <= 2, "invalid RDNA routes");
         p.routes = out.size(0);
         int a_rows = a_mode == 0 ? p.routes / top_k : p.routes;
-        TORCH_CHECK(inputs[0].sizes() == at::IntArrayRef({a_rows, 16LL * groups}) && inputs[1].numel() == a_rows &&
-                    inputs[2].sizes() == at::IntArrayRef({e, proj, rows}), "invalid RDNA activation or scale shape");
-        TORCH_CHECK(inputs[0].scalar_type() == at::kByte && inputs[1].scalar_type() == at::kFloat &&
-                    inputs[2].scalar_type() == at::kFloat, "invalid RDNA activation or scale dtype");
+        TORCH_CHECK(inputs[0].sizes() == at::IntArrayRef({a_rows, 16LL * groups}) && inputs[1].numel() == a_rows, "invalid RDNA activation or scale shape");
+        TORCH_CHECK(inputs[0].scalar_type() == at::kByte && inputs[1].scalar_type() == at::kFloat, "invalid RDNA activation or scale dtype");
         x = aligned(inputs[0], limits.gfx11 ? 16 : 8);
         p.x = x.mutable_data_ptr<uint8_t>(); p.a_scale = inputs[1].mutable_data_ptr<float>();
-        p.w_scale = inputs[2].mutable_data_ptr<float>();
+        bind_scales(p, inputs[2], proj);
         if (paired) {
             TORCH_CHECK(inputs[3].sizes() == x.sizes() && inputs[4].sizes() == inputs[1].sizes() &&
                         inputs[3].scalar_type() == at::kByte && inputs[4].scalar_type() == at::kFloat,
@@ -964,7 +1028,7 @@ void run(const Tensors& wire, const Tensors& inputs, const Tensors& routing, at:
     }
     int bm = routing.empty() ? 0 : routed_bm;
     int mt = m_tiles_for(p.routes, proj, bm, dump, paired);
-    auto entry = kernel_for(window, proj, tables.size(1), mt, dump, paired);
+    auto entry = kernel_for(window, proj, tables.size(1), mt, dump, paired, p.mx_scale != nullptr);
     TORCH_CHECK(entry, "invalid RDNA kernel variant");
     int bytes = lds_bytes(window, tables.size(1), limits.gfx11, dump);
     auto& workgroups = limits.cache[{reinterpret_cast<uintptr_t>(entry), bytes}];
@@ -1003,8 +1067,20 @@ void gather(const Tensors& wire, const at::Tensor& scales, const at::Tensor& ids
     const c10::DeviceGuard guard(out.device());
     Params p{};
     GatherArgs g{};
-    tessera::rdna::gather_window(p, g, wire, scales, ids, out, rows, window, at::kByte);
-    C10_HIP_CHECK(gather_launch(gather_kernel_for(window), p, g, c10::hip::getCurrentHIPStream()));
+    if (scales.scalar_type() == at::kByte) {
+        tessera::rdna::require_fragment_extents(wire, 6, {4, 16}, rows, window, 32);
+        const auto& seeds = wire[1];
+        const auto groups = seeds.size(3);
+        TORCH_CHECK(seeds.size(0) == 1 && seeds.size(2) == 1 && uintptr_t(seeds.data_ptr()) % 16 == 0 &&
+                    wire[2].sizes() == at::IntArrayRef({1, groups}) && wire[3].sizes() == at::IntArrayRef({1, groups + 1}) &&
+                    wire[4].dim() == 1, "RDNA MX gather needs one dense projection with aligned seeds and exact index shapes");
+        g = tessera::rdna::gather_args(ids, out, rows, groups, wire[0].numel(),
+                                     {wire[0], seeds, wire[2], wire[3], wire[4], wire[5], scales});
+        bind_wire(p, wire, seeds, wire[5], rows, window);
+        bind_scales(p, scales, 1);
+    } else tessera::rdna::gather_window(p, g, wire, scales, ids, out, rows, window, at::kByte);
+    auto kernel = p.mx_scale ? gather_kernel_for<true>(window) : gather_kernel_for(window);
+    C10_HIP_CHECK(gather_launch(kernel, p, g, c10::hip::getCurrentHIPStream()));
 }
 }  // namespace
 

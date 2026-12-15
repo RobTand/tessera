@@ -105,6 +105,13 @@ def _rdna_dense_bf16_fake(
     return torch.empty((x.shape[0], int(sum(role_rows))), dtype=torch.bfloat16, device=x.device)
 
 
+def _e4m3_columns(seeds, role_rows, scales):
+    widths = {rdna_regdirect.validate_scales(s, n, w) for s, n, w in zip(seeds, role_rows, scales, strict=True)}
+    if len(widths) != 1:
+        raise ValueError("RDNA E4M3 roles must have one input width")
+    return widths.pop()
+
+
 @torch.library.custom_op(RDNA_DENSE_FP8_PAIR[0], mutates_args=())
 def _rdna_dense_e4m3(
     x: torch.Tensor,
@@ -123,7 +130,7 @@ def _rdna_dense_e4m3(
     from ..rdna_fragment_wire import RDNAFragmentWire
 
     total = int(sum(role_rows))
-    cols = _dense_columns(seeds, role_rows)
+    cols = _e4m3_columns(seeds, role_rows, scales)
     if x.ndim != 2 or int(x.shape[1]) != cols or x.device != words[0].device:
         raise ValueError(
             f"RDNA FP8 dense expects [M, {cols}] on {words[0].device}, got {tuple(x.shape)} on {x.device}"
@@ -157,7 +164,7 @@ def _rdna_dense_e4m3(
 def _rdna_dense_e4m3_fake(
     x, a_scale, words, seeds, kperm, rate_offsets, expert_offsets, tables, scales, role_rows, window_bits,
 ):
-    _dense_columns(seeds, role_rows)
+    _e4m3_columns(seeds, role_rows, scales)
     return torch.empty((x.shape[0], int(sum(role_rows))), dtype=torch.bfloat16, device=x.device)
 
 
@@ -178,7 +185,7 @@ def _rdna_dense_e4m3_t2(
     from ..rdna_fragment_wire import RDNAFragmentWire
 
     total = int(sum(role_rows))
-    cols = _dense_columns(seeds, role_rows)
+    cols = _e4m3_columns(seeds, role_rows, scales)
     if x.ndim != 2 or int(x.shape[1]) != cols or x.dtype != torch.bfloat16 or x.device != words[0].device:
         raise ValueError(
             f"RDNA two-term FP8 dense expects BF16 [M, {cols}] on {words[0].device}, "
@@ -203,7 +210,7 @@ def _rdna_dense_e4m3_t2(
 def _rdna_dense_e4m3_t2_fake(
     x, words, seeds, kperm, rate_offsets, expert_offsets, tables, scales, role_rows, window_bits,
 ):
-    _dense_columns(seeds, role_rows)
+    _e4m3_columns(seeds, role_rows, scales)
     return torch.empty((x.shape[0], int(sum(role_rows))), dtype=torch.bfloat16, device=x.device)
 
 
@@ -260,12 +267,8 @@ def _rdna_gather_e4m3(
 
 @_rdna_gather_e4m3.register_fake
 def _rdna_gather_e4m3_fake(ids, words, seeds, kperm, rate_offsets, expert_offsets, tables, scales, rows, window_bits):
-    from ..vocab_gather import validate_window_gather_metadata
-
-    _, groups = validate_window_gather_metadata(
-        ids, words, seeds, kperm, rate_offsets, expert_offsets, tables, scales, rows, window_bits,
-        table_dtype=torch.uint8,
-    )
+    _, groups = rdna_regdirect.gather_metadata(
+        ids, words, seeds, kperm, rate_offsets, expert_offsets, tables, scales, rows, window_bits)
     return ids.new_empty((*ids.shape, 16 * groups), dtype=torch.bfloat16)
 
 
@@ -321,6 +324,13 @@ def _project_e4m3(x_in, rt, shared, w13_planes, w2_planes, inter, hidden,
 def _window_routed_op(symbol, backend, project, dtypes):
     from ..rdna_fragment_wire import window_shape
 
+    def validate(planes, rows):
+        # Empty routing also accepts the two geometry planes alone.
+        if backend is rdna_regdirect and len(planes) > 6:
+            rdna_regdirect.validate_scales(planes[1], rows, planes[6])
+        else:
+            window_shape(planes[1], rows)
+
     @torch.library.custom_op(symbol, mutates_args=())
     def op(
         x: torch.Tensor, expert_ids: Optional[torch.Tensor], routing_weights: Optional[torch.Tensor],
@@ -331,8 +341,8 @@ def _window_routed_op(symbol, backend, project, dtypes):
         renormalize: bool = True, routed_scaling_factor: float = 1.0, bias: Optional[torch.Tensor] = None,
         expert_inverse: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        window_shape(w13_planes[1], inter)
-        window_shape(w2_planes[1], hidden)
+        validate(w13_planes, inter)
+        validate(w2_planes, hidden)
         return run_routed(backend, project, x, expert_ids, routing_weights, shared, w13_planes, w2_planes,
                           inter, hidden, w13_window_bits, w2_window_bits, (), input_weight, swiglu_limit,
                           router_logits, top_k, scoring_func, renormalize, routed_scaling_factor, bias,
@@ -343,8 +353,8 @@ def _window_routed_op(symbol, backend, project, dtypes):
              w13_window_bits, w2_window_bits, input_weight, swiglu_limit, router_logits=None,
              top_k=0, scoring_func="sigmoid", renormalize=True, routed_scaling_factor=1.0, bias=None,
              expert_inverse=None):
-        window_shape(w13_planes[1], inter)
-        window_shape(w2_planes[1], hidden)
+        validate(w13_planes, inter)
+        validate(w2_planes, hidden)
         return routed_fake(x, expert_ids, routing_weights, shared, w13_planes, w2_planes, inter, hidden,
                            w13_window_bits, w2_window_bits, input_weight, swiglu_limit, router_logits,
                            top_k, scoring_func, renormalize, routed_scaling_factor, bias, expert_inverse,

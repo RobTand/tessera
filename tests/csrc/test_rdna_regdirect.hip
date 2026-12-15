@@ -33,6 +33,10 @@ static Bounds wmma_bounds(float dot, float mass, bool negative_zero, int k, int 
 #include <type_traits>
 #include <vector>
 
+extern "C" uint32_t rdna_mx_bits(uint8_t b) {
+    return __builtin_bit_cast(uint32_t, tessera::rdna::regdirect::ue8m0_to_f32(b));
+}
+
 // The FP8 pytest fixture loads the LDS and launch checks below.
 // The two-term checker loads the shared WMMA oracle.
 extern "C" int rdna_lds_bytes(int window, int tables, int is_gfx1151, int dump) {
@@ -1647,6 +1651,102 @@ static void exercise_deterministic_split_order() {
     }
 }
 
+// The table decodes to one. Sorted slots alternate between original MX blocks across two rate runs.
+static void exercise_mx(int shift, int E, int P, bool paired) {
+    constexpr int L = 12, N = 68, G = 32, K = 16 * G;
+    const int blocks = K >> shift;
+    std::vector<int> perm, rates;
+    std::vector<int64_t> offsets{0};
+    for (int e = 0; e < E; ++e) {
+        rates.push_back(0);
+        for (int i = 0; i < G; ++i) {
+            perm.push_back(2 * (i % (G / 2)) + (i < G / 2));
+            rates.push_back(rates.back() + (i < G / 2 ? 3 : 4));
+        }
+        offsets.push_back(offsets.back() + 2 * P * rates.back() * 32);
+    }
+    std::vector<uint8_t> scale(E * P * N * blocks);
+    for (size_t i = 0; i < scale.size(); ++i) scale[i] = 125 + (i + i / blocks) % 5;
+    Buffer<uint8_t> mx(scale), tables(std::vector<uint8_t>(1 << L, 0x38));
+    Buffer<int16_t> seeds(std::vector<int16_t>(E * P * G * 16));
+    Buffer<int32_t> words(std::vector<int32_t>(offsets.back())), kp(perm), rs(rates);
+    Buffer<int64_t> eo(offsets);
+    Params a{};
+    a.seed_tiles = a.seed_waves = a.table_experts = a.top_k = 1;
+    a.rows = N; a.groups = G; a.experts = E; a.window = L; a.limit = INFINITY;
+    a.words = words.ptr; a.seeds = seeds.ptr; a.tables = tables.ptr;
+    a.kperm = kp.ptr; a.rate_offsets = rs.ptr; a.expert_offsets = eo.ptr;
+    a.mx_scale = mx.ptr; a.mx_shift = shift;
+    auto factor = [&](int row, int col) { return std::ldexp(1.f, int(scale[row * blocks + (col >> shift)]) - 127); };
+    if (E == 1 && P == 1 && !paired) {
+        std::vector<int> ids{0, 17, N - 1, -1, N};
+        Buffer<int> id(ids);
+        std::vector<uint16_t> want(ids.size() * K);
+        Buffer<uint16_t> out(want);
+        GatherArgs g{id.ptr, out.ptr, int64_t(ids.size()), offsets.back(), G, N, false};
+        check(gather_launch(gather_kernel_for<true>(L), a, g, nullptr));
+        for (int t = 0; t < 3; ++t)
+            for (int k = 0; k < K; ++k) want[t * K + k] = bf16(factor(ids[t], k));
+        equal("MX gather", out.read(), want);
+    }
+    const int lds = lds_bytes(L, 1, gfx1151, false);
+    std::vector<uint16_t> first;
+    for (int M : {1, 16, 32, 64}) {
+        const int bm = E == 1 ? 0 : (paired ? 8 : 16) * (M == 1 ? 1 : M == 64 && P == 1 ? 4 : 2);
+        const int mt = m_tiles_for(M, P, bm, false, paired);
+        int capacity;
+        check(resident_workgroups(kernel_for(L, P, 1, mt, false, paired, true), processors, cu_lds, lds, capacity));
+        auto shape = launch_shape(N, M, E, P, G, bm, false, capacity, processors, lds, gfx1151, paired);
+        std::vector<uint8_t> x(M * K);
+        std::vector<int> sorted(M), starts{0, M / 2, M}, prefix{0};
+        if (bm) for (int e = 0; e < E; ++e)
+            prefix.push_back(prefix.back() + (starts[e + 1] - starts[e] + bm - 1) / bm);
+        for (int m = 0; m < M; ++m) {
+            sorted[m] = M - 1 - m;
+            for (int k = 0; k < K; ++k) x[m * K + k] = 0x38 + ((k / 16 + m) % 7);
+        }
+        Buffer<int> off(starts), order(sorted), pre(prefix);
+        Buffer<float> hi(std::vector<float>(M, .5f)), lo(std::vector<float>(M, .25f)), rw(std::vector<float>(M, .125f));
+        Buffer<uint8_t> ax(x);
+        a.routes = M; a.x = ax.ptr; a.a_scale = hi.ptr;
+        if (paired) { a.x_lo = ax.ptr; a.a_scale_lo = lo.ptr; }
+        if (bm) {
+            a.offsets = off.ptr; a.sorted = order.ptr; a.prefix = pre.ptr;
+            if (P == 1) a.route_weight = rw.ptr;
+        }
+        std::vector<uint16_t> want(M * N);
+        for (int pos = 0; pos < M; ++pos) {
+            int e = bm && pos >= starts[1], m = bm ? sorted[pos] : pos;
+            for (int n = 0; n < N; ++n) {
+                float v[2]{};
+                for (int p = 0; p < P; ++p) {
+                    for (int k = 0; k < K; ++k) v[p] += fp8(x[m * K + k]) * factor((e * P + p) * N + n, k);
+                    v[p] *= paired ? .75f : .5f;
+                }
+                // Gate >= 64, so 1 + exp(-gate) rounds to exactly one.
+                want[(P == 2 ? pos : m) * N + n] = bf16(P == 2 ? f32(bf16(v[0])) * f32(bf16(v[1]))
+                                                               : v[0] * (bm ? .125f : 1.f));
+            }
+        }
+        for (int splits = shape.parts; splits; splits /= 2) {
+            shape.splits = splits;
+            int planes = carry_planes_for(shape.parts, splits, bm != 0);
+            Buffer<float> partial(std::vector<float>(size_t(splits) * P * M * N * (paired ? 2 : 1), NAN));
+            Buffer<float> carry(std::vector<float>(size_t(planes) * shape.blocks * P * mt * 8 * launch_threads, NAN));
+            Buffer<uint16_t> out(std::vector<uint16_t>(M * N, 0xdead));
+            a.out = out.ptr; a.partials = partial.ptr; a.carry = carry.ptr;
+            check(launch(a, P, 1, false, nullptr, shape, lds));
+            auto got = out.read();
+            equal("MX projection", got, want);
+            auto start = got.begin() + (bm && P == 2 ? M - 1 : 0) * N;
+            std::vector<uint16_t> row(start, start + N);
+            if (first.empty()) first = row;
+            else equal("MX batch and Split-K parity", row, first);
+        }
+    }
+    std::printf("MX K=%d E=%d P=%d paired=%d exact batch and split parity\\n", 1 << shift, E, P, paired);
+}
+
 int main() {
     hipDeviceProp_t prop{};
     check(hipGetDeviceProperties(&prop, 0));
@@ -1656,6 +1756,8 @@ int main() {
     std::printf("device=%s wave=%d processors=%d\n", prop.gcnArchName, prop.warpSize, processors);
     if (prop.warpSize != 32) return 1;
     probe_atoms();
+    for (int shift : {7, 8}) for (int e : {1, 2}) for (int p : {1, 2}) for (bool paired : {false, true})
+        exercise_mx(shift, e, p, paired);
     auto check_variant = [&](int l, int p, int nt, int mt, bool dump, Kernel expected) {
         auto entry = kernel_for(l, p, nt, mt, dump);
         int blocks, capacity;

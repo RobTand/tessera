@@ -106,6 +106,12 @@ constexpr bool FAMILY_FP8 = TESSERA_ROUTED_FUSED_FP8 != 0;
 #define TESSERA_ROUTED_FUSED_MMA8 0
 #endif
 constexpr bool FAMILY_MMA8 = TESSERA_ROUTED_FUSED_MMA8 != 0;
+#ifndef TESSERA_ROUTED_FUSED_MX_MMA
+#define TESSERA_ROUTED_FUSED_MX_MMA 0
+#endif
+constexpr bool MX_HARDWARE_MMA = TESSERA_ROUTED_FUSED_MX_MMA != 0;
+constexpr int MX_MIN_SCALE_SHIFT = MX_HARDWARE_MMA ? 0 : 2;
+constexpr int MX_MAX_SCALE_SHIFT = 3;
 // Experimental compile gate only; the same wire/forward ABI and original
 // specializations remain available in this binary. No serving promotion.
 #ifndef TESSERA_ROUTED_FUSED_PAIRED_K32
@@ -612,6 +618,24 @@ __device__ __forceinline__ int b8swz(int k) {
                  : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
 }
+[[maybe_unused]] __device__ __forceinline__ float ue8m0_to_f32(uint8_t b) {
+    return __uint_as_float(b == 0 ? 0x00400000u : b == 255 ? 0x7fc00000u : uint32_t(b) << 23);
+}
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200 && TESSERA_ROUTED_FUSED_MX_MMA
+__device__ __forceinline__ void mma16832_e4m3_mx(float (&d)[4], const uint32_t (&a)[4],
+                                                  const uint32_t (&b)[2], uint32_t sfb) {
+    const uint32_t sfa = 0x7f7f7f7fu;
+    const uint16_t z = 0;
+    asm volatile(
+        "mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e4m3.f32.ue8m0 "
+        "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3},{%10},{%11,%12},{%13},{%14,%15};"
+        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]),
+          "r"(sfa), "h"(z), "h"(z), "r"(sfb), "h"(z), "h"(z));
+}
+#endif
+
 // Four table bytes (each in a register's low byte) as one word, first lowest.
 __device__ __forceinline__ uint32_t pack4(uint32_t a, uint32_t b, uint32_t c, uint32_t d) {
     return __byte_perm(__byte_perm(a, b, 0x0040), __byte_perm(c, d, 0x0040), 0x5410);
@@ -907,6 +931,12 @@ struct Params {
     long table_stride0;
     long table_stride1;
     int gate_up_shared;
+    const uint8_t* mx_scale0;
+    const uint8_t* mx_scale1;
+    long mx_stride0;
+    long mx_stride1;
+    int mx_scale_shift;
+    const uint8_t* role_mx_scale[MAX_ROLES];
 };
 
 [[maybe_unused]] __device__ __forceinline__ uint16_t dense_t2_bits(float2 dot, float hi, float lo, float weight,
@@ -936,9 +966,10 @@ struct Params {
 // rate's 16-byte alignment depends on the piece index in a way the piece-major
 // address (t64 * ncols + c) does not preserve, so the odd-rate copy path is
 // deliberately not ported.
-template <bool FP8, int MODE, bool DENSE, bool SPLIT, int RL, bool TWO, int BMT, bool PM = false, bool PAIRED = false, bool T2 = false, bool GROUPED = false>
+template <bool FP8, int MODE, bool DENSE, bool SPLIT, int RL, bool TWO, int BMT, bool PM = false, bool PAIRED = false, bool T2 = false, bool GROUPED = false, bool MX_SCALE = false>
 __global__ void __launch_bounds__(THREADS, 1) routed_fused_kernel(const Params p) {
-    static_assert(!T2 || (FP8 && MODE == 2 && DENSE), "term pairing requires dense FP8");
+    static_assert(!MX_SCALE || (FAMILY_MMA8 && FP8 && !PM && !PAIRED));
+    static_assert(!T2 || (FP8 && MODE == 2 && DENSE) || MX_SCALE);
     constexpr int LOGICAL_BMT = T2 ? BMT / 2 : BMT;
     static_assert(!DENSE || MODE == 2, "the dense case is the single-projection (down) mode");
     static_assert(!SPLIT || DENSE, "a K split is a dense scheduling device");
@@ -1067,8 +1098,8 @@ __global__ void __launch_bounds__(THREADS, 1) routed_fused_kernel(const Params p
                 sb = local - nb * nsb;
                 const int start = p.offsets[e];
                 const int end = p.offsets[e + 1];
-                pos0 = start + sb * BMT;           // item_off counts BMT-route superblocks
-                mb = min(BMT, end - pos0);
+                pos0 = start + sb * LOGICAL_BMT;
+                mb = min(LOGICAL_BMT, end - pos0);
                 kc0 = 0;
                 nkc = nk;
                 ks = 0;
@@ -1085,7 +1116,7 @@ __global__ void __launch_bounds__(THREADS, 1) routed_fused_kernel(const Params p
             }
             const int n0 = (MODE == 2) ? nb * BN : nb * HALF;
             // Row scales for the item's 128 B columns, in B-column order.
-            if (tid < BN) {
+            if constexpr (!MX_SCALE) if (tid < BN) {
                 const int c = tid;
                 float v;
                 if (MODE == 2) {
@@ -1215,6 +1246,7 @@ __global__ void __launch_bounds__(THREADS, 1) routed_fused_kernel(const Params p
                     } else {
                         const int flat = p.flat_sorted[pos];
                         arow = (p.a_row_mode == 1) ? pos : (p.a_row_mode == 0 ? flat / p.top_k : flat);
+                        if constexpr (T2) arow += ((physical >> 3) & 1) * (long)p.rows_x;
                     }
                 }
             }
@@ -1733,6 +1765,10 @@ __global__ void __launch_bounds__(THREADS, 1) routed_fused_kernel(const Params p
             // identical MMAs.  The barriers stay outside the skip.
             const int live = min(MI, max(0, (mb - (WROWS / (T2 ? 2 : 1)) * mw + (T2 ? 7 : 15)) >> (T2 ? 3 : 4)));
             float acc[MI][4][4];
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ < 1200 || !TESSERA_ROUTED_FUSED_MX_MMA
+            float block_acc[MI][4][4] = {};
+#endif
+            const int kc0 = MX_SCALE && SPLIT ? desc[slot * 8 + 5] : 0;
             #pragma unroll
             for (int mi = 0; mi < MI; ++mi)
                 #pragma unroll
@@ -1767,7 +1803,59 @@ __global__ void __launch_bounds__(THREADS, 1) routed_fused_kernel(const Params p
                                 bo[0] = __byte_perm(X[0], X[1], 0x7531);
                                 bo[1] = __byte_perm(X[2], X[3], 0x7531);
                             };
-                            if constexpr (MMA8_GATE_UP_B_PREFETCH && MODE == 0 && !DENSE && !TWO && RL == 4) {
+                            if constexpr (MX_SCALE) {
+                                const int kc = kc0 + ic * L::MICROS + u;
+                                const int shift = p.mx_scale_shift, blk = kc >> shift;
+                                #pragma unroll
+                                for (int G = 0; G < 2; ++G) {
+                                    uint32_t be[2], bo[2];
+                                    load_b(G, be, bo);
+                                    // G selects gate/up in a shared 16-row slice, or adjacent down slices.
+                                    const int base = MODE == 2 ? nb * BN + 32 * nw + 16 * G : nb * HALF + 16 * nw;
+                                    const uint8_t* plane;
+                                    if constexpr (MULTI) plane = role_pick(p.role_mx_scale, e);
+                                    else plane = MODE != 2 && G ? p.mx_scale1 + long(e) * p.mx_stride1
+                                                               : p.mx_scale0 + long(e) * p.mx_stride0;
+                                    auto scale = [&](int off) -> uint8_t {
+                                        const int row = base + off;
+                                        return row < n_role ? plane[long(row) * (nk >> shift) + blk] : 0x7f;
+                                    };
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200 && TESSERA_ROUTED_FUSED_MX_MMA
+                                    const int col = 2 * (lane >> 2);
+                                    const uint32_t se = scale(col), so = scale(col + 1);
+                                    #pragma unroll
+                                    for (int mi = 0; mi < MI; ++mi) {
+                                        if (mi >= live) break;
+                                        mma16832_e4m3_mx(acc[mi][2 * G], a[mi], be, se);
+                                        mma16832_e4m3_mx(acc[mi][2 * G + 1], a[mi], bo, so);
+                                    }
+#else
+                                    #pragma unroll
+                                    for (int mi = 0; mi < MI; ++mi) {
+                                        if (mi >= live) break;
+                                        mma16832_e4m3(block_acc[mi][2 * G], a[mi], be);
+                                        mma16832_e4m3(block_acc[mi][2 * G + 1], a[mi], bo);
+                                    }
+                                    if (((kc + 1) & ((1 << shift) - 1)) == 0 || kc + 1 == kc0 + nkc) {
+                                        #pragma unroll
+                                        for (int c = 0; c < 4; ++c) {
+                                            const float s = ue8m0_to_f32(scale(4 * (lane & 3) + c));
+                                            const int nt = 2 * G + (c & 1);
+                                            #pragma unroll
+                                            for (int mi = 0; mi < MI; ++mi) {
+                                                #pragma unroll
+                                                for (int hr = 0; hr < 2; ++hr) {
+                                                    const int j = 2 * hr + (c >> 1);
+                                                    float& v = block_acc[mi][nt][j];
+                                                    acc[mi][nt][j] = __fadd_rn(acc[mi][nt][j], __fmul_rn(v, s));
+                                                    v = 0.f;
+                                                }
+                                            }
+                                        }
+                                    }
+#endif
+                                }
+                            } else if constexpr (MMA8_GATE_UP_B_PREFETCH && MODE == 0 && !DENSE && !TWO && RL == 4) {
                                 uint32_t be[2][2], bo[2][2];
                                 #pragma unroll
                                 for (int G = 0; G < 2; ++G) load_b(G, be[G], bo[G]);
@@ -1869,7 +1957,26 @@ __global__ void __launch_bounds__(THREADS, 1) routed_fused_kernel(const Params p
                         a_s = p.a_scale[arow];
                     }
                     if (MODE == 2 && !DENSE && p.mul_weight) rw = p.rw_sorted[pos];
-                    if constexpr (T2) {
+                    if constexpr (T2 && !DENSE) {
+                        const long ar = p.a_row_mode == 1 ? pos : p.a_row_mode == 0 ? flat / p.top_k : flat;
+                        const float low = p.a_scale[p.rows_x + ar];
+                        #pragma unroll
+                        for (int sg = 0; sg < (MODE == 0 ? 1 : 2); ++sg) {
+                            uint32_t w[2] = {};
+                            #pragma unroll
+                            for (int c = 0; c < 4; ++c) {
+                                float y = scaled_fp8(accv(mi, sg, c, 0), a_s, 1.f, accv(mi, sg, c, 1), low, rw);
+                                uint16_t bits;
+                                if constexpr (MODE == 0)
+                                    bits = swiglu_bits(y, scaled_fp8(accv(mi, 1, c, 0), a_s, 1.f,
+                                                                    accv(mi, 1, c, 1), low), p.limit);
+                                else bits = bf16_bits_rn(y);
+                                w[c >> 1] |= uint32_t(bits) << (16 * (c & 1));
+                            }
+                            const long col = n0 + 4 * q4 + (MODE == 2 ? 32 * nw + 16 * sg : 16 * nw + long(sg) * p.inter);
+                            store_seg(out + long(MODE == 0 ? pos : flat) * p.out_stride + col, w);
+                        }
+                    } else if constexpr (T2) {
                         #pragma unroll
                         for (int sg = 0; sg < NSEG; ++sg) {
                             const int cb = 32 * nw + SEGSTRIDE * sg + SEGW * q4;
@@ -1883,7 +1990,7 @@ __global__ void __launch_bounds__(THREADS, 1) routed_fused_kernel(const Params p
                                     reinterpret_cast<float2*>(p.partial)[((long)ks * p.rows_x + pos) * p.N + col + c] = dot;
                                 } else {
                                     const auto bits = dense_t2_bits(dot, a_s, p.a_scale[(long)p.rows_x + pos],
-                                                                    wsc[slot * BN + cb + c], p.executed, col + c == 0);
+                                                                    MX_SCALE ? 1.f : wsc[slot * BN + cb + c], p.executed, col + c == 0);
                                     w[c >> 1] |= uint32_t(bits) << (16 * (c & 1));
                                 }
                             }
@@ -1917,12 +2024,12 @@ __global__ void __launch_bounds__(THREADS, 1) routed_fused_kernel(const Params p
                                 float g = accv(mi, sg, c, hr);
                                 float u = accv(mi, sg + NSEG / 2, c, hr);
                                 if constexpr (FP8) {
-                                    g = scaled_fp8(g, a_s, wsc[slot * BN + cb + c]);
-                                    u = scaled_fp8(u, a_s, wsc[slot * BN + cb + 16 + c]);
+                                    g = scaled_fp8(g, a_s, MX_SCALE ? 1.f : wsc[slot * BN + cb + c]);
+                                    u = scaled_fp8(u, a_s, MX_SCALE ? 1.f : wsc[slot * BN + cb + 16 + c]);
                                 } else {
                                     // the row scale on the fp32 accumulator, after the dot
-                                    g = __fmul_rn(g, wsc[slot * BN + cb + c]);
-                                    u = __fmul_rn(u, wsc[slot * BN + cb + 16 + c]);
+                                    g = __fmul_rn(g, MX_SCALE ? 1.f : wsc[slot * BN + cb + c]);
+                                    u = __fmul_rn(u, MX_SCALE ? 1.f : wsc[slot * BN + cb + 16 + c]);
                                 }
                                 // the bf16 GEMM output, widened for the fp32 activation
                                 w[c >> 1] |= (uint32_t)swiglu_bits(g, u, p.limit) << (16 * (c & 1));
@@ -1940,8 +2047,8 @@ __global__ void __launch_bounds__(THREADS, 1) routed_fused_kernel(const Params p
                             #pragma unroll
                             for (int c = 0; c < SEGW; ++c) {
                                 float y = accv(mi, sg, c, hr);
-                                if constexpr (FP8) y = scaled_fp8(y, a_s, wsc[slot * BN + cb + c]);
-                                else y = __fmul_rn(y, wsc[slot * BN + cb + c]);
+                                if constexpr (FP8) y = scaled_fp8(y, a_s, MX_SCALE ? 1.f : wsc[slot * BN + cb + c]);
+                                else y = __fmul_rn(y, MX_SCALE ? 1.f : wsc[slot * BN + cb + c]);
                                 w[c >> 1] |= (uint32_t)bf16_bits_rn(y) << (16 * (c & 1));
                             }
                             const long col = (long)h * p.inter + n0 + nl;
@@ -1960,7 +2067,7 @@ __global__ void __launch_bounds__(THREADS, 1) routed_fused_kernel(const Params p
                             #pragma unroll
                             for (int c = 0; c < SEGW; ++c) {
                                 float y = accv(mi, sg, c, hr);
-                                const float wscale = wsc[slot * BN + cb + c];
+                                const float wscale = MX_SCALE ? 1.f : wsc[slot * BN + cb + c];
                                 if constexpr (FP8) y = scaled_fp8(y, a_s, wscale, 0.f, 0.f, rw);
                                 else y = __fmul_rn(__fmul_rn(y, wscale), rw);
                                 w[c >> 1] |= (uint32_t)bf16_bits_rn(y) << (16 * (c & 1));
@@ -2205,36 +2312,36 @@ void opt_in_smem(int bytes) {
     });
 }
 
-template <bool FP8, int MODE, bool DENSE, bool SPLIT, int RL, bool TWO, int BMT, bool PM, bool PAIRED = false, bool T2 = false, bool GROUPED = false>
+template <bool FP8, int MODE, bool DENSE, bool SPLIT, int RL, bool TWO, int BMT, bool PM, bool PAIRED = false, bool T2 = false, bool GROUPED = false, bool MX_SCALE = false>
 void launch_variant(const Params& p, int grid, cudaStream_t stream) {
     if constexpr (DENSE && !GROUPED) {
         if (p.dense_sb_group < ceil_blocks(p.rows_x, T2 ? BMT / 2 : BMT)) {
-            launch_variant<FP8, MODE, DENSE, SPLIT, RL, TWO, BMT, PM, PAIRED, T2, true>(p, grid, stream);
+            launch_variant<FP8, MODE, DENSE, SPLIT, RL, TWO, BMT, PM, PAIRED, T2, true, MX_SCALE>(p, grid, stream);
             return;
         }
     }
     // One specialization serves shared and distinct gate/up tables, and the
     // attribute is set once per device: opt in at the two-table size.
-    opt_in_smem<routed_fused_kernel<FP8, MODE, DENSE, SPLIT, RL, TWO, BMT, PM, PAIRED, T2, GROUPED>>(
+    opt_in_smem<routed_fused_kernel<FP8, MODE, DENSE, SPLIT, RL, TWO, BMT, PM, PAIRED, T2, GROUPED, MX_SCALE>>(
         launch_smem_bytes(MODE, p.slot_words, BMT, PAIRED));
     const int smem = launch_smem_bytes(MODE, p.slot_words, BMT, PAIRED, p.gate_up_shared);
-    routed_fused_kernel<FP8, MODE, DENSE, SPLIT, RL, TWO, BMT, PM, PAIRED, T2, GROUPED><<<grid, THREADS, smem, stream>>>(p);
+    routed_fused_kernel<FP8, MODE, DENSE, SPLIT, RL, TWO, BMT, PM, PAIRED, T2, GROUPED, MX_SCALE><<<grid, THREADS, smem, stream>>>(p);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
-template <bool FP8, int MODE, bool DENSE, bool SPLIT, int RL, bool TWO, int BMT, bool PM = false, bool T2 = false>
+template <bool FP8, int MODE, bool DENSE, bool SPLIT, int RL, bool TWO, int BMT, bool PM = false, bool T2 = false, bool MX_SCALE = false>
 void launch_pair(const Params& p, int grid, cudaStream_t stream) {
     // The paired schedule is admitted only inside its matching family/scope
     // and never on a piece-major launch (PM is compiled out above): a shape
     // the scope declines runs the ordinary specialization, unchanged.
-    if constexpr (!PM && PAIRED_K32_BUILD && FP8 && FAMILY_MMA8 && !DENSE && !SPLIT
+    if constexpr (!MX_SCALE && !PM && PAIRED_K32_BUILD && FP8 && FAMILY_MMA8 && !DENSE && !SPLIT
                   && (MODE == 0 || MODE == 2) && RL == 4 && !TWO && BMT == BM_WIDE) {
         if (paired_k32_scope(FP8, FAMILY_MMA8, MODE, DENSE, SPLIT, RL, TWO, BMT, p.K, p.rows_x, p.slot_words)) {
             launch_variant<FP8, MODE, DENSE, SPLIT, RL, TWO, BMT, PM, true>(p, grid, stream);
             return;
         }
     }
-    launch_variant<FP8, MODE, DENSE, SPLIT, RL, TWO, BMT, PM, false, T2>(p, grid, stream);
+    launch_variant<FP8, MODE, DENSE, SPLIT, RL, TWO, BMT, PM, false, T2, false, MX_SCALE>(p, grid, stream);
 }
 
 // The launch's run pair, from its ``tile_words`` (``pair_of``), picks the
@@ -2242,7 +2349,7 @@ void launch_pair(const Params& p, int grid, cudaStream_t stream) {
 // (``launch_decodes``) is refused here, before any launch; the Python owner
 // refuses it first (``fused_routed_window_supported``: the device's shared
 // memory; ``run_pair``: adjacency).
-template <bool FP8, int MODE, bool DENSE = false, bool SPLIT = false, int BMT = BM, bool T2 = false>
+template <bool FP8, int MODE, bool DENSE = false, bool SPLIT = false, int BMT = BM, bool T2 = false, bool MX_SCALE = false>
 void launch(const Params& p, int grid, cudaStream_t stream) {
     const PairKey k = pair_of(p.tile_words, p.K);
     // One case per (r_lo, two); a two-run key is offset past every rate.
@@ -2255,7 +2362,7 @@ void launch(const Params& p, int grid, cudaStream_t stream) {
     // a request there is refused, never silently decoded as legacy.
     TORCH_CHECK(!p.piece_major || (FAMILY_MMA8 && FP8),
                 "the piece-major reader is the E4M3 MMA reader only");
-    if constexpr (FAMILY_MMA8 && FP8 && !DENSE) {
+    if constexpr (FAMILY_MMA8 && FP8 && !DENSE && !MX_SCALE) {
         if (p.piece_major) {
             TORCH_CHECK(!k.two && k.r_lo == 4,
                         "the piece-major reader is the one-run rate-4 routed body only");
@@ -2270,7 +2377,7 @@ void launch(const Params& p, int grid, cudaStream_t stream) {
 #define TESSERA_ROUTED_FUSED_PAIR(R, T)                                                        \
         case (T ? KEY_TWO : 0) + R:                                                            \
             if constexpr (launch_decodes(MODE, R, T, DENSE)) {                                 \
-                launch_pair<FP8, MODE, DENSE, SPLIT, R, T, BMT, false, T2>(p, grid, stream);              \
+                launch_pair<FP8, MODE, DENSE, SPLIT, R, T, BMT, false, T2, MX_SCALE>(p, grid, stream);  \
                 return;                                                                        \
             }                                                                                  \
             break;
@@ -2448,7 +2555,7 @@ void check_words(const torch::Tensor& words, const char* name, int64_t need) {
 // in fixed split order in fp32, then the same operation order as the unsplit
 // epilogue: ``(acc * a_scale[m]) * w_scale[n]`` for the E4M3 family,
 // ``acc * w_scale[n]`` for the BF16 family, one bf16 rounding.
-template <bool FP8>
+template <bool FP8, bool MX_SCALE = false>
 __global__ void dense_reduce_kernel(const float* __restrict__ partial, const float* __restrict__ a_scale,
                                     const float* __restrict__ wscale, uint16_t* __restrict__ out,
                                     long out_stride, int S, long M, long N) {
@@ -2466,7 +2573,7 @@ __global__ void dense_reduce_kernel(const float* __restrict__ partial, const flo
     if constexpr (FP8) {
         const float a_s = a_scale[m];
         #pragma unroll
-        for (int i = 0; i < 4; ++i) y[i] = scaled_fp8(y[i], a_s, wscale[n + i]);
+        for (int i = 0; i < 4; ++i) y[i] = scaled_fp8(y[i], a_s, MX_SCALE ? 1.f : wscale[n + i]);
     } else {
         #pragma unroll
         for (int i = 0; i < 4; ++i) y[i] = __fmul_rn(y[i], wscale[n + i]);
@@ -2478,6 +2585,7 @@ __global__ void dense_reduce_kernel(const float* __restrict__ partial, const flo
 }
 
 #if TESSERA_ROUTED_FUSED_FP8
+template<bool MX_SCALE = false>
 __global__ void dense_reduce_t2_kernel(Params p) {
     const long quad = (long)blockIdx.x * blockDim.x + threadIdx.x;
     if (quad >= (long)p.rows_x * (p.N / 4)) return;
@@ -2487,7 +2595,7 @@ __global__ void dense_reduce_t2_kernel(Params p) {
     #pragma unroll
     for (int c = 0; c < 4; ++c) {
         const auto bits = dense_t2_bits(reduce_term_pair(p, m, n + c), p.a_scale[m], p.a_scale[p.rows_x + m],
-                                        p.wscale0[n + c], p.executed, n + c == 0);
+                                        MX_SCALE ? 1.f : p.wscale0[n + c], p.executed, n + c == 0);
         (c < 2 ? result.x : result.y) |= uint32_t(bits) << (16 * (c & 1));
     }
     *reinterpret_cast<uint2*>(static_cast<uint16_t*>(p.out) + m * p.out_stride + n) = result;
@@ -3716,7 +3824,7 @@ struct GatherParams {
     const int32_t *w, *init, *has_init, *runs, *desc;
     const void* table;              // the dense launch's table; E2M1: the code bytes
     const float* scale;             // fp32 [N] row scale; E2M1: the fp32 [1] weight global
-    const uint8_t *plane, *lut;     // E2M1 only
+    const uint8_t *plane, *lut;     // MX or E2M1 plane. Only E2M1 uses the LUT.
     int scale_shift;
 };
 
@@ -3793,7 +3901,10 @@ __device__ __forceinline__ bool gather_weight(const GatherParams& g, int n, int 
     if constexpr (FAMILY_MMA8) value = gather_e4m3(static_cast<const uint8_t*>(g.table)[state]);
     else if constexpr (FAMILY_FP8) value = __half2float(__ushort_as_half(static_cast<const uint16_t*>(g.table)[state]));
     else value = bf16_bits_to_f32(static_cast<const uint16_t*>(g.table)[state]);
-    const float result = __fmul_rn(value, g.scale[n]);
+    const int shift = 5 + g.scale_shift;
+    const float scale = FAMILY_MMA8 && g.plane
+        ? ue8m0_to_f32(g.plane[int64_t(n) * (g.K >> shift) + (c.col >> shift)]) : g.scale[n];
+    const float result = __fmul_rn(value, scale);
 #endif
     col = c.col;
     bits = bf16_bits_rn(result);
@@ -3895,21 +4006,42 @@ void dense_gather_fp4(int64_t scale_shift, torch::Tensor ids, torch::Tensor out,
     gather_launch(g, out);
 }
 #else
-// BF16 rows ``ids`` of one dense role (``dense_forward``'s planes): table entry times row scale.
-void dense_gather(torch::Tensor ids, torch::Tensor out, torch::Tensor words, torch::Tensor table,
+int64_t mx_blocks(int64_t k, int64_t shift) {
+    TORCH_CHECK(shift >= MX_MIN_SCALE_SHIFT && shift <= MX_MAX_SCALE_SHIFT,
+                "MX scale_shift ", shift, MX_HARDWARE_MMA ? " requires scale_group_k 32, 64, 128 or 256 on Blackwell"
+                                                          : " requires scale_group_k 128 or 256 on sm_89/sm_90");
+    TORCH_CHECK(k % (BK << shift) == 0, "MX scale_group_k must divide K");
+    return k >> (5 + shift);
+}
+
+void check_mx(const torch::Tensor& plane, int64_t e, int64_t n, int64_t blocks, const char* name) {
+    TORCH_CHECK(plane.scalar_type() == torch::kUInt8 && plane.is_contiguous() && !plane.is_neg() &&
+                (plane.sizes() == at::IntArrayRef({e, n, blocks}) ||
+                 plane.sizes() == at::IntArrayRef({e, n * blocks})),
+                name, " requires contiguous uint8 [E,N,K_blocks] or [E,N*K_blocks]");
+}
+
+template<bool MX_SCALE>
+void dense_gather(int64_t scale_shift, torch::Tensor ids, torch::Tensor out, torch::Tensor words, torch::Tensor table,
                   torch::Tensor init, torch::Tensor has_init, torch::Tensor wscale, torch::Tensor runs,
                   torch::Tensor bdesc, int64_t N, int64_t tile_words) {
     GatherParams g = gather_params(ids, out, words, init, has_init, runs, bdesc, N, tile_words, N);
     TORCH_CHECK(table.dim() == 2 && table.size(0) == 1 && table.size(1) == TABLE_ENTRIES
                 && table.scalar_type() == TABLE_DTYPE && table.is_contiguous(),
                 "gather table must be ", TABLE_DTYPE_NAME, " [1, ", TABLE_ENTRIES, "]");
-    TORCH_CHECK(wscale.numel() == N && wscale.scalar_type() == torch::kFloat32 && wscale.is_contiguous(),
+    if constexpr (MX_SCALE) {
+        const auto blocks = mx_blocks(g.K, scale_shift);
+        TORCH_CHECK(wscale.sizes() == at::IntArrayRef({N, blocks}) && wscale.scalar_type() == torch::kUInt8 &&
+                    wscale.is_contiguous(), "gather mx_scale must be contiguous uint8 [N,K_blocks]");
+        g.plane = wscale.data_ptr<uint8_t>();
+        g.scale_shift = int(scale_shift);
+    } else TORCH_CHECK(wscale.numel() == N && wscale.scalar_type() == torch::kFloat32 && wscale.is_contiguous(),
                 "gather wscale must be contiguous fp32 [1, N]");
     check_buffers(ids.device(), {{"out", out}},
                   {{"ids", ids}, {"words", words}, {"table", table}, {"init", init}, {"has_init", has_init},
                    {"wscale", wscale}, {"runs", runs}, {"bdesc", bdesc}});
     g.table = table.data_ptr();
-    g.scale = f32_ptr(wscale);
+    if constexpr (!MX_SCALE) g.scale = f32_ptr(wscale);
     gather_launch(g, out);
 }
 #endif
@@ -3918,8 +4050,9 @@ void dense_gather(torch::Tensor ids, torch::Tensor out, torch::Tensor words, tor
 // One launch of the persistent kernel.  ``mode``: 0 gate/up + SwiGLU (out is
 // the sorted [routes, I] activation), 1 gate/up preserved (out is [T, top_k,
 // 2I] by route), 2 down (out is [routes, H] by route, bf16-rounded, weighted).
+template<bool MX_SCALE, bool T2 = false>
 void routed_fused_forward(
-    int64_t mode, bool fp8,
+    int64_t scale_shift, int64_t mode, bool fp8,
     torch::Tensor x, torch::Tensor a_scale,
     torch::Tensor words0, torch::Tensor words1,
     torch::Tensor table0, torch::Tensor table1,
@@ -3935,22 +4068,34 @@ void routed_fused_forward(
     int64_t top_k, int64_t a_row_mode, bool mul_weight, double limit,
     torch::Tensor out, int64_t grid, int64_t bm) {
     TORCH_CHECK(mode >= 0 && mode <= 2, "mode must be 0, 1 or 2");
+    if constexpr (MX_SCALE) {
+        TORCH_CHECK(!piece_major, "MX requires legacy words. The piece_major layout is unsupported.");
+        // The wide routed T2 epilogue spills registers on sm_121a.
+        TORCH_CHECK(bm == (T2 ? BM / 2 : BM) || (!T2 && MX_HARDWARE_MMA && bm == BM_WIDE),
+                    "routed MX needs bm=32 for T2, or bm=64 for T1 (also 128 on Blackwell)");
+        if constexpr (T2) bm *= 2;
+    }
     // ``bm``: the routes per superblock ``item_off`` counts (the prefix sum of
     // ceil(routes_e / bm)); BM_WIDE only where the library has that launch.
     TORCH_CHECK(has_width(FAMILY_FP8, FAMILY_MMA8, (int)mode, (int)bm) && bm == (int)bm, "bm ", bm, " has no ",
                 (mode == 2 ? "down" : "gate/up"), " launch in this library (", BM, " everywhere; ", BM_WIDE,
                 " for the E4M3 family's down/dense launch, and its gate/up launch on the E4M3 instruction)");
-    TORCH_CHECK(x.is_cuda() && x.dim() == 2 && x.is_contiguous(), "x must be a contiguous 2-D CUDA tensor");
+    TORCH_CHECK(x.is_cuda() && x.dim() == (T2 ? 3 : 2) && x.is_contiguous(),
+                T2 ? "x must be contiguous CUDA [2,M,K]" : "x must be a contiguous 2-D CUDA tensor");
+    if constexpr (T2)
+        TORCH_CHECK(x.size(0) == 2 && a_scale.sizes() == x.sizes().slice(0, 2), "expected x [2,M,K], a_scale [2,M]");
     check_alignment(x, 16, "x");
-    const int64_t K = x.size(1);
+    const int64_t K = x.size(-1);
     TORCH_CHECK(K % BK == 0 && K >= 4 * BK, "K must be a multiple of ", BK, " and at least ", 4 * BK);
-    TORCH_CHECK(wscale0.dim() == 2, "wscale0 must be fp32 [E, N]");
+    const int64_t nblocks = MX_SCALE ? mx_blocks(K, scale_shift) : 1;
+    TORCH_CHECK(wscale0.dim() == 2 || (MX_SCALE && wscale0.dim() == 3),
+                MX_SCALE ? "mx_scale0 needs [E,N,K_blocks] or [E,N*K_blocks]" : "wscale0 must be fp32 [E, N]");
     check_run_tables(runs0, bdesc0, wscale0.size(0), K, "runs0", "bdesc0");
     if (mode != 2) check_run_tables(runs1, bdesc1, wscale0.size(0), K, "runs1", "bdesc1");
     if (fp8) {
         TORCH_CHECK(x.scalar_type() == torch::kFloat8_e4m3fn, "the E4M3 family takes an e4m3 x");
         TORCH_CHECK(a_scale.is_cuda() && a_scale.scalar_type() == torch::kFloat32
-                    && a_scale.is_contiguous() && a_scale.numel() == x.size(0),
+                    && a_scale.is_contiguous() && a_scale.numel() == (T2 ? 2 : 1) * x.size(-2),
                     "a_scale must be fp32 [rows_x]");
     } else {
         TORCH_CHECK(x.scalar_type() == torch::kBFloat16, "the value family takes a bf16 x");
@@ -3959,7 +4104,8 @@ void routed_fused_forward(
     const int64_t E = wscale0.size(0);
     check_alignment(table0, 16, "table0");
     if (two) check_alignment(table1, 16, "table1");
-    const int64_t N = wscale0.size(1);
+    const int64_t N = MX_SCALE ? out.size(-1) / (mode == 1 ? 2 : 1) : wscale0.size(1);
+    if constexpr (MX_SCALE) check_mx(wscale0, E, N, nblocks, "mx_scale0");
     TORCH_CHECK(N > 0 && N <= CLAIM_MAX, "wscale0 must be [E, N] with positive int32 N");
     check_wire(K, tile_words, slot_words, ROUTED_RATE_MAX);
     check_words(words0, "words0", ceil_blocks(N, TILE_ROWS) * tile_words);
@@ -3969,7 +4115,7 @@ void routed_fused_forward(
                 && init0.scalar_type() == torch::kInt32 && init0.is_contiguous(), "init0 must be int32 [E, K]");
     TORCH_CHECK(has_init0.numel() == E && has_init0.is_contiguous() && has_init0.scalar_type() == torch::kInt32,
                 "has_init0 must be contiguous int32 [E]");
-    TORCH_CHECK(wscale0.scalar_type() == torch::kFloat32 && wscale0.is_contiguous(), "wscale0 must be fp32 [E, N]");
+    if constexpr (!MX_SCALE) TORCH_CHECK(wscale0.scalar_type() == torch::kFloat32 && wscale0.is_contiguous(), "wscale0 must be fp32 [E, N]");
     if (two) {
         check_words(words1, "words1", ceil_blocks(N, TILE_ROWS) * tile_words);
         TORCH_CHECK(words1.sizes() == words0.sizes(),
@@ -3981,14 +4127,15 @@ void routed_fused_forward(
                     "init1 must match init0");
         TORCH_CHECK(has_init1.numel() == E && has_init1.is_contiguous() && has_init1.scalar_type() == torch::kInt32,
                     "has_init1 must be contiguous int32 [E]");
-        TORCH_CHECK(wscale1.sizes() == wscale0.sizes() && wscale1.scalar_type() == torch::kFloat32 && wscale1.is_contiguous(),
+        if constexpr (MX_SCALE) check_mx(wscale1, E, N, nblocks, "mx_scale1");
+        else TORCH_CHECK(wscale1.sizes() == wscale0.sizes() && wscale1.scalar_type() == torch::kFloat32 && wscale1.is_contiguous(),
                     "wscale1 must match wscale0");
         TORCH_CHECK(N % HALF == 0, "the intermediate size must be a multiple of ", HALF);
     } else {
         TORCH_CHECK(N % BN == 0, "the down rows must be a multiple of ", BN);
     }
     const int64_t blocks = two ? N / HALF : N / BN;
-    check_routing(mode, x, offsets, flat_sorted, rw_sorted, item_off, counter, out, E, N, top_k,
+    check_routing(mode, T2 ? x[0] : x, offsets, flat_sorted, rw_sorted, item_off, counter, out, E, N, top_k,
                   a_row_mode, blocks, grid);
     check_buffers(x.device(), {{"out", out}, {"counter", counter}},
         {{"x", x}, {"a_scale", a_scale}, {"words0", words0}, {"words1", words1},
@@ -4011,8 +4158,15 @@ void routed_fused_forward(
     p.init1 = two ? i32_ptr(init1) : nullptr;
     p.has_init0 = i32_ptr(has_init0);
     p.has_init1 = two ? i32_ptr(has_init1) : nullptr;
-    p.wscale0 = f32_ptr(wscale0);
-    p.wscale1 = two ? f32_ptr(wscale1) : nullptr;
+    p.mx_scale_shift = int(scale_shift);
+    if constexpr (MX_SCALE) {
+        p.mx_scale0 = wscale0.data_ptr<uint8_t>();
+        p.mx_scale1 = two ? wscale1.data_ptr<uint8_t>() : nullptr;
+        p.mx_stride0 = p.mx_stride1 = N * nblocks;
+    } else {
+        p.wscale0 = f32_ptr(wscale0);
+        p.wscale1 = two ? f32_ptr(wscale1) : nullptr;
+    }
     p.runs0 = i32_ptr(runs0);
     p.runs1 = two ? i32_ptr(runs1) : nullptr;
     p.bdesc0 = i32_ptr(bdesc0);
@@ -4025,7 +4179,7 @@ void routed_fused_forward(
     // declines runs the ordinary kernel (legacyfalse default keeps every
     // existing launch on its current specialization).
     const PairKey schedule_pair = pair_of((int)tile_words, (int)K);
-    const bool paired = !piece_major
+    const bool paired = !MX_SCALE && !piece_major
         && paired_k32_scope(FAMILY_FP8, FAMILY_MMA8, (int)mode, false, false,
                             schedule_pair.r_lo, schedule_pair.two, (int)bm, (int)K, x.size(0),
                             (int)slot_words);
@@ -4047,7 +4201,7 @@ void routed_fused_forward(
     p.out = out.data_ptr();
     p.out_stride = out.size(-1);
     p.inter = (int)N;
-    p.rows_x = (int)x.size(0);
+    p.rows_x = (int)x.size(-2);
     p.k_split = 1;
     p.partial = nullptr;
 
@@ -4056,19 +4210,17 @@ void routed_fused_forward(
     const int g = (int)grid;
     TORCH_CHECK(fp8 == FAMILY_FP8, "this library serves the ", FAMILY_FP8 ? "E4M3" : "value",
                 " family only; the other family's library is a separate native extension");
-    if (bm == BM) {
-        if (mode == 0) launch<FAMILY_FP8, 0>(p, g, stream);
-        else if (mode == 1) launch<FAMILY_FP8, 1>(p, g, stream);
-        else launch<FAMILY_FP8, 2>(p, g, stream);
-    } else if (mode == 2) {
-        if constexpr (has_width(FAMILY_FP8, FAMILY_MMA8, 2, BM_WIDE))
-            launch<FAMILY_FP8, 2, false, false, BM_WIDE>(p, g, stream);
-    } else {
-        if constexpr (has_width(FAMILY_FP8, FAMILY_MMA8, 0, BM_WIDE)) {
-            if (mode == 0) launch<FAMILY_FP8, 0, false, false, BM_WIDE>(p, g, stream);
-            else launch<FAMILY_FP8, 1, false, false, BM_WIDE>(p, g, stream);
+    auto submit = [&](auto width) {
+        constexpr int B = decltype(width)::value;
+        if constexpr (has_width(FAMILY_FP8, FAMILY_MMA8, 0, B)) {
+            if (mode == 0) return launch<FAMILY_FP8, 0, false, false, B, T2, MX_SCALE>(p, g, stream);
+            if (mode == 1) return launch<FAMILY_FP8, 1, false, false, B, T2, MX_SCALE>(p, g, stream);
         }
-    }
+        launch<FAMILY_FP8, 2, false, false, B, T2, MX_SCALE>(p, g, stream);
+    };
+    if (bm == BM) submit(std::integral_constant<int, BM>{});
+    else if constexpr (has_width(FAMILY_FP8, FAMILY_MMA8, 2, BM_WIDE) && (!MX_SCALE || (MX_HARDWARE_MMA && !T2)))
+        submit(std::integral_constant<int, BM_WIDE>{});
 }
 
 // The dense launch: the roles of a dense Linear (route m = row m, no weight)
@@ -4078,9 +4230,9 @@ void routed_fused_forward(
 // after the launch (one role), in split order from 0.f.  More than one role
 // needs the E4M3 libraries' launch (``DenseRoles``).  The caller zeroes
 // ``counter`` in-stream before the call.
-template<bool T2 = false>
+template<bool T2, bool MX_SCALE>
 void dense_launch(
-    bool fp8, const torch::Tensor& x, const torch::Tensor& a_scale,
+    int64_t scale_shift, bool fp8, const torch::Tensor& x, const torch::Tensor& a_scale,
     c10::ArrayRef<torch::Tensor> words, c10::ArrayRef<torch::Tensor> tables,
     c10::ArrayRef<torch::Tensor> inits, c10::ArrayRef<torch::Tensor> has_inits,
     c10::ArrayRef<torch::Tensor> wscales, c10::ArrayRef<torch::Tensor> runs,
@@ -4116,6 +4268,9 @@ void dense_launch(
         TORCH_CHECK(x.scalar_type() == torch::kBFloat16, "the value family takes a bf16 x");
     }
     check_wire(K, tile_words, slot_words, RATE_MAX);
+    Params p{};
+    p.mx_scale_shift = int(scale_shift);
+    const int64_t blocks = MX_SCALE ? mx_blocks(K, scale_shift) : 1;
     DenseRoles roles{};
     roles.n = R;
     int64_t n_total = 0;
@@ -4127,9 +4282,20 @@ void dense_launch(
                       {"has_init", has_inits[r]}, {"wscale", wscales[r]}, {"runs", runs[r]}, {"bdesc", bdescs[r]}});
         check_run_tables(runs[r], bdescs[r], 1, K, "runs", "bdesc");
         const torch::Tensor& ws = wscales[r];
-        TORCH_CHECK(ws.dim() == 2 && ws.size(0) == 1 && ws.scalar_type() == torch::kFloat32
-                    && ws.is_contiguous(), "wscale must be fp32 [1, N]");
-        const int64_t N = ws.size(1);
+        if constexpr (MX_SCALE) {
+            TORCH_CHECK(ws.dim() == 2 && ws.size(1) == blocks && ws.scalar_type() == torch::kUInt8 &&
+                        ws.is_contiguous(), "mx_scale must be contiguous uint8 [N,K_blocks]");
+            p.role_mx_scale[r] = ws.data_ptr<uint8_t>();
+        } else {
+            TORCH_CHECK(ws.dim() == 2 && ws.size(0) == 1 && ws.scalar_type() == torch::kFloat32
+                        && ws.is_contiguous(), "wscale must be fp32 [1, N]");
+            roles.wscale[r] = f32_ptr(ws);
+        }
+        const int64_t N = ws.size(MX_SCALE ? 0 : 1);
+        if constexpr (MX_SCALE) {
+            TORCH_CHECK(N > 0 && N % DENSE_ROW_QUANTUM == 0 && (r + 1 < R || N == out.size(-1) - n_total),
+                        "mx_scale rows must match the dense output and be a multiple of ", DENSE_ROW_QUANTUM);
+        }
         // N-tail: the last block may hold fewer than BN rows.  The epilogue
         // stores and the split reduce write DENSE_ROW_QUANTUM columns at a
         // time, so N is a multiple of it and a store is wholly inside the role
@@ -4158,7 +4324,6 @@ void dense_launch(
         roles.table[r] = t.data_ptr();
         roles.init[r] = i32_ptr(inits[r]);
         roles.has_init[r] = i32_ptr(has_inits[r]);
-        roles.wscale[r] = f32_ptr(ws);
         roles.runs[r] = i32_ptr(runs[r]);
         roles.bdesc[r] = i32_ptr(bdescs[r]);
         n_total += N;
@@ -4184,9 +4349,9 @@ void dense_launch(
                     partial.size(1) == M && partial.size(2) == n_total && partial.size(3) == 2),
                     "two-term partial must have shape [S, M, N, 2]");
     }
+    TORCH_CHECK(!MX_SCALE || MX_HARDWARE_MMA || bm == BM, "sm_89/sm_90 MX requires bm=64");
     check_slot(2, slot_words, x, (int)bm);
 
-    Params p{};
     p.x = x.data_ptr();
     p.a_scale = fp8 ? f32_ptr(a_scale) : nullptr;
     p.words0 = roles.words[0];
@@ -4197,6 +4362,8 @@ void dense_launch(
     p.init1 = nullptr;
     p.has_init0 = roles.has_init[0];
     p.has_init1 = nullptr;
+    p.mx_scale0 = p.role_mx_scale[0];
+    p.mx_stride0 = n_total * blocks;
     p.wscale0 = roles.wscale[0];
     p.wscale1 = nullptr;
     p.runs0 = roles.runs[0];
@@ -4240,33 +4407,34 @@ void dense_launch(
     auto stream = at::cuda::getCurrentCUDAStream();
     const int g = (int)grid;
     if (k_split > 1) {
-        launch<FAMILY_FP8, 2, true, true, BM, T2>(p, g, stream);
+        launch<FAMILY_FP8, 2, true, true, BM, T2, MX_SCALE>(p, g, stream);
         if (reduce_grid) {
 #if TESSERA_ROUTED_FUSED_FP8
-            if constexpr (T2) dense_reduce_t2_kernel<<<reduce_grid, REDUCE_THREADS, 0, stream>>>(p);
+            if constexpr (T2) dense_reduce_t2_kernel<MX_SCALE><<<reduce_grid, REDUCE_THREADS, 0, stream>>>(p);
             else
 #endif
-            dense_reduce_kernel<FAMILY_FP8><<<reduce_grid, REDUCE_THREADS, 0, stream>>>(
+            dense_reduce_kernel<FAMILY_FP8, MX_SCALE><<<reduce_grid, REDUCE_THREADS, 0, stream>>>(
                 p.partial, p.a_scale, p.wscale0, reinterpret_cast<uint16_t*>(p.out), p.out_stride,
                 (int)k_split, M, n_total);
             C10_CUDA_KERNEL_LAUNCH_CHECK();
         }
     } else if (bm == BM) {
-        launch<FAMILY_FP8, 2, true, false, BM, T2>(p, g, stream);
-    } else if constexpr (has_width(FAMILY_FP8, FAMILY_MMA8, 2, BM_WIDE)) {
-        launch<FAMILY_FP8, 2, true, false, BM_WIDE, T2>(p, g, stream);
+        launch<FAMILY_FP8, 2, true, false, BM, T2, MX_SCALE>(p, g, stream);
+    } else if constexpr (has_width(FAMILY_FP8, FAMILY_MMA8, 2, BM_WIDE) && (!MX_SCALE || MX_HARDWARE_MMA)) {
+        launch<FAMILY_FP8, 2, true, false, BM_WIDE, T2, MX_SCALE>(p, g, stream);
     }
 }
 
 // One role, the split reduced after the launch: the entry every library has
 // published since the dense case entered (tessera#640 follow-up).
+template<bool MX_SCALE>
 void dense_forward(
-    bool fp8, torch::Tensor x, torch::Tensor a_scale,
+    int64_t scale_shift, bool fp8, torch::Tensor x, torch::Tensor a_scale,
     torch::Tensor words, torch::Tensor table, torch::Tensor init, torch::Tensor has_init,
     torch::Tensor wscale, torch::Tensor runs, torch::Tensor bdesc, int64_t tile_words,
     int64_t slot_words, torch::Tensor counter, int64_t k_split, torch::Tensor partial, torch::Tensor out, int64_t grid,
     int64_t bm) {
-    dense_launch(fp8, x, a_scale, c10::ArrayRef<torch::Tensor>(&words, 1),
+    dense_launch<false, MX_SCALE>(scale_shift, fp8, x, a_scale, c10::ArrayRef<torch::Tensor>(&words, 1),
                  c10::ArrayRef<torch::Tensor>(&table, 1), c10::ArrayRef<torch::Tensor>(&init, 1),
                  c10::ArrayRef<torch::Tensor>(&has_init, 1), c10::ArrayRef<torch::Tensor>(&wscale, 1),
                  c10::ArrayRef<torch::Tensor>(&runs, 1), c10::ArrayRef<torch::Tensor>(&bdesc, 1),
@@ -4284,16 +4452,29 @@ std::tuple<at::Tensor, at::Tensor> quantize_t2_packed(const at::Tensor& x, bool 
             at::empty({2, 0}, x.options().dtype(at::kFloat))};
 }
 
+// Instantiate CHANNEL T2 last at binding, as in the original library. With NVCC 13
+// the first entry in the cubin gets a different register schedule.
+template<class Planes>
 void dense_forward_roles_t2(
-    torch::Tensor x, torch::Tensor scale, std::vector<torch::Tensor> words, std::vector<torch::Tensor> tables,
+    torch::Tensor x, torch::Tensor scale, Planes words, Planes tables, Planes inits, Planes has_inits,
+    Planes wscales, Planes runs, Planes bdescs, int64_t tile_words, int64_t slot_words,
+    torch::Tensor counter, int64_t split, torch::Tensor partial, torch::Tensor out, int64_t grid,
+    int64_t bm, std::optional<torch::Tensor> executed, bool zero_counter) {
+    dense_launch<true, false>(-1, true, x, scale, words, tables, inits, has_inits, wscales, runs, bdescs, tile_words,
+                       slot_words, counter, split, partial, out, grid, bm,
+                       executed.value_or(torch::Tensor()), zero_counter);
+}
+#if TESSERA_ROUTED_FUSED_MMA8
+void dense_forward_t2_mx(
+    int64_t shift, torch::Tensor x, torch::Tensor scale, std::vector<torch::Tensor> words, std::vector<torch::Tensor> tables,
     std::vector<torch::Tensor> inits, std::vector<torch::Tensor> has_inits, std::vector<torch::Tensor> wscales,
     std::vector<torch::Tensor> runs, std::vector<torch::Tensor> bdescs, int64_t tile_words, int64_t slot_words,
     torch::Tensor counter, int64_t split, torch::Tensor partial, torch::Tensor out, int64_t grid,
     int64_t bm, std::optional<torch::Tensor> executed, bool zero_counter) {
-    dense_launch<true>(true, x, scale, words, tables, inits, has_inits, wscales, runs, bdescs, tile_words,
-                       slot_words, counter, split, partial, out, grid, bm,
-                       executed.value_or(torch::Tensor()), zero_counter);
+    dense_launch<true, true>(shift, true, x, scale, words, tables, inits, has_inits, wscales, runs, bdescs, tile_words,
+                             slot_words, counter, split, partial, out, grid, bm, executed.value_or(torch::Tensor()), zero_counter);
 }
+#endif
 #endif
 #else  // TESSERA_ROUTED_FUSED_FP4
 
@@ -4640,22 +4821,46 @@ void bind_fp4(pybind11::module_& m, const char* name, void (*entry)(int64_t, Arg
 }
 #endif
 
+#if !TESSERA_ROUTED_FUSED_FP4
+template<typename... Args>
+auto bind_channel(void (*entry)(int64_t, Args...)) {
+    return [entry](Args... args) { entry(-1, std::move(args)...); };
+}
+template<typename... Args>
+void bind_mx(pybind11::module_& m, const char* name, void (*entry)(int64_t, Args...)) {
+    m.def(name, [entry](Args... args, int64_t shift) {
+        entry(shift, std::move(args)...);
+    }, (static_cast<void>(sizeof(Args)), pybind11::arg())..., pybind11::arg("scale_shift"));
+}
+#endif
+
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("token_sum", &token_sum);
     m.def("token_sum_shared", &token_sum_shared);
     m.def("route_worklist", &route_worklist);
     m.attr("WORKLIST_EXPERTS_MAX") = WORKLIST_EXPERTS_MAX;
 #if !TESSERA_ROUTED_FUSED_FP4
-    m.def("routed_fused_forward", &routed_fused_forward);
-    m.def("dense_forward", &dense_forward);
-    m.def("dense_gather", &dense_gather);
+    m.def("routed_fused_forward", bind_channel(&routed_fused_forward<false>));
+    m.def("dense_forward", bind_channel(&dense_forward<false>));
+    m.def("dense_gather", bind_channel(&dense_gather<false>));
+#if TESSERA_ROUTED_FUSED_MMA8
+    bind_mx(m, "routed_fused_forward_mx", &routed_fused_forward<true>);
+    bind_mx(m, "routed_fused_forward_t2_mx", &routed_fused_forward<true, true>);
+    bind_mx(m, "dense_forward_mx", &dense_forward<true>);
+    bind_mx(m, "dense_forward_t2_mx", &dense_forward_t2_mx);
+    bind_mx(m, "dense_gather_mx", &dense_gather<true>);
+    m.attr("MX_SCALE_SUPPORTED") = true;
+    m.attr("MX_HARDWARE_MMA") = MX_HARDWARE_MMA;
+    m.attr("MX_MIN_SCALE_SHIFT") = MX_MIN_SCALE_SHIFT;
+    m.attr("MX_MAX_SCALE_SHIFT") = MX_MAX_SCALE_SHIFT;
+#endif
     m.def("dense_sb_group_size", [](int rows, int logical_rows, int row_bytes, int64_t weight_bytes, int l2_bytes) {
         TORCH_CHECK(rows >= 0 && logical_rows > 0 && row_bytes > 0 && weight_bytes >= 0, "invalid dense schedule dimensions");
         return dense_sb_group_size(rows, logical_rows, row_bytes, weight_bytes, l2_bytes);
     });
 #if TESSERA_ROUTED_FUSED_FP8
     m.attr("BM_T2") = BM / 2;
-    m.def("dense_forward_roles_t2", &dense_forward_roles_t2);
+    m.def("dense_forward_roles_t2", &dense_forward_roles_t2<std::vector<torch::Tensor>>);
     m.def("quantize_t2_packed", &quantize_t2_packed,
           pybind11::arg("x"), pybind11::arg("pad_zero_row") = false);
 #endif

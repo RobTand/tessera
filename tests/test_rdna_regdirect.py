@@ -156,6 +156,15 @@ def host_oracle(tmp_path_factory):
     return lib
 
 
+def test_native_ue8m0_bits(host_oracle):
+    from tessera.wire import mx_scales_from_plane
+
+    decode = host_oracle.rdna_mx_bits
+    decode.restype = ctypes.c_uint32
+    assert [decode(b) for b in range(255)] == mx_scales_from_plane(torch.arange(255, dtype=torch.uint8)).view(torch.int32).tolist()
+    assert decode(255) == 0x7fc00000
+
+
 def test_packed_windows_match_the_closed_form(host_oracle):
     report = ctypes.create_string_buffer(4096)
     assert host_oracle.rdna_window_checks(report, len(report)) == 0, report.value.decode()

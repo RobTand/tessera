@@ -31,6 +31,10 @@ struct LaunchShape {
     unsigned items, blocks;
 };
 
+TESSERA_RDNA_HD TESSERA_RDNA_INLINE float ue8m0_to_f32(uint8_t b) {
+    return __builtin_bit_cast(float, b == 0 ? 0x00400000u : b == 255 ? 0x7fc00000u : uint32_t(b) << 23);
+}
+
 TESSERA_RDNA_HD constexpr int lds_bytes(int window, int tables, bool gfx11, bool dump) {
     int bytes = tables << window;
     if (!gfx11 || dump) return bytes;

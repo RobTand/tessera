@@ -505,24 +505,76 @@ def _paired_k32_build_enabled(mma8: bool) -> bool:
 
 
 def _cflags(token: str, fp8: bool, mma8: bool = False, fp4: bool = False) -> list:
-    """A library's compile flags.  ``fp4`` is the E2M1 family's library
-    (``tessera.routed_fused_e2m1``): its define, and the architecture-specific
-    target its block-scaled FP4 instruction exists on.  The other libraries'
-    flags do not move."""
+    """Target the architecture-specific ISA only for libraries with block-scaled MMA."""
     from .serving.backend import offload_flags
 
     if fp4 and token not in E2M1_MMA_PLATFORMS:
         raise ValueError(f"E2M1 block-scaled mma.sync requires sm_120a or sm_121a, got {token}")
     if mma8 and platform_uses_fp16_e4m3_operands(token):
         raise ValueError(f"E4M3 MMA requires sm_{E4M3_MMA_MIN_SM} or later, got {token}")
+    mx_mma = mma8 and token in E2M1_MMA_PLATFORMS
     return ["-O3", "-lineinfo",
             f"-DTESSERA_ROUTED_FUSED_FP8={1 if fp8 else 0}",
             f"-DTESSERA_ROUTED_FUSED_MMA8={1 if mma8 else 0}",
             *([f"-D{ENV_MMA8_GATE_UP_B_PREFETCH}={MMA8_GATE_UP_B_PREFETCH}"] if mma8 else []),
             *([f"-D{ENV_MMA8_A_RING}={MMA8_A_RING}"] if mma8 else []),
+            *([f"-DTESSERA_ROUTED_FUSED_MX_MMA={int(mx_mma)}"] if mma8 else []),
             *(["-DTESSERA_ROUTED_FUSED_FP4=1"] if fp4 else []),
             *(["-DTESSERA_ROUTED_FUSED_PAIRED_K32=1"] if _paired_k32_build_enabled(mma8) else []),
-            *offload_flags(token, arch_specific=fp4)]
+            *offload_flags(token, arch_specific=fp4 or mx_mma)]
+
+
+def library_abi(token):
+    hardware = token in E2M1_MMA_PLATFORMS
+    return (("MX_SCALE_SUPPORTED", True), ("MX_HARDWARE_MMA", hardware),
+            ("MX_MIN_SCALE_SHIFT", 0 if hardware else 2), ("MX_MAX_SCALE_SHIFT", 3))
+
+
+def _mx_shift_for_width(cols, width):
+    if type(width) is not int or width not in (32, 64, 128, 256) or cols % width:
+        raise GrammarError(f"MX scale_group_k {width!r} must be 32, 64, 128 or 256 and divide {cols}")
+    return width.bit_length() - 6
+
+
+def mx_scale_shift(library, token, cols, width):
+    if library != "e4m3mma":
+        raise GrammarError(f"MX requires e4m3mma, got {library!r}")
+    shift = _mx_shift_for_width(cols, width)
+    if shift < dict(library_abi(token))["MX_MIN_SCALE_SHIFT"]:
+        raise GrammarError(f"{token} MX requires scale_group_k 128 or 256")
+    return shift
+
+
+def _mx_shift(scale, library, rows, cols, device, *, experts=None, width=None):
+    from .serving.backend import probed_platform_token
+
+    shape = (rows,) if experts is None else (experts, rows)
+    if (not isinstance(scale, torch.Tensor) or scale.dtype != torch.uint8 or not scale.is_contiguous()
+            or scale.is_neg() or scale.device != device
+            or scale.shape[:-1] != shape or not scale.shape[-1] or cols % scale.shape[-1]):
+        raise GrammarError(f"mx_scale must be contiguous uint8 {shape} + [K_blocks] on {device}")
+    group = cols // scale.shape[-1]
+    if width is not None and width != group:
+        raise GrammarError("mx_scale disagrees with scale_group_k")
+    return mx_scale_shift(library, probed_platform_token(device, torch), cols, group)
+
+
+def _weight_scale(bundle):
+    scale = getattr(bundle, "mx_scale_all", None)
+    return bundle.scale_all if scale is None else scale
+
+
+def _routed_width(module, scale, library, mode, tokens):
+    if scale.dtype == torch.uint8 and not module.MX_HARDWARE_MMA:
+        return BM
+    return superblock_rows(library, mode, tokens)
+
+
+def _routed_entry(module, scale, x):
+    if scale.dtype == torch.uint8:
+        width = x.shape[-1] // scale.shape[-1]
+        return module.routed_fused_forward_mx, (_mx_shift_for_width(x.shape[-1], width),)
+    return module.routed_fused_forward, ()
 
 
 def _probed_or_none(probe):
@@ -664,6 +716,11 @@ def _ext(library: str, *, device=None):
     if fp8 and getattr(lib, "BM_T2", None) != BM_T2:
         raise GrammarError(f"{module} must provide BM_T2={BM_T2}")
     if mma8:
+        from .serving.backend import platform_token
+
+        for name, want in library_abi(platform_token(device, torch)):
+            if getattr(lib, name, None) != want:
+                raise GrammarError(f"{module} must provide {name}={want!r}")
         actual = getattr(lib, "MMA8_GATE_UP_B_PREFETCH", None)
         if actual != bool(MMA8_GATE_UP_B_PREFETCH):
             raise GrammarError(
@@ -963,7 +1020,7 @@ def fused_routed_window_supported(gate, up, down) -> "str | None":
     14, one or two column-rate runs per expert (the two rates bracketing the
     stack's root, rates 1..8), the packer's column order (low-rate columns
     ascending, then high-rate ascending), with raw values through the dot
-    and FP32 row scales on the accumulator epilogue. One run table and one
+    and FP32 row scales in the epilogue or MX scales in the dot. One run table and one
     ``tile_words`` per class: the kernel takes a single tile stride for all
     experts in that class and for both gate and up. Unsupported classes
     refuse with this reason; there is no compact runtime substitute.
@@ -1014,8 +1071,17 @@ def fused_routed_window_supported(gate, up, down) -> "str | None":
         why = _run_stack_reason(name, b, e)
         if why is not None:
             return why
-        if b.scale_all.dtype != torch.float32 or tuple(b.scale_all.shape) != (e, b.rows):
+        if (mx := getattr(b, "mx_scale_all", None)) is not None:
+            if layout != "legacy":
+                return f"{name} MX requires legacy words"
+            try:
+                _mx_shift(mx, library_for_device(fam, b.device), b.rows, b.cols, b.device, experts=e)
+            except GrammarError as exc:
+                return f"{name} {exc}"
+        elif b.scale_all.dtype != torch.float32 or tuple(b.scale_all.shape) != (e, b.rows):
             return f"{name} scale_all must be fp32 [E, rows]"
+    if _weight_scale(gate).shape[2:] != _weight_scale(up).shape[2:]:
+        return "gate and up must use the same scale kind and scale_group_k"
     if gate.rows != up.rows or gate.rows != down.cols:
         return f"gate rows {gate.rows}, up rows {up.rows} and down cols {down.cols} disagree"
     if gate.cols != up.cols:
@@ -1097,8 +1163,8 @@ def grouped_class_view(bundle, start: int, end: int):
     if run_off[0] != 0 or run_off[-1] != runs.shape[0] or any(
             a >= b for a, b in zip(run_off, run_off[1:])):
         raise GrammarError("class run bounds contain a hole, overlap or empty expert")
-    width = widths[start]
-    if any(w != width for w in widths[start:end]):
+    word_stride = widths[start]
+    if any(w != word_stride for w in widths[start:end]):
         raise GrammarError("class words do not have one per-expert stride")
     w0 = word_off[start]
     r0, r1 = run_off[start], run_off[end]
@@ -1110,6 +1176,24 @@ def grouped_class_view(bundle, start: int, end: int):
         # A [1, 2^L] table is every expert's row (shared_tables, tessera#2560).
         whole = tensor is None or tensor.numel() == 0 or (name in ("table_all", "codes_all") and tensor.shape[0] == 1)
         changes[name] = tensor if whole else tensor[start:end]
+    if (mx := getattr(bundle, "mx_scale_all", None)) is not None:
+        widths = getattr(bundle, "expert_scale_group_ks", None)
+        if widths is None:
+            width = getattr(bundle, "scale_group_k", None)
+            if width is None and mx.numel():
+                width = e * bundle.rows * bundle.cols // mx.numel()
+            widths = (width,) * e
+        if len(widths) != e or len(set(widths[start:end])) != 1:
+            raise GrammarError(f"class [{start}, {end}) needs one valid MX scale_group_k")
+        lengths = [bundle.rows * (bundle.cols >> (5 + _mx_shift_for_width(bundle.cols, k))) for k in widths]
+        if (mx.dtype != torch.uint8 or mx.device != bundle.device or mx.is_neg() or not mx.is_contiguous()
+                or mx.numel() != sum(lengths) or (mx.ndim != 1 and (len(set(widths)) != 1 or
+                mx.shape not in ((e, lengths[0]), (e, bundle.rows, bundle.cols // widths[0]))))):
+            raise GrammarError("mx_scale_all must exactly cover the declared widths in contiguous uint8 storage")
+        changes["mx_scale_all"] = mx.view(-1).narrow(0, sum(lengths[:start]), count * lengths[start]).view(
+            count, bundle.rows, -1)
+        if getattr(bundle, "expert_scale_group_ks", None) is not None:
+            changes["expert_scale_group_ks"] = widths[start:end]
     if (halves := getattr(bundle, "expert_halves", None)) is not None:
         plane = bundle.scale_plane_all
         if (len(halves) != e or any(scale_group_reason(bundle.cols, k) for k in halves)
@@ -1123,9 +1207,9 @@ def grouped_class_view(bundle, start: int, end: int):
         narrow = plane.view(-1).narrow(0, offsets[start], offsets[end] - offsets[start])
         changes.update(scale_plane_all=narrow.view(count, -1), half=halves[start], expert_halves=None)
     return dataclasses.replace(bundle, **changes, experts=count,
-        words_all=words.narrow(0, w0, width * count).view(count, width),
+        words_all=words.narrow(0, w0, word_stride * count).view(count, word_stride),
         runs_all=runs.narrow(0, r0, r1 - r0),
-        word_off=torch.arange(count, device=bundle.device, dtype=bundle.word_off.dtype) * width,
+        word_off=torch.arange(count, device=bundle.device, dtype=bundle.word_off.dtype) * word_stride,
         run_off=bundle.run_off[start:end + 1] - r0)
 
 
@@ -1193,7 +1277,7 @@ class _LutClassKernel(RoutedWindowKernel):
     def work_shape(self, mode, tokens, index, parameters):
         down = mode == 2
         projection = 3 * index + (2 if down else 0)
-        bm = superblock_rows(self.library, mode, tokens)
+        bm = _routed_width(self.module, parameters["wscales"][projection], self.library, mode, tokens)
         units = parameters["wscales"][projection].shape[1] // (BN if down else HALF)
         return bm, units
 
@@ -1213,7 +1297,8 @@ class _LutClassKernel(RoutedWindowKernel):
         p1 = p0 if down else p0 + 1
         p = parameters
         device = x.device.index if x.device.index is not None else torch.cuda.current_device()
-        self.module.routed_fused_forward(mode, self.library != "value", x,
+        launch, extra = _routed_entry(self.module, p["wscales"][p0], x)
+        launch(mode, self.library != "value", x,
             a_scale if a_scale is not None else empty_scale,
             p["words"][p0], p["words"][p1], p["tables"][p0], p["tables"][p1],
             p["inits"][p0], p["inits"][p1], p["has_inits"][p0], p["has_inits"][p1],
@@ -1222,7 +1307,7 @@ class _LutClassKernel(RoutedWindowKernel):
             p["tile_words"][2 * index + projection], p["slot_words"][2 * index + projection],
             p["piece_major"], routing.offsets[start:end + 1], routing.flat_sorted, routing.rw_sorted,
             prefix[start:end + 1], counter, routing.top_k, a_row_mode, mul_weight, limit,
-            out, _sm_count(device), bm)
+            out, _sm_count(device), bm, *extra)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1249,8 +1334,12 @@ class _UniformWindowKernel:
     slot_words_down: int
     piece_major: bool
 
+    def width(self, mode, tokens):
+        scale = _weight_scale((self.down if mode == 2 else self.gate).bundle)
+        return _routed_width(self.module, scale, self.library, mode, tokens)
+
     def routing(self, expert_ids, routing_weights, modes=(0, 2)):
-        widths = tuple(dict.fromkeys(superblock_rows(self.library, mode, expert_ids.shape[0]) for mode in modes))
+        widths = tuple(dict.fromkeys(self.width(mode, expert_ids.shape[0]) for mode in modes))
         return _routing_tables(expert_ids, routing_weights, self.down.bundle.experts,
                                self.down.bundle.device, widths, lambda: self.module)
 
@@ -1265,17 +1354,19 @@ class _UniformWindowKernel:
             p0, p1 = self.gate, self.up
             tile_words, slot_words = self.tile_words_gate_up, self.slot_words_gate_up
         counter = routing.claim(1 if mode == 2 else 0)
-        bm = superblock_rows(self.library, mode, routing.tokens)
+        bm = self.width(mode, routing.tokens)
         device = x.device.index if x.device.index is not None else torch.cuda.current_device()
         b0, b1 = p0.bundle, p1.bundle
-        self.module.routed_fused_forward(mode, self.library != "value", x,
+        scale = _weight_scale(b0)
+        launch, extra = _routed_entry(self.module, scale, x)
+        launch(mode, self.library != "value", x,
             a_scale if a_scale is not None else self.empty,
             p0.words, p1.words, p0.table, p1.table,
             b0.init_all, b1.init_all, b0.has_init, b1.has_init,
-            b0.scale_all, b1.scale_all, p0.runs, p1.runs, p0.bdesc, p1.bdesc,
+            scale, _weight_scale(b1), p0.runs, p1.runs, p0.bdesc, p1.bdesc,
             tile_words, slot_words, self.piece_major,
             routing.offsets, routing.flat_sorted, routing.rw_sorted, routing.superblocks(bm),
-            counter, routing.top_k, a_row_mode, mul_weight, limit, out, _sm_count(device), bm)
+            counter, routing.top_k, a_row_mode, mul_weight, limit, out, _sm_count(device), bm, *extra)
 
     def forward(self, x, expert_ids, routing_weights, *, input_weight, limit, shared):
         tokens = expert_ids.shape[0]
@@ -1346,6 +1437,10 @@ class FusedRoutedWindowMoE:
                                ("down", d, desc["q256"]["w2"][0])):
                 _profile_schedule(b, q, role)
             views.append((desc, g, u, d))
+        for b in (gate, up, down):
+            if (mx := getattr(b, "mx_scale_all", None)) is not None:
+                from .wire import require_legal_scale_base
+                require_legal_scale_base(mx, "routed MX scale")
         # Build at load. There is no compact substitute or late-forward build.
         module = load_for_device(down.device, _ext, library)
         raw = [compose_table(b, library) for b in (gate, up, down)]
@@ -1371,8 +1466,9 @@ class FusedRoutedWindowMoE:
                 "tables": ("table_gate", "table_up", "table_down"),
                 "runs": ("runs_gate", "runs_up", "runs_down"),
                 "bdescs": ("bdesc_gate", "bdesc_up", "bdesc_down")}.items()}
-        for name, field in (("inits", "init_all"), ("has_inits", "has_init"), ("wscales", "scale_all")):
+        for name, field in (("inits", "init_all"), ("has_inits", "has_init")):
             operands[name] = [getattr(b, field) for c in classes for b in (c.gate, c.up, c.down)]
+        operands["wscales"] = [_weight_scale(b) for c in classes for b in (c.gate, c.up, c.down)]
         operands.update(starts=[c.start for c in classes], ends=[c.end for c in classes],
             tile_words=[v for c in classes for v in (c.tile_words_gate_up, c.tile_words_down)],
             slot_words=[v for c in classes for v in (c.slot_words_gate_up, c.slot_words_down)],
@@ -1567,8 +1663,8 @@ def fused_dense_window_supported(bundle, *, two_term: bool = False, prequantized
     Triton dense GEMM runs).  The kernel reads the routed lane's wire shape --
     one or two column-rate runs (the two bracketing the root, at rates up to
     the family's :data:`DENSE_RATE_MAX`: 14 on the value family, 8 on E4M3),
-    window bits 14, the packer's column order, and the row scale on the fp32
-    accumulator after the dot on both families -- plus the dense tile:
+    window bits 14, the packer's column order, and a row scale after the dot
+    or an MX scale per block on E4M3 MMA -- plus the dense tile:
     rows a multiple of ``DENSE_ROW_QUANTUM`` (one 128-column B block per item,
     the last one partial when 128 does not divide the rows) and columns a
     multiple of 32 and at least 128.  A role outside it keeps
@@ -1619,7 +1715,12 @@ def fused_dense_window_supported(bundle, *, two_term: bool = False, prequantized
         return why
     if bundle.init_perm.dtype != torch.int32 or bundle.init_perm.numel() != cols:
         return "init_perm must be int32 [cols]"
-    if bundle.scale.dtype != torch.float32 or bundle.scale.numel() != rows:
+    if (mx := getattr(bundle, "mx_scale", None)) is not None:
+        try:
+            _mx_shift(mx, library, rows, cols, bundle.device, width=getattr(bundle, "scale_group_k", None))
+        except GrammarError as exc:
+            return str(exc)
+    elif bundle.scale.dtype != torch.float32 or bundle.scale.numel() != rows:
         return "scale must be fp32 [rows]"
     if fam == "value":
         if bundle.table.dtype != torch.bfloat16 or bundle.table.numel() != TABLE_ENTRIES:
@@ -1659,7 +1760,7 @@ class FusedDenseWindowRole:
     Sole retained tensor owner on ``LANE_FUSED`` (Triton-only planes ``table``,
     ``codes``, ``native``, ``runs`` and ``perm`` are retired once this role is
     built): ``words``/``init``/``wscale`` carry the packed stream, permuted
-    start state and per-row fp32 scale; ``table16`` is the composed table the
+    start state and the FP32 row scales or UE8M0 block scales. ``table16`` is the composed table the
     role's library reads (the 16-bit table, 32 KB, or on the E4M3 instruction
     the uint8 E4M3 bytes, 16 KB) -- its dtype names the library (:attr:`library`);
     ``has_init`` is the one int32 flag the kernel reads per expert; ``runs`` is
@@ -1675,7 +1776,7 @@ class FusedDenseWindowRole:
     table16: torch.Tensor     # int16 [1, 2^L] or uint8 [1, 2^L] (e4m3mma)
     init: torch.Tensor        # int32 [1, K]
     has_init: torch.Tensor    # int32 [1]
-    wscale: torch.Tensor      # fp32 [1, N]
+    wscale: torch.Tensor      # FP32 [1,N] or UE8M0 [N,K_blocks]
     runs: torch.Tensor        # int32 [1, 8]
     bdesc: torch.Tensor       # int32 [1, K / 32, BDESC_INTS]
     tile_words: int
@@ -1686,9 +1787,13 @@ class FusedDenseWindowRole:
         return self.family == "e4m3"
 
     @property
+    def mx_scale(self):
+        return self.wscale if self.wscale.dtype == torch.uint8 else None
+
+    @property
     def scale(self) -> torch.Tensor:
-        """Per-row fp32 scale ``[rows]`` (view of ``wscale``)."""
-        return self.wscale.reshape(-1)
+        """The role's scale plane in wire order."""
+        return self.wscale if self.mx_scale is not None else self.wscale.reshape(-1)
 
     @property
     def library(self) -> str:
@@ -1701,8 +1806,8 @@ class FusedDenseWindowRole:
         return self.family
 
     def with_unit_scale(self) -> "FusedDenseWindowRole":
-        """This role with a unit fp32 row scale, for exact identity-matrix decoding."""
-        return dataclasses.replace(self, wscale=torch.ones_like(self.wscale))
+        """Use identity scales for exact identity-matrix decoding."""
+        return dataclasses.replace(self, wscale=torch.full_like(self.wscale, 127 if self.mx_scale is not None else 1))
 
     def __call__(self, x: torch.Tensor, a_scale: "torch.Tensor | None" = None,
                  out: "torch.Tensor | None" = None) -> torch.Tensor:
@@ -1741,12 +1846,18 @@ def prepare_dense_role(bundle, *, two_term: bool = False, prequantized: bool = F
     cols = int(bundle.cols)
     pair, why = run_pair(bundle.runs, cols, rate_max=DENSE_RATE_MAX[bundle.family])
     assert pair is not None, why              # the predicate above admitted it
+    scale = getattr(bundle, "mx_scale", None)
+    if scale is not None:
+        from .wire import require_legal_scale_base
+        require_legal_scale_base(scale, "dense MX scale")
+    else:
+        scale = bundle.scale.reshape(1, -1)
     return FusedDenseWindowRole(
         family=bundle.family, rows=int(bundle.rows), cols=cols,
         words=bundle.words.reshape(1, -1), table16=compose_dense_table(bundle, library),
         init=bundle.init_perm.reshape(1, -1),
         has_init=torch.tensor([1 if bundle.has_init else 0], dtype=torch.int32, device=device),
-        wscale=bundle.scale.reshape(1, -1),
+        wscale=scale,
         runs=pair.reshape(1, 8), bdesc=block_desc(bundle.perm, int(pair[2]), cols),
         tile_words=pair_tile_words(pair), slot_words=slot_words_for_pair(pair))
 
@@ -1839,19 +1950,34 @@ def dense_forward(role: FusedDenseWindowRole, x: torch.Tensor, a_scale: "torch.T
     _dense_forward(role, x, a_scale, out, slot, zeroed=zeroed)
 
 
+def _dense_mx(role, device):
+    if getattr(role, "mx_scale", None) is None:
+        return ()
+    if role.family != "e4m3":
+        raise GrammarError("MX requires the e4m3mma library")
+    return (_mx_shift(role.mx_scale, role.library, role.rows, role.cols, device),)
+
+
+def _dense_geometry(role, m, sms, out, mx, *, two_term=False):
+    # Price one full tile for MX. The accumulation order must not depend on batch size.
+    priced = (BM_T2 if two_term else BM) if mx else m
+    split = dense_k_split(priced, role.rows, role.cols, sms, tile_words=role.tile_words,
+                          two_term=two_term, library=role.library)
+    if split > 1 and out.stride(0) % 4:
+        split = 1
+    bm = BM if split > 1 or mx else superblock_rows(role.library, 2, m, dense=True, two_term=two_term)
+    return split, bm
+
+
 def _dense_forward(role, x, a_scale, out, slot, *, zeroed):
+    mx = _dense_mx(role, x.device)
     m = int(x.shape[0])
     if m == 0:
         return
     lib = load_for_device(x.device, _ext, role.library)
     index = x.device.index if x.device.index is not None else torch.cuda.current_device()
     sms = _sm_count(index)
-    s = dense_k_split(m, role.rows, role.cols, sms, tile_words=role.tile_words, library=role.library)
-    if s > 1 and out.stride(0) % 4 != 0:
-        # The split path's reduce stores four bf16 (uint2) per thread at
-        # 4-aligned columns; a row stride that is only even would misalign
-        # them, so such a view takes the unsplit path.
-        s = 1
+    s, bm = _dense_geometry(role, m, sms, out, mx)
     # One zero-size fp32 placeholder stands for whichever of the split
     # workspace and ``a_scale`` the launch does not read (an unsplit launch
     # reads no workspace, the value family no ``a_scale``).
@@ -1859,14 +1985,12 @@ def _dense_forward(role, x, a_scale, out, slot, *, zeroed):
     partial = torch.empty((s, m, role.rows), dtype=torch.float32, device=x.device) if s > 1 else empty
     if not zeroed:
         slot.zero_()
-    # The wide superblock only where K is not split: the library takes a split
-    # at 64-route superblocks only.
-    bm = superblock_rows(role.library, 2, m, dense=True) if s == 1 else BM
-    lib.dense_forward(
+    launch = lib.dense_forward_mx if mx else lib.dense_forward
+    launch(
         bool(role.fp8), x, a_scale if a_scale is not None else empty,
         role.words, role.table16, role.init, role.has_init, role.wscale,
         role.runs, role.bdesc, int(role.tile_words), int(role.slot_words), slot, int(s), partial, out, sms,
-        int(bm))
+        int(bm), *mx)
 
 
 def dense_forward_roles_t2(roles, x, a_scale, out, *, executed=None):
@@ -1888,6 +2012,7 @@ def _dense_roles(roles, x, a_scale, out, *, counter_slot=None, zeroed=False, exe
     for role in roles:
         if not role.fp8 or (role.library, role.cols) != (first.library, first.cols):
             raise ValueError("dense_forward_roles_t2 takes roles of one E4M3 library and one input width")
+    shifts = [_dense_mx(role, x.device) for role in roles]
     lib = load_for_device(x.device, _ext, first.library)
     if x.ndim != 3 or x.shape[0] != 2 or x.shape[2] != first.cols:
         raise ValueError(f"expected E4M3 codes [2, M, {first.cols}]")
@@ -1900,18 +2025,16 @@ def _dense_roles(roles, x, a_scale, out, *, counter_slot=None, zeroed=False, exe
     sms = _sm_count(index)
     offset = 0
     for i, role in enumerate(roles):
-        s = dense_k_split(m, role.rows, role.cols, sms, tile_words=role.tile_words, two_term=True,
-                          library=role.library)
-        if s > 1 and out.stride(0) % 4 != 0:
-            s = 1                     # the reduce kernel stores uint2 at 4-aligned columns
-        bm = superblock_rows(first.library, 2, m, dense=True, two_term=True) if s == 1 else BM
+        mx = shifts[i]
+        s, bm = _dense_geometry(role, m, sms, out, mx, two_term=True)
         counter = counter_slot
         if counter is None:
             counter = torch.empty((1,), dtype=torch.int32, device=x.device)
         partial = (torch.empty((s, m, role.rows, 2), dtype=torch.float32, device=x.device) if s > 1
                    else x.new_empty(0, dtype=torch.float32))
-        lib.dense_forward_roles_t2(
+        launch = lib.dense_forward_t2_mx if mx else lib.dense_forward_roles_t2
+        launch(
             x, a_scale, [role.words], [role.table16], [role.init], [role.has_init], [role.wscale], [role.runs],
             [role.bdesc], int(role.tile_words), int(role.slot_words), counter, int(s), partial,
-            out.narrow(1, offset, role.rows), sms, int(bm), executed if i == 0 else None, not zeroed)
+            out.narrow(1, offset, role.rows), sms, int(bm), executed if i == 0 else None, not zeroed, *mx)
         offset += role.rows
