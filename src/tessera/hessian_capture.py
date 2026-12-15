@@ -751,16 +751,20 @@ class ReferenceHessians(Mapping):
                                  math.isfinite(float(max_abs)))
                 if not valid_max_abs:
                     raise GrammarError(f'{name}: canonical H source max_abs differs from census or is invalid')
+                # Plain dense CPU tensors with no grad: a graph on H would keep
+                # the mapped source alive through the clone (#3166).
                 for tensor, shape in ((H, [columns,columns]), (X,[rows,columns])):
-                    if (not isinstance(tensor, torch.Tensor) or tensor.dtype != torch.float32 or
+                    if (type(tensor) is not torch.Tensor or tensor.layout is not torch.strided or
+                            tensor.is_nested or tensor.device.type != 'cpu' or tensor.requires_grad or
+                            tensor.dtype != torch.float32 or
                             list(tensor.shape) != shape or not tensor.is_contiguous() or
                             tensor.storage_offset()*4+tensor.numel()*4 > tensor.untyped_storage().nbytes()):
-                        raise GrammarError(f'{name}: canonical H source geometry or precision changed')
+                        raise GrammarError(f'{name}: canonical H source tensor kind, geometry or precision changed')
                 storages = {t.untyped_storage().data_ptr():t.untyped_storage().nbytes() for t in (H,X)}
                 if sum(storages.values()) > 4*(columns**2+rows*columns):
                     raise GrammarError(f'{name}: canonical H source storage exceeds its geometry')
                 # Detach the returned H from the source mapping before page release.
-                result = H.clone()
+                result = H.detach().clone()
                 if tensor_identity(result) != expected:
                     raise GrammarError(f'{name}: consumed Hessian tensor differs from its commitment')
                 _require_hessian_values(name, result, count, 'consumed')

@@ -522,6 +522,69 @@ def test_verify_digests_refuses_an_unconsumed_byte_a_default_load_accepts(kind, 
         assert owner.receipt()['verified_units'] == []
 
 
+def _resave(path, edit):
+    """Load a canonical ``.pt``, edit its payload and save it in place.
+
+    The archive digest moves; H's commitment still binds the values."""
+    payload = torch.load(path, weights_only=True)
+    edit(payload)
+    torch.save(payload, path)
+
+
+def _mapped(monkeypatch):
+    """Weak references to every H that a load maps."""
+    import weakref
+    mapped, load = [], torch.load
+
+    def observed(*args, **kwargs):
+        payload = load(*args, **kwargs)
+        if isinstance(payload, dict) and isinstance(payload.get('hessian'), torch.Tensor):
+            mapped.append(weakref.ref(payload['hessian']))
+        return payload
+
+    monkeypatch.setattr(torch, 'load', observed)
+    return mapped
+
+
+@pytest.mark.parametrize('edit', [
+    lambda p: p['hessian'].requires_grad_(),
+    lambda p: p.update(hessian=torch.nn.Parameter(p['hessian'])),
+    lambda p: p['inputs'].requires_grad_(),
+    lambda p: p.update(hessian=p['hessian'].to_sparse()),
+], ids=['h-requires-grad', 'h-parameter', 'x-requires-grad', 'h-sparse'])
+def test_a_noncanonical_archive_tensor_is_refused_and_its_mapping_released(reference, monkeypatch, edit):
+    """#3166 R1: with no archive digest, an archive whose H keeps its values
+    but requires grad passed the H commitment, and ``H.clone()`` kept the
+    mapped source alive through autograd.  A canonical archive holds plain
+    dense CPU tensors with no grad; any other tensor is refused by name, and
+    no mapped tensor outlives the call.  ``h-sparse`` is a control: it was
+    already refused by name, under the older message."""
+    import gc
+    handoff, _, _, canonical, _ = reference
+    _resave(canonical.parent/'inputs/a.pt', edit)
+    mapped = _mapped(monkeypatch)
+    with ReferenceHessians(handoff, canonical_capture=CANONICAL_CAPTURE) as owner:
+        with pytest.raises(GrammarError, match='^a: canonical H source tensor kind, geometry or precision'):
+            owner['a']
+        receipt = owner.receipt()
+        assert receipt['verified_units'] == [] and receipt['live_payloads'] == 0
+    gc.collect()
+    assert len(mapped) == 1 and mapped[0]() is None
+
+
+def test_a_plain_archive_returns_a_graph_free_h_and_releases_its_mapping(reference, monkeypatch):
+    """The positive control for the refusal above."""
+    import gc
+    handoff, _, H, *_ = reference
+    mapped = _mapped(monkeypatch)
+    with ReferenceHessians(handoff, canonical_capture=CANONICAL_CAPTURE) as owner:
+        returned = owner['a']
+    gc.collect()
+    torch.testing.assert_close(returned, H['a'], rtol=0, atol=0)
+    assert returned.grad_fn is None and not returned.requires_grad
+    assert len(mapped) == 1 and mapped[0]() is None
+
+
 @pytest.mark.parametrize('edit', [
     lambda p:p.update(capture_sha256='0'*64),
     lambda p:p['rows'][0].update(capture_sha256='0'*64),
