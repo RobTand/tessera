@@ -209,7 +209,7 @@ from tessera.stock import (  # noqa: E402
 from tessera.shared_alphabet import SIDECAR_NAME, checkpoint_sidecar, stored_unit  # noqa: E402
 from tessera.unit_artifact import parse_unit_artifact  # noqa: E402
 from tessera.unit_codec import parse_unit_metadata, served_table_sha256  # noqa: E402
-from tessera.checkpoint_identity import read_serving_manifest, sha256_files, unique_json_pairs  # noqa: E402
+from tessera.checkpoint_identity import read_serving_manifest, unique_json_pairs  # noqa: E402
 from tessera.resident_pricing import dense_fused_roles_eligible, mx_scale_bytes, pricing_backend  # noqa: E402
 from tessera.manifest import ScalePlaneKind  # noqa: E402
 from tessera.serving_parts import (  # noqa: E402
@@ -246,6 +246,62 @@ def save_serving_shard(payload: dict, destination: Path) -> None:
         staging.replace(destination)
     finally:
         staging.unlink(missing_ok=True)
+
+
+class AsyncShardWriter:
+    """Publish shards with ``save_serving_shard`` on one worker thread (tessera#3157).
+
+    The shard loop hands each finished payload to :meth:`submit` and goes on to
+    the next shard's intake and encode while this one serializes and flushes.
+    At most ``max_in_flight`` payloads are held: a further submit waits for the
+    oldest write, and the worker drops each payload as soon as it is written.
+    A failed write raises from the next :meth:`submit` and from :meth:`flush`,
+    so nothing that names the shards is written after it; leaving the block on
+    an error cancels the writes not yet started. :attr:`written` maps each
+    destination to ``(bytes, sha256)``, the sha256 taken once, on the worker,
+    from the file just published, and ``None`` unless ``sha256`` asks for it.
+    """
+
+    def __init__(self, *, max_in_flight=2, sha256=False):
+        from collections import deque
+        from concurrent.futures import ThreadPoolExecutor
+
+        self._pool = ThreadPoolExecutor(1, thread_name_prefix="shard-writer")
+        self._pending = deque()
+        self._max = max_in_flight
+        self._sha256 = sha256
+        self.written = {}
+
+    def _write(self, held, destination):
+        save_serving_shard(held.pop(), destination)
+        return destination.stat().st_size, sha256_file(destination) if self._sha256 else None
+
+    def _collect(self):
+        destination, future = self._pending.popleft()
+        self.written[destination] = future.result()
+
+    def submit(self, payload: dict, destination: Path) -> None:
+        """Write ``payload``, which the caller hands over and no longer touches, to ``destination``."""
+        while self._pending and (len(self._pending) >= self._max or self._pending[0][1].done()):
+            self._collect()
+        self._pending.append((destination, self._pool.submit(self._write, [payload], destination)))
+
+    def flush(self) -> dict:
+        """Wait for every write and return :attr:`written`; raise the first failed write."""
+        while self._pending:
+            self._collect()
+        return self.written
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, kind, value, traceback):
+        try:
+            if kind is None:
+                self.flush()
+        finally:
+            self._pool.shutdown(wait=True, cancel_futures=True)
+        return False
 
 
 #: GLM writes descriptive names; LFM writes shard ids. The shared scheme
@@ -4845,6 +4901,9 @@ def _main(resources):
     encode_batch_observed: list[int] = []
     # sha256 hex -> table, one entry per distinct table the stripped wires name.
     shared_tables = {}
+    # Shards publish behind the loop, and a part's output digests are taken
+    # there, once each (tessera#3157).
+    shard_writer = resources.enter_context(AsyncShardWriter(sha256=partition_record is not None))
     for shard, names in sorted(shards.items()):
         shard_payload: dict[str, torch.Tensor] = {}
         twin_payload: dict[str, torch.Tensor] = {}
@@ -5228,12 +5287,15 @@ def _main(resources):
             if folder is not None and not payload and (folder / shard).exists():
                 raise SystemExit(f"existing checkpoint shard {folder / shard} has no output tensors")
             if folder is not None and payload:
-                save_serving_shard(payload, folder / shard)
                 weight_map.update(dict.fromkeys(payload, shard))
                 prefix = "twin " if folder == twin else ""
-                print(f"wrote {prefix}{shard}: {len(payload)} tensors", flush=True)
+                print(f"writing {prefix}{shard}: {len(payload)} tensors", flush=True)
+                shard_writer.submit(payload, folder / shard)
+        # The writer holds the payloads alone, so each is freed once written.
+        del shard_payload, twin_payload, payload
         if verified is not None:
             verified.finish(shard)
+    written = shard_writer.flush()
     if intake is not None:
         if intake.taken != len(intake.tasks):
             raise SystemExit(f"cached intake took {intake.taken} of {len(intake.tasks)} planned cached units")
@@ -5563,8 +5625,7 @@ def _main(resources):
     if args.target_platform is not None:
         manifest["target_platform"] = args.target_platform
     if partition_record is not None:
-        partition_record["output_sha256"] = dict(zip(output_shards, sha256_files(
-            [args.out / shard for shard in output_shards])))
+        partition_record["output_sha256"] = {shard: written[args.out / shard][1] for shard in output_shards}
         if cached_units is not None:
             # Beside ``identity``, not inside it: the merge compares identity,
             # and parts whose H identity was established two ways carry the
