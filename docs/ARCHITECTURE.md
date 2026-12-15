@@ -5437,10 +5437,12 @@ exactly as before.
 - **Limits of size mode.** A size stamp does not detect a same-size rewrite of a
   source or output shard. It also does not detect two checkpoints with the
   same config, tokenizer, inventory and shard sizes, such as a fine-tune and
-  its base. The sha256 release mode is the proof of content.
+  its base. A cache bound by size does not detect a changed weight value, or a
+  changed plain-mapping H under the same capture provenance. The sha256 release
+  mode is the proof of content.
 - **Writes and wires.** `save_serving_shard` runs on one worker thread
-  (`AsyncShardWriter`). The writer holds at most two payloads and drops each
-  payload when it has written it. A failed write raises at the next submit and
+  (`AsyncShardWriter`). The writer holds at most two submitted payloads, beside
+  the one the loop is building, and drops each payload when it has written it. A failed write raises at the next submit and
   at the flush, and the shard loop flushes before it reads an output size or
   writes the index or a manifest. `shared_alphabet.strip_shared_alphabet`
   passes a view of the region, not a copy, and hashes the stripped region once
