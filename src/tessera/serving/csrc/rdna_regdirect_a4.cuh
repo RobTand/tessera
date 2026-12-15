@@ -27,6 +27,29 @@ using tessera::rdna::valid_canonical_parts;
 using tessera::rdna::valid_producer_grid;
 using tessera::rdna::work_range;
 
+// Each word holds all four quartets in one 64-byte line.
+struct ReadPosition {
+    int word, shift;
+    bool need_before, use_seed;
+};
+
+template<int L, int R>
+TESSERA_RDNA_HD constexpr ReadPosition position(int pair, int quartet) {
+    const int bit = (pair + 1) * R - 1, available = 1 + (bit & 31);
+    return {16 * (bit / 32) + 4 * quartet, 32 - available,
+            available < L, available < L && bit < 32};
+}
+
+template<int L>
+TESSERA_RDNA_HD constexpr ReadPosition run_position(int r, int pair, int quartet) {
+    #define POSITION(R) case R: return position<L, R>(pair, quartet)
+    switch (r) {
+        POSITION(1); POSITION(2); POSITION(3); POSITION(4);
+        POSITION(5); POSITION(6); POSITION(7); default: return position<L, 8>(pair, quartet);
+    }
+    #undef POSITION
+}
+
 // V_PERM_B32 for selector bytes 0..7: byte i of the result is byte sel[i] of {hi, lo}.
 TESSERA_RDNA_HD inline uint32_t byte_perm(uint32_t hi, uint32_t lo, uint32_t sel) {
 #if defined(__HIP_DEVICE_COMPILE__)
@@ -135,18 +158,18 @@ TESSERA_RDNA_HD constexpr unsigned table_bytes(int window, int table_count) {
 
 constexpr unsigned scale_table_bytes = 256 * sizeof(uint16_t);
 
-TESSERA_RDNA_HD constexpr bool has_scale_table(int window, int table_count, int mt, bool dump) {
-    return !dump && (table_bytes(window, table_count) <= 8192 || (table_count == 1 && mt == 4));
+TESSERA_RDNA_HD constexpr bool has_scale_table(int window, int table_count, int mt, bool dump, bool bf16_act = false) {
+    return !bf16_act && !dump && (table_bytes(window, table_count) <= 8192 || (table_count == 1 && mt == 4));
 }
 
-TESSERA_RDNA_HD constexpr unsigned dynamic_lds_bytes(int window, int table_count, int mt, bool dump) {
-    return table_bytes(window, table_count) + (has_scale_table(window, table_count, mt, dump) ? scale_table_bytes : 0);
+TESSERA_RDNA_HD constexpr unsigned dynamic_lds_bytes(int window, int table_count, int mt, bool dump, bool bf16_act = false) {
+    return table_bytes(window, table_count) + (has_scale_table(window, table_count, mt, dump, bf16_act) ? scale_table_bytes : 0);
 }
 
 template<class Occupancy>
 inline LaunchShape launch_shape(int rows, int routes, int experts, int p, int groups, int routed_bm,
                                 bool dump, int wgps, int window, int table_count, bool gfx11,
-                                Occupancy active_blocks_per_wgp) {
+                                Occupancy active_blocks_per_wgp, bool bf16_act = false) {
     const int row_tiles = (rows - 1) / 64 + 1;
     // Eager routing offers bm when peak > bm / 2: a half-width tile cannot hold that expert.
     int mt = m_tiles(routes, p, routed_bm, dump);
@@ -154,7 +177,7 @@ inline LaunchShape launch_shape(int rows, int routes, int experts, int p, int gr
     constexpr int simds_per_wgp = 4;
     const int saturation = simds_per_wgp * wgps;
     if (!routed_bm && mt == 4 && ((int64_t(routes) + 63) / 64) * row_tiles < saturation) mt = 2;
-    const int lds_bytes = int(dynamic_lds_bytes(window, table_count, mt, dump));
+    const int lds_bytes = int(dynamic_lds_bytes(window, table_count, mt, dump, bf16_act));
     const int bm = 16 * mt;
     const int64_t minimum = (int64_t(routes) + bm - 1) / bm;
     int active = routes < experts ? routes : experts;

@@ -2,10 +2,9 @@
 
 Every routed scheme declares storage-to-global expert IDs and a contiguous class
 partition. Load callbacks place storage-named projection wires directly into the
-exact packed axes. The plugin constructs one inverse on the load device and
-remaps the router's IDs once without changing top-k positions, weights or EP's
-expert_map. The native class adapter owns the existing quantization, SwiGLU,
-route boundary and fixed-order token sum.
+local packed axes. The plugin maps global router IDs to local storage.
+The runtime owns the expert map. The native class adapter owns quantization,
+SwiGLU and the token sum for each batch it receives.
 
 There is one routed WINDOW execution path, not a materializing compatibility
 reader. Standalone CPU materialization helpers remain reference/measurement
@@ -21,10 +20,11 @@ import torch
 
 from ..activation_operators import FP8_T2, require_full_activation_k
 from ..errors import GrammarError
-from ..expert_classes import storage_expert_ids
+from ..expert_classes import inverse_expert_ids
+from ..expert_parallel import ep_declared_slots, ep_map_from_layer, ep_slice_expert_classes, require_ep_rank
 from ..moe_execution import ResearchSelectedMoeConfig
 from ..moe_layout import W13_PROJECTIONS, validate_moe_wire_lengths
-from .padding_mask import local_routed_inputs, require_routing_shape
+from .padding_mask import local_routed_inputs, require_routing_shape, storage_expert_ids
 from .rdna_routing import RdnaRoutingMethod, ResidentRdnaMoE, routing_model_config
 from .residency import named_resident_tensors
 from .scheme import (MODE_RESIDENT, MODES, MOE_GROUP_SHARDS, MOE_GROUPS, ROUTES, TESSERA_BF16, TESSERA_FP8,
@@ -38,6 +38,15 @@ from .telemetry import emit_route, route_shape
 #: Default on for an eligible uniform R4 stack with the E4M3 MMA reader.
 #: Every other stack keeps legacy words. Explicit mixed-stack requests refuse.
 ENV_PIECE_MAJOR = "TESSERA_ROUTED_PIECE_MAJOR"
+
+
+def _dispatch_table_dtype(native, family):
+    table = getattr(native, "table_gate", None)
+    if table is None and getattr(native, "classes", None):
+        table = getattr(native.classes[0], "table_gate", None)
+    if table is not None:
+        return table.dtype
+    return torch.bfloat16 if family == TESSERA_BF16 else torch.uint8
 
 
 def _piece_major_requested() -> bool:
@@ -266,9 +275,9 @@ def _require_expert_groups(blobs, declared, target):
                 f"{experts} experts; every expert must have its own row of projection containers")
 
 
-def routed_group_record(declared, hidden, local_intermediate):
+def routed_group_record(declared, hidden, local_intermediate, experts):
     """Record the rank's projection shapes and the loader's declared member order."""
-    return {name: {"rows": rows, "columns": columns, "experts": declared["experts"],
+    return {name: {"rows": rows, "columns": columns, "experts": experts,
                    "members": [role for role, _ in declared["groups"][name]["roles"]]}
             for name, rows, columns in (("w13", 2 * local_intermediate, hidden), ("w2", hidden, local_intermediate))}
 
@@ -393,7 +402,7 @@ def _compact_expert_units(blob, declared_role, plan, target, *, device, family,
 
 
 
-def _mixed_axis_word_runs(declared, plans, *, tail=None):
+def _mixed_axis_word_runs(declared, plans, *, tail=None, slots=None):
     """Exact flat word/run sizes per (group, part, expert) for a mixed stack.
 
     The sizes are the wire's own arithmetic, read off the DECLARED rungs and
@@ -457,8 +466,8 @@ def _mixed_axis_word_runs(declared, plans, *, tail=None):
                     f"into whole {arity}-row codes; the cut is not one the wire can start from")
             held = tiled_rows(rows_local // arity, TILE_ROWS if tail is None else tail)
             per_expert = []
-            for e, row in enumerate(matrix):
-                root = Fraction(int(row[index]) * arity, 256)
+            for e in range(len(matrix)) if slots is None else slots:
+                root = Fraction(int(matrix[e][index]) * arity, 256)
                 local = bresenham_rate_schedule(root, columns,
                                                 cap=WINDOW_GEMM_RATE_MAX)[c0:c1]
                 per_expert.append((held * sum(local) // 32, len(set(local))))
@@ -467,14 +476,21 @@ def _mixed_axis_word_runs(declared, plans, *, tail=None):
     return sizes
 
 
+def _require_cuda_load(device, target):
+    if device.type != "cuda":
+        raise ValueError(f"{target}: the routed class lane requires a CUDA load device; got {device}")
+
+
 class _RankLocalPackedIntake:
     """Load storage-ordered expert projections into one exact packed axis."""
 
-    def __init__(self, declared, target, device, tp_rank, tp_size):
+    def __init__(self, declared, target, device, tp_rank, tp_size, *, slots=None, classes=None):
         from ..native_window_moe import WindowUnitAxis
         from .flags import latched_bool
 
         self.declared, self.target, self.device = declared, target, device
+        self.experts = declared["experts"] if slots is None else len(slots)
+        self.classes = declared["expert_classes"] if classes is None else classes
         family = declared['family']
         if family not in (TESSERA_FP8, TESSERA_BF16):
             raise ValueError(f"{target}: packed routed intake has no {family} decoder")
@@ -499,9 +515,9 @@ class _RankLocalPackedIntake:
                              latched_bool(ENV_PIECE_MAJOR, default=True, meaning="the routed piece-major layout"))
         if len(self.roles['w13']) != 2:
             raise ValueError(f"{target}: routed w13 must carry gate and up")
-        word_runs = _mixed_axis_word_runs(declared, self.plans)
+        word_runs = _mixed_axis_word_runs(declared, self.plans, slots=slots)
         self.axis = {g: WindowUnitAxis(
-            int(declared['experts']), tuple(str(role['roles'][0][0]) for role in self.roles[g]),
+            self.experts, tuple(str(role['roles'][0][0]) for role in self.roles[g]),
             family=self.routed_family,
             word_runs=None if word_runs is None else word_runs.get(g)) for g in MOE_GROUPS}
 
@@ -511,15 +527,14 @@ class _RankLocalPackedIntake:
     def resident_bytes(self) -> int:
         return sum(axis.resident_bytes() for axis in self.axis.values())
 
-    def load(self, group, index, expert, wire, *, device):
+    def load(self, group, index, expert, wire, *, device, slot=None):
         device = torch.device(device)
         if self._has_loaded and device != self.device:
             raise ValueError(f'{self.target}: packed intake cannot change device after loading starts')
         self.device = device
         logical_expert = self.declared['expert_ids'][expert]
         target = f'{self.target} {group} expert {logical_expert} (storage {expert})'
-        if device.type != "cuda":
-            raise ValueError(f"{target}: the routed class lane requires a CUDA load device; got {device}")
+        _require_cuda_load(device, target)
         if not self._has_loaded:
             from . import rdna_target as rd_target
 
@@ -551,7 +566,7 @@ class _RankLocalPackedIntake:
         from ..kernel_window_gemv import WORD_LAYOUT_PIECE_MAJOR, piece_major_eligible
         if self._piece_major and piece_major_eligible(unit.rep):
             unit = replace(unit, rep=unit.rep.with_word_layout(WORD_LAYOUT_PIECE_MAJOR))
-        self.axis[group].put(name, expert, unit)
+        self.axis[group].put(name, expert if slot is None else slot, unit)
         self._has_loaded = True
 
     def finish(self, w13_lengths, w2_lengths):
@@ -559,7 +574,7 @@ class _RankLocalPackedIntake:
         from ..window_gemm_grouped import prepare_grouped_window_gemm_from_soa
 
         validate_moe_wire_lengths(w13_lengths, w2_lengths,
-            experts=self.declared['experts'],
+            experts=self.experts, partial_stack=self.experts < self.declared['experts'],
             stride13=self.declared['groups']['w13']['wire_stride'],
             stride2=self.declared['groups']['w2']['wire_stride'])
         soa = {g: self.axis[g].finish() for g in MOE_GROUPS}
@@ -576,14 +591,14 @@ class _RankLocalPackedIntake:
                 word_off=slot["word_off"], tile_words=slot["tile_words"],
                 total_words=slot["total_words"], run_off=slot["run_off"],
                 perm_all=slot["perm"], rows=slot["rows"], cols=slot["cols"],
-                experts=int(self.declared['experts']), window_bits=slot["window_bits"],
+                experts=self.experts, window_bits=slot["window_bits"],
                 family=self.routed_family, word_layout=str(slot.get("word_layout", "legacy")))
 
         self.axis = {}
         return PackedWindowMoeBundles(
             gate=bundle('w13', names['w13'][0]), up=bundle('w13', names['w13'][1]),
             down=bundle('w2', names['w2'][0]), family=self.routed_family,
-            expert_classes=self.declared['expert_classes'], native_library=self.native_library, target=self.target)
+            expert_classes=self.classes, native_library=self.native_library, target=self.target)
 
 
 def prepare_tessera_moe_experts(blobs: Mapping[str, Sequence[Sequence[bytes]]],
@@ -779,11 +794,128 @@ def _require_regdirect_stack(declared, prefix, mode, moe, research_selected):
     if _piece_major_requested():
         raise ValueError(f"{prefix}: {FP8_T2} cannot retain {ENV_PIECE_MAJOR} weights")
     parallel = moe.moe_parallel_config
-    if getattr(parallel, "use_ep", False) or getattr(parallel, "enable_eplb", False):
-        raise ValueError(f"{prefix}: {FP8_T2} requires local experts without EP/EPLB")
     require_full_activation_k(prefix, FP8_T2, parallel.tp_size > 1)
     check = _require_rdna_routed_t2_stack if backend(torch) == "hip" else require_routed_stack
     check(declared["hidden_size"], declared["intermediate_size"], declared["expert_classes"])
+
+
+class _RoutedMethod(RdnaRoutingMethod):
+    """Share rank ownership, storage order and external top-k dispatch."""
+
+    def _init_experts(self, declared):
+        parallel = self.moe.moe_parallel_config
+        self._ep_size = int(getattr(parallel, "ep_size", 1))
+        rank = getattr(parallel, "ep_rank", None)
+        self._ep_rank = 0 if rank is None and self._ep_size == 1 else rank
+        require_ep_rank(self._ep_size, self._ep_rank, getattr(parallel, "enable_eplb", False))
+        self._use_ep = self._ep_size > 1
+        if bool(getattr(parallel, "use_ep", self._use_ep)) != self._use_ep:
+            raise ValueError(f"use_ep disagrees with ep_size={self._ep_size}")
+        self._routing_config = None if self._use_ep else routing_model_config()
+        self._global_experts = self._local_experts = declared["experts"]
+        self._local_classes = declared["expert_classes"]
+        self._inverse = None
+        if not self._use_ep and (len(self._local_classes) > 1 or declared["family"] in (TESSERA_FP8, TESSERA_BF16)):
+            self._inverse = inverse_expert_ids(declared["expert_ids"])
+        self._expert_inverse = None
+
+    @property
+    def supports_eplb(self):
+        return False
+
+    @property
+    def topk_indices_dtype(self):
+        return None
+
+    @property
+    def mk_can_overlap_shared_experts(self):
+        return False
+
+    def _partition_experts(self, layer, declared, num_experts, extra):
+        sources = dict(extra=extra.get("global_num_experts"),
+                       layer=getattr(layer, "global_num_experts", None),
+                       moe=getattr(self.moe, "num_experts", None))
+        counts = [value for value in sources.values() if value is not None]
+        if any(type(value) is not int for value in counts):
+            raise ValueError(f"global_num_experts must be an integer, got {sources}")
+        if len(set(counts)) > 1:
+            raise ValueError(f"global_num_experts sources disagree: {sources}")
+        global_experts = counts[0] if counts else int(num_experts)
+        if global_experts != self._global_experts:
+            raise ValueError(f"global_num_experts={global_experts}, sidecar declares {self._global_experts}")
+        self._local_experts = int(num_experts)
+        self._global_to_local, self._owned_global_ids = ep_map_from_layer(
+            getattr(layer, "expert_map", None), global_experts, self._local_experts, self._ep_rank, self._ep_size)
+        # The exporter names wire and scale callbacks by global storage slot.
+        ids = declared["expert_ids"]
+        self._slots = ep_declared_slots(ids, self._global_to_local)
+        if self._use_ep:
+            self._local_classes, _, self._inverse = ep_slice_expert_classes(
+                declared["expert_classes"], ids, self._global_to_local)
+        return self._local_experts
+
+    def _local_slot(self, expert_id):
+        if type(expert_id) is not int or not 0 <= expert_id < self._global_experts:
+            raise ValueError(f"expert id {expert_id!r} is outside the {self._global_experts} declared experts")
+        return self._slots.get(expert_id)
+
+    def _finish_experts(self, device):
+        self._identity_inverse = self._inverse is None or self._inverse == list(range(self._local_experts))
+        if self._inverse is not None:
+            self._expert_inverse = torch.tensor(self._inverse, dtype=torch.int32, device=device)
+
+    def _check_expert_ids(self, ids, mapping):
+        """Check the original IDs before padding and the entire map before lookup."""
+        invalid = ((ids < -1) | (ids >= self._global_experts)).any()
+        if mapping is not None:
+            if (not isinstance(mapping, torch.Tensor) or mapping.shape != (self._global_experts,)
+                    or mapping.dtype not in (torch.int32, torch.int64) or mapping.device != ids.device):
+                raise ValueError(f"expert_map must be an int32 or int64 vector of length {self._global_experts} "
+                                 f"on {ids.device}")
+            invalid |= ((mapping < -1) | (mapping >= self._local_experts)).any()
+        if ids.is_cuda:
+            torch._assert_async(~invalid, "invalid expert_map or expert IDs")
+        elif bool(invalid):
+            raise ValueError(f"invalid expert_map or expert IDs outside [-1, {self._global_experts})")
+
+    def _local_routes(self, ids, weights, mapping):
+        """Keep each token's slots in order. Zero-weight slots reuse its lowest local ID."""
+        if not self._use_ep:
+            # The EP1 inverse already maps global IDs to storage.
+            local = ids
+        elif mapping is None:
+            local = ids - self._owned_global_ids[0]
+        else:
+            safe = ids.clamp(0, self._global_experts - 1)
+            local = torch.where(ids >= 0, mapping[safe], -1)
+        valid = (local >= 0) & (local < self._local_experts)
+        has_local = valid.any(dim=1, keepdim=True)
+        remote = ~valid
+        donor = local.masked_fill(remote, self._local_experts).amin(dim=1, keepdim=True)
+        donor = torch.where(has_local, donor, torch.zeros_like(donor))
+        safe_local = torch.where(valid, local, donor).to(ids.dtype).contiguous()
+        return safe_local, weights.masked_fill(remote, 0).contiguous(), has_local
+
+    def _run_experts(self, owner, layer, x, ids, weights, limit):
+        """Pass only valid storage IDs to native kernels. A negative ID traps on CUDA."""
+        mapping = getattr(layer, "expert_map", None)
+        mapped = self._use_ep or mapping is not None
+        input_weight = bool(getattr(layer, "apply_router_weight_on_input", False))
+        if mapped:
+            if ids.dtype not in (torch.int32, torch.int64) or not weights.is_floating_point():
+                raise ValueError("expert IDs must be int32 or int64 and routing weights must be floating point")
+            if ids.device != x.device or weights.device != x.device:
+                raise ValueError("expert IDs, routing weights and inputs must share a device")
+            if input_weight and ids.shape[1] != 1:
+                raise ValueError("apply_router_weight_on_input requires topk=1")
+            self._check_expert_ids(ids, mapping)
+        x, ids, weights = local_routed_inputs(self.moe, x, ids, weights)
+        if mapped:
+            ids, weights, has_local = self._local_routes(ids, weights, mapping)
+        if self._expert_inverse is not None and not (isinstance(owner, ResidentRdnaMoE) and self._identity_inverse):
+            ids = storage_expert_ids(self._expert_inverse, ids)
+        out = owner(x, ids, weights, swiglu_limit=limit, apply_router_weight_on_input=input_weight)
+        return out.masked_fill(~has_local, 0) if mapped else out
 
 
 def build_tessera_moe_method(scheme: Mapping, prefix: str, mode: str, layer, *,
@@ -820,15 +952,14 @@ def build_tessera_moe_method(scheme: Mapping, prefix: str, mode: str, layer, *,
 
     groups = declared["groups"]
 
-    class TesseraMoEMethod(RdnaRoutingMethod, FusedMoEMethodBase):
+    class TesseraMoEMethod(_RoutedMethod, FusedMoEMethodBase):
         note_dispatch = None
 
         def __init__(self, moe):
             super().__init__(moe)
-            self._routing_config = routing_model_config()
             self._mode = mode if research_selected is None else 'research_selected'
             self._research_phase = 'new'
-            self._packed = self._native = self._rank_local_intake = self._expert_inverse = None
+            self._packed = self._native = self._rank_local_intake = None
             self.fp8_backend = self.bf16_backend = self.experts_cls = None
             self._tp_size = (int(moe.moe_parallel_config.tp_size) if research_selected is None
                              else research_selected.expected_tensor_parallel_size)
@@ -839,18 +970,7 @@ def build_tessera_moe_method(scheme: Mapping, prefix: str, mode: str, layer, *,
                 _require_eager_selected_context(get_current_vllm_config(), prefix)
                 self._require_research_parallel_contract()
             self._tp_rank = int(moe.moe_parallel_config.tp_rank)
-
-        @property
-        def topk_indices_dtype(self):
-            return None
-
-        @property
-        def mk_can_overlap_shared_experts(self):
-            return False
-
-        @property
-        def supports_eplb(self):
-            return False
+            self._init_experts(declared)
 
         def _require_research_parallel_contract(self):
             parallel = self.moe.moe_parallel_config
@@ -874,11 +994,7 @@ def build_tessera_moe_method(scheme: Mapping, prefix: str, mode: str, layer, *,
                            intermediate_size_per_partition, params_dtype, **extra):
             if self._research_phase != 'new':
                 raise RuntimeError(f"{prefix}: routed class owner is already constructed")
-            experts = int(declared["experts"])
-            global_experts = int(extra.get("global_num_experts", num_experts))
-            if int(num_experts) != experts or global_experts != experts:
-                raise ValueError(f"{prefix}: this rank holds {num_experts} of {global_experts} "
-                                 f"experts; the class table requires all {experts}. EP is unsupported")
+            experts = self._partition_experts(layer, declared, num_experts, extra)
             if int(hidden_size) != int(declared["hidden_size"]):
                 raise ValueError(f"{prefix}: hidden_size disagrees with the routed scheme")
             full_intermediate = int(declared["intermediate_size"])
@@ -890,7 +1006,8 @@ def build_tessera_moe_method(scheme: Mapping, prefix: str, mode: str, layer, *,
             w13_wire = torch.nn.Parameter(torch.empty(0, dtype=torch.uint8), requires_grad=False)
             w2_wire = torch.nn.Parameter(torch.empty(0, dtype=torch.uint8), requires_grad=False)
             self._rank_local_intake = _RankLocalPackedIntake(
-                declared, prefix, w13_wire.device, self._tp_rank, self._tp_size)
+                declared, prefix, w13_wire.device, self._tp_rank, self._tp_size,
+                slots=self._slots, classes=self._local_classes)
             layer.register_parameter("w13_wire", w13_wire)
             layer.register_parameter("w2_wire", w2_wire)
             set_weight_attrs(w13_wire, {"weight_loader": self._load_wire})
@@ -904,7 +1021,7 @@ def build_tessera_moe_method(scheme: Mapping, prefix: str, mode: str, layer, *,
             layer.tessera_structure = declared["structure"]
             layer.tessera_activation_contract = declared["activation_contract"]
             layer.tessera_rows, layer.tessera_columns = 2 * n_cols, int(hidden_size)
-            layer.tessera_routed_groups = routed_group_record(declared, int(hidden_size), n_cols)
+            layer.tessera_routed_groups = routed_group_record(declared, int(hidden_size), n_cols, experts)
             self._research_phase = 'loading'
 
         def _load_wire(self, param, loaded_weight, weight_name, shard_id, expert_id,
@@ -914,11 +1031,12 @@ def build_tessera_moe_method(scheme: Mapping, prefix: str, mode: str, layer, *,
                 raise ValueError(f"{prefix}: shard_id {shard_id!r} does not name an expert projection")
             if self._research_phase != 'loading':
                 raise RuntimeError(f"{prefix}: routed class owner is not loading")
-            if type(expert_id) is not int or not 0 <= expert_id < int(declared['experts']):
-                raise ValueError(f"{prefix}: invalid storage expert ID {expert_id!r}")
+            slot = self._local_slot(expert_id)
+            if slot is None:
+                return False if return_success else None
             if id(param) != self._wire_ids[group]:
                 raise ValueError(f"{prefix}: wire parameter does not belong to group {group}")
-            previous = self._w13_len[expert_id, index] if group == 'w13' else self._w2_len[expert_id]
+            previous = self._w13_len[slot, index] if group == 'w13' else self._w2_len[slot]
             if int(previous) != 0:
                 raise ValueError(f"{prefix}: storage expert {expert_id} shard {shard_id} already loaded")
             blob = loaded_weight.reshape(-1)
@@ -931,20 +1049,15 @@ def build_tessera_moe_method(scheme: Mapping, prefix: str, mode: str, layer, *,
                 device = param.device
                 if device.type != 'cuda' and torch.cuda.is_available():
                     device = torch.device('cuda', torch.cuda.current_device())
-                self._rank_local_intake.load(group, index, expert_id, blob, device=device)
+                self._rank_local_intake.load(group, index, expert_id, blob, device=device, slot=slot)
             except Exception:
                 self._research_phase = 'failed'
                 self._rank_local_intake = None
                 raise
-            if group == 'w13':
-                self._w13_len[expert_id, index] = length
-            else:
-                self._w2_len[expert_id] = length
+            previous.fill_(length)
             return True if return_success else None
 
         def process_weights_after_loading(self, layer):
-            from ..expert_classes import inverse_expert_ids
-
             if self._research_phase != 'loading':
                 raise RuntimeError(f"{prefix}: routed class owner is not loading")
             self._research_phase = 'failed'
@@ -978,9 +1091,7 @@ def build_tessera_moe_method(scheme: Mapping, prefix: str, mode: str, layer, *,
             else:
                 self._native = prepared.adapter()
                 self._packed = prepared.native_owner()
-            inverse = inverse_expert_ids(declared['expert_ids'])
-            self._expert_inverse = torch.tensor(inverse, dtype=torch.int32, device=self._packed.device)
-            self._identity_inverse = inverse == list(range(len(inverse)))
+            self._finish_experts(self._packed.device)
             del layer.w13_wire, layer.w2_wire
             layer.tessera_w13_wire_len = layer.tessera_w2_wire_len = None
             self._w13_len = self._w2_len = self._wire_ids = None
@@ -989,9 +1100,7 @@ def build_tessera_moe_method(scheme: Mapping, prefix: str, mode: str, layer, *,
             self._research_phase = 'ready'
             self._bind_routing(layer, self._native)
             if self.note_dispatch:
-                table = getattr(self._native, "table_gate", None)
-                dtype = (table.dtype if table is not None else
-                         torch.bfloat16 if family == TESSERA_BF16 else torch.uint8)
+                dtype = _dispatch_table_dtype(self._native, family)
                 self.note_dispatch(prefix, *self._native.launch_pair, record_platform(), dtype)
 
         def get_fused_moe_quant_config(self, layer):
@@ -1023,16 +1132,10 @@ def build_tessera_moe_method(scheme: Mapping, prefix: str, mode: str, layer, *,
                 raise ValueError(f"{prefix}: routing and packed classes must share one device")
             limit = self._forward_limit(layer)
             require_routing_shape(self.moe, x, topk_ids, topk_weights)
-            x, topk_ids, topk_weights = local_routed_inputs(self.moe, x, topk_ids, topk_weights)
             if x.shape[0] == 0:
                 return x.new_empty((0, int(declared['hidden_size'])))
-            stored_ids = (topk_ids if isinstance(self._native, ResidentRdnaMoE) and self._identity_inverse
-                          else storage_expert_ids(self._expert_inverse, topk_ids))
             with torch.profiler.record_function(_profiler_label(self._native)):
-                out = self._native(
-                    x.contiguous(), stored_ids, topk_weights,
-                    swiglu_limit=limit,
-                    apply_router_weight_on_input=bool(getattr(layer, 'apply_router_weight_on_input', False)))
+                out = self._run_experts(self._native, layer, x.contiguous(), topk_ids, topk_weights, limit)
             self._record(layer, x)
             return out
 

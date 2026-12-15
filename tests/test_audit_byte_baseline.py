@@ -561,6 +561,46 @@ def test_shared_alphabet_rows_save_the_table_and_serve_the_same_weights_at_every
                            for tp in module.SHARED_ALPHABET_WORLDS}, case.label
 
 
+def test_minor10_identity_shared_spans_and_native_scales():
+    """Check each K32 nibble against its source word and charge it once."""
+    from tessera.compact_prep import prepare_window_lut_compact
+    from tessera.container import parse
+    from tessera.footprint import account_terminal
+    from tessera.shared_alphabet import strip_shared_alphabet
+    from tessera.tp_assemble import assemble_rank_unit_from_spans
+    from tessera.tp_byte_slices import plan_tp_byte_slices
+    from tessera.unit_artifact import build_unit_artifact
+    from tessera.unit_codec import parse_compact_wire
+
+    packed = torch.arange(512).to(torch.uint8).view(8, 64)
+    scales = (torch.arange(32) % 12 + 116).to(torch.uint8).view(8, 4)
+    blob = export_module.repack_mxfp4(packed, scales)
+    shared, key, table = strip_shared_alphabet(blob)
+    art = parse(shared)
+    price = account_terminal(art.manifest, art.terminal, art.side_bytes, len(art.plane_region))
+    assert price.recomputed_bytes == packed.numel() + scales.numel() // 2
+    assert price.wire_bpp * 8 * 128 == 8 * len(shared)
+    assert len(blob) - parse(blob).side_bytes == price.recomputed_bytes + len(table)
+    wire = parse_compact_wire(shared, device="cpu", shared_tables={key: table})
+    compact = prepare_window_lut_compact(wire, device="cpu")
+    assert compact.half == 32 and compact.scale_plane.nbytes == scales.numel() // 2
+    pairs = compact.scale_plane.view(4, 4).T
+    slots = torch.stack((pairs >> 4, pairs & 15), 1).flatten(0, 1)
+    decoded = compact.scale_lut[slots.long()].view(torch.float8_e4m3fn).float() * compact.global_scale
+    assert torch.equal(decoded, torch.exp2(scales.float() - 127))
+    for axis, dim in (("row", 0), ("column", 1)):
+        for rank in range(2):
+            cut = dict(axis=axis, tp_size=2, tp_rank=rank)
+            spans = plan_tp_byte_slices(shared, **cut)
+            assert all(s.plane != "alphabet" for s in spans)
+            fetched = {s: shared[s.offset_bytes:s.offset_bytes + s.length_bytes] for s in spans}
+            part = assemble_rank_unit_from_spans(shared, fetched, shared_tables={key: table}, **cut)
+            _, _, shard = build_unit_artifact(part.unit, "rank", part.grid, 2048, fixture_id=None)
+            got, words = export_module.unpack_mxfp4(shard)
+            assert torch.equal(got, packed.chunk(2, dim)[rank])
+            assert torch.equal(words, scales.chunk(2, dim)[rank])
+
+
 def _pack_scales_at(real, rule: str):
     """``real`` (``encode._pack_scales``) recompiled from its own text with the rule rewritten."""
     source = inspect.getsource(real)
@@ -623,6 +663,7 @@ def test_resident_fragment_matrix_preserves_served_bytes():
     result = module.fragment_hashes()
     for group in ("gate_up", "down"):
         label = f"fragment-a4-{group}"
+        assert result[label + "/rdna_a4_seed_tiles"] == 1
         assert result[label + "/rdna_a4_resident_bytes"] == result[label + "/rdna_a4_priced_bytes"]
         assert result[label + "/rdna_a4_decode"] == result[label + "/reference"]
         assert result[label + "/rdna_a4_restored_body"] == result[label + "/body"]
@@ -646,6 +687,10 @@ def test_rdna_routed_stacks_hold_each_table_once_at_the_exporters_price():
     """Real encoded units: one shared table, or two when one down wire's table differs by one
     bit, and the bytes held are the bytes the exporter prices over its own table keys."""
     result = _load().rdna_routed_table_hashes()
+    bank = "rdna-routed-e2m1-indexed/"
+    assert result[bank + "w2_reads_w13"] and result[bank + "tables"] == [[2, 1, 1 << 14]] * 2
+    assert result[bank + "indices"] == [[0, 1, 0], [1, 0, 1]]
+    assert result[bank + "resident_bytes"] == result[bank + "priced_bytes"]
     for family in ("value", "e4m3", "e2m1"):
         shared, one_bit = (f"rdna-routed-{family}-{condition}/" for condition in ("shared", "one_bit"))
         for label in (shared, one_bit):
@@ -1397,3 +1442,100 @@ def test_window_completion_uses_one_zero_and_preserves_wire_bytes():
     assert build_unit_artifact(unit, *args)[2] == build_unit_artifact(full, *args)[2]
     assert torch.equal(bits, full.completion_bits)
     assert bits.stride() == (0, 0) and bits.untyped_storage().nbytes() == bits.element_size()
+
+
+def test_initial_lut_preserves_price_and_served_values_after_transforms():
+    from tessera.container import parse
+    from tessera.footprint import account_terminal
+    from tessera.unit_artifact import read_unit_artifact
+
+    grid = next(g for g in SERIALISABLE_GRIDS.values() if g.name == "E2M1x2")
+    weight = torch.randn(8, 64, generator=torch.Generator().manual_seed(3119))
+    settings = dict(grid=grid, rotation=tessera.encode.RotationState.R_IN_ONLY, with_diagonals=True)
+    scales, = export_module.prepare_initial_lut_scales([weight], **settings)
+    for q in (384, 512):
+        fresh = encode_linear(weight, q256=q, **settings)
+        cached = encode_linear(weight, q256=q, initial_lut_scales=scales, **settings)
+        assert fresh.blob == cached.blob
+        art = parse(cached.blob)
+        price = account_terminal(art.manifest, art.terminal, art.side_bytes, len(art.plane_region))
+        assert price.payload_bpp == cached.bpp
+        assert price.wire_bpp * cached.params == 8 * len(cached.blob)
+        assert torch.equal(read_unit_artifact(cached.blob), read_unit_artifact(fresh.blob))
+
+
+@pytest.mark.parametrize("half", (32, 64))
+def test_a4_wide_scale_bytes_round_trip(half):
+    result = _load().fragment_a4_hashes(half)
+    for group in ("gate_up", "down"):
+        label = f"fragment-a4-{group}/"
+        assert result[label + "rdna_a4_resident_bytes"] == result[label + "rdna_a4_priced_bytes"]
+        assert result[label + "rdna_a4_decode"] == result[label + "reference"]
+        assert result[label + "rdna_a4_restored_body"] == result[label + "body"]
+
+
+def test_per_class_scale_plane_storage():
+    from dataclasses import replace
+
+    from tessera.compact_prep import prepare_window_lut_compact
+    from tessera.native_window_moe import WindowUnitAxis
+    from tessera.routed_fused import grouped_class_view
+    from tessera.routed_fused_e2m1 import TAIL_TUPLES, FusedRoutedE2M1MoE, fused_routed_e2m1_supported
+    from tessera.serving.nvfp4_moe_route import _window_bundles
+    from tessera.unit_codec import parse_compact_wire
+    from tessera.window_gemm_grouped import prepare_grouped_window_gemm_from_soa
+    from window_lut_reference import window_blob
+
+    halves = (16, 64, 256)
+    parts = {"w13": ("gate_proj", "up_proj"), "w2": ("down_proj",)}
+    axes = {g: WindowUnitAxis(3, names, family="e2m1", scale_group_ks=dict.fromkeys(names, halves))
+            for g, names in parts.items()}
+    planes = []
+    for i, k in enumerate(halves):
+        wire = parse_compact_wire(window_blob(512, half=k, seed=i), device="cpu")
+        unit = prepare_window_lut_compact(wire, device="cpu", tail=TAIL_TUPLES)
+        planes.append(unit.scale_plane.flatten().clone())
+        if not i:
+            with pytest.raises(GrammarError, match="scale_group_k"):
+                axes["w13"].put("gate_proj", 1, unit)
+        for group, names in parts.items():
+            for part in names:
+                axes[group].put(part, i, unit)
+    classes = [dict(start=i, end=i + 1, q256={"w13": [512, 512], "w2": [512]},
+                    scale_group_k={"w13": [k, k], "w2": [k]}) for i, k in enumerate(halves)]
+    stack = _window_bundles(axes, 3, classes)
+    gate = stack.gate
+    assert gate.expert_halves == halves
+    assert torch.equal(gate.scale_plane_all, torch.cat(planes))
+    for i, k in enumerate(halves):
+        view = grouped_class_view(gate, i, i + 1)
+        assert view.half == k and view.expert_halves is None
+        assert torch.equal(view.scale_plane_all, planes[i][None])
+    with pytest.raises(GrammarError, match="scale_group_k"):
+        grouped_class_view(gate, 0, 2)
+    for plane in (None, gate.scale_plane_all[:-1], gate.scale_plane_all[::2]):
+        with pytest.raises(GrammarError, match="scale_group_k"):
+            grouped_class_view(replace(gate, scale_plane_all=plane), 0, 1)
+    for family, part in (("value", "gate"), ("e4m3", "gate"), ("e2m1", "unknown")):
+        with pytest.raises(GrammarError, match="scale_group_ks"):
+            WindowUnitAxis(3, ["gate"], family=family, scale_group_ks={part: halves})
+    with pytest.raises(GrammarError, match="expert_halves"):
+        prepare_grouped_window_gemm_from_soa(**dict(vars(gate), family="value"))
+    assert "scale_group_k" in fused_routed_e2m1_supported(gate, stack.up, stack.down)
+    with pytest.raises(GrammarError, match="scale_group_k"):
+        FusedRoutedE2M1MoE.from_bundles(gate, stack.up, stack.down, two_term_act=True)
+    classes[1]["scale_group_k"]["w2"] = [32]
+    with pytest.raises(GrammarError, match="scale_group_k"):
+        FusedRoutedE2M1MoE.from_bundles(gate, stack.up, stack.down, expert_classes=classes, two_term_act=True)
+    for ks in ((16,), (16, 64, 256.), (16, True, 256), (16, 48, 256)):
+        with pytest.raises(GrammarError):
+            WindowUnitAxis(3, ["gate"], family="e2m1", scale_group_ks={"gate": ks})
+        with pytest.raises(GrammarError):
+            prepare_grouped_window_gemm_from_soa(**dict(vars(gate), expert_halves=ks))
+    for bad in (gate.scale_plane_all[:-1], gate.scale_plane_all[None], gate.scale_plane_all.int()):
+        with pytest.raises(GrammarError, match="scale_plane_all"):
+            prepare_grouped_window_gemm_from_soa(**dict(vars(gate), scale_plane_all=bad))
+    uniform = dict(vars(gate), expert_halves=(16,) * 3, scale_plane_all=planes[0].repeat(3, 1))
+    assert prepare_grouped_window_gemm_from_soa(**uniform).expert_halves is None
+    with pytest.raises(GrammarError, match="half"):
+        prepare_grouped_window_gemm_from_soa(**dict(uniform, half=32))

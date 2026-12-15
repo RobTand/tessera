@@ -15,7 +15,7 @@ import struct
 import pytest
 
 from artifact_fixtures import ALPHABET_BLOB, make_artifact
-from tessera.container import (SCHEMA_MINOR, SCHEMA_MINORS_READ, SHARED_ALPHABET_SCHEMA_MINOR,
+from tessera.container import (SCALE_GRID_SCHEMA_MINOR, SCHEMA_MINOR, SCHEMA_MINORS_READ, SHARED_ALPHABET_SCHEMA_MINOR,
                                parse, serialize)
 from tessera.errors import CanonicalEncodingError, ManifestError, SchemaError
 from tessera.manifest import BodyKind, Manifest
@@ -53,7 +53,7 @@ def test_strip_then_hydrate_is_the_identity_and_moves_exactly_the_table():
     assert two.shared_alphabet_sha256.hex() == key and one.shared_alphabet_sha256 is None
     assert [t.exact_bytes for t in one.terminals] == [t.exact_bytes + len(table) for t in two.terminals]
     assert two.plane(PlaneKind.ALPHABET).element_count == 0
-    assert SCHEMA_MINORS_READ == tuple(range(SHARED_ALPHABET_SCHEMA_MINOR + 1))
+    assert SCHEMA_MINORS_READ == tuple(range(SCALE_GRID_SCHEMA_MINOR + 1))
 
 
 def test_a_minor_9_blob_verifies_its_own_bytes_without_its_table():
@@ -175,3 +175,29 @@ def test_a_sidecar_that_is_not_a_regular_file_is_refused(tmp_path, kind):
         checkpoint_tables(folder)
     with pytest.raises(SchemaError, match=message):
         read_shared_tables(folder / SIDECAR_NAME)
+
+
+def test_strip_observation_binds_exact_bytes_and_keeps_plane_checks(monkeypatch):
+    from tessera import container, shared_alphabet
+
+    blob = _window()
+    expected = strip_shared_alphabet(blob)
+    obs = container.ObservedWire(blob)
+    calls = []
+
+    def count(data):
+        calls.append(id(data))
+        return parse(data)
+
+    for module in (container, shared_alphabet):
+        monkeypatch.setattr(module, "parse", count)
+    for _ in range(2):
+        assert strip_shared_alphabet(blob, observed_wire=obs) == expected
+    assert calls == [id(blob)]
+    with pytest.raises(ValueError, match="observed wire does not bind this bytes object"):
+        strip_shared_alphabet(memoryview(blob).tobytes(), observed_wire=obs)
+    with pytest.raises(SchemaError, match="already shared"):
+        strip_shared_alphabet(expected[0], observed_wire=container.ObservedWire(expected[0]))
+    legacy = _window(PlaneLayout.LEGACY)
+    with pytest.raises(ManifestError, match="LADDER"):
+        strip_shared_alphabet(legacy, observed_wire=container.ObservedWire(legacy))

@@ -346,7 +346,8 @@ def build_dense(store, module, kind):
 def build_routed(store, module):
     from tessera.serving.scheme import validate_tessera_moe_scheme
     from tessera.serving.moe_route import _RankLocalPackedIntake
-    from tessera.expert_classes import inverse_expert_ids, storage_expert_ids
+    from tessera.expert_classes import inverse_expert_ids
+    from tessera.serving.padding_mask import storage_expert_ids
     scheme = store.schemes[module]
     declared = validate_tessera_moe_scheme(scheme, module)
     dev = torch.device("cuda")

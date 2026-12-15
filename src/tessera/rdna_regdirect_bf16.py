@@ -91,7 +91,7 @@ def resident_bytes(rows, rates, *, projection_group, window_bits, experts=None,
     et, pt = _table_axes(e, p, table_experts, tables_per_expert)
     tiles, g = (n + 63) // 64, len(groups[0])
     total = sum(map(sum, groups)) * (e // len(groups))
-    return (128*tiles*p*(total + e*g) + 4*e*(2*g+1) + 8*(e+1)
+    return (128*tiles*p*total + 32*p*e*g + 4*e*(2*g+1) + 8*(e+1)
             + 2*et*pt*_size(window_bits) + 4*e*p*n)
 
 
@@ -210,13 +210,10 @@ def _extension(x):
 
 def _weight_shape(weight):
     import torch
+    from .rdna_fragment_wire import window_shape
 
     w, tab, scale = weight.wire, weight.tables, weight.scales
-    if w.seeds.ndim != 6 or w.rows <= 0:
-        raise GrammarError("invalid fragment seed shape or row count")
-    e, tiles, p, g, waves, cols = w.seeds.shape
-    if e < 1 or p not in (1, 2) or g < 1 or (tiles, waves, cols) != ((w.rows+63)//64, 4, 16):
-        raise GrammarError("invalid fragment seeds shape")
+    e, tiles, p, g = window_shape(w.seeds, w.rows)
     for name, shape, dtype in (("words", (w.words.numel(),), torch.int32), ("seeds", w.seeds.shape, torch.int16),
                                ("kperm", (e, g), torch.int32), ("rate_offsets", (e, g+1), torch.int32),
                                ("expert_offsets", (e+1,), torch.int64)):

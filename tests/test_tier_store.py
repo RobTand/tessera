@@ -1,6 +1,7 @@
 """Bandwidth-ordered tiers serving rank-local byte slices (tessera#2748)."""
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 import re
 import threading
@@ -449,3 +450,76 @@ def test_shared_tables_are_fetched_into_host_memory_whatever_the_default_device(
         assert fetch_shared_tables(store, {key: len(table)}) == {key: table}
     finally:
         torch.set_default_device(previous)
+
+
+def test_independent_staging_slots_hold_simultaneous_reads_until_copy_out():
+    gate = threading.Barrier(2, timeout=30)
+
+    class Joined(LoopbackRdmaTransport):
+        def read(self, unit_id, offset, into):
+            done = super().read(unit_id, offset, into)
+            gate.wait()
+            return done
+
+    slots = memoryview(bytearray(12))
+    remote = Joined({"a": b"abcdefgh", "b": b"WXYZ"})
+    tier = RdmaRemoteRamdiskTier(remote, [slots[:8], slots[8:]], bandwidth_bytes_per_s=1)
+    a, b = (torch.empty(n, dtype=torch.uint8) for n in (8, 4))
+    with ThreadPoolExecutor(2) as pool:
+        reads = [pool.submit(tier.read_into, rank_slice(key, buf.numel(), 0, 1), buf)
+                 for key, buf in (("a", a), ("b", b))]
+        for read in reads:
+            read.result()
+    assert bytes(a.tolist()) == b"abcdefgh" and bytes(b.tolist()) == b"WXYZ"
+    for alias in (slots[:4], slots[8:]):
+        with pytest.raises(ValueError, match="overlaps"):
+            tier.read_into(rank_slice("b", 4, 0, 1), torch.frombuffer(alias, dtype=torch.uint8))
+
+
+def test_staging_pool_requires_disjoint_writable_byte_views():
+    buf = memoryview(bytearray(16))
+    for slots in ([], [buf[:0]], [buf[:9], buf[8:]], [buf[::2]], [buf.toreadonly()],
+                  [buf.cast("I")], [buf.cast("B", (4, 4))]):
+        with pytest.raises(ValueError, match="staging"):
+            RdmaRemoteRamdiskTier(LoopbackRdmaTransport({}), slots, bandwidth_bytes_per_s=1)
+
+
+def test_measured_latency_changes_the_winner_by_slice_length(monkeypatch):
+    from tessera.serving import tier_store
+
+    monkeypatch.setattr(tier_store, "_pinned", lambda n: torch.empty(n, dtype=torch.uint8))
+    n = 64 * 1024
+    local = PinnedHostTier(_DISCRETE, {"u": torch.full((n,), 1, dtype=torch.uint8)},
+                           bandwidth_bytes_per_s=1.5e9, small_read_latency_us=5)
+    remote = RdmaRemoteRamdiskTier(LoopbackRdmaTransport({"u": b"r" * n}), memoryview(bytearray(n)),
+                                   bandwidth_bytes_per_s=12.5e9, small_read_latency_us=25)
+    assert type(remote.small_read_latency_us) is float
+    store = TierStore([local, remote])
+    assert store.tiers == ("rdma_ramdisk", "pinned_host")
+    out = torch.empty(n, dtype=torch.uint8)
+    assert store.read_into(rank_slice("u", 8, 0, 1), out[:8]) == "pinned_host"
+    assert (out[:8] == 1).all()
+    assert store.read_into(rank_slice("u", n, 0, 1), out) == "rdma_ramdisk"
+    assert (out == ord("r")).all()
+    mixed = TierStore([remote, _rdma_tier({"u": b"s" * 8}, bandwidth=1.5e9, name="unknown")])
+    assert mixed.read_into(rank_slice("u", 8, 0, 1), out[:8]) == "rdma_ramdisk"
+
+
+@pytest.mark.parametrize("field", ["bandwidth_bytes_per_s", "small_read_latency_us"])
+@pytest.mark.parametrize("value", [-1.0, float("inf"), float("nan"), True, False, "1", 1j])
+def test_tier_rejects_invalid_measurements(field, value):
+    measurements = {"bandwidth_bytes_per_s": 1, field: value}
+    with pytest.raises(ValueError, match=field):
+        RdmaRemoteRamdiskTier(LoopbackRdmaTransport({}), memoryview(bytearray(1)), **measurements)
+
+
+@pytest.mark.parametrize("field", ["bandwidth_bytes_per_s", "small_read_latency_us"])
+@pytest.mark.parametrize("value", [-1.0, float("inf"), float("nan"), True, False, "1", 1j])
+def test_store_validates_custom_tiers_even_without_complete_latency(field, value):
+    class Custom:
+        name, bandwidth_bytes_per_s = "custom", 1
+
+    tier = Custom()
+    setattr(tier, field, value)
+    with pytest.raises(ValueError, match=field):
+        TierStore([_rdma_tier({}), tier])

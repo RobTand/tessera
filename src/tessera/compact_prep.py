@@ -196,7 +196,7 @@ def _compact_scale_nibbles(metadata: ParsedMetadata, *, r0: int, r1: int,
     base = (r0 + 2 * t) * groups_parent + (c0 // half + g)
     even = _nibble_at(packed, base)
     odd = _nibble_at(packed, base + groups_parent)
-    return ((even << 4) | odd).to(torch.uint8).t().contiguous().reshape(-1)
+    return ((even << 4) | odd).to(torch.uint8).t().contiguous().view(-1)
 
 
 def _window_codes(metadata: ParsedMetadata) -> torch.Tensor:
@@ -760,6 +760,7 @@ def prepare_window_lut_compact(wire: CompactWire, *, rows=None, cols=None,
                                tail: int = TILE_ROWS) -> WindowLutUnit:
     """A LUT-plane window unit (E2M1x2) -> :class:`WindowLutUnit`.
 
+    Keep one scale index per weight group on both CUDA and RDNA.
     The cut is validated by :func:`require_compact_cut` (weight rows, whole
     tuples).  Refused by name: a body other than WINDOW, a plane other than
     LUT, a grid other than the E2M1 pair grid, a post-decode transform, and
@@ -784,7 +785,7 @@ def prepare_window_lut_compact(wire: CompactWire, *, rows=None, cols=None,
     if plane_kind is not ScalePlaneKind.LUT:
         raise GrammarError(
             "prepare_window_lut_compact reads the LUT scale plane (a UE4M3 "
-            f"table per unit and a nibble per 16 weights); this unit carries an "
+            f"table per unit and a nibble per scale group); this unit carries an "
             f"{plane_kind.name} plane")
     grid = metadata.grid
     if not (grid.name.startswith("E2M1") and int(grid.arity) == 2):
@@ -798,7 +799,7 @@ def prepare_window_lut_compact(wire: CompactWire, *, rows=None, cols=None,
         diagonals=metadata.has_diagonals, rotation=metadata.rotation)
     (r0, r1), (c0, c1) = require_compact_cut(wire, rows, cols)
     half = int(metadata.manifest.geometry.half_weights)
-    if (c1 - c0) % half:
+    if c0 % half or (c1 - c0) % half:
         raise GrammarError(f"{c1 - c0} columns is not a whole number of {half}-wide scale groups")
     device = torch.device(device)
     codes = served_table_row(metadata).to(device=device)
@@ -811,7 +812,8 @@ def prepare_window_lut_compact(wire: CompactWire, *, rows=None, cols=None,
         scale_lut=lp.lut_scale_bytes(metadata.scale_lut, device),
         global_scale=float(metadata.manifest.scale_plane.global_scale),
         window_bits=int(metadata.manifest.window_bits), rows=r1 - r0, cols=c1 - c0,
-        arity=int(grid.arity), half=half, initial_state=state, row_offset=r0)
+        arity=int(grid.arity), half=half,
+        initial_state=state, row_offset=r0)
 
 
 

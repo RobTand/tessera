@@ -149,8 +149,7 @@ TEST_INPUTS = {
     "//tests:test_alphabet_rs_loader": struct(data = [], rust = ["tessera-alphabet-rs"], reason = _RUST),
     "//tests:test_alphabet_rs_parity": struct(data = [], rust = ["tessera-alphabet-rs"], reason = _RUST),
     "//tests:test_source_dependencies": struct(data = [], rust = ["tessera-srcdeps-rs"], reason = _RUST),
-    "//tests:test_wire_rs_engines": struct(data = [], rust = ["tessera-wire-rs"], reason = _RUST),
-    "//tests:test_wire_rs_parity": struct(data = [], rust = ["tessera-wire-rs"], reason = _RUST),
+    "//tests:test_platform_wheel": struct(data = [], rust = ["tessera-wire-rs", "tessera-alphabet-rs"], reason = _RUST),
     "//tests:test_kernel_shape_guards": struct(data = [_EVIDENCE_INPUT], reason = _EVIDENCE_REASON),
     "//tests:test_standalone_boundary": struct(
         data = ["//src/tessera:files"],

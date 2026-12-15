@@ -128,9 +128,73 @@ These modules are not wired into a served route. No serve measured them, and the
 `serving.rdma_numa.discover(root)` reads an injectable sysfs root. It reads the online nodes, each node's CPUs, SLIT distance row, `MemFree` and the socket of its first CPU (`physical_package_id`). For each `class/infiniband` device it reads `numa_node` (`-1` means unknown) and each port's state and rate, probing `ports/1`, `ports/2`, and so on by name. No host, PCI address or node ID is named in code.
 HCAs are ordered by node, then name. With `1 < TP <= n` HCAs, every shard of rank `r` reads through HCA `r % n`. With one rank, or more ranks than HCAs, a rank's shards stripe over the HCAs starting at HCA `r % n`.
 `place` fills the HCA's socket first, ordered by distance and then by node ID. It takes a remote socket only for what the local socket cannot hold, and its verdict records `zero_cross_socket`. `NumaSlab` binds an anonymous mapping with raw `mbind(MPOL_BIND)`, write-touches every page and reads every page's node back with `get_mempolicy(MPOL_F_NODE | MPOL_F_ADDR)`. It refuses a negative node before the mapping, refuses a slab that has a page on another node, and a failed address setup, bind, touch or check closes the mapping. On a host other than Linux x86_64 or aarch64 it refuses by name. Its `listdir` of `class/infiniband` is a runtime-parameter directory read that the directory census counts.
-`serving.tier_store.TierStore` orders eligible backends by their measured or port-rate bandwidth. `read_into` copies one `ByteSliceDescriptor` (`unit_id, axis, tp_rank, tp_size, offset_bytes, length_bytes`, plus optional non-empty `generation` bytes) into a contiguous 1-D `uint8` buffer, and it checks the destination, generation, and span before it copies. `tp_byte_slices.ShardByteSpan` carries those fields and binds `generation = head.manifest.manifest_digest()`, plugging in by structure with no import.
-Tier 1 `PinnedHostTier` pins only the spans a rank owns (`owned=`), or whole units without it, so `TP` workers pin each unit once; it copies host-to-device. A backend serves a read only when it holds the whole byte range, matches any requested `generation` (fail-closed when a backend attests no generation or a different one, tessera#2933), and can stage the slice; otherwise the next tier is tried, and the store refuses a range that no tier can serve. Tier 2 `RdmaRemoteRamdiskTier` reads through an `RdmaTransport` into one fixed staging buffer (gating `serves()` on staging capacity so a small buffer never masks a slower capable tier), which one read owns from the transport read until its copy out completes. Each transport read returns its completed byte count as an `int`, and the tier refuses any other count than the slice length before the copy out. It refuses a destination that overlaps the staging bytes before the transport read. Generation-bound reads require atomic `read_generation(unit_id, generation, offset, into)` on the transport (eliminating check-then-read refresh races; transports without it are ineligible fail-closed). Only `LoopbackRdmaTransport` exists: no `libibverbs` or UCX binding ships. NVMe is not a decode weight tier.
+`serving.tier_store.TierStore` orders backends by measured bandwidth or port rate.
+If every backend supplies `small_read_latency_us`, it ranks each read by
+`T(n) = L + n / B`. Here `L` is latency in seconds, `n` is the slice length
+in bytes, and `B` is bandwidth in bytes per second. Missing latency on any
+tier keeps the static bandwidth order. A measured zero is valid.
+
+`read_into` copies one `ByteSliceDescriptor` into a contiguous 1-D `uint8` buffer.
+The descriptor gives `unit_id, axis, tp_rank, tp_size, offset_bytes, length_bytes`
+and optional nonempty `generation` bytes. `tp_byte_slices.ShardByteSpan` supplies
+these fields and binds `generation = head.manifest.manifest_digest()`.
+A tier must hold the whole range, have enough staging space and attest any
+requested generation. The store refuses a read if no tier qualifies.
+
+Tier 1 `PinnedHostTier` pins the spans a rank owns (`owned=`), or whole units
+without it. It copies the selected bytes from host to device.
+Tier 2 `RdmaRemoteRamdiskTier` accepts a single buffer or disjoint writable byte
+slots. Each read leases the smallest free slot that fits until the copy ends.
+It checks destination overlap before transport and requires an exact integer
+completion count before copy. A generation request requires atomic
+`read_generation(unit_id, generation, offset, into)` on the transport.
+Only `LoopbackRdmaTransport` ships. NVMe is not a decode weight tier.
+
 `serving.expert_cache.ExpertLru` is a pure function of the router's `topk_ids`. It takes distinct experts in ascending order, puts a miss in the lowest free slot, and otherwise evicts the least recently used expert that this step does not use (on a tie, the lowest ID). It has no rank, clock or backend argument, so TP ranks that see the same IDs hold the same slots and need no collective. `ExpertCache` holds the rank's shard per slot and fetches each miss through a `TierStore` as its layout says: `PrepackedSplit` reads the rank's contiguous `1/TP` of a unit stored in rank order, and `SpanAssembly` reads the rank's spans of a wire (T#2912's `plan_tp_byte_slices` shape) and assembles the slot's bytes. A raw equal split of a wire is not a shard, so there is no default. Steps run one at a time per cache. On a GPU each fill records an event, and the stream of a later overwrite or hit of that slot waits on it, with no host synchronization. Router IDs must be integers in rectangular rows; a Python `Sequence` is read once into a snapshot, and the cache refuses every later step after a failed fetch. It declares its slot buffer through `named_tensors()` for `residency`. Each MoE layer reads the router IDs to the host once per step, and that copy cannot be captured in a CUDA graph.
+
+### Byte table lookup on unified memory
+
+`serving.table_tier_offload.TieredTableHook` calls the lookup object's
+`bind_table(table)` once when storage is configured and the host probe cannot
+verify discrete mapped memory. With an empty store or verified discrete
+memory, the hook leaves the original lookup intact. No serving route
+installs the hook automatically.
+
+`build_storage_tier_store` assigns transports with `RdmaNumaTopology.hca_for`.
+It uses active port rates, optional transport latency and measured file rates.
+Each active transport gets `staging_slots` buffers of `staging_bytes` each.
+The default is two slots for concurrent primary and companion reads.
+Without a transport or active port, only the configured files remain.
+
+`PosixPreadFileTier` opens each regular file once with `O_NOFOLLOW`.
+Whole files and bounded `FileSpan` units share a reference-counted descriptor
+per path. Each read checks the descriptor and path before and after `pread`.
+The device, inode, modification time in nanoseconds and size must match
+the open file identity. The caller supplies verified generations and keeps
+the files immutable. Close refuses new leases and waits for all readers.
+
+`TieredRowTable.gather_rows` sorts distinct row IDs and interleaves primary
+and optional companion spans. The byte limit and RDMA capacity bound each
+read. A wider row uses several reads. By default, the table combines only
+adjacent rows. Callers can allow a row gap or set `coalesce_page_bytes` to
+combine runs whose gap stays within a page of that plane. Each merge must
+keep transferred bytes divided by useful bytes within `max_read_amplification`.
+Only a successful gather restores order and duplicates. Index `-1` gives a
+zero row without a read.
+
+`GatherStats.planes` reports unique rows, reads, bytes including gaps, peak
+active reads and merged gaps per plane. It reports p50 and p99 in microseconds
+by linear interpolation over the sorted read durations. An idle plane reports zero.
+
+`TablePrefetcher.submit` checks keys, priority order and disjoint outputs.
+Workers pull spans from the first key until they dispatch its last span.
+Free workers can then start the next key while earlier reads finish.
+The queue holds one stream per key. Only active workers materialize spans,
+so both `max_workers` and `max_inflight_reads` bound outstanding reads.
+`PrefetchHandle.wait(key)` waits for that key alone. `wait_all()` joins all keys.
+Cancellation stops pending reads and prevents pending output writes.
+Use context managers to drain workers and close reusable tables and prefetchers.
+`prefetch_tables` supplies a pool for one batch.
 
 ## Standalone RDNA window projections
 
@@ -859,27 +923,22 @@ It is not numerical, native or serving qualification; those `*_qualification_inh
 Derived (inherited) timing, and tables without v3 scoped semantics, publish `menu_admitted` false.
 Held, failed, unsupported and pending results keep their refusal status and carry no `menu_admitted` key.
 
-## Default-on Rust wire engine (tessera-wire-rs, #2255)
+## Required Rust wire engine (tessera-wire-rs, #2255)
 
-`rust/crates/tessera-wire-rs` is a standalone crate (empty `[workspace]`, committed `Cargo.lock`). Its one dependency
-is `rayon`. It builds a cdylib with a C ABI (ABI 3). `tessera.native_wire` loads it with `ctypes` and holds the numpy/torch
-bridges, which import numpy and torch only when called, so importing the loader stays free of both. The Python modules stay the fallback and the differential
-oracle (`tests/test_wire_rs_parity.py`, `tests/test_wire_rs_engines.py`). No wire byte, plane layout or digest
-changes. Only `ffi.rs` may use `unsafe`; the crate denies it, and every engine module forbids it.
+The CPU uses `tessera-wire-rs` ABI 3 for the S6b census, BODY packing, and byte-sized BODY unpacking and window replay.
+The independent Python implementations live in `tests/_wire_reference.py`.
+The CUDA kernels and the public `decode.replay_window` state calculation remain available.
+The wire bytes, plane layout and legal set digest stay the same.
 
-**Loaded by default, declared in the contract.** `wire`, `decode` and `scale_codec` call the engine directly; there
-is no opt-in call. The library is this machine's entry in `native_wire.PINNED`, and only that: a read-only build under `/mnt/shared/rust-bins/<machine>/` and its SHA-256, recorded with the digest of the crate
-source it was built from (`SOURCE_SHA256`; `tests/test_wire_rs_pins.py` recomputes it, so a crate edit without a
-rebuild and a new pin fails). No variable names another build, so nothing outside the contract can be mapped under
-its name. When that file is absent, `auto` runs Python. `tessera.serving` reaches these ops
-(`serving/scheme.py` parses members, `serving/sharding.py` serializes shards), so a serving process can map the
-library, and runtime contract v84 publishes it in `native_libraries`: name, a glob matched against the mapping's
-basename in `/proc/self/maps` (`memfd:tessera-wire-rs.so (deleted)`: the loader maps a sealed memfd, named with a
-`.so` suffix so a reader that keeps only shared-object mappings keeps it), the loader module, the ABI and each
-machine's SHA-256, built from the loader's own constants. A consumer that attests native residency must read this
-block before it pins v84. The native-load scanner names a `/proc/self/fd/<fd>` load by the `memfd_create` that made
-that descriptor, traced in the same function or through one call. It skips `CDLL(None)` and `ctypes.CDLL` calls with a proven `os.RTLD_NOLOAD` mode.
-Only `os.RTLD_LAZY`, `os.RTLD_LOCAL` and `ctypes.RTLD_LOCAL` can accompany that flag in a bitwise OR.
+The standalone crate has a locked Rayon dependency. Only `ffi.rs` can use unsafe Rust.
+The Python bridge imports NumPy and Torch only for tensor operations.
+`tests/test_wire_rs_pins.py` checks the source digest against the inputs of the published fleet builds.
+
+**Serving scope.** The frozen v89 registry identifies Linux fleet builds by their SHA-256 and the
+`memfd:tessera-wire-rs.so*` mapping. It still describes a Python substitute when the library is absent.
+This build raises `WireEngineError` instead. The v89 pins do not attest to a different build selected
+by an override, checkout or platform wheel. The native load scan checks the macOS load separately
+under its Darwin guard. The Linux scanner traces a descriptor back to its `memfd_create` call.
 
 **Routed library rows, contract v85 (#1239, #2754).** `when_unavailable` has one key per residency.
 `refused` means this row's lane has no substitute for the structure that `lane.decoder` serves.
@@ -899,10 +958,13 @@ The engine serves four ops:
   took 1.08-1.51 s in Python and 3.6-3.7 ms native, and `legal_set_digest` 1.04-1.17 s and 0.44-0.54 ms.
 - BODY unpack and pack: the CPU expansion and packing of the BODY plane in `wire.unpack_body` and
   `wire.pack_body`. Python still computes every column's cursor (`wire._column_cursors`) and runs the size, slack and
-  bool-rate refusals before the engine is called. A value that does not fit its field, or a zero rate at `span > 1`
-  (#2679), declines to the reference.
-- window replay: `decode._replay_window_codes`, the window replay and table gather of `read_unit_artifact` and
-  `reconstruct_unit` on CPU. A rate outside `1..=L` declines to the reference.
+  bool-rate refusals before the engine is called. A packing range error identifies the column and its values.
+  ABI 3 packs fields up to 32 bits and unpacks to bytes. Wider fields, including BF16 window symbols,
+  use the separate int32 reader.
+- window replay in `decode._replay_window_codes`. The CPU accepts window widths from 1 to 24 bits.
+  Each rate must fit the window. If any rate exceeds eight bits, Torch replays the full symbols and shard start state.
+  Otherwise the CPU checks that each symbol is an integer in 0..255 before it passes bytes to Rust.
+  Both paths reject a table or start vector with the wrong shape.
 
 These run on the crate's own Rayon pool (`pool.rs`), never Rayon's global one. Its size is `RAYON_NUM_THREADS` when
 that is a positive count, else the CPUs the process may run on (`available_parallelism`: the affinity mask and any
@@ -927,33 +989,40 @@ native beat the best Python on the CI executor (`docs/measurements/2026-12-03-te
   against 3.1-4.9 ms for the per-column sum and 1.02-1.04 ms for the native sum this branch measured and removed. The
   layout uses it.
 
-**Selection.** `TESSERA_WIRE_ENGINE` is `auto` (default), `python` or `rust`; it is the only variable. Each engine call
-reads it before it examines any input. A configuration fault raises `native_wire.WireEngineError`: an unknown mode,
-`rust` with no pinned library present, a pin that is not 64 lowercase hex digits, a pinned path that is not a
-normalized absolute path (relative, a leading `//`, an empty, `.` or `..` component), a symlink at any component, a
-non-regular file, a digest mismatch, bytes that do not load, a wrong ABI, a missing symbol, or a configuration that
-changed after the first call in the process. The loader opens the path one component at a time with `O_NOFOLLOW`,
-reads the file once through that descriptor, hashes it, and `dlopen`s a copy of the verified bytes from a `memfd`
-sealed with `F_SEAL_SEAL`, `F_SEAL_SHRINK`, `F_SEAL_GROW` and `F_SEAL_WRITE`. The process keeps that `memfd` open, so
-glibc cannot match a later `dlopen` of a reused `/proc/self/fd/N` name to it. A lock serializes the first load and
-is never held across an engine call; once decided, `engine()` returns the cached library without the lock or the
-path, and a forked child re-makes the lock (`os.register_at_fork`). `WireEngineError` is not a
-`TesseraError`, so a loader that catches domain refusals cannot absorb it.
+**Selection.** Leave `TESSERA_WIRE_ENGINE` unset or set it to `rust`.
+The first call locks the configuration. A later change to any of the five wire variables raises `WireEngineError`.
+A forked child gets a new lock. The loader selects the first applicable source in this order.
 
-**Parity contract.** For an input outside the engine's exact domain (a clip exponent that is not an exact `int` in
-`int32`; a tensor off the CPU or of another dtype; a rate that is not an exact `int`), the bridge returns `None` and
-the Python reference runs and raises with its own message. The engine itself returns DECLINED for a value it cannot
-reproduce exactly, with the same effect. Every other status but OK (bad argument, caught panic) raises
-`WireEngineError`. The bridge marshals its own snapshot of every argument: rates only from a `tuple` or `list` of
-exact `int`s, bounded before any narrowing; window tables and start states only in the 1-D shapes the reference reads
-the same way; and every array C-contiguous and aligned, copied when it is not. It allocates every output itself. The
-engine proves each output disjoint from every input, from the raw addresses, before it makes any slice. The `extern "C"` function runs inside `catch_unwind`. Before it
-writes, it checks that the pointer is not null and is aligned, and that the extent is at most `isize::MAX` bytes and
-does not wrap the address space. All of this arithmetic is checked, not saturating. The parity tests run in every pytest session. They count what the engine served: 0 when no
-library is set, and every in-domain call when one is. In the Bazel gate, `tests/_wire_rs_fixtures.py` loads the library
-that the gate builds from this crate with `native_wire.load`, as the engine of the test process, so a missing library
-raises and the count is not 0 ([Rust crates](bazel.md#rust-crates)). No serve loads that test build, and `PINNED` in
-the package does not change.
+1. Set `TESSERA_WIRE_RS` and `TESSERA_WIRE_RS_SHA256` together to select a library.
+   Bazel supplies `TESSERA_WIRE_RS_BUILT` and `TESSERA_WIRE_RS_BUILT_SHA256` through the runfiles of `native_wire`.
+   Both pairs must be complete and valid when set. The explicit override takes precedence.
+2. A platform wheel contains `tessera/_rust_engines/engines.json`. A damaged bundle stops the load.
+   The loader checks schema `tessera.rust_engines.v1`, OS, architecture, crate, source digest, ABI, filename and pin.
+3. A checkout can use `rust/target/engines.json`. A stale source digest excludes that local build.
+4. The fleet can use the published `native_wire.PINNED` file for the current machine.
+   If no source applies, the first operation that needs the library fails.
+
+Paths must be absolute and normalized. The loader opens each component with `O_NOFOLLOW`.
+It reads the regular file once and checks the bytes against a 64-digit lowercase SHA-256 pin.
+Linux loads a sealed memfd and keeps the descriptor for the lifetime of the mapping.
+macOS loads the verified bytes from a private 0600 dylib in a 0700 directory.
+A failed load removes the copy immediately. Process exit removes successful copies.
+Both loaders check the ABI and all symbols.
+
+**Distribution.** Run `python tools/build_rust_engines.py` to build both cdylibs with `cargo build --release --locked`.
+The manifest records each library digest and a digest over the ordered crate paths, lengths and bytes.
+Run `python -m build` to make the pure wheel and sdist. Neither contains a library.
+Check that pair with `python tools/check_wheel.py dist/*.whl dist/*.tar.gz`.
+Run `python tools/build_platform_wheel.py dist/*.whl rust/target/engines.json platform-dist` on the target system.
+The tool checks ELF machine IDs and the PEP 600 dependency list on Linux x86_64 and aarch64.
+On macOS arm64 it permits only system Mach-O dependencies. It writes the platform tag and hashes all members in RECORD.
+Run `python tools/check_wheel.py --platform-wheel platform-dist/*.whl` with CPython 3.12 or later.
+The check installs the wheel in isolation, clears the environment and fleet pins, runs the census and loads both libraries.
+
+**Parity.** The bridge checks integer bounds before narrowing and passes contiguous, aligned arrays.
+The engine checks address ranges, alignment and output disjointness before it constructs slices.
+It catches panics at the ABI boundary. A declined operation never retries in Python.
+Parity tests count successful C calls by symbol and compare results against independent oracles.
 
 ## Standalone Rust alphabet engine (tessera-alphabet-rs, #2238)
 
@@ -972,11 +1041,13 @@ dependency points down. `tessera.serving` reaches `alphabet` and the whole produ
 loader. A serving process therefore never maps the library, and `runtime_contract.json` does not change
 (`tests/test_serving_native_extensions.py` checks this). A producer, a benchmark or a test opts in explicitly:
 `_alphabet_rs.enable()` installs the engine process-wide, `use_alphabet_rs()` scopes it to a `with` body through
-`use_alphabet_engine`, and `load()` returns it without installing it. The library is named by `TESSERA_ALPHABET_RS`, and its SHA-256 by
-`TESSERA_ALPHABET_RS_SHA256`. Both can also be passed as arguments.
+`use_alphabet_engine`, and `load()` returns it without installing it.
+Explicit arguments take precedence over `TESSERA_ALPHABET_RS` and `TESSERA_ALPHABET_RS_SHA256`.
+With no arguments, either variable requires a complete, valid pair. Only when both variables are absent
+does the loader check the platform wheel, then the current checkout.
 
-**Load contract (fail closed, by field).** The path and the pin are both required, and they are validated before
-any file is opened:
+**Load contract.** The loader validates the selected path and pin before it opens the library.
+
 - the pin must be 64 lowercase hex digits;
 - both must be `str`;
 - the path must be absolute, with no leading `//`, no surrounding whitespace and no NUL byte;
@@ -986,7 +1057,7 @@ The loader opens every directory of the path with `O_DIRECTORY | O_NOFOLLOW`, an
 `O_NOFOLLOW | O_NONBLOCK`. A symlink anywhere on the path is refused, and so is a FIFO at the leaf. The leaf must be
 a regular file (`S_ISREG`). Each descriptor is closed by its own `finally`, so an exception at any point,
 `KeyboardInterrupt` included, leaves none open. The loader reads and hashes the leaf once from that descriptor, and
-the digest must equal the pin. It writes those bytes to a `memfd` and seals it (`F_SEAL_SEAL`, `F_SEAL_SHRINK`,
+the digest must equal the pin. macOS uses the private copy described above. Linux writes the bytes to a `memfd` and seals it (`F_SEAL_SEAL`, `F_SEAL_SHRINK`,
 `F_SEAL_GROW`, `F_SEAL_WRITE`), then `dlopen`s `/proc/self/fd/<memfd>`. No file is written, so a `noexec` temp
 directory does not matter, and after the seal the checked bytes cannot be changed. The memfd is closed on any
 exception before the load returns. Otherwise the engine keeps it, in a cache that holds one engine per digest and
@@ -1041,8 +1112,7 @@ library fails the file there ([Rust crates](bazel.md#rust-crates)). In other run
 Crate mutants (plain sum, left bisect, last-minimum ties, last-maximum axis, big-endian digest) fail the file.
 `pow(x, 2.0)` against `x * x`, and stable `<` against `total_cmp` sorting, show no difference on these inputs. The
 Python reference makes these choices, so the engine keeps them. Measured before and after:
-`docs/measurements/2026-12-02-tessera-alphabet-rs-benchmark.md`. Open items: nothing ships the cdylib yet. To make
-the engine available, a build or packaging step must provide the library and its pin, and a producer must opt in.
+`docs/measurements/2026-12-02-tessera-alphabet-rs-benchmark.md`. The platform wheel carries the cdylib. A producer must still opt in.
 
 ## Experimental multi-term NVFP4 projection
 
@@ -1283,17 +1353,23 @@ The module runs as a standalone kernel. [RTX 3080 timing and occupancy](measurem
 It sorts original 16-column groups by rate within each expert. Rates range from 1 to 8 and window widths from 10 to 14.
 Each projection stores 32R dwords per 64×16 tile. Lane `u + 16h` stores row `16b + u` and column `8h + j` in field `8b + j`.
 Fields start at the low bit. Word q is at `32q + lane`.
-Each wave starts from 16 `int16` column states. Four waves use 128 seed bytes per tile, group and projection, including tails.
+`RDNAFragmentWire` stores the 16 incoming `int16` states of tile 0, wave 0 in `[E, 1, P, G, 1, 16]`.
+Each later wave reads the last `floor((L-1)/R)` rows of the previous wave from the packed words.
+Wave 0 of a later tile reads wave 3 of the previous tile. A prefix of tiles keeps the compact seeds.
+Other slices store all incoming states in `[E, T, P, G, 4, 16]` so each selected tile can stand alone.
+Only these two shapes are valid. For one tile, the wave count still distinguishes them.
 
 `tessera.rdna_regdirect.resident_bytes` prices words, seeds, permutations, rate prefixes, expert offsets, physical tables and FP32 row scales.
 For E experts, P projections, G groups, N rows and T = ceil(N/64), it charges
-`128*T*P*(sum(R[e,g]) + E*G) + 4*E*(2*G+1) + 8*(E+1) + Et*Pt*2**L + 4*E*P*N` bytes.
+`128*T*P*sum(R[e,g]) + 32*E*P*G + 4*E*(2*G+1) + 8*(E+1) + Et*Pt*2**L + 4*E*P*N` bytes.
+Compact W4A8 and W4A16 stacks use `32*E*P*G` seed bytes. Full slices use `128*T*E*P*G`.
+The saving approaches one bit per weight as the row count increases.
 Sum rates across experts and groups. Et and Pt count physical tables along each axis.
 A layer can pass Et=0 when an earlier layer already counted its checkpoint-wide table.
 
 The dense and routed kernels use `kperm`, `rate_offsets` and `expert_offsets` as raw offsets. Before a forward or DUMP of W4A16, W4A8 or W4A4,
 `tessera.rdna_index_check.check_rdna_indices` refuses values that point outside the planes, by plane name ([issue 2517](https://github.com/RobTand/tessera/issues/2517)).
-The planes must have the expert and group counts of the seeds, and W4A8 seeds must hold ceil(rows/64) tiles for a positive row count.
+The planes must have the expert and group counts of the seeds. W4A8 and W4A16 derive the tile count from the positive row count.
 `kperm` must hold each original group once. `rate_offsets` must start at zero and hold sorted rates in 1..8.
 `expert_offsets` must start at zero, end at the length of `words`, and give each expert `words_per_slot_rate * tiles * projections * total_rate` words (32 for W4A16 and W4A8, 16 for W4A4).
 The host reads the planes once for each tensor identity and version. A later call on the same tensors reads nothing, including a wire that a custom op rebuilds and a HIP graph capture.
@@ -1323,7 +1399,7 @@ The one-subtile R4 kernel uses streaming wire loads on `gfx1201` and cached wire
 The kernels compile in WGP mode (no `-mcumode`) and use zero static LDS.
 All three standalone RDNA register-direct kernels (W4A8, W4A16 and W4A4) use `rdna_regdirect_common.cuh` for Split-K planning and dispatch.
 The header owns WGP occupancy (`blocks_per_wgp`), tile geometry (`tile_range`, `slice_block`, `work_range`, `m_tiles`), canonical per-layer Split-K partition sizing (`canonical_parts`, `valid_canonical_parts`, `carry_planes_for`, `carry_planes_folded`), and the shared balanced binary FP32 slice reducer (`tree_reduce_slices`).
-It is also the one home of the code that the three lane sources share ([issue 3021](https://github.com/RobTand/tessera/issues/3021)): the device helpers `arow`, `expert_for`, `run_end`, `wire_bits` and `previous`, and the native entry checks `require_planes`, `aligned`, `require_fragment_extents` and the `reduce` binding. `require_fragment_extents` refuses, before a launch, seeds that do not hold the tiles of `rows` or the tail of the lane, index planes that do not hold `E * groups`, `E * (groups + 1)` and `E + 1` entries, a table bank that is not `[1 or E, 1 or P, 2**window_bits]`, and a `words` plane that is not 1-D or holds fewer than `E * tiles * P * groups * words_per_slot_rate` entries. That count is the plane at rate 1 in each group; the exact word span is a content rule of `check_rdna_indices`, and the native entry does not read the index planes on the host. The W4A4 entry calls it too and refuses a `scale_plane`, `scale_lut` or `weight_global` of a different shape; before, only its Python wrapper checked these extents.
+It is also the one home of the code that the three lane sources share ([issue 3021](https://github.com/RobTand/tessera/issues/3021)): the device helpers `arow`, `expert_for`, `run_end`, `wire_bits` and `previous`, and the native entry checks `require_planes`, `aligned`, `require_fragment_extents` and the `reduce` binding. `require_fragment_extents` refuses, before a launch, seeds that do not hold the tiles of `rows` or the tail of the lane, index planes that do not hold `E * groups`, `E * (groups + 1)` and `E + 1` entries, a table bank outside `[U, 1 or P, 2**window_bits]` (`U = 1` or `E`, or any integer from 1 through E for indexed A4), and a `words` plane that is not 1-D or holds fewer than `E * tiles * P * groups * words_per_slot_rate` entries. That count is the plane at rate 1 in each group; the exact word span is a content rule of `check_rdna_indices`, and the native entry does not read the index planes on the host. The W4A4 entry calls it too and refuses a `scale_plane`, `scale_lut` or `weight_global` of a different shape; before, only its Python wrapper checked these extents.
 It builds Split-K cost specs and selects a slice count with `make_split_cost_spec` and `choose_splits`.
 The three kernels share `plan_splits` and `routed_live_splits`.
 Their launchers share `reducer_vec_width` and `is_gfx1151`.
@@ -1380,13 +1456,21 @@ For paired Split-K, each slice stores a `float2` per projection, route, and outp
 The reducer sums each term in the same balanced binary FP32 pairwise tree (`#1864`). The epilogue rounds the low-term product and the sum separately.
 It skips the low-term addition if both operands are finite and either operand is zero.
 
-`tessera.serving.rdna_target`, `tessera.serving.rdna_window_dispatch`, and `tessera.serving.rdna_a4_dispatch` (with `tessera.serving.rdna_dispatch` as a convenience facade for direct callers) wire the RDNA register-direct kernels (`rdna_regdirect_bf16`, `rdna_regdirect`, `rdna_regdirect_a4`) and `rdna_quant` activation paths into the dense and routed serving routes (`native_window`, `bf16_route`, `fp8_route`, `moe_route`, `nvfp4_route`, `nvfp4_moe_route`) for probed `gfx1151` and `gfx1201` devices (ignoring `TESSERA_PLATFORM_TOKEN`) via eight functional custom ops with fake implementations (`tessera.rdna_regdirect_launch`) and three vocabulary gather ops. Contract `v79` publishes the four disjoint RDNA HIP libraries (`tessera_rdna_quant_`, `tessera_rdna_regdirect_e4m3_`, `tessera_rdna_regdirect_bf16_`, `tessera_rdna_regdirect_a4_`) in `ext.NATIVE_EXTENSIONS` and `runtime_contract.json["native_extensions"]`. Contract `v82` (#2422) attests all eight launch pairs on `gfx1201`: they leave `dispatch_spec.EXPERIMENTAL_LAUNCHES`, `platforms.gfx1201` backs `TESSERA_E4M3_K1` (T1 and T2) and `TESSERA_E2M1_K2` and names its serve image, and sixteen eager TP1 resident cells name the pairs (see "Contract v82" below). Leaving the set has no platform axis, so the default launch query lists the pairs on `gfx1151` too; `gfx1151` stays unbacked for the quantized families, has no cells, and a cell there naming a pair is refused because the scoped receipts match on platform; `e4m3_operands.decoder_matches_platform` restricts RDNA decoders to `RDNA_REGDIRECT_PLATFORMS`. Dense one-term RDNA modules whose wire fails `rdna_unit_refusal` fall back to `LANE_TRITON` with `lane_reason`; dense two-term, routed stacks, unsupported targets, two-term W4A4, and `TESSERA_E4M3_DECODE_ONCE=1` / `TESSERA_ROUTED_PIECE_MAJOR=1` fail closed. Checkpoint wires remain architecture-portable across CUDA and RDNA: `metadata.routed_native_library` is not vendor-locked to RDNA tokens, RDNA intake (`moe_route._RankLocalPackedIntake`) re-packs cleanly from portable wires without rejecting NVIDIA `native_library` values, and per-platform RDNA resident pricing lives in pure-stdlib `tessera.resident_pricing` (`rdna_regdirect_stack_bytes`, `rdna_dense_resident_bytes`, `rdna_routed_stack_resident_bytes`), wired through `serving_parts.dense_resident_bytes_resident_mode`, `export_serving.routed_stack_resident_bytes`, `export_serving --target-platform gfx1151|gfx1201`, and `residency_plan` so `priced(platform) == served(platform)` holds for both CUDA and RDNA. An export reads activation operators and lane cells only on the platforms it is priced for (`export_serving.priced_platforms`: the RDNA target itself, or the CUDA platforms; `scheme.attested_cells` defaults to the CUDA platforms), so another platform's cells never admit its rungs or appear in its `attested_by`; an RDNA target with no routed cells (`gfx1151`) therefore refuses a routed export at write. Flux submits the CPU tests to BuildBuddy.
+`tessera.serving.rdna_target`, `tessera.serving.rdna_window_dispatch`, and `tessera.serving.rdna_a4_dispatch` (with `tessera.serving.rdna_dispatch` as a convenience facade for direct callers) wire the RDNA register-direct kernels (`rdna_regdirect_bf16`, `rdna_regdirect`, `rdna_regdirect_a4`) and `rdna_quant` activation paths into the dense and routed serving routes (`native_window`, `bf16_route`, `fp8_route`, `moe_route`, `nvfp4_route`, `nvfp4_moe_route`) for probed `gfx1151` and `gfx1201` devices (ignoring `TESSERA_PLATFORM_TOKEN`) via ten functional custom ops with fake implementations (`tessera.rdna_regdirect_launch`) and three vocabulary gather ops. Contract `v79` publishes the four disjoint RDNA HIP libraries (`tessera_rdna_quant_`, `tessera_rdna_regdirect_e4m3_`, `tessera_rdna_regdirect_bf16_`, `tessera_rdna_regdirect_a4_`) in `ext.NATIVE_EXTENSIONS` and `runtime_contract.json["native_extensions"]`. Contract `v82` (#2422) attests the original eight launch pairs on `gfx1201`: they leave `dispatch_spec.EXPERIMENTAL_LAUNCHES`, `platforms.gfx1201` backs `TESSERA_E4M3_K1` (T1 and T2) and `TESSERA_E2M1_K2` and names its serve image, and sixteen eager TP1 resident cells name the pairs (see "Contract v82" below). Leaving the set has no platform axis, so the default launch query lists the pairs on `gfx1151` too; `gfx1151` stays unbacked for the quantized families, has no cells, and a cell there naming a pair is refused because the scoped receipts match on platform; `e4m3_operands.decoder_matches_platform` restricts RDNA decoders to `RDNA_REGDIRECT_PLATFORMS`. Dense one-term RDNA modules whose wire fails `rdna_unit_refusal` fall back to `LANE_TRITON` with `lane_reason`; dense two-term, routed stacks, unsupported targets, two-term W4A4, and `TESSERA_E4M3_DECODE_ONCE=1` / `TESSERA_ROUTED_PIECE_MAJOR=1` fail closed. Checkpoint wires remain architecture-portable across CUDA and RDNA: `metadata.routed_native_library` is not vendor-locked to RDNA tokens, RDNA intake (`moe_route._RankLocalPackedIntake`) re-packs cleanly from portable wires without rejecting NVIDIA `native_library` values, and per-platform RDNA resident pricing lives in pure-stdlib `tessera.resident_pricing` (`rdna_regdirect_stack_bytes`, `rdna_dense_resident_bytes`, `rdna_routed_stack_resident_bytes`), wired through `serving_parts.dense_resident_bytes_resident_mode`, `export_serving.routed_stack_resident_bytes`, `export_serving --target-platform gfx1151|gfx1201`, and `residency_plan` so `priced(platform) == served(platform)` holds for both CUDA and RDNA. An export reads activation operators and lane cells only on the platforms it is priced for (`export_serving.priced_platforms`: the RDNA target itself, or the CUDA platforms; `scheme.attested_cells` defaults to the CUDA platforms), so another platform's cells never admit its rungs or appear in its `attested_by`; an RDNA target with no routed cells (`gfx1151`) therefore refuses a routed export at write. Flux submits the CPU tests to BuildBuddy.
 **Shared routed tables on RDNA (tessera#2560).** `rdna_target.pack_routed_stacks` packs the `w13` and `w2` stacks of both RDNA routed owners.
 It keys each unit by the SHA-256 of the bytes its launch reads: BF16 values, the E4M3 bytes `native[codes_of_state]` (`rdna_regdirect.served_table`), or the E2M1 codes. This is the `unit_codec.served_table_sha256` key.
-It applies `table_plan.rdna_routed_table_plan` to the keys. The `w13` bank is `[1 or E, 1 or 2, 2^L]`, the smallest rectangle of (gate, up) pairs. The `w2` bank is `[1 or E, 1, 2^L]`.
+BF16 and E4M3 use `table_plan.rdna_routed_table_plan`. The `w13` bank is `[1 or E, 1 or 2, 2^L]`, the smallest rectangle of (gate, up) pairs. The `w2` bank is `[1 or E, 1, 2^L]`.
 `w2` reads the `w13` tensor itself only when that tensor is exactly the down rows: one table per row and the same held rows. A gate/up pair bank is never sliced, because the packers refuse a view into a larger allocation.
-The kernels read `table_experts == 1` as row 0 for every expert, and one table per expert as `NT = 1`.
-A shared gate/up bank halves the table LDS of the gate/up launch at `L = 14`: BF16 64 KiB to 32 KiB, E4M3 32 KiB to 16 KiB on `gfx1201` and 64 KiB to 32 KiB on `gfx1151`, E2M1 32 KiB to 16 KiB (16.5 KiB at four M tiles).
+E2M1 uses `rdna_table_bank_plan` for both activation modes. The bank has shape `[U, Pt, 2^L]`.
+Each distinct gate/up pair gets one row in order of first use. If every pair has equal tables, `Pt = 1`. Otherwise `Pt = 2`.
+Down can reuse the entire single-table bank if it contains every down key, even in a different order.
+In all other cases, down has its own bank of distinct keys.
+A single row serves every expert. An identity mapping uses the expert number directly.
+Every other mapping requires a contiguous `int32 [E]` plane named `table_index` on the weight device.
+The packer checks each row against the source bytes. Before launch, `check_rdna_indices` checks the row range against U.
+The cache tracks the index tensor, its version and U. A graph capture can reuse the check without a host read.
+Persistent blocks reload LDS only when the physical row changes.
+A shared gate/up bank halves the table LDS of the gate/up launch at `L = 14`: BF16 64 KiB to 32 KiB, E4M3 32 KiB to 16 KiB on `gfx1201` and 64 KiB to 32 KiB on `gfx1151`, E2M1 32 KiB to 16 KiB (16.5 KiB for W4A4 at four M tiles).
 `resident_pricing.rdna_routed_stack_resident_bytes` takes the rule as its `table_plan` argument and reads the `table_sha256` of each layout. It refuses a stack that does not key every gate, up and down projection of every expert.
 `export_serving.reprice_routed_tables` reprices an RDNA manifest by its declared platform, as it does a CUDA one.
 When all tables of a layer are equal, a 256-expert layer holds one table instead of 768: 958.75 MiB (BF16) or 479.375 MiB (E4M3, E2M1) over 40 layers.
@@ -1398,32 +1482,61 @@ Its device mode checks the output on the selected GPU.
 The checker requires bit parity on `gfx1201` and uses the WMMA probe bound for signed cancellation on `gfx1151`.
 It reports exact and bounded comparisons separately and uses the native two-term quantizer for the routed benchmark.
 
-## Standalone RDNA register-direct W4A4
+## RDNA register-direct E2M1 weights with W4A4 and W4A16 inputs
 
-The entry points in `tessera.rdna_regdirect_a4` run both standalone and via
-`tessera.serving.rdna_a4_dispatch` on probed `gfx1151`/`gfx1201` devices (dense and
-routed T1 W4A4; two-term W4A4 refuses on RDNA, and `runtime_contract.json` `v79`
-still keeps `TESSERA_E4M3_K1` and `TESSERA_E2M1_K2` unbacked at the platform gate until served ROCm
-censuses qualify them). The module prepares `TESSERA_E2M1_K2` from one
+The entry points in `tessera.rdna_regdirect_a4` run standalone and through
+`tessera.serving.rdna_a4_dispatch` on probed `gfx1151` and `gfx1201` devices.
+The closed operator map can select T1 W4A4 or `bf16_unquantized` (W4A16) per target.
+The latter uses `tessera::rdna_regdirect_dense_e2m1_bf16` or `tessera::rdna_regdirect_routed_e2m1_bf16`.
+These two launches have no new qualification cells in the published runtime contract.
+Only RDNA accepts this BF16 operator with E2M1 weights. RDNA refuses two-term W4A4.
+A portable checkpoint can include static T1 input scales for another platform.
+The BF16 loader reads and releases those parameters. It needs no input scale and does not warm the activation quantizer.
+The module prepares `TESSERA_E2M1_K2` from one
 `WindowLutUnit` or an expert-by-projection stack. Each original K=16 group
 has one rate in 1..8. Both projections of a gate/up expert use the same
 schedule. A stable sort moves complete groups. All 16 columns retain their
 original positions within the group.
 
+H6 stores the weight scale indices in original column order. Each stack has one
+`half` of 16, 32, 64, 128 or 256 columns. Rank cuts must preserve whole scale groups.
+For `G = cols / 16` and `SG = cols / half`, the byte plane is `[E,T,P,SG,32]`.
+The high nibble selects the even row. The low nibble selects the odd row.
+Preparation keeps the compact groups and pads the last row tile.
+The ratio `G / SG` must be 1, 2, 4, 8 or 16. Its base-two logarithm gives `scale_shift` from 0 through 4.
+Projection and gather read `kperm[slot] >> scale_shift`, even when the rate sort separates adjacent groups.
+
 A 64-row tile holds 32 pairs. At rate R, each column has exactly R dwords
-of MSB-first pair codes. The resident order within a group is
-`[four-column quartet, dword, column in quartet]`. An incoming int16 state
-per column supplies history across tile boundaries. Each wave owns 16 rows.
+of MSB-first pair codes. Each `A4Fragment` group uses
+`[word, quartet, column in quartet]` order. The 16 columns of one word fill
+one 64-byte cache line. Only tile zero stores an int16 seed for each column
+in `[E, 1, P, G, 16]`. Other tiles read the low L bits of the previous
+tile's last word. A prefix keeps the compact seeds. Other selections store
+the input state of each selected tile in `[E, T, P, G, 16]`.
+
+For `identity-v1` at R=8, each pair supplies the full table result.
+Projection, dump and gather skip history loads within and between tiles.
+Preparation checks that every physical table maps each state `s` to `s & 255`.
+The result applies only to that tensor and version. A device cache miss
+uses the full history path without a host read.
+
+Each wave owns 16 rows.
 Adjacent lanes look up complementary K quartets for the same row pair and
 exchange the results in registers. The even weight row uses the high nibble.
-On the activation side the even K column uses the low nibble.
+For W4A4 activations the even K column uses the low nibble.
 `gfx1201` uses the resulting eight FP16 values directly. `gfx1151`
 exchanges the two K halves for its duplicated operand.
 
-Both operands fold E2M1 values and their group-16 UE4M3 scales in FP16.
+W4A4 multiplies E2M1 operands by their UE4M3 scales in FP16. Activation groups always have 16 columns.
+W4A16 reads a contiguous, 16-byte aligned BF16 matrix directly. Each lane loads eight elements.
+Two word exchanges on `gfx1201` or four on `gfx1151` put the elements in WMMA K order.
+Each scaled E2M1 weight fits exactly in BF16. The kernel packs pairs from the high halves of their FP32 values.
+BF16 WMMA accumulates in FP32. The epilogue uses `input_global = 1`.
+This mode supports down, gate/up and routed down partials. It has no quantized gate/up or dump variant.
 Each projection applies its FP32 `weight_global / input_global` ratio after
 K accumulation. Gate/up rounds both projections to BF16 before SwiGLU.
-Down applies the route weight before BF16 rounding. `token_sum_shared`
+Down applies the route weight before BF16 rounding. If the caller applies the weight to the input,
+both A4 modes set the down weights to one. `token_sum_shared`
 rounds the ordered route sum to BF16 before the shared add.
 
 `dense_gate_up_quant` and `routed_gate_up_quant` round SwiGLU to BF16 in registers.
@@ -1449,7 +1562,7 @@ activation once and updates each projection's own FP32 accumulator. Gate/up
 reuses the last live input row for padding and writes only live rows. Down
 skips a whole 16-row tile when it contains no live rows.
 Only the current word load in single-M-tile compute kernels on `gfx1201` uses
-the non-temporal hint. Both devices cache history loads. Each lane unpacks eight
+the non-temporal hint. Both devices cache history loads. In W4A4 each lane unpacks eight
 activation nibbles. On `gfx1151`, the two half-waves exchange their FP16 quarters to
 assemble all 16 values in K order.
 The ISA audit checks Wave32, zero static LDS, zero private bytes and zero
@@ -1474,11 +1587,11 @@ replay it trips a device assertion. The error can surface at the next stream
 synchronization, and the process may need to restart before further GPU work.
 
 The resident block capacity (`split_capacity`) uses `blocks_per_wgp` from `src/tessera/serving/csrc/rdna_regdirect_common.cuh`: `wgps * min(alu_blocks, 2 * floor(cu_lds / dynamic_lds_bytes))`, reading `multiProcessorCount`, `sharedMemPerBlock`, and `gcnArchName` per device from HIP and querying zero-LDS occupancy per kernel.
-Compute kernels stage 512 bytes of FP16 activation scales when the code tables
+W4A4 compute kernels stage 512 bytes of FP16 activation scales when the code tables
 total at most 8 KiB or when MT=4 uses one table. At L=14 with one table and
 64 KiB per CU, MT=1 and MT=2 use 16,384 bytes (eight blocks per WGP).
 MT=4 uses 16,896 bytes (six blocks). Two tables use 32,768 bytes (four blocks).
-Dump kernels allocate only their code tables.
+Dump and W4A16 kernels allocate only their code tables, `NT * 2**L` bytes.
 
 Dense down halves a 64-row tile (`mt = 4 -> 2`) when its unsplit grid falls below
 four blocks per WGP. Split-K slice selection uses the shared calibrated cost model
@@ -1515,7 +1628,7 @@ the post-rebase receipts (`7d06acb60` base, `gfx1201` live and `gfx1151` compile
 Persistent blocks use `work_range` to stride over activation and output tiles.
 Each persistent block loads a new code table when its physical expert changes.
 Each block stages the activation-scale table once when its kernel uses the table.
-When a kernel has no scale table (`has_scale_table` is false), `gfx1201` decodes each activation scale with one hardware
+When a W4A4 compute kernel has no scale table (`has_scale_table` is false), `gfx1201` decodes each activation scale with one hardware
 `v_cvt_f32_fp8` and an exact FP32-to-FP16 narrow, not the integer decode. Every finite E4M3FN byte gives the same
 FP16 bits; both NaN bytes give an FP16 NaN. `gfx1151` keeps the integer decode.
 The device reads the live prefix before any shared-memory barrier. Surplus Y
@@ -1533,26 +1646,25 @@ and partials pointer (16 B) permit aligned vector access. It uses one column oth
 All three W4A4 Split-K reducers (`reduce_splits`, `reduce_splits_quant`, and `reduce_splits_token_sum`) combine the live slice partials with the shared `tree_reduce_slices` balanced binary FP32 pairwise tree (`AllowSingle = true` on `reduce_splits_token_sum` so collapsed single-slice routes pass through with zero `+0.0f` bias) before scaling, SwiGLU, quantization, or token summation.
 Because the canonical K-partition boundaries and balanced binary FP32 reduction tree depend only on `(rows, groups)`, W4A4 produces bitwise-identical BF16 and E2M1/UE4M3 outputs across all dense batch sizes, routed expert distributions, eager vs graph-captured tile widths, live split collapses, and device capacities on a given target architecture (baseline drift reproduction, ISA/VGPR/spill tables, and `gfx1201` ABBA latency/power receipts in [RDNA W4A16 & W4A4 Deterministic Split-K Measurements](measurements/2026-12-03-rdna-bf16-a4-deterministic-splitk.md)).
 
-For E experts, P projections, G groups, T = ceil(rows/64), and physical table
-axes Et and Pt, `resident_bytes` charges
-`64*T*P*(sum(R[e,g])+E*G) + 4*E*(2*G+1) + 8*(E+1) + Et*Pt*2**L + 20*E*P`.
-The first term covers words, seeds and packed scale indices. The last term
-covers each projection's 16 scale bytes and FP32 global. Pricing and packing
-default to one table per expert and projection. To share identical tables, pass
-the Et and Pt from `physical_table_counts(source_tables)` as `table_experts`
-and `tables_per_expert` to both calls. The packer checks each shared axis.
-A supplied table bank sets the physical axes at pack time. Use its axes for
-pricing and Et=0 for subsequent stacks that reuse it. `A4Fragment.to()` moves
+For E experts, P projections and `T = ceil(rows/64)`, `resident_bytes` charges
+`64*T*P*sum(R[e,g]) + 32*P*E*(G+T*SG) + 4*E*(2*G+1+I) + 8*(E+1) + U*Pt*2**L + 20*E*P`.
+Words use the first term. The second covers seeds and `32*T*P*E*SG` scale bytes.
+Set `I = 1` for a table index and zero otherwise. It adds four bytes per expert.
+Count the physical bank once. Use `U = 0` to price a second stack that reads the first bank.
+Each projection also holds its 16 scale bytes and FP32 weight global.
+`A4Fragment.to()` moves
 each plane independently. To share a bank across stacks on another device,
 pass `device=` and `tables=` to the packer with the bank already on that device.
 `prepared_bytes(*stacks)` counts physical backing allocations across stacks.
 `dump` returns E2M1 nibbles in original column order. The coordinator schedules
 live runs on both devices with `tests/csrc/check_rdna_regdirect_a4.py`. It audits
 the ISA and runs `tests/csrc/test_rdna_regdirect_a4.hip`. That test decodes all 256 scale bytes on the device and compares them with the host table. In every two-projection
-non-dump K-loop the audit divides the WMMA count by `P*MT` to get the K steps. It requires
+non-dump K-loop the audit divides the WMMA count by `P*MT` to get the K steps. W4A4 requires
 at least `8*(P+MT)` `v_perm_b32` (two per FP16 pair word) and at most `P` scale
 `ds_bpermute`s per step; `gfx1151` allows `4*(P+MT)` more for half-wave copies.
-On `gfx1201`, when `has_scale_table` is false, it also requires at least `MT` `v_cvt_f32_fp8` per step.
+On `gfx1201`, W4A4 without a scale table also requires at least `MT` `v_cvt_f32_fp8` per step.
+W4A16 requires BF16 WMMA, at least `12*P` permutations and no activation scale conversions.
+Its shuffle limit is `P + 2*MT` on `gfx1201` and `P + 4*(P+MT)` on `gfx1151`.
 One-projection loops are not audited: with several M tiles their shortest WMMA loop is
 the one-WMMA M loop. DPP moves exchange the code bytes of a row pair. RDNA3.5 WMMA can leave a signed
 residual when products cancel. Its standalone test checks signed dots against
@@ -1569,7 +1681,7 @@ against `reference_dots` in canonical binary-tree order.
 It uses the W4A8 fragment wire described above, including the incoming state of a row cut.
 The table holds BF16 words and each output row has a separate FP32 scale.
 With the same symbols, `resident_bytes` charges
-`128*T*P*(sum(R[e,g]) + E*G) + 4*E*(2*G+1) + 8*(E+1) + 2*Et*Pt*2**L + 4*E*P*N` bytes.
+`128*T*P*sum(R[e,g]) + 32*E*P*G + 4*E*(2*G+1) + 8*(E+1) + 2*Et*Pt*2**L + 4*E*P*N` bytes.
 Packing and pricing default to E × P physical tables. `physical_table_counts` finds the
 smallest shareable axes from BF16 words. Pass those counts as `table_experts` and
 `tables_per_expert` to both calls. Packing checks that every word on a shared axis matches.
@@ -2102,6 +2214,24 @@ Uniform layers write the identity map and one class. There is no old-artifact
 reader, implicit map, version shim or default-off WINDOW serving path.
 
 `expert_classes.py` owns map/profile normalization and class construction.
+`build_expert_metadata` can also take `table_keys` in the same expert order as
+the rung matrices. Each expert supplies two lowercase SHA-256 digests for
+`w13` and one for `w2`. NVFP4 classes can also declare
+`scale_group_k = {"w13": [gate, up], "w2": [down]}`. Each width is an integer
+from 16, 32, 64, 128 or 256. Gate and up share one width. Down can differ.
+Each optional field applies to all classes in the stack or to none.
+The sort compares rungs, optional digests, optional widths and finally the
+original ID. EP keeps the widths of each local class and drops empty classes.
+
+In `tessera.serving_plan.v1`, E2M1 and E2M1x2 entries can set `scale_group_k`.
+A stack can also set `unit_scale_group_k` by original projection name without
+`.weight`. Each override replaces the stack width, which defaults to 16.
+If both fields are absent, export keeps the legacy wire and omits the width
+from the metadata. Joined encodes require equal widths and equal rungs.
+Cache identities bind the selected width. The loader and repricer check each
+wire's `half_weights` against its storage class before they cut the wire.
+Each width must divide the projection columns on every TP rank.
+
 The producer accepts stack plans with `unit_q256` keyed by canonical original
 projection name without `.weight`. It writes class-ordered checkpoint wires
 and storage-indexed group rung matrices. Export-record `tensor`, `source_tensor`,
@@ -2120,12 +2250,43 @@ servable one/two-run schedules are retained. Invalid geometry or gate/up
 pairing is refused by field; only an explicit unservable screen can continue,
 with its refusal recorded. Research inputs cannot bypass native geometry.
 
-E4M3 and BF16 WINDOW serving use one `FusedRoutedWindowMoE` native owner.
-The loader consumes storage-named wires into the exact rank-local
-flat axis, builds one int32 original-to-storage inverse at load, and remaps
-router ids once per invocation without reordering weights or top-k positions.
-The layer's EP `expert_map` remains EP-owned and is not rewritten.
-The native WINDOW builder refuses expert bias before it binds or loads the layer.
+### Expert parallelism in resident WINDOW stacks
+
+`expert_parallel.py` projects the checkpoint classes onto each rank.
+The loader reads the EP rank and size from `moe_parallel_config`. Only EP1 can omit the rank.
+vLLM passes the local count to `create_weights`. The loader checks `layer.global_num_experts`,
+`moe.num_experts` and the optional `global_num_experts` argument.
+Each global count must be an integer and match the sidecar.
+If all three are absent, the loader checks the local count against the sidecar.
+It checks that `expert_map` assigns each local ID exactly once. Remote entries must be `-1`.
+Without a map, ranks own equal contiguous ranges of global IDs.
+The loader rejects EPLB and redundant physical experts. Research selection still requires EP1.
+
+Each wire and scale callback names a global storage slot. The loader uses
+`expert_ids` to find its global router ID and checks ownership before it reads the payload.
+It checks the original declaration and writes the unit to a local slot in class order.
+Every owned projection must arrive. Its length must be positive and fit the global stride.
+Only a full stack must attain that stride. NVFP4 T1 reduces the owned input scales on each rank.
+Only tensor parallelism within an expert cuts K. Both T2 operators require full K.
+
+vLLM owns routing, shared experts and reduction across ranks.
+For EP or an explicit map, the plugin checks global IDs and map bounds before it applies the row padding mask.
+The map must be an int32 or int64 vector on the input device.
+CUDA checks the bounds asynchronously in eager execution and graph capture. CPU raises `ValueError` for invalid entries.
+EP1 uses global IDs for the storage inverse even when vLLM supplies a map.
+
+Each rank keeps the input rows and the original top-k slot order, including for FP8 T2.
+Remote and padded slots take zero weight and reuse the smallest local ID selected for that token.
+If no slot is local, the rank uses local ID zero and sets the output row to positive zero after dispatch.
+The plugin maps these IDs to storage once. The native owner sums the slots.
+The EP step reads no route counts on the host. Backend execution still follows its own routing policy.
+CPU checks do not qualify a GPU serving cell.
+
+`routed_stack_resident_bytes` prices the same local slots and shared tables.
+Pass `expert_ids` for class-sorted storage and `expert_map` for custom placement.
+An EP rank holds one int32 entry per local expert if it has multiple classes or a nonidentity storage order.
+This includes a single NVFP4 class on RDNA when the expert map changes the order.
+EP1 keeps its original inverse policy. vLLM retains its own map.
 
 Each class projection must hold every padded tile for every expert.
 BF16 and E4M3 tiles cover 512 weight rows. E2M1 tiles cover 512 pairs of weight rows.
@@ -5573,56 +5734,34 @@ two claims. `close()` drops the owner's references to the population as well as
 its descriptors, so its hold ends with its lifetime; `resident_bound` survives
 as the historical claim, and the caller's own mapping is not touched.
 
-Re-stamped 2026-12-05 for one read of a unit across all planes and rates.
-When a caller invokes `ActivationSource.for_unit` repeatedly for the same unit
-across multiple planes or rates, `(H_reg, ldl, ldl_block)` depend only on the unit,
-its width, the device and the rotation -- never on the plane, the grid or the
-rate. Thus `ActivationSource._unit_metric` holds one unit in a single slot. It
-holds a unit only when the owner is an unbound `REFERENCE_OWNER_TYPES` instance
-and `_read_and_verify` returned a private clone verified against the
-commitment; this is decoupled from `TESSERA_SEAL_PREFETCH` (when prefetch is
-disabled via `TESSERA_SEAL_PREFETCH=0`, the miss still runs the inline seal
-digest before holding the verified metric). It never holds a plain mapping's
-tensor, a resident binding's tensor (including a binding made after a disk
-read) or a `with_diagonals` metric: the caller owns those tensors, or the
-weight changes the metric. A call for a different unit, width, device or
-rotation clears the slot before reading. The slot holds one regularised
-matrix, the original working diagonal and, with LDLQ on, one LDL factor.
-It records whether the capture is all zero. It checks the full matrix only
-if every diagonal entry has zero magnitude bits. `for_unit` copies each
-tensor it exposes, so a caller cannot change the held values. On
-CUDA hits, the current stream waits on the producer event and records itself on
-the held tensors before reading or cloning. The body refusals of `for_unit` run
-on a hit, and the key check still refuses a closed owner or a replaced metadata
-file; the miss already checked the seal digest and tensor shape for that slot
-key. One contract changes: a hit does not re-read the unit file on disk. The
-held bytes are the committed bytes verified at read time, so they are the bytes
-that shape the wire; a unit file edited on disk under a held unit is refused at
-the next real read of that unit. `loaded_entries` counts physical reads, so a
-held unit adds one read rather than one per call; `verified_units` names the
-unit as before. The wire bytes do not change.
-`tests/test_activation_source_multirate_cache.py` checks this contract on CPU
-against a plain-mapping oracle with `torch.equal`. BuildBuddy receipts (amd64
-CPU, `torch 2.11.0+cpu`, no CUDA device, `--nocache_test_results
---noremote_accept_cached`, `artifact scan: PASS`): pre-fix RED `5fe6e1a1`
-(outer `a6f6c6d6`) on `ec4eaef37` fails 17/17 cases; at fix `a56222b2f`,
-`757bfe79` (outer `1e14b6a3`) passes 17/17 with 0 skipped and 0 GPU
-allocations, and `267c1f90` (outer `2b9f70ff`) passes 18/18 uncached targets
-(`test_activation_source_multirate_cache`, `test_hessian_reference_capture`,
-`test_hessian_reference_collection`, `test_hessian_reference_fifo`,
-`test_hessian_resident_binding`, `test_hessian_digest_once`,
-`test_seal_prefetch`, `test_export_serving_activation`,
-`test_cached_producer`, `test_reuse_authority_boundary`,
-`test_producer_authority_drivers`, `test_compensate`, `test_encoder_identity`,
-`test_refit_trailing`, `test_bazel_gate`, `test_audit_byte_baseline.bytes`,
-`test_directory_read_census`, `test_graph_impact`; other `for_unit` callers
-outside that list, the generated no-torch `.bytes` target, and CUDA tests did
-not run here).
-The claim here is a count of reads and factorizations; wall time, peak memory
-and GPU execution are not measured here (while a disk-backed encode runs, the
-held slot plus returned clones retain up to `4 * 4 * n^2` bytes with a
-`"hessian"` objective versus `2 * 4 * n^2` on base). The cached-input identity
-path holds its own verified unit; see the next paragraph.
+**Reuse of verified Hessians across units, planes and rates (tessera#3119).**
+`ActivationSource.for_unit` rejects a closed owner or replaced metadata before
+lookup. The key contains the sealed Hessian SHA-256, input width, resolved
+device, rotation, LDLQ sigma and block setting. A lock serializes loads for
+each key. Siblings that hit the cache skip the payload read, hash, device
+copy and factorization. With `TESSERA_SEAL_PREFETCH=0`, a miss checks the
+seal inline.
+
+Only a private, verified disk read can populate the cache. Plain mappings
+and `with_diagonals` fits bypass it. A resident binding clears the cache on
+the next request. A changed file fails verification on its next physical
+read. `loaded_entries` counts physical reads. `verified_units` names only
+the units whose payloads the owner read and verified.
+
+Each source's LRU cache holds at most 16 entries and 2 GiB of tensors. For CUDA
+insertions the byte limit is `min(2 GiB, total_memory // 8)`. Each entry
+counts the sum of `numel() * element_size()` for `H_reg`, `hessian_diag`
+and the optional `ldl`. The cache skips oversized entries and evicts the
+least recently used entries until both limits hold. Each call checks its
+objectives and returns private clones. These clones use additional memory
+outside the cache limits. On a CUDA hit, the consuming stream waits for the
+producer event and calls `record_stream` on each cached tensor.
+
+On BuildBuddy Cloud, the [staging test](https://app.buildbuddy.io/invocation/355b64fe-0023-438e-a985-d8e948e9cdf1)
+read both sibling files. The [D3 test](https://app.buildbuddy.io/invocation/9e843bad-1a0a-4e1a-a507-ca5e3dd4e725)
+at `391917dd4` verified one read and one factorization for the pair,
+even with an intervening expert. The CPU tests compared tensors and encoded
+bytes against a plain mapping. They did not measure peak memory or GPU execution.
 
 The cached-input identity holds one verified unit (2026-12-05, tessera#2576).
 PrismaQuant's `wire-shard` loop asks `export_serving.cached_input_identity` for
@@ -5632,28 +5771,26 @@ and then digested the returned H again in `encoding_input_identity`. Now, with
 no historical producer (`producer=None`), `encoding_input_identity` gets a
 reference owner's H identity from `ReferenceHessians.verified_identity(name)`;
 a `ReferenceHessianCollection` sends the call to the child that owns the unit.
-On an unbound owner, the first call for a unit reads and verifies it through
-`__getitem__` and returns the document's commitment, which that read proved
-equal to the `tensor_identity` of the bytes. The owner then holds the unit's
-name, not a tensor (and clears it under lock on `bind_resident()` or any miss). A later call
-for the same unit runs `require_current()`, so a closed owner or a replaced
-metadata file is refused, and returns the commitment with no read and no
-digest. The shape refusal in `encoding_input_identity` runs on every call. A
-call for another unit drops the hold before its read, so a refused read leaves
-nothing held. The check and the read run under the owner lock, so concurrent
-callers of one unit share one read. A resident binding holds nothing and a
-plain mapping has no owner: each call digests the caller's tensor, as before.
-The receipt names the unit under `verified_units`, `committed_units_served`
-does not move, and `loaded_entries` counts physical reads, so N formats of one
-unit add one read, not N. One contract changes, the same one as the `for_unit`
-hold: a held unit's file is not read again, and an edit to it is refused at the
-next real read of that unit. The identity bytes do not change:
-`tests/test_cached_unit_identity_reuse.py` compares each dense and routed
-identity with a plain-mapping oracle by its JSON bytes, and checks the
-refusals on a hit, the collection, the resident and plain cases and concurrent
-callers. The identity hold and the `for_unit` hold are separate, so a unit that
-a campaign both encodes and identifies costs two physical reads, one in each.
-The claim is a count of reads and digests; wall time is not measured.
+On an unbound owner, each successful disk read holds the verified unit name
+(tessera#3119). This includes a read for `ActivationSource.for_unit`.
+The first identity request after a metric read checks the archive file
+stamp. A changed stamp requires a new verified read. Later requests for
+that name check the owner and use the commitment until the next disk read.
+A sibling can share the factor but must verify its own archive before it
+can hold its name. The owner clears the name before a disk read, on resident
+binding and on close. Each resident or plain mapping lookup still hashes the supplied tensor.
+
+The capture seal stores the unit names once. Publication checks the current
+reference owner and provenance without scanning its immutable roster.
+For a caller's mutable mapping it compares the live keys with the sealed names.
+
+A caller can pass `source_identity` for an unchanged weight across formats.
+The caller owns the digest. The factory checks the SHA-256 spelling, dtype,
+shape and field set. It accepts the native `tensor_identity` result or the
+same fields without the fixed algorithm tag. Both produce the native receipt.
+An older producer that cannot accept this input hashes the weight itself.
+Its result must agree with the supplied identity.
+
 BuildBuddy receipts (amd64 CPU, `torch 2.11.0+cpu`, no CUDA device,
 `--nocache_test_results --noremote_accept_cached`, `artifact scan: PASS`):
 pre-fix RED `ecb494fa` (outer `cb707844`) on `346b244b7`, which is master
@@ -5709,23 +5846,15 @@ correctness only; no native throughput/residency measurement is claimed.
 Device BODY unpacking (2026-09-07, base `a29dbec6`) retains the shared
 `wire.unpack_body` length/padding checks. CUDA destinations reconstruct
 byte-sized fields directly from packed words through `kernel_wire` when the
-optional Triton dependency is installed; CPU, wider-field and Triton-free
-requests retain the NumPy path. `kernel_bits` owns the existing
+optional Triton dependency is installed. Without Triton, Rust decodes these
+fields on the CPU before the device transfer. Only wider fields use NumPy.
+`kernel_bits` owns the existing
 MSB-first packed-word readers shared with `kernel_window`. This changes reader
 execution and source identity, without changing wire bytes or serving gates.
 
-Host BODY decode by rate group (2026-12-07, tessera#2661). The CPU path of
-`wire.unpack_body` does not expand the packed plane to one byte per bit, and
-it does not decode one column per Python step. `wire._columns_from_packed`
-decodes all columns of one rate together. When every column in a rate group
-starts on a byte at a constant stride of `blocks * per` bytes, the group reads
-in place as one contiguous slab of the plane; otherwise one
-gather realigns each column's bytes to its bit cursor. One vector shift then
-reads each of the `8 * span` fields of an 8-super-symbol block at its fixed
-bit offset. A zero-rate column keeps its zeros and does not move the cursor,
-and a `bool` rate is refused with `TypeError`, as before (the span > 1
-zero-rate disagreement with `pack_body` is tessera#2663). The size and slack
-refusals and the CUDA branch do not change. `decode.dequantize` gathers each
+Host BODY decode (tessera#2661). Rust reads the packed plane directly when each field fits in one byte.
+A zero-rate column stores no bits at span one. Both ends reject it at larger spans.
+The size and slack checks run before dispatch. `decode.dequantize` gathers each
 tuple component into its own rows, and the window replay gathers codes in the
 code dtype. `read_unit_artifact` reconstructs through the framed path
 (`decode._reconstruct_framed_unit`): the metadata reader refuses the window
@@ -5768,17 +5897,27 @@ used by `kernel` and `lane_planes` CUDA consumers) with CUDA event and
 `record_stream` tracking, shares super-symbol geometry validation through
 `trellis.require_body_super_symbols`, and runs `memory <= 8` span-L replay
 select registers in `uint8` (a span-1 `memory >= 9` code takes the sequential
-`long` walk, tessera#2840); `unit_codec._read_container_artifact` accepts an
-optional per-batch `memo` caching profile/grid resolution and immutable copies
-of verified ALPHABET/DESCENDANT forests; and
-`linear_encoding.encode_linears_planes` shares that memo and coalesces
-same-dtype CUDA round-trip checks into one host sync while preserving strict
-unit-order error precedence. On GB10 interleaved ABBA (`db5908b48` vs
+`long` walk, tessera#2840). The GB10 measurements below predate D3.
+On GB10 interleaved ABBA (`db5908b48` vs
 `28a591b43`, Flux `ƒ6VVSqsKjT5`, `sparky`, bit-exact SHA-256 across all 7 MoE
 shapes), `E2M1x2_896` `moe_down` drops `514.54 → 442.44 ms` (`1.163×`) at
 `B=16` and `934.31 → 782.62 ms` (`1.194×`) at `B=32`, and `moe_up` drops
 `385.98 → 336.56 ms` (`1.147×`) at `B=16`. Wire bytes and serving gates do not
 move.
+
+**Batch verification (tessera#3119).** With `verify=True`,
+`linear_encoding.encode_linears_planes` checks each blob before returning.
+Framing workers parse the bytes and share a batch memo for profiles, grids,
+verified WINDOW tables and immutable ALPHABET/DESCENDANT forests.
+On CPU, they overlap decode, reference reconstruction and
+comparison with preparation of later units. For WINDOW units without
+releases, the reference gathers `uint8` or `int32` codes directly from the
+table. This avoids a full `int64` code plane.
+
+CUDA decode and verification stay on the caller's stream. For matching
+devices, shapes and dtypes in a multi-unit batch, `pending_checks` collects comparison
+flags. One host synchronization reads those flags in unit order before
+return or before a later error. Other comparisons use `torch.equal`.
 
 Re-stamped 2026-09-07 for the complete original-unit export intake (#401):
 `--cached-units` extends the existing closed bundle to dense and routed units;
@@ -7047,17 +7186,32 @@ capture re-derived over those figures closes; per-module pricing of the
 shared tables is exact for one NVFP4 unit per trellis). A routed FP8/BF16
 stack uses the required native class route. The exporter prices each unit from its verified manifest geometry and rates.
 Retained storage consists of words, weight scales, init, selected composed tables, run pairs and block descriptors.
-The stack holds each composed table once (tessera#2560). `table_plan.routed_table_plan` is the rule:
-a projection whose experts serve one table holds a `[1, 16384]` row, any other holds `[E, 16384]`,
-and a projection whose held table equals an earlier one's reads that tensor.
-`routed_fused.shared_tables` applies it at load to the bitwise integer views of the composed tables.
-The exporter applies it to each unit's `table_sha256`, the digest of the bytes that unit serves
-(`unit_codec.served_table_row`: bf16 values, or the E4M3 bytes `native[codes]`).
-`resident_pricing.lut_stack_resident_bytes` takes the rule as its `table_plan` argument, so the pricing module stays a leaf.
-The kernel loads a `[1, 16384]` table once per CTA, and gate and up that read one tensor hold one shared-memory table.
-The E2M1 stack holds its code tables by the same rule: `FusedRoutedE2M1MoE.from_bundles` passes the bundles' `codes_all` through `shared_tables`.
-Its unit price (`routed_window_unit_resident_bytes`) no longer includes the 16 KiB code table;
-`resident_pricing.held_table_bytes` charges the held code tables once per stack, as it does the LUT tables.
+The CUDA WINDOW and E2M1 loaders use `table_plan.routed_table_plan` (tessera#2560).
+It compares the ordered rows of each projection in each storage class.
+Equal rows within a class need one row. Otherwise that projection needs one row per class member.
+Across classes and projections, equal sequences share their first allocation.
+Without class ranges the plan treats the stack as one class.
+
+`routed_fused.shared_tables` handles a single class. For several classes,
+`class_table_banks` compares the actual integer rows and packs only the rows each projection owns.
+The launch reads its class views. A projection retains a reusable stack table
+only when one broadcast row or one ordered row per expert covers the full stack.
+Otherwise the class views own the rows. A single row sets the expert stride to zero.
+The CTA loads that row once. Gate and up share one table when their views match.
+`resident_pricing.held_table_bytes` and `lut_stack_resident_bytes` take the same plan
+and optional `expert_classes`. Supply the same storage ranges and the
+`table_sha256` of each served row in storage order to price the class views.
+RDNA keeps its rectangular table layout.
+
+**LUT scale bytes (H10).** The calculator accepts `(group_weights, half_weights)`
+of `(32, 16)`, `(32, 32)` or `(64, 64)`. The default is `(32, 16)`.
+Each LUT index covers `half` columns. A paired projection holds
+`rows * (cols // half) // 2` scale bytes. Columns must divide into complete groups.
+Even rows pair the nibbles without padding, including an odd number of groups per row.
+RDNA rounds rows up to full 64-row tiles and keeps seeds per 16 columns.
+The tied vocabulary passes the manifest width to the price of each rank.
+CUDA Blackwell and RDNA register-direct readers use the native weight groups. Activation groups stay at K=16.
+
 The inverse map costs 4 bytes per expert. A stack retains no class counters (tessera#2587).
 Raw runs, permutations, offsets and grid planes belong to preparation and have no retained native owner.
 The TP1 total and `totals.per_rank` use the same accountant on each actual rank cut.
@@ -7639,9 +7793,11 @@ the stacked tensor once with `repeat_interleave(sr, dim=2)` when
 so in-place mutations invalidate immediately, bypassing the versioned cache
 whenever any `p.base` is an inference tensor (`is_inference()`) so
 `torch.inference_mode()` and pre-built inference weights stay safe.
-`ActivationSource` checks each new LDL factor for identity diagonal blocks before caching it.
-Single and batched encodes skip this check for a registered factor while its block size, tensor metadata and version still match.
-`encode_units` checks each distinct untrusted factor in the batch. Matching-dtype LDL updates write via
+`diagonals.checked_ldl_for_encode` checks the identity diagonal blocks and
+the finiteness of the FP32 blocks below the diagonal (tessera#3119).
+Private clones inherit both checks. `encode.encode_units` reuses them only
+while the factor, block size, tensor metadata and version match.
+It checks each distinct untrusted factor in the batch. Matching-dtype LDL updates write via
 `torch.sub(..., out=residual[:, :, start:stop])`
 (`tests/test_pass_memory_perf.py`; `experiments/audit_byte_baseline.py` adds
 the joined `batch-e2m1x2-896-64c-b2-ldlq` LUT+TCQ+LDLQ multi-refit matrix row).
@@ -7725,7 +7881,7 @@ placement with deterministic 2D Kronecker-Fisher importance placement
   Sylvester `R^T H R / size` and clamping only fp64 cancellation dust
   `[-size * eps_fp64 * max_abs, 0)` so genuinely indefinite Hessians still fail
   closed) and caches working-basis `H.diagonal()` as `hessian_diag` beside
-  `ldl` in `_held_unit`, avoiding a second Cholesky pass.
+  `ldl` in the metric cache. A hit avoids a second Cholesky pass.
   Each column `j` is scored in float64 (widening `W_eff` before squaring) by
   `H[j, j] * sum_i (row_weight[i] / max(row_weight)) * W_eff[i, j]^2` when
   a non-constant output-channel Fisher `row_weight` (`hout_diag`, #2909) is
@@ -8580,13 +8736,21 @@ unweighted bytes. `tests/test_channel_plane.py` pins this for every
 serving contract and `encoder_profile_id` do not move: no fixture encode passes
 a row weight.
 
+**Selected output diagonals (tessera#3119).** `activation_source` and
+`export` expose `build_hout_diags_index` and `load_hout_diags_subset`.
+Build the index once from the trusted safetensors file. The loader checks
+the header and reads only the requested vectors against their indexed digests.
+Without an index, supply the file SHA-256. The loader then checks the entire
+file. Both paths return a `HoutDiagsSubset` with private bytes and per-unit
+identities. Only an indexed subset can supply the whole-map digest.
+
 The producer interface is `ActivationSource.hout_diags`: one `[out_features]`
 vector per unit name, the same keys as `hessians` (PACT Stage 1's per-Linear
 output Fisher diagonal). The source checks each vector by the same rule, then copies
 it once to private CPU storage at its own dtype, so the bytes it digests are the
 bytes the encode reads.
 `for_unit` returns the vector as `row_weight`, and refuses a unit that the map
-does not name. When the map is present, `config_block` records
+does not name. With a full map or an indexed subset, `config_block` records
 `hout_diag_sha256` over the whole map. The cached-unit identity
 (`encoding_input_identity`, digested and committed modes) drops that map digest
 from its settings, as it drops `capture_sha256`, and binds the unit's own
@@ -8658,23 +8822,34 @@ elided. CLI receipts deliberately remain separate from that projection.
 `tessera.cached_unit` seals original dtype/shape/weight bytes, the actual
 per-unit Hessian plus capture identity and full activation settings, resolved
 recipe, encoder behavior/source identities, and the whole blob digest.
-Its `encoding_input_identity` is shared by dense and projected campaign
-callers; `unit_input_identity` adds the producer's explicit expert projection.
-Both take the unit's serving `structure` and stamp
-`export.served_recipe(grid, q256, structure)`; without one they stamp the
-research `wire_recipe` spelling unchanged (tessera#662).
-Both use the same unit-record construction and wire verifier. Expert export
-requires the projected identity; dense export uses the common encoding identity.
-Both require exact field equality against freshly supplied source and capture.
+`encoding_input_identity` covers dense units. `unit_input_identity` adds the
+producer's expert projection. Both use `served_recipe` with the requested
+structure. The default structure is dense.
+
+**Scale settings in cached receipts (tessera#3119).** The `recipe` block
+omits the default four refits. It records any other nonnegative integer
+as `scale_refit`, including zero. The refit count belongs to the producer
+receipt. The wire alone cannot establish it. A request for either minor-10
+field records both `scale_grid` and `scale_group_k`. The missing field defaults
+to `ue4m3` or K16. Without either request, the legacy recipe stays unchanged.
+
+Record creation and intake check the manifest grid, group geometry and
+`shaped-l14` profile against the recipe. Intake also compares the complete
+receipt with the requested inputs. A historical producer must support
+and record all requested overrides.
 For immutable bytes, the verifier keeps the parsed container while its
 `AcceptedUnit` handle lives. The accepted-wire reader checks the handle and
 the bytes object against private verifier state. It isolates the checked
 metadata from caller changes and shares the immutable plane bytes. The reader
 discards the binding if decode fails. Dense export releases the handle when
 decode ends, including on failure.
-`ObservedWire` computes SHA-256 and binds the digest to the exact immutable
-bytes object. The verifier can reuse this digest and still checks the receipt,
-identity, container, and planes. Both capabilities keep their bindings private
+`container.ObservedWire` binds one SHA-256 and one checked parse to the
+exact immutable bytes object (tessera#3119). Only the parser can supply
+the checked metadata. `ExportedUnit.observed_wire` exposes the handle after
+the entire batch passes decode verification. Pass it to `make_unit_record`,
+`verify_cached_unit`, `strip_shared_alphabet` or `stored_unit`. A copied
+blob cannot use the handle. The verifier still checks the receipt, identity
+and planes. Both capabilities keep their bindings private
 to the loaded Tessera namespace. They trust Python code in the process that
 can inspect closures, replace functions, or change shared enum constants
 such as scale kinds.
@@ -9005,6 +9180,23 @@ The exporter writes the resolved ID into the module manifest and the config grou
 The loader supplies the family's legacy ID when an older scheme omits the field.
 The compile identity includes the SHA-256 digest of the sorted mapping from checkpoint targets to activation operators.
 
+**Closed platform maps.** A plan entry can give `activation_operators`, a nonempty map from platform tokens to operator IDs.
+For example, a module can select `e2m1_group16_ue4m3_dynamic_t2` on `sm_121` and `e2m1_group16_ue4m3_static` on `gfx1201`.
+Each platform must support the selected quantizer for the payload family. Fused members and expert groups must agree on the map.
+The exporter checks every binding before it encodes a head, an embedding or a tied vocabulary.
+For a head, export and part assembly check the dense cell, rank shape and required lanes on each platform.
+Assembly also checks the sealed map and each platform's layout against the wire.
+A tied FP8 projection can use both terms of the T2 quantizer or only its high term. The map keeps the exact operator ID.
+A tied NVFP4 projection requires the static operator.
+The exporter copies the map into the manifest and the scheme. Both part records must include
+`activation_contract` for the operator used to price resident bytes.
+Different operators require an explicit `--target-platform` for pricing. Offline readers can omit the platform if all values agree.
+The plugin probes the serving device and requires an exact key, even for a one-entry map.
+Once vLLM initializes its parallel groups, the plugin checks that participating TP ranks agree on the operator for each mapped target.
+EP ranks also check routed targets.
+The checkpoint requires `tessera_activation_v1` if any declared operator requires it.
+Existing single-operator checkpoints keep their original fields and defaults.
+
 A checkpoint that selects either T2 operator uses the vLLM quantization method
 `tessera_activation_v1`. T1-only checkpoints use `tessera`. vLLM registers both
 names with `TesseraConfig`. A reader registered only for `tessera` rejects a T2
@@ -9016,7 +9208,9 @@ Cached export verifies the same original weight and calibration identities for
 both choices. Changing only the activation contract reuses every dense
 `.wire_bytes` and expert `.wire` payload. Static NVFP4 writes one FP32
 `trellis_input_global_scale` per dense module and one `input_global_scale` per
-expert projection. Dynamic NVFP4 omits these tensors and their donor requirements.
+expert projection. The exporter includes these tensors if any mapped platform needs them.
+T2 loaders validate and release the portable scales. They use dynamic multipliers for execution.
+Dynamic-only NVFP4 omits these tensors and their donor requirements.
 If the source checkpoint contains a scale with the same name, the exporter
 takes the static value from the calibrated donor or omits the dynamic sidecar.
 For the same weight layout, each dense rank keeps one FP32 weight multiplier per
@@ -10246,7 +10440,7 @@ beside a non-empty ALPHABET plane, or at a length other than 32. A header
 below minor 9 cannot carry it, and a minor-9 header cannot omit it.
 `container.SHARED_ALPHABET_SCHEMA_MINOR` names the minor and
 `SCHEMA_MINORS_READ` reaches it. Standalone units keep `SCHEMA_MINOR = 7`.
-Serving checkpoints use Wire v2 (minor 9) for every WINDOW unit.
+The default serving exporter uses Wire v2 (minor 9) for every WINDOW unit.
 
 **One home per rule.** `shared_alphabet.verify_table` is the one check of a
 table, whatever store supplied it. It checks the length first, then the
@@ -10381,6 +10575,123 @@ stripped bytes are `wires x table - manifest growth`. `on_disk_bytes` falls
 by that less the sidecar file, and `checkpoint_bytes` is the sum of the
 `.safetensors` files, the sidecar included. Not measured here: a served
 GPU load of a minor-9 checkpoint, and the download and load time on Qwen4-35B.
+
+### 3.9b Schema minor 10 for E2M1 pairs
+
+The standalone default stays at minor 7. Minor 9 still ends with an unconditional
+32-byte table digest. Minor 10 appends a canonical Boolean after the minor-6
+fixture field. True selects a shared table and its 32-byte SHA-256 digest.
+False selects the inline ALPHABET. Next come the `scale_grid` text, the
+unsigned `max_span` and the `body_recipe` text. The reader rejects trailing
+bytes. A minor-10 part can mix both table locations. Its sidecar must contain
+exactly the shared tables that its units reference.
+
+The `TESSERA_E2M1_K2` family uses WINDOW L14 and LUT16. The encoder profile
+binds the recipe, grid and K. The `shaped-l14` table uses K as its half width.
+Select `scale_grid="ue4m3"` or `"po2"` and `scale_group_k` in `encode_linear`.
+For minor 10 (tessera#3119), `scale_group_k` accepts 16, 32, 64, 128 or 256.
+The geometry is `(group_weights, half_weights) = (max(32, K), K)`.
+Each row uses one index nibble per K columns. Column cuts must align to K.
+Rows and row offsets must cover whole pairs. `prepare_window_lut_compact` keeps the
+original width and index count on CUDA and RDNA (H5). The wire keeps the original
+index count. The separate packed A4 and legacy RDNA WINDOW readers require K16.
+
+**Blackwell weight scales (H3 and H4).** The fused E2M1 dense, routed and vocabulary
+readers accept weight groups of 16, 32, 64, 128 or 256 columns.
+Each projection must contain whole groups. Gate and up share one width.
+Down can use a different width. The Python launchers pass `scale_shift = log2(half / 16)`.
+Each activation term retains a separate scale for every 16 columns.
+
+The K16 launch uses `COARSE_SCALE=false`. The other widths use `COARSE_SCALE=true`.
+Each 64-column chunk loads two K32 indices or one K64, K128 or K256 index per row.
+The decoder fills all four K16 instruction slots from those indices.
+K128 and K256 use the same index across two and four chunks, respectively.
+
+Before launch, projection and gather require exactly `(rows / 2) * (cols / half)` bytes per expert.
+Projection also requires 16-byte alignment and a multiple of 16 bytes.
+Dense and tied vocabulary operators recover the group width from the exact plane shape.
+The gather reads the index for the original column. No reader expands the resident plane.
+
+**Reuse of the initial LUT (tessera#3119).** Call
+`export.prepare_initial_lut_scales(weights, grid=..., ...)` once for a batch.
+Pass the tuple as `initial_lut_scales` for each rate. For a single weight,
+prepare a one-element sequence and pass its first entry to the single encoder.
+Preparation and fresh encoding share the rotation, diagonal fit and initial
+scale calculation. Each encode copies the initial planes before refit.
+A CUDA consumer waits for the preparation event and records its stream.
+
+Each entry retains the source storage and binds its view, version, grid,
+peak, half width, headroom, scale grid, rotation, diagonal fit and LUT landing.
+Use unchanged weights with a PyTorch version counter. Inference tensors and
+external diagonal fits cannot use this option. Writes through raw storage,
+`.data` or NumPy can bypass PyTorch version tracking. Do not use those writes
+while a snapshot is live.
+
+**Column importance (tessera#3119).** `linear_encoding` and `export` expose
+`prepare_column_importance_scores`. Pass the returned `ColumnImportanceScores`
+handles as `column_importance` across fractional rates. Each handle binds
+the weight, metrics, LDL factor, row weights, transform and block size.
+Integer rates check the binding and keep their original schedule.
+
+**Gate C pilot (tessera#3119).** `tools/gate_c_pilot.py refit-screen` pairs
+each projection and q256 with its four-refit control. It reverses the
+alternatives on alternate experts. By default it compares the optimized
+control with uncached single-unit encodes, including the FP32 decode bits.
+The five-minute budget excludes preparation and the uncached control.
+An incomplete screen or a missing loss limit keeps four refits.
+The limit bounds the relative increase in each normalized loss against
+the captured H, with and without output weights when available.
+
+`scale-grid-screen` holds refits fixed. It pairs all five widths on both
+grids with K16 `ue4m3`. Use either `--rates` for fixed body q256 or
+`--target-bpps 1 1.25 1.375 1.5 2.25` for equal body and scale index bytes.
+At each target, the body gets `256 × target_bpp − 1024 / K` in q256.
+The result must be an integer from 128 through 1024. The comparison uses
+the same unit and target, or the same unit and body rate for fixed rates.
+Framing, tables and resident padding can change the final size.
+Zero refits default to the `plain` refit objective. The encoder still uses
+the LDL factor, the Hessian diagonal and any output weights.
+The screen reports normalized H-weighted MSE (`h_error`) and output-weighted
+MSE (`output_loss`) when output diagonals are available. It cannot establish served KL.
+
+`--resident-projection` accepts a JSON object or file. Set `routed_layers`
+and `experts_per_layer`. Supply `projections` as [rows, columns] for each of
+`gate_proj`, `up_proj` and `down_proj`, or load all three for each sampled
+expert with consistent shapes. The labels `w1`, `w3` and `w2` also work.
+Each point prices one stack per layer with the exact column rate quota.
+Each projection holds one distinct table per class (`table_classes` defaults
+to one). CUDA uses `lut_stack_resident_bytes`. The fused E2M1 exporter
+counts different launch buffers. RDNA uses `rdna_routed_stack_resident_bytes`.
+`backend` defaults to `cuda`. RDNA platforms require constant rates within
+each 16-column group. The per-unit `resident_bytes` uses the CUDA layout
+and the encoded rates. Add `fixed_resident_bytes` for all other allocations
+(default zero). Set `budget_gib` to report headroom and fit. Scale savings
+hold the body rate fixed against K16. `compare` requires matching settings
+and checks both wire digests and the decoded bits.
+
+`max_span` measures the difference between the largest and smallest exponent
+fields in use. It excludes unused entries and padding. The po2 grid permits
+only the 15 normal E4M3FN powers from 2^-6 through 2^8 in ascending order.
+For exponent limits a and b, the global factor is 2^g with
+`max(-63,b-8) <= g <= min(62,a+6)`. The encoder checks this interval at
+initialization and after each power-of-two refit. It refuses spans above 14.
+`Manifest.folded_e4m3` reports whether a po2 span fits the 11-step folded
+range. Raw `ScalePlaneKind.MX` remains exclusive to E4M3.
+
+`export.repack_mxfp4` takes packed I8 or uint8 rows and K32 E8M0 words.
+It refuses 0x00 outside the global range and 0xFF (NaN). The low source
+nibble holds the even column. The high output nibble holds the even row.
+`identity-v1` writes eight bits per pair (q256 = 1024 per weight) and
+`table[s] = s & 255` for all 16,384 states. Its fixture digest covers the
+complete transition table. Only `identity-v1` can use that table at minor 10.
+The integer path preserves both signs of zero
+and skips rotation, fitting and Viterbi. `export.unpack_mxfp4` recovers
+both source byte tensors. `wire_recipes.identity_v1_recipe()` describes
+the wire without changing the runtime contract. The exporter passes that
+recipe to `metadata.attested_wire` for the routed role. Its rate must match.
+Pricing reads the scale group width from each wire and keeps it across TP cuts.
+The CUDA table plan counts distinct tables within the declared expert classes.
+Dispatch reads the first class table dtype when the stack has no common table.
 
 ### 4.1 The allocator proposes; nothing here re-prices quality
 
@@ -10903,7 +11214,18 @@ its temporary storage is not retained as a separate expert pool.
 The finalizer builds `FusedRoutedE2M1MoE` and releases the intake owner.
 An NVFP4 stack can hold more than one expert class (tessera#2726), on CUDA,
 for T1 and T2. `dispatch_spec.e2m1_expert_rate_reason` requires only gate and
-up to have the same rung for each expert. Equal expert rows form one storage class.
+up to have the same rung for each expert. Equal complete profiles form one storage class.
+
+A projection with one width keeps its rectangular scale plane. With several
+widths, `WindowUnitAxis` stores the expert planes in one flat byte tensor,
+even when all rates match. Python holds the widths and byte offsets.
+Each expert uses exactly `rows * (cols // scale_group_k) // 2` bytes on its
+rank. Pricing and serving use this sum with no padding or device offset table.
+`grouped_class_view` returns a rectangular view without copying bytes.
+Each CUDA class sets `scale_shift_gate_up` and `scale_shift_down` from its
+own widths. RDNA requires one class per stack and one width per projection
+group. Its gate and up widths must match. Its down width can differ.
+
 At load, `expert_classes.validate_gate_up_schedule` checks each class's gate/up
 schedule at the per-code root `2 * q256 / 256` (`arity=2`), the root that
 `_profile_schedule` checks against the stored runs. So a class below q256 256
@@ -10983,13 +11305,9 @@ with or without a research-selected block. Contract v59 withdraws all
 historical BF16 routed cells. A production BF16 expert export needs the
 explicit unqualified override until a new served census supplies cells.
 Plain source BF16 passthrough uses
-`quantization_config.ignore`. Both production routes refuse, by name:
-expert parallelism and EPLB (the stride invariant needs every expert's blob
-and the parameter is `[E, ...]` by global id), a residency other than
-`resident`, a non-gated MoE, and any expert/hidden/intermediate size that
-disagrees with the sidecar; the FP8 route additionally refuses tensor
-parallelism inside an expert outside the research-selected path, where the
-NVFP4 route cuts it at load. When a checkpoint carries
+`quantization_config.ignore`. The resident routes reject EPLB, ungated experts and dimensions that disagree with the sidecar.
+They can split the experts across ranks as described in [Expert parallelism](#expert-parallelism-in-resident-window-stacks).
+When a checkpoint carries
 `research_selected_moe`, only the stacks that block serves
 (`ResearchSelectedMoeConfig.applies_to`: FP8/E4M3, BF16/BF16) take the
 selected owner; an NVFP4 stack beside them takes its production builder, and
@@ -13013,6 +13331,48 @@ names the method, and the residency knob is `TESSERA_SERVE_MODE`
 (`resident` or `streamed`, `src/tessera/serving/lane.py`). The entry point
 has to resolve without vLLM present, because the producer imports the same
 package on a box that has none; `tests/test_packaging.py` holds it to that.
+
+**Stock checkpoint inputs.** `source_descriptor.CheckpointLayoutDescriptor`
+owns body and draft prefixes, MoE owners, vocabulary keys, vision weights,
+and ordered fusion rules. A compressor with a ratio of one has a standalone
+`wkv`. Higher ratios use the pair `wkv` and `wgate`. The exporter can also read a runtime
+`stacked_params_mapping`. Only the construction census can admit a runtime owner.
+
+`SourceWeightDescriptor` reads the source quantization settings and tensor
+headers. Packed MXFP4 has two E2M1 codes per byte, low nibble first, and
+one E8M0 scale per 32 columns. The logical width is twice the stored width.
+Block FP8 uses the declared block size or a row of 32 values per MXFP8 scale.
+Edge blocks stop at the matrix boundary. The reader multiplies both operands
+in FP32. It rejects E8M0 byte 255. Plain floating point tensors keep their dtype.
+
+A selected weight consumes its companion scale, even across source shards.
+A copy keeps both original tensors. Cached units also bind the two raw planes
+and their interpretation by SHA-256. Plain weights keep their existing identity.
+Every part carries the same source settings, including parts with no wires.
+The merge refuses any difference and checks the expected output keys.
+
+**Source quantization for ignored layers.** When an export writes Tessera groups,
+it copies the source quantization settings into
+`quantization_config.passthrough_quantization_config`. A pure copy keeps the
+original top-level settings. BF16 sources omit the nested field. In that case,
+ignored Linear layers use `UnquantizedLinearMethod` and ignored MoE layers
+return `None`.
+
+The nested object must name a nonempty string `quant_method`. The exporter
+and plugin reject recursive Tessera methods. For ignored Linear and MoE layers,
+`TesseraConfig` asks vLLM for the source method with the runtime layer and prefix.
+It probes custom overrides first, then built-in overrides in registry order.
+The first match selects the method. An override cannot select Tessera.
+Declared layers keep their Tessera routes. The plugin rejects Linear and MoE
+layers with neither declaration nor ignore entry.
+
+The plugin resolves the source method on first use, including public attribute
+reads such as `weight_block_size`. A new Hugging Face config makes the plugin
+resolve the method again from the original settings and reapply the body mapper.
+Outside the vLLM context, the plugin keeps the last resolved method.
+A draft mapper leaves the body settings intact. On each lookup, the source
+quantizer gets vLLM's current `packed_modules_mapping` so it can check the
+ignore list for the individual shards of a fused layer.
 
 ### 5.1.1 Stock GLM-5.3 attention
 

@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from .alphabet import PayloadGrid
 from .errors import GrammarError
 from .manifest import (
-    BodyKind, E2M1X2_SERVED_WINDOW_BITS, E2M1X2_SUBCAP_WINDOW_BITS, ScalePlaneKind,
+    BodyKind, E2M1X2_SERVED_WINDOW_BITS, E2M1X2_SUBCAP_WINDOW_BITS, IDENTITY_V1_SHA256, ScalePlaneKind,
 )
 from .structure import STRUCTURE_DENSE, STRUCTURES
 
@@ -243,6 +243,13 @@ E2M1X2_SERVED_RECIPE = WireRecipe(
     window_bits=E2M1X2_SERVED_WINDOW_BITS, window_seed=DEFAULT_WINDOW_SEED,
     window_sigma=DEFAULT_WINDOW_SIGMA, channel_sigma=DEFAULT_CHANNEL_SIGMA,
 )
+
+
+def identity_v1_recipe() -> dict:
+    """The attested_wire entry for lossless E2M1 pairs. It makes no operator claim."""
+    return dict(E2M1X2_SERVED_RECIPE.to_config(), q256=1024, body_recipe="identity-v1",
+                scale_grid="po2", scale_group_k=32, table_sha256=IDENTITY_V1_SHA256.hex())
+
 
 def tcq_cap_q256(grid: PayloadGrid) -> int:
     """The coset trellis's highest rung on ``grid`` in q256 per position:

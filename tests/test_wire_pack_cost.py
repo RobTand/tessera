@@ -15,9 +15,10 @@ import torch
 from torch.utils._python_dispatch import TorchDispatchMode
 from torch.utils._pytree import tree_flatten
 
+from _wire_reference import reference_pack_body
 from tessera import wire
 from tessera.errors import GrammarError
-from tessera.wire import _column_to_bits, pack_body, pack_uniform, unpack_body
+from tessera.wire import pack_body, pack_uniform, unpack_body
 
 
 def _reference_uniform(flat, width):
@@ -70,14 +71,6 @@ def test_pack_uniform_still_refuses_out_of_range(width, bad):
         pack_uniform(values, width)
 
 
-def _by_column(body, rates, span):
-    """``pack_body``'s definition: one ``_column_to_bits`` stream per column."""
-    array = body.numpy()
-    chunks = [_column_to_bits(array[:, j], rates[j], span) for j in range(len(rates))]
-    bits = np.concatenate(chunks) if chunks else np.zeros(0, dtype=np.uint8)
-    return np.packbits(bits, bitorder="big").tobytes()
-
-
 def _body(rows, rates, span, seed):
     from tessera.wire import field_widths
 
@@ -127,7 +120,7 @@ def test_pack_body_is_the_column_definition_bit_for_bit(rates, span, rows):
         rates = tuple(max(rate, 1) for rate in rates)
     body = _body(rows, rates, span, seed=sum(rates) + rows + span)
     blob = pack_body(body, rates, span)
-    assert blob == _by_column(body, rates, span)
+    assert blob == reference_pack_body(body, rates, span)
     assert torch.equal(unpack_body(blob, rates, rows, span=span).long(), body)
 
 
@@ -137,7 +130,7 @@ def test_pack_body_builds_no_stream_wider_than_one_word_per_position(rates):
     body = _body(rows, rates, 1, seed=7)
     with _Widest() as watch:
         blob = pack_body(body, rates)
-    assert blob == _by_column(body, rates, 1)
+    assert blob == reference_pack_body(body, rates, 1)
     # An int64 per position is the widest thing the plane itself is; a
     # four-byte stream of ``cols * rows * rate`` bits is wider at any rate > 2.
     assert watch.widest <= 8 * rows * cols, watch.widest
@@ -149,7 +142,7 @@ def test_a_mixed_rate_plane_is_laid_out_without_a_width_table():
     body = _body(rows, rates, 1, seed=11)
     with _Widest() as watch:
         blob = pack_body(body, rates)
-    assert blob == _by_column(body, rates, 1)
+    assert blob == reference_pack_body(body, rates, 1)
     # One byte per bit of the widest rate is the most any step needs; the
     # ``(rows, cols)`` int64 width table was eight bytes per position.
     assert watch.widest <= 4 * rows * len(rates), watch.widest
@@ -163,7 +156,7 @@ def test_pack_body_2048_mixed_r3_r4_avoids_per_column_cat():
     body = _body(rows, rates, 1, seed=19)
     with _Widest() as watch:
         blob = pack_body(body, rates)
-    assert blob == _by_column(body, rates, 1)
+    assert blob == reference_pack_body(body, rates, 1)
     assert torch.equal(unpack_body(blob, rates, rows, span=1).long(), body)
     assert watch.max_cat_inputs <= 4, watch.max_cat_inputs
     assert watch.widest <= 4 * rows * len(rates), watch.widest
@@ -174,7 +167,7 @@ def test_pack_body_2048_mixed_r3_r4_cuda_matches_cpu():
     rates = (3, 4) * 1024
     rows = 64
     body = _body(rows, rates, 1, seed=29)
-    expected = _by_column(body, rates, 1)
+    expected = reference_pack_body(body, rates, 1)
     blob = pack_body(body.cuda(), rates)
     assert blob == expected
     assert torch.equal(unpack_body(blob, rates, rows, device="cuda", span=1).cpu().long(), body)

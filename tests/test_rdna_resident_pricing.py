@@ -17,7 +17,7 @@ import pytest
 import torch
 
 from _rdna_units import channel_unit as _channel_unit, live_rdna as _live_rdna, lut_unit as _lut_unit, table_sha256
-from tessera import rdna_regdirect, rdna_regdirect_a4, rdna_regdirect_bf16
+from tessera import manifest, rdna_regdirect, rdna_regdirect_a4, rdna_regdirect_bf16
 from tessera.metadata import BF16_ACTIVATION_CONTRACT, FP8_T2, NVFP4_T2
 from tessera.rdna_regdirect_launch import RDNA_REGDIRECT_PLATFORMS
 from tessera.resident_pricing import (
@@ -34,8 +34,26 @@ from tessera.serving import rdna_window_dispatch as rd_win
 
 
 def test_rdna_pricing_leaf_constants_match_owners():
+    from tessera import resident_pricing
+    assert resident_pricing.SCALE_GROUP_KS == manifest.SCALE_GROUP_KS
     assert RDNA_PRICING_PLATFORMS == RDNA_REGDIRECT_PLATFORMS
     assert _NVFP4_T2 == NVFP4_T2
+
+
+@pytest.mark.parametrize("family,unit,rd,repack", [
+    ("TESSERA_FP8", "e4m3", rdna_regdirect, rdna_regdirect.repack_e4m3_stack),
+    ("TESSERA_BF16", "value", rdna_regdirect_bf16, rdna_regdirect_bf16.repack_bf16_stack),
+])
+def test_window_stack_charges_one_seed_per_column(family, unit, rd, repack):
+    rates = (4,) * 16 + (2,) * 16
+    rows, e, p, g = 130, 2, 2, 2
+    pair = [_channel_unit(rows, len(rates), family=unit, rates=rates, seed=i) for i in range(p)]
+    stack = repack([pair] * e)
+    args = dict(projection_group="gate_up", experts=e, window_bits=14)
+    priced = rdna_regdirect_stack_bytes(family, rows, rates, **args)
+    assert priced == rd.resident_bytes(rows, rates, **args) == rd.prepared_bytes(stack)
+    old = sum(t.nbytes for name, t in stack.named_tensors() if name != "seeds") + 128 * 3 * p * e * g
+    assert old - priced == (128 * 3 - 32) * p * e * g
 
 
 def test_rdna_stack_pricing_matches_all_three_kernel_formulas():
@@ -64,6 +82,18 @@ def test_rdna_stack_pricing_matches_all_three_kernel_formulas():
                                 experts=len(schedules), table_experts=te, tables_per_expert=pt,
                             )
                             assert got == want, (platform, family, rows, proj, wb, te, pt)
+
+
+def test_a4_saves_all_seeds_after_tile_zero():
+    rates = (1,) * 16 + (8,) * 16
+    unit = _lut_unit(192, 32, rates=rates, window_bits=10)
+    wire = rdna_regdirect_a4.repack_a4_stack([(unit, unit)] * 3)
+    opts = dict(projection_group="gate_up", experts=3, window_bits=10)
+    actual = rdna_regdirect_a4.prepared_bytes(wire)
+    assert actual == rdna_regdirect_a4.resident_bytes(192, rates, **opts)
+    assert actual == rdna_regdirect_stack_bytes("TESSERA_NVFP4", 192, rates, **opts)
+    old = 64 * 3 * 2 * 3 * (9 + 2) + 4 * 3 * 5 + 8 * 4 + 3 * 2 * (1024 + 20)
+    assert old - actual == 32 * (3 - 1) * 2 * 3 * 2
 
 
 def _assert_served_equals_priced(device: torch.device, platform: str, *, warm=None):
@@ -140,11 +170,11 @@ def _assert_served_equals_priced(device: torch.device, platform: str, *, warm=No
              "rates": rates_dn[e], "window_bits": 14, "table_sha256": table_sha256(d[e])}
             for e in range(experts)
         ]
-        from tessera.table_plan import rdna_routed_table_plan
+        from tessera.table_plan import rdna_routed_table_plan, rdna_table_bank_plan
 
         priced_units, priced_stack = rdna_routed_stack_resident_bytes(
             pub_family, experts, layouts, backend=platform, activation_contract=contract,
-            table_plan=rdna_routed_table_plan,
+            table_plan=rdna_table_bank_plan if family == "e2m1" else rdna_routed_table_plan,
         )
         assert priced_units == owner.resident_bytes()
         assert priced_stack == expected_stack
@@ -195,3 +225,18 @@ def test_rdna_hip_sources_avoid_templated_const_data_ptr():
         "templated const_data_ptr<T> breaks Clang-vs-GCC PyTorch 2.11 ROCm linking:\n"
         + "\n".join(hits)
     )
+
+
+def test_a4_indexed_bank_and_scale_padding():
+    rates = (4,) * 64
+    a, b = (_lut_unit(66, 64, rates=rates, window_bits=10, seed=i) for i in range(2))
+    for half in (16, 32, 64):
+        from dataclasses import replace
+        stack = [(replace(u, half=half, scale_plane=u.scale_plane[:33 * (64 // half)]),) for u in (a, b, a)]
+        wire = rdna_regdirect_a4.repack_a4_stack(stack, table_index=(0, 1, 0), table_experts=2)
+        opts = dict(projection_group="down", experts=3, window_bits=10, half=half, table_experts=2, table_index=True)
+        actual = rdna_regdirect_a4.prepared_bytes(wire)
+        assert wire.scale_plane.nbytes == 3 * 2 * 32 * (64 // half)
+        assert wire.table_index.nbytes == 12
+        assert actual == rdna_regdirect_a4.resident_bytes(66, rates, **opts)
+        assert actual == rdna_regdirect_stack_bytes("TESSERA_NVFP4", 66, rates, **opts)

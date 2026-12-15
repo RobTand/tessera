@@ -30,6 +30,7 @@ is no roster of module names here -- and matched against the wheel's and the
 sdist's own namelists.
 
 Usage: ``python tools/check_wheel.py dist/tessera_quant-*.whl [dist/*.tar.gz]``
+       ``python tools/check_wheel.py --platform-wheel path/to/platform.whl``
 """
 from __future__ import annotations
 
@@ -85,6 +86,23 @@ assert tessera.__version__ == declared["version"], (
     f'the installed package reports {tessera.__version__}, '
     f'pyproject declares {declared["version"]}')
 print("wheel check passed:", tessera.__file__, tessera.__version__)
+"""
+
+
+CHECK_ENGINES = r"""
+from pathlib import Path
+from tessera import native_wire, scale_codec, _alphabet_rs
+bundle = Path(tessera.__file__).parent / "_rust_engines"
+assert bundle.parent.parent == Path(sys.argv[1])
+entries = json.loads((bundle / "engines.json").read_text())["crates"]
+native_wire.PINNED = {}
+wire = entries["tessera-wire-rs"]
+lib = native_wire.engine()
+assert lib.twr_abi_version() == native_wire.ABI_VERSION
+assert native_wire._LOADED[str(bundle / wire["filename"]), wire["sha256"]] is lib
+assert scale_codec.legal_set_digest(0) == "da39862453b9670fbe71e1e71880a0e995b960f383248bf4dc4acf9aa880a1b3"
+assert _alphabet_rs.load().sha256 == entries["tessera-alphabet-rs"]["sha256"]
+print("Both Rust libraries loaded from", bundle)
 """
 
 
@@ -215,16 +233,29 @@ def check_sdist(sdist: Path, wheel_payload: set[str], want: dict[str, str]) -> i
 
 
 def main(argv: list[str]) -> int:
-    paths = [Path(argument) for argument in argv[1:]]
+    platform = argv[1:2] == ["--platform-wheel"]
+    paths = [Path(argument) for argument in argv[2 if platform else 1:]]
     wheels = [path for path in paths if path.suffix == ".whl"]
     sdists = [path for path in paths if path.name.endswith(".tar.gz")]
-    if len(wheels) != 1 or len(sdists) > 1 or len(wheels) + len(sdists) != len(paths):
+    if len(wheels) != 1 or len(sdists) > (0 if platform else 1) or len(wheels) + len(sdists) != len(paths):
         print(__doc__, file=sys.stderr)
         return 2
     wheel = wheels[0]
     want = declared()
     with zipfile.ZipFile(wheel) as archive:
         names = set(archive.namelist())
+        if platform:
+            sys.path.insert(0, str(ROOT))
+            from tools.build_platform_wheel import check_platform
+
+            try:
+                check_platform(wheel, archive)
+            except (KeyError, ValueError, TypeError, AttributeError, zipfile.BadZipFile) as error:
+                print(f"{wheel.name}: {error}", file=sys.stderr)
+                return 1
+        elif any(name.startswith("tessera/_rust_engines/") for name in names):
+            print("Use --platform-wheel for a wheel with Rust libraries", file=sys.stderr)
+            return 1
         # Located, not constructed: a wheel whose dist-info names a version
         # pyproject does not declare is the drift this refuses, so the path
         # cannot be built out of the version it is checking.
@@ -249,7 +280,7 @@ def main(argv: list[str]) -> int:
     with tempfile.TemporaryDirectory() as tmp:
         target = Path(tmp) / "site"
         subprocess.run(
-            [sys.executable, "-m", "pip", "install", "--quiet", "--no-deps",
+            [sys.executable, "-m", "pip", "install", "--quiet", "--no-deps", "--no-index",
              "--target", str(target), str(wheel)],
             check=True,
         )
@@ -258,7 +289,12 @@ def main(argv: list[str]) -> int:
         # cwd is the temp dir so a source tree on the caller's path cannot
         # stand in for the wheel.
         check = f"DECLARED = {json.dumps(json.dumps(want))}\n" + CHECK
-        subprocess.run([sys.executable, "-c", check], check=True, cwd=tmp, env=env)
+        if platform:
+            check = "import sys; sys.path.insert(0, sys.argv[1])\n" + check + CHECK_ENGINES
+            subprocess.run([sys.executable, "-I", "-S", "-c", check, str(target.resolve())],
+                           check=True, cwd=tmp, env={})
+        else:
+            subprocess.run([sys.executable, "-c", check], check=True, cwd=tmp, env=env)
     payload = {name for name in names if ".dist-info/" not in name}
     status = refuse_excluded(wheel.name, payload, excluded_packages())
     if status:

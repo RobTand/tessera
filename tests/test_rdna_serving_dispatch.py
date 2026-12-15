@@ -75,7 +75,7 @@ def _make_channel_unit(rows=64, cols=64, *, family="value", rates=None, window_b
 
 
 def _make_lut_unit(rows=64, cols=64, *, rates=None, window_bits=12, row_offset=0,
-                   global_scale=0.5, seed=23, device="cpu"):
+                   global_scale=0.5, seed=23, device="cpu", half=16):
     from tessera.compact_prep import WindowLutUnit
     from tessera.lane_planes import pack_scale_nibbles
 
@@ -89,8 +89,8 @@ def _make_lut_unit(rows=64, cols=64, *, rates=None, window_bits=12, row_offset=0
     state_count = 1 << window_bits
     # Even-row high nibble, odd-row low nibble (each nibble in 0..15).
     table_codes = torch.randint(0, 256, (state_count,), generator=gen, dtype=torch.uint8).to(device)
-    idx = torch.randint(0, 16, (rows, cols // 16), generator=gen, dtype=torch.int64)
-    scale_plane = pack_scale_nibbles(idx, rows, cols).to(device).contiguous()
+    idx = torch.randint(0, 16, (rows, cols // half), generator=gen, dtype=torch.int64)
+    scale_plane = pack_scale_nibbles(idx, rows, cols, half).to(device).contiguous()
     # Finite positive UE4M3 LUT entries (0x20..0x48 avoid zero/subnormal extremes and NaN 0x7f).
     scale_lut = torch.randint(0x20, 0x48, (16,), generator=gen, dtype=torch.uint8).to(device)
     init = (torch.randint(0, state_count, (cols,), generator=gen, dtype=torch.int32).to(device)
@@ -98,19 +98,19 @@ def _make_lut_unit(rows=64, cols=64, *, rates=None, window_bits=12, row_offset=0
     return WindowLutUnit(
         rep=rep, codes=table_codes, scale_plane=scale_plane, scale_lut=scale_lut,
         global_scale=float(global_scale), window_bits=window_bits,
-        rows=rows, cols=cols, arity=2, half=16, initial_state=init, row_offset=row_offset,
+        rows=rows, cols=cols, arity=2, half=half, initial_state=init, row_offset=row_offset,
     )
 
 
 def _make_packed_moe_bundles(family, *, experts=3, hidden=64, inter=64,
-                             rates_gu=None, rates_dn=None, row_offset=0, device="cpu", one_table=False):
+                             rates_gu=None, rates_dn=None, row_offset=0, device="cpu", one_table=False, half=16):
     """Packed bundles of random units; ``one_table`` gives every unit the first gate unit's table."""
     from dataclasses import replace
 
     from tessera.native_window_moe import PackedWindowMoeBundles, WindowUnitAxis
     from tessera.window_gemm_grouped import prepare_grouped_window_gemm_from_soa
 
-    make = _make_lut_unit if family == "e2m1" else (
+    make = (lambda r, c, **kw: _make_lut_unit(r, c, half=half, **kw)) if family == "e2m1" else (
         lambda r, c, **kw: _make_channel_unit(r, c, family=family, **kw)
     )
     w13 = WindowUnitAxis(experts, ("gate_proj", "up_proj"), family=family)
@@ -139,7 +139,7 @@ def _make_packed_moe_bundles(family, *, experts=3, hidden=64, inter=64,
         extra = {}
         if family == "e2m1":
             extra = dict(
-                scale_plane_all=slot["scale_plane"],
+                scale_plane_all=slot["scale_plane"], half=slot["half"],
                 scale_lut_all=slot["scale_lut"],
                 global_all=slot["global_scale"],
             )
@@ -174,6 +174,7 @@ def test_rdna_launch_spec_and_platform_filter():
     from tessera.e4m3_operands import decoder_matches_platform
     from tessera.rdna_quant import SUPPORTED_RDNA_ARCHS
     from tessera.rdna_regdirect_launch import (
+        RDNA_DENSE_A4_BF16_PAIR, RDNA_ROUTED_A4_BF16_PAIR,
         RDNA_DENSE_A4_PAIR, RDNA_DENSE_BF16_PAIR, RDNA_DENSE_FP8_PAIR, RDNA_DENSE_FP8_T2_PAIR,
         RDNA_REGDIRECT_A4_MODULE_PREFIX, RDNA_REGDIRECT_BF16_MODULE_PREFIX,
         RDNA_REGDIRECT_DECODERS, RDNA_REGDIRECT_E4M3_MODULE_PREFIX, RDNA_REGDIRECT_PAIRS,
@@ -183,9 +184,12 @@ def test_rdna_launch_spec_and_platform_filter():
     from tessera.serving import bf16_route, dispatch_spec as spec, fp8_route, telemetry
 
     assert SUPPORTED_RDNA_ARCHS == RDNA_REGDIRECT_PLATFORMS == frozenset({"gfx1151", "gfx1201"})
-    assert len(RDNA_REGDIRECT_PAIRS) == 8
+    assert set(RDNA_REGDIRECT_PAIRS) == {(row["symbol"], row["decoder"]) for launches in spec.ROUTE_LAUNCHES.values()
+                                           for row in launches if row["decoder"] in RDNA_REGDIRECT_DECODERS}
     assert RDNA_REGDIRECT_DECODERS <= telemetry.DECODERS
-    assert not set(RDNA_REGDIRECT_PAIRS) & spec.EXPERIMENTAL_LAUNCHES  # left at contract v82
+    experimental_a4 = {RDNA_DENSE_A4_BF16_PAIR, RDNA_ROUTED_A4_BF16_PAIR}
+    assert not (set(RDNA_REGDIRECT_PAIRS) - experimental_a4) & spec.EXPERIMENTAL_LAUNCHES  # left at contract v82
+    assert experimental_a4 <= spec.EXPERIMENTAL_LAUNCHES
     assert bf16_route.DENSE_RDNA_LAUNCH == RDNA_DENSE_BF16_PAIR
     assert bf16_route.DENSE_RDNA_LAUNCH in bf16_route.DENSE_LAUNCHES
     assert fp8_route.DENSE_RDNA_LAUNCH == RDNA_DENSE_FP8_PAIR
@@ -201,16 +205,24 @@ def test_rdna_launch_spec_and_platform_filter():
          RDNA_REGDIRECT_E4M3_MODULE_PREFIX, spec.FP8_T2),
         (spec.TESSERA_NVFP4, {RDNA_DENSE_A4_PAIR, RDNA_ROUTED_A4_PAIR},
          RDNA_REGDIRECT_A4_MODULE_PREFIX, spec.NVFP4_ACTIVATION_CONTRACT),
+        (spec.TESSERA_NVFP4, {RDNA_DENSE_A4_BF16_PAIR, RDNA_ROUTED_A4_BF16_PAIR},
+         RDNA_REGDIRECT_A4_MODULE_PREFIX, spec.BF16_ACTIVATION_CONTRACT),
     ):
         rows = [row for row in spec.ROUTE_LAUNCHES[family]
                 if (row["symbol"], row["decoder"]) in expected_pairs]
         assert len(rows) == len(expected_pairs)
         assert all(row["lane"] == expected_lane and row["activation_contract"] == contract for row in rows)
         for structure in (spec.STRUCTURE_DENSE, spec.STRUCTURE_ROUTED_MOE):
-            # Out of EXPERIMENTAL_LAUNCHES since contract v82: the gfx1201 cells name them.
-            # Which platforms a cell may name them on is the receipts' question
-            # (tests/test_gfx1201_v82_census.py), not this table's.
-            assert spec.qualification_launch_pairs(family, structure=structure, platform="gfx1201") & expected_pairs
+            if expected_pairs <= experimental_a4:
+                assert not (spec.qualification_launch_pairs(
+                    family, structure=structure, platform="gfx1201") & expected_pairs)
+                assert spec.launch_pairs(
+                    family, structure=structure, platform="gfx1201", include_experimental=True) & expected_pairs
+            else:
+                # Out of EXPERIMENTAL_LAUNCHES since contract v82: the gfx1201 cells name them.
+                # Which platforms a cell may name them on is the receipts' question
+                # (tests/test_gfx1201_v82_census.py), not this table's.
+                assert spec.qualification_launch_pairs(family, structure=structure, platform="gfx1201") & expected_pairs
 
     for _sym, decoder in RDNA_REGDIRECT_PAIRS:
         for ok in ("gfx1151", "gfx1201", None, ""):
@@ -409,6 +421,22 @@ def test_packed_moe_bundles_round_trip_to_resident_rdna_with_mixed_rates_and_ini
             assert torch.equal(owner.w2.scales, direct.w2.scales)
 
 
+def test_empty_a4_dense_checks_seed_and_scale_tiles():
+    from tessera.errors import GrammarError
+    from tessera.rdna_regdirect_a4 import repack_a4_unit
+    from tessera.serving import rdna_a4_dispatch as rd
+
+    wire = repack_a4_unit(_make_lut_unit(130, 64))
+    x = torch.empty(0, 64, dtype=torch.bfloat16)
+    planes = [[t] for t in wire.planes()]
+    assert rd._rdna_dense_e2m1(x, *planes, [130], [12], 1.).shape == (0, 130)
+    for at, name in ((1, "seeds"), (6, "scale_plane")):
+        bad = planes.copy()
+        bad[at] = [planes[at][0][:, :1].repeat(1, 2, 1, 1, 1)]
+        with pytest.raises(GrammarError, match=name):
+            rd._rdna_dense_e2m1(x, *bad, [130], [12], 1.)
+
+
 def test_rdna_custom_ops_fake_kernels_preserve_output_shapes_and_dtypes():
     from torch._subclasses.fake_tensor import FakeTensorMode
     from tessera.serving import rdna_dispatch as rd
@@ -491,6 +519,13 @@ def test_rdna_custom_ops_fake_kernels_preserve_output_shapes_and_dtypes():
             f_planes(m_a4_gu.planes()), f_planes(m_a4_dn.planes()),
             64, 64, 12, 12, 1.0, 1.0, False, float("inf"),
         )
+        assert y.shape == (5, 64) and y.dtype == torch.bfloat16
+
+        y = torch.ops.tessera.rdna_regdirect_dense_e2m1_bf16(x, *([t] for t in f_planes(s_a4.planes())), [64], [12])
+        assert y.shape == (5, 64) and y.dtype == torch.bfloat16
+        y = torch.ops.tessera.rdna_regdirect_routed_e2m1_bf16(
+            x, ids, rw, shared, f_planes(m_a4_gu.planes()), f_planes(m_a4_dn.planes()),
+            64, 64, 12, 12, False, float("inf"))
         assert y.shape == (5, 64) and y.dtype == torch.bfloat16
 
 
@@ -1118,18 +1153,22 @@ def test_live_rdna_dense_w4a16_w4a8_w4a4_match_reference():
             assert torch.isfinite(got_t2).all()
             assert torch.equal(got_t2, want_t2)
 
-    # 3. W4A4 (TESSERA_NVFP4) T1 multi-role fused module via rdna_quant + rdna_regdirect_a4
+    # 3. W4A4 and W4A16 (TESSERA_NVFP4) multi-role fused modules via rdna_regdirect_a4
+    from tessera.rdna_regdirect_launch import RDNA_DENSE_A4_BF16_PAIR
     a0 = _make_lut_unit(64, 64, rates=rates, row_offset=64, global_scale=0.5, seed=71, device=device)
     a1 = _make_lut_unit(64, 64, rates=rates, row_offset=0, global_scale=0.75, seed=72, device=device)
     mod_a4 = rd.prepare_rdna_dense_module([("q", a0), ("k", a1)], family="e2m1", device=device, input_global=1.25)
+    mod_a4_bf16 = rd.prepare_rdna_dense_module([("q", a0), ("k", a1)], family="e2m1", device=device, w4a16=True)
     assert mod_a4.launch_pair == RDNA_DENSE_A4_PAIR
+    assert mod_a4_bf16.launch_pair == RDNA_DENSE_A4_BF16_PAIR
     w0 = rdna_regdirect_a4.repack_a4_unit(a0, device=device)
     w1 = rdna_regdirect_a4.repack_a4_unit(a1, device=device)
     for m in (0, 1, 5, 19):
         x = x_full[:m].contiguous()
         got_a4 = mod_a4.apply(x)
+        got_a4_bf16 = mod_a4_bf16.apply(x)
         if m == 0:
-            assert got_a4.shape == (0, 128)
+            assert got_a4.shape == (0, 128) and got_a4_bf16.shape == (0, 128)
         else:
             ac, asc = rdna_quant.e2m1_group16_ue4m3_static(x, 1.25)
             want_a4 = torch.cat([
@@ -1138,6 +1177,12 @@ def test_live_rdna_dense_w4a16_w4a8_w4a4_match_reference():
             ], dim=1)
             assert torch.isfinite(got_a4).all()
             assert torch.equal(got_a4, want_a4)
+            want_a4_bf16 = torch.cat([
+                rdna_regdirect_a4.dense_bf16(w0, x),
+                rdna_regdirect_a4.dense_bf16(w1, x),
+            ], dim=1)
+            assert torch.isfinite(got_a4_bf16).all()
+            assert torch.equal(got_a4_bf16, want_a4_bf16)
 
 
 @pytest.mark.parametrize("family", ["value", "e4m3", "e2m1"])
@@ -1165,7 +1210,8 @@ def test_live_rdna_routed_moe_all_families_match_reference():
     _live_rdna()
     from tessera import rdna_quant, rdna_regdirect, rdna_regdirect_a4, rdna_regdirect_bf16
     from tessera.rdna_regdirect_launch import (
-        RDNA_ROUTED_A4_PAIR, RDNA_ROUTED_BF16_PAIR, RDNA_ROUTED_FP8_PAIR, RDNA_ROUTED_FP8_T2_PAIR,
+        RDNA_ROUTED_A4_BF16_PAIR, RDNA_ROUTED_A4_PAIR, RDNA_ROUTED_BF16_PAIR, RDNA_ROUTED_FP8_PAIR,
+        RDNA_ROUTED_FP8_T2_PAIR,
     )
     from tessera.serving import rdna_dispatch as rd
 
@@ -1190,6 +1236,7 @@ def test_live_rdna_routed_moe_all_families_match_reference():
         ("e4m3", False, RDNA_ROUTED_FP8_PAIR, {}),
         ("e4m3", True, RDNA_ROUTED_FP8_T2_PAIR, {}),
         ("e2m1", False, RDNA_ROUTED_A4_PAIR, {"gs13": 1.25, "gs2": 0.75}),
+        ("e2m1", False, RDNA_ROUTED_A4_BF16_PAIR, {"w4a16": True}),
     ):
         bundles, _, _, _ = _make_packed_moe_bundles(
             family, experts=experts, hidden=64, inter=64,
@@ -1235,6 +1282,11 @@ def test_live_rdna_routed_moe_all_families_match_reference():
                                                hh, s2h, x_lo=hl, a_scale_lo=s2l,
                                                routing=rt, a_row_mode=1, mul_weight=not on_input)
                     want = rdna_regdirect.token_sum(r, ids.shape[1], shared=sh)
+                elif gs_kw.get("w4a16"):
+                    rw_eff = torch.ones_like(rw[:m]) if on_input else rw[:m]
+                    rt = rdna_regdirect_a4.route(ids[:m], rw_eff, experts)
+                    h = rdna_regdirect_a4.routed_gate_up_bf16(owner.w13, x_in, rt, limit=limit)
+                    want = rdna_regdirect_a4.routed_down_sum_bf16(owner.w2, h, rt, shared=sh)
                 else:
                     rw_eff = torch.ones_like(rw[:m]) if on_input else rw[:m]
                     rt = rdna_regdirect_a4.route(ids[:m], rw_eff, experts)
@@ -1369,6 +1421,13 @@ def test_published_rdna_op_accepts_one_routing_input(family, two_term, fake):
         ids, weights, logits = torch.empty(0, 1, dtype=torch.int32), torch.empty(0, 1), torch.empty(0, 2)
         planes = [torch.empty(2)] * 2
         extra = (1., 1.) if family == "e2m1" else ()
+        if family in ("value", "e4m3"):
+            from tessera.errors import GrammarError
+
+            planes[1] = torch.empty(2, 1, 1, 4, 1, 16, dtype=torch.int16)
+            bad = [planes[0], torch.empty(2, 1, 2, 4, 2, 16, dtype=torch.int16)]
+            with pytest.raises(GrammarError, match="seeds"):
+                op(x, ids, weights, None, bad, planes, 64, 64, 12, 12, False, float("inf"))
         args = (None, planes, planes, 64, 64, 12, 12, *extra, False, float("inf"))
         assert op(x, ids, weights, *args).shape == op(x, None, None, *args, router_logits=logits, top_k=1).shape == x.shape
         for bad_ids, bad_weights, raw in ((ids, weights, logits), (None, None, None), (ids, None, None), (None, weights, None)):
@@ -1702,8 +1761,8 @@ def test_empty_monolithic_checks_metadata(routing_method, boundary, field):
 _GATHER_RATES = tuple(rate for rate in (8, 1, 7, 3, 6, 4, 2, 5) for _ in range(16))
 
 
-def _gather_case(family, rows=130, device="cpu"):
-    """Return (stack, BF16 vocabulary [rows, 128] from the full reference decoders, custom-op call)."""
+def _gather_case(family, rows=130, device="cpu", half=16):
+    """Return the stack, the full BF16 reference vocabulary and the custom-op call."""
     from tessera import rdna_regdirect, rdna_regdirect_a4, rdna_regdirect_bf16
     from tessera.alphabet import E2M1_VALUES
     from tessera.rdna_fragment_wire import decode_rdna_fragment
@@ -1711,15 +1770,16 @@ def _gather_case(family, rows=130, device="cpu"):
     from tessera.wire import scales_from_lut
 
     if family == "e2m1":
-        unit = _make_lut_unit(rows, 128, rates=_GATHER_RATES, row_offset=64, global_scale=0.75, seed=81)
+        rates = _GATHER_RATES * (4 if half > 64 else 1)
+        unit = _make_lut_unit(rows, len(rates), rates=rates, row_offset=64, global_scale=0.75, seed=81, half=half)
         stack = rdna_regdirect_a4.repack_a4_unit(unit, device="cpu")
         nibbles = rdna_regdirect_a4.decode_a4_fragment(stack)[0, 0].long()
-        packed = unit.scale_plane.reshape(8, rows // 2).long()[:, torch.arange(rows) // 2]
+        packed = unit.scale_plane.reshape(-1, rows // 2).long()[:, torch.arange(rows) // 2]
         index = torch.where(torch.arange(rows) % 2 == 0, packed >> 4, packed & 15).T
         scale = scales_from_lut(index, unit.scale_lut, unit.global_scale)
-        want = torch.tensor(E2M1_VALUES)[nibbles].reshape(rows, 8, 16) * scale[..., None]
+        want = torch.tensor(E2M1_VALUES)[nibbles] * scale.repeat_interleave(half, 1)
         stack = stack.to(device)
-        return stack, want.reshape(rows, 128).bfloat16(), lambda ids: rdna_a4_dispatch._rdna_gather_e2m1(
+        return stack, want.bfloat16(), lambda ids: rdna_a4_dispatch._rdna_gather_e2m1(
             ids, *stack.planes(), rows, 12)
     unit = _make_channel_unit(rows, 128, family=family, rates=_GATHER_RATES, row_offset=64, seed=82)
     if family == "value":
@@ -1768,6 +1828,38 @@ def test_rdna_gather_cpu_matches_full_reference_decode(family):
     # All-invalid IDs zero the entire output without touching any weight tile.
     all_bad = torch.tensor([[-1, want.shape[0]], [1 << 40, -7]], dtype=torch.int64)
     assert _same_bits(op(all_bad), torch.zeros((2, 2, want.shape[1]), dtype=torch.bfloat16))
+    if family == "e2m1":
+        for half in (128, 256):
+            _, want, op = _gather_case(family, half=half)
+            _check_gather_contract(op, want, "cpu")
+
+
+@pytest.mark.parametrize("family", ["value", "e4m3"])
+def test_window_empty_batch_checks_each_role_seed_shape(family):
+    from tessera.errors import GrammarError
+    from tessera.serving import rdna_window_dispatch as rd
+
+    stack, _, _ = _gather_case(family)
+    x = torch.empty(0, 128, dtype=torch.bfloat16)
+    planes = [[t, t] for t in (*stack.wire.planes(), stack.tables, stack.scales)]
+    calls = [(rd._rdna_dense_bf16, (x,))] if family == "value" else [
+        (rd._rdna_dense_e4m3, (x, None)), (rd._rdna_dense_e4m3_t2, (x,))]
+    gather = rd._rdna_gather_bf16 if family == "value" else rd._rdna_gather_e4m3
+    ids = torch.empty(0, dtype=torch.long)
+    for s, w in ((1, 1), (3, 4), (1, 4), (3, 1), (1, 2)):
+        planes[1][1] = torch.zeros(1, s, 1, 8, w, 16, dtype=torch.int16)
+        args = (ids, *(pair[1] for pair in planes), 130, 12)
+        if (s, w) in ((1, 1), (3, 4)):
+            assert gather(*args).shape == (0, 128)
+        else:
+            with pytest.raises(ValueError, match="seeds"):
+                gather(*args)
+    for fn, args in calls:
+        planes[1][1] = stack.wire.seeds
+        assert fn(*args, *planes, [130, 130], [12, 12]).shape == (0, 260)
+        planes[1][1] = torch.zeros(1, 1, 1, 8, 4, 16, dtype=torch.int16)
+        with pytest.raises(GrammarError, match="seeds"):
+            fn(*args, *planes, [130, 130], [12, 12])
 
 
 def _gather_module(family, stacks, rows, *, device="cpu", two_term=False):
@@ -2013,6 +2105,10 @@ def test_live_rdna_gather_matches_reference_in_eager_and_graph_replay(family, ro
     from tessera.errors import GrammarError
 
     device = torch.device("cuda:0")
+    if family == "e2m1" and rows == 130:
+        for half in (128, 256):
+            _, want, op = _gather_case(family, rows, device, half)
+            _check_gather_contract(op, want, device)
     stack, want, op = _gather_case(family, rows, device)
     _check_gather_contract(op, want, device)
     module = _gather_module(family, [stack], rows, device=device)
@@ -2205,3 +2301,57 @@ def test_rdna_gather_isa_audit_rejects_all_scalar_8_and_16_bit_store_spellings()
     ):
         fails = gather_failures(_asm([*vec16, f"  {bad_store}"]), "gfx1201", (12,), 16)
         assert any("scalar 8/16-bit global store" in msg for msg in fails), (bad_store, fails)
+
+
+def test_a4_bf16_dispatch_uses_input_weight_once(monkeypatch):
+    from tessera import rdna_quant, rdna_regdirect_a4 as a4
+    from tessera.serving import rdna_a4_dispatch as rd, rdna_target
+
+    monkeypatch.setattr(rdna_target, "require_rdna_device", lambda *_: "gfx1201")
+    monkeypatch.setattr(rdna_quant, "_extension", lambda *_: pytest.fail("quantizer warmup"))
+    monkeypatch.setattr(rdna_quant, "e2m1_group16_ue4m3_static", lambda *_: pytest.fail("quantizer"))
+    monkeypatch.setattr(a4, "_extension", lambda *_: None)
+    unit = _make_lut_unit()
+    dense = rd.prepare_rdna_a4_dense([("q", unit)], device="cpu", w4a16=True)
+    moe = rd.prepare_rdna_a4_moe_from_units([unit], [unit], [unit], device="cpu", w4a16=True)
+    assert dense.symbol == "tessera::rdna_regdirect_dense_e2m1_bf16"
+    assert moe.launch_pair[0] == "tessera::rdna_regdirect_routed_e2m1_bf16"
+    x = torch.arange(128, dtype=torch.bfloat16).reshape(2, 64)
+    ids, weights = torch.zeros(2, 1, dtype=torch.int32), torch.tensor([[0.5], [0.25]])
+    monkeypatch.setattr(a4, "dense_bf16", lambda wire, x, out=None: x.clone())
+    monkeypatch.setattr(a4, "route", lambda ids, weights, experts: weights)
+    monkeypatch.setattr(a4, "routed_gate_up_bf16", lambda wire, x, rt, limit=None: x.square())
+    monkeypatch.setattr(a4, "routed_down_sum_bf16", lambda wire, h, rt, shared=None: h * rt.bfloat16())
+    assert torch.equal(dense.apply(x), x)
+    assert torch.equal(moe(x, ids, weights), x.square() * weights.bfloat16())
+    assert torch.equal(moe(x, ids, weights, apply_router_weight_on_input=True), (x * weights.bfloat16()).square())
+    with pytest.raises(ValueError, match="bfloat16"):
+        moe(x.half(), ids, weights)
+
+
+@pytest.mark.parametrize("half", (16, 32, 64, 128, 256))
+def test_a4_grouped_bundles_preserve_scale_width(monkeypatch, half):
+    from tessera.serving import rdna_a4_dispatch as rd, rdna_target
+
+    monkeypatch.setattr(rdna_target, "require_rdna_device", lambda *_: "gfx1201")
+    bundles, *_ = _make_packed_moe_bundles("e2m1", hidden=256, inter=256, half=half)
+    owner = rd.prepare_rdna_a4_moe_from_packed(bundles, w4a16=True, warm=lambda *_: None)
+    assert owner.w13.half == owner.w2.half == half
+
+
+def test_per_class_scale_rdna_refuses_mixed_widths_before_pack(monkeypatch):
+    from tessera.serving import rdna_a4_dispatch as rd, rdna_target
+
+    monkeypatch.setattr(rdna_target, "require_rdna_device", lambda *_: "gfx1201")
+    bundles, *_ = _make_packed_moe_bundles("e2m1", hidden=256, inter=256, half=64)
+    with pytest.raises(ValueError, match="scale_group_k"):
+        rdna_target.units_from_grouped_bundle(replace(bundles.gate, expert_halves=(16, 64, 32)), "gate")
+    gate, down = [_make_lut_unit(256, 256, half=k) for k in (256, 32)]
+    good = [[gate, gate], [gate, gate], [down, down]]
+    owner = rd.prepare_rdna_a4_moe_from_units(*good, device="cpu", w4a16=True, warm=lambda *_: None)
+    assert (owner.w13.half, owner.w2.half) == (256, 32)
+    for index in range(3):
+        bad = good.copy()
+        bad[index] = [bad[index][0], down if index < 2 else gate]
+        with pytest.raises(ValueError, match="scale_group_k"):
+            rd.prepare_rdna_a4_moe_from_units(*bad, device="cpu", w4a16=True, warm=lambda *_: None)

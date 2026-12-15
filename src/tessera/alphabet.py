@@ -74,6 +74,7 @@ from dataclasses import dataclass
 from functools import lru_cache
 from math import erf, sqrt
 
+from .e2m1_values import E2M1_VALUES
 from .errors import GrammarError
 from .grammar import alphabet_size, completion_capacity
 
@@ -171,14 +172,6 @@ __all__ = [
     "set_alphabet_engine",
     "use_alphabet_engine",
 ]
-
-_E2M1_MAGNITUDES = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
-
-#: The 16 NVFP4 E2M1 codes indexed by nibble: bit 3 sign, bits 2..0 magnitude.
-E2M1_VALUES: tuple[float, ...] = tuple(
-    (-1.0 if code >> 3 else 1.0) * _E2M1_MAGNITUDES[code & 7] for code in range(16)
-)
-
 
 def _e4m3_value(byte: int) -> float:
     """One E4M3FN byte -> its value.  Sign 1, exponent 4, mantissa 3, bias 7."""
@@ -518,13 +511,11 @@ def require_mx_grid(grid, *, purpose: str, error: "type[Exception]" = GrammarErr
     scales, and the plane's whole reason to exist is the tile a block-scaled
     tensor core consumes, so it is defined on the hardware byte grid whose
     values are E4M3's -- ``E4M3_GRID`` or a grid carrying its values and its
-    native map.  An E2M1 unit under it would be MXFP4 with the wrong K (OCP
-    MXFP4 is K32 too, but that is a different tile, a different kernel and a
-    different measurement, none of which this tree has); a BF16 unit has no
-    byte tile at all.  The encoder, the writer, the reader and the
+    native map. E2M1 pairs use a K32 LUT for MXFP4 input. A BF16 unit has no
+    byte tile. The encoder, the writer, the reader and the
     materialiser all refuse from here, so the four cannot disagree.
     """
-    require_hardware_byte_grid(grid, purpose=purpose, error=error)
+    require_hardware_byte_grid(grid, purpose=f"ScalePlaneKind.MX: {purpose}", error=error)
     if tuple(grid.values) != E4M3_VALUES or tuple(grid.native) != tuple(E4M3_GRID.native):
         raise error(
             f"{purpose} is defined on the E4M3 grid (OCP MXFP8: E4M3 elements "

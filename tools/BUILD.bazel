@@ -97,6 +97,30 @@ ts_py_library(
 )
 
 ts_py_library(
+    name = "build_platform_wheel",
+    srcs = [
+        "build_platform_wheel.py",
+    ],
+    deps = [
+        ":__init__",
+        ":build_rust_engines",
+    ],
+)
+
+ts_py_library(
+    name = "build_rust_engines",
+    srcs = [
+        "build_rust_engines.py",
+    ],
+    deps = [
+        "//src/tessera:__init__",
+        "//src/tessera:_alphabet_rs",
+        "//src/tessera:_rust_library",
+        "//src/tessera:native_wire",
+    ],
+)
+
+ts_py_library(
     name = "check_wheel",
     srcs = [
         "check_wheel.py",
@@ -109,9 +133,14 @@ ts_py_library(
     ],
     deps = [
         "//src/tessera:__init__",
+        "//src/tessera:_alphabet_rs",
+        "//src/tessera:native_wire",
+        "//src/tessera:scale_codec",
         "//src/tessera:serving/__init__",
         "//src/tessera:serving/contract",
         "//src/tessera:serving/ext",
+        ":__init__",
+        ":build_platform_wheel",
     ],
 )
 
@@ -343,6 +372,37 @@ ts_py_library(
 filegroup(
     name = "files",
     srcs = glob(["**"], exclude = ["**/BUILD.bazel", "bazel-*/**", "*bazel-remote-grpc.log", "*execution_log.binpb.zst", ".pytest_cache/**", "**/__pycache__/**", "**/*.pyc"]),
+)
+
+ts_py_library(
+    name = "gate_c_pilot",
+    srcs = [
+        "gate_c_pilot.py",
+    ],
+    deps = [
+        "//src/tessera:__init__",
+        "//src/tessera:activation_source",
+        "//src/tessera:alphabet",
+        "//src/tessera:cached_unit",
+        "//src/tessera:checkpoint_files",
+        "//src/tessera:compensate",
+        "//src/tessera:container",
+        "//src/tessera:decode",
+        "//src/tessera:encode",
+        "//src/tessera:errors",
+        "//src/tessera:export",
+        "//src/tessera:grammar",
+        "//src/tessera:hessian_capture",
+        "//src/tessera:linear_encoding",
+        "//src/tessera:manifest",
+        "//src/tessera:producer_authority",
+        "//src/tessera:resident_pricing",
+        "//src/tessera:shared_alphabet",
+        "//src/tessera:source_descriptor",
+        "//src/tessera:table_plan",
+        "//src/tessera:tensor_digest",
+        "//src/tessera:wire_recipes",
+    ],
 )
 
 ts_py_library(

@@ -74,6 +74,7 @@
 #include <cstdint>
 #include "dense_schedule.cuh"
 #include <type_traits>
+#include <utility>
 #include <cmath>
 #include <limits>
 #include <mutex>
@@ -2533,9 +2534,9 @@ void check_run_tables(const torch::Tensor& runs, const torch::Tensor& bdesc, int
 // the 14-bit window state of tuple s is the last 14 bits of the column's
 // stream ending after it, and the unit's code table (``codes``, one byte per
 // state) gives the tuple's two E2M1 codes, row 2s in the high nibble.  Weight
-// (n, k) is ``e2m1(code) * ue4m3(lut[plane[n, k / 16]]) * global``: the LUT16
-// scale plane holds one 4-bit index per (row, 16-column group) into the unit's
-// 16-entry UE4M3 table.  The activation is vLLM's ``scaled_fp4_quant`` output
+// (n, k) is ``e2m1(code) * ue4m3(lut[plane[n, k / half]]) * global``.
+// Each row has one 4-bit LUT16 index per half = 16 << scale_shift columns.
+// The activation is vLLM's ``scaled_fp4_quant`` output
 // at the layer's static global ``gs`` (E2M1 codes plus one UE4M3 scale per 16
 // columns, linear layout), so the block-scaled FP4 instruction
 //   mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::4X.m16n8k64
@@ -2548,7 +2549,7 @@ void check_run_tables(const torch::Tensor& runs, const torch::Tensor& bdesc, int
 // word geometry (``copy_half``, ``slot_words_for_rate``, ``pair_of``) at
 // tuple granularity -- and an item is two halves: 128 gate rows plus the same
 // 128 up rows (gate/up), or 256 rows (down, dense).  A producer thread decodes
-// two tuples (four rows) at the 16 columns of one scale group, in ORIGINAL
+// two tuples (four rows) at the 16 columns of one instruction scale slot, in ORIGINAL
 // column order: one 32-bit window read per column serves both tuples, and the
 // FP4 B fragment wants eight consecutive k of one row per register, which the
 // thread assembles from its own bytes (``rows2``).  In a two-run table the 16
@@ -2596,8 +2597,8 @@ constexpr int A_SLOT = BM * (A_ROW + A_SF);     // 2304: 64 rows of codes, then 
 constexpr int PLANE_STAGE = 4 * 2 * (HALF_ROWS / 2);   // 4 groups x 2 halves x 64 nibble bytes
 constexpr int DESC_WORDS = 4;                   // per chunk per projection (``col_map4``)
 // A column's word slot: SLOT_PAD words, the last of them the staged history
-// word, then the half's words (16-byte aligned).  Sixteen columns (one scale
-// group) share a group of slots followed by GROUP_PAD words, so the four
+// word, then the half's words (16-byte aligned).  Sixteen columns (one instruction
+// slot) share a group of slots followed by GROUP_PAD words, so the four
 // groups a producer warp reads at once start eight banks apart.
 constexpr int SLOT_PAD = 4;
 constexpr int GROUP_PAD = 8;
@@ -2760,7 +2761,7 @@ struct Params {
     const int32_t* init1;
     const int32_t* has_init0;      // [E]
     const int32_t* has_init1;
-    const uint8_t* plane0;         // [E, plane_stride] LUT16 nibble plane [K / 16][N], even row high
+    const uint8_t* plane0;         // [E, plane_stride] LUT16 nibble plane [K / (16 << scale_shift)][N], even row high
     const uint8_t* plane1;
     const uint8_t* lut0;           // [E, 16] UE4M3 entries
     const uint8_t* lut1;
@@ -2802,6 +2803,7 @@ struct Params {
     // ---- appended (tessera#2694): the tuples each expert's words hold, whole
     // TILE_TUPLES tiles and a last tile of whole TAIL_TUPLES items.
     int rows_p;
+    int scale_shift;
 };
 
 __device__ __forceinline__ int input_row(int pos, int flat, const Params& p) {
@@ -2821,7 +2823,7 @@ __device__ __forceinline__ uint16_t paired_bits(float hi, float lo, float weight
     return __bfloat16_as_ushort(__double2bfloat16(__dmul_rn(__dadd_rn(d0, d1), route)));
 }
 
-template <int MODE, bool DENSE, bool SPLIT, int RL, bool TWO, bool T2>
+template <int MODE, bool DENSE, bool SPLIT, int RL, bool TWO, bool T2, bool COARSE_SCALE = false>
 __global__ void __launch_bounds__(THREADS, 1) routed_fused_fp4_kernel(const Params p) {
     static_assert(!DENSE || MODE == 2, "the dense case is the single-projection (down) mode");
     static_assert(!SPLIT || DENSE, "a K split is a dense scheduling device");
@@ -2865,7 +2867,7 @@ __global__ void __launch_bounds__(THREADS, 1) routed_fused_fp4_kernel(const Para
     if (tid < PRODUCER_THREADS) {
         // ------------------------------------------------------------ producers
         // Decode role: warp w decodes half dh = w >> 2, tuple pairs s2 =
-        // 8 (w & 3) .. + 7 (lane & 7), at the 16 columns of scale group kg =
+        // 8 (w & 3) .. + 7 (lane & 7), at the 16 columns of instruction slot kg =
         // lane >> 3.  Copy role: thread (ih, icol, iq) issues column icol's
         // half-ih words (two threads per column) and, for iq = 1, its history.
         const int w = tid >> 5;
@@ -3039,18 +3041,28 @@ __global__ void __launch_bounds__(THREADS, 1) routed_fused_fp4_kernel(const Para
             const int t64_d = dh ? t64_h[1] : t64_h[0];
             const uint4 lut = *reinterpret_cast<const uint4*>(
                 ((MODE != 2 && dh) ? p.lut1 : p.lut0) + (long)e * 16);
-            // The plane copies (threads 0..31): group tid >> 3, half
+            // The plane copies use up to 32 threads. Group tid >> 3, half
             // (tid >> 2) & 1, 16-byte part tid & 3 of that half's 64 bytes.
             const uint8_t* plane_src = nullptr;
-            if (tid < 32) {
-                const int grp = tid >> 3, hh = (tid >> 2) & 1;
-                plane_src = (hh ? plane_h[1] : plane_h[0]) + (long)grp * (p.N >> 1) + 16 * (tid & 3);
-                // A dense projection's rows may end inside the item's block
-                // (the host admits N % 32 == 0).  A 16-byte part holds 32 rows;
-                // one wholly past N is not read (the last group's would run
-                // off the plane), so those B rows keep a stale scale, and no
-                // output row reads them: the epilogue writes rows below N only.
-                if (DENSE && n0 + HALF_ROWS * hh + 32 * (tid & 3) >= p.N) plane_src = nullptr;
+            if constexpr (!COARSE_SCALE) {
+                if (tid < 32) {
+                    const int grp = tid >> 3, hh = (tid >> 2) & 1;
+                    plane_src = (hh ? plane_h[1] : plane_h[0]) + (long)grp * (p.N >> 1) + 16 * (tid & 3);
+                    // A dense projection's rows may end inside the item's block
+                    // (the host admits N % 32 == 0).  A 16-byte part holds 32 rows;
+                    // one wholly past N is not read (the last group's would run
+                    // off the plane), so those B rows keep a stale scale, and no
+                    // output row reads them: the epilogue writes rows below N only.
+                    if (DENSE && n0 + HALF_ROWS * hh + 32 * (tid & 3) >= p.N) plane_src = nullptr;
+                }
+            } else {
+                const int s = p.scale_shift;
+                const int plane_threads = 32 >> (s < 2 ? s : 2);
+                if (tid < plane_threads) {
+                    const int grp = tid >> 3, hh = (tid >> 2) & 1;
+                    plane_src = (hh ? plane_h[1] : plane_h[0]) + (long)grp * (p.N >> 1) + 16 * (tid & 3);
+                    if (DENSE && n0 + HALF_ROWS * hh + 32 * (tid & 3) >= p.N) plane_src = nullptr;
+                }
             }
 
             auto run = [&]() {
@@ -3092,8 +3104,19 @@ __global__ void __launch_bounds__(THREADS, 1) routed_fused_fp4_kernel(const Para
                         if (hs) cp_async4(slotp + SLOT_PAD - 1, hs);
                         else slotp[SLOT_PAD - 1] = 0;
                     }
-                    if (tid < 32 && (!DENSE || plane_src != nullptr))
-                        cp_async16(Pl + (kc % WSTAGES) * PLANE_STAGE + 16 * tid, plane_src + (long)kc * 2 * p.N);
+                    if constexpr (!COARSE_SCALE) {
+                        if (tid < 32 && (!DENSE || plane_src != nullptr))
+                            cp_async16(Pl + (kc % WSTAGES) * PLANE_STAGE + 16 * tid, plane_src + (long)kc * 2 * p.N);
+                    } else {
+                        const int s = p.scale_shift;
+                        const int plane_threads = 32 >> (s < 2 ? s : 2);
+                        if (tid < plane_threads && (!DENSE || plane_src != nullptr)) {
+                            // K128 and K256 share one group across two or four chunks.
+                            const int64_t off = s <= 2 ? int64_t(kc) * ((int64_t(2) * p.N) >> s)
+                                                      : int64_t(kc >> (s - 2)) * (p.N >> 1);
+                            cp_async16(Pl + (kc % WSTAGES) * PLANE_STAGE + 16 * tid, plane_src + off);
+                        }
+                    }
                 };
                 // Chunk kc's A codes and scales into A slot ``aslot``.
                 auto issue_a = [&](int kc, int aslot) {
@@ -3186,15 +3209,25 @@ __global__ void __launch_bounds__(THREADS, 1) routed_fused_fp4_kernel(const Para
                         *reinterpret_cast<uint2*>(B + b_row_off(n_b) + b_unit(n_b, kh) + 8 * (kg & 1)) =
                             make_uint2(r1[0], r1[1]);
                     }
-                    // The four rows' scales: nibbles of the plane's group kg
+                    // The four rows' scales for instruction slot kg
                     // (row 4 s2 in the high nibble of the first byte), through
                     // the unit's UE4M3 table.
-                    const uint32_t pn = *reinterpret_cast<const uint16_t*>(
-                        Pl + (kc % WSTAGES) * PLANE_STAGE + (kg * 2 + dh) * (HALF_ROWS / 2) + 2 * s2);
-                    SF[brow_of(4 * s2 + 0) * 4 + kg] = (uint8_t)lut_byte(lut, (pn >> 4) & 15u);
-                    SF[brow_of(4 * s2 + 1) * 4 + kg] = (uint8_t)lut_byte(lut, pn & 15u);
-                    SF[brow_of(4 * s2 + 2) * 4 + kg] = (uint8_t)lut_byte(lut, (pn >> 12) & 15u);
-                    SF[brow_of(4 * s2 + 3) * 4 + kg] = (uint8_t)lut_byte(lut, (pn >> 8) & 15u);
+                    if constexpr (!COARSE_SCALE) {
+                        const uint32_t pn = *reinterpret_cast<const uint16_t*>(
+                            Pl + (kc % WSTAGES) * PLANE_STAGE + (kg * 2 + dh) * (HALF_ROWS / 2) + 2 * s2);
+                        SF[brow_of(4 * s2 + 0) * 4 + kg] = (uint8_t)lut_byte(lut, (pn >> 4) & 15u);
+                        SF[brow_of(4 * s2 + 1) * 4 + kg] = (uint8_t)lut_byte(lut, pn & 15u);
+                        SF[brow_of(4 * s2 + 2) * 4 + kg] = (uint8_t)lut_byte(lut, (pn >> 12) & 15u);
+                        SF[brow_of(4 * s2 + 3) * 4 + kg] = (uint8_t)lut_byte(lut, (pn >> 8) & 15u);
+                    } else {
+                        const int sg = kg >> p.scale_shift;
+                        const uint32_t pn = *reinterpret_cast<const uint16_t*>(
+                            Pl + (kc % WSTAGES) * PLANE_STAGE + (sg * 2 + dh) * (HALF_ROWS / 2) + 2 * s2);
+                        SF[brow_of(4 * s2 + 0) * 4 + kg] = (uint8_t)lut_byte(lut, (pn >> 4) & 15u);
+                        SF[brow_of(4 * s2 + 1) * 4 + kg] = (uint8_t)lut_byte(lut, pn & 15u);
+                        SF[brow_of(4 * s2 + 2) * 4 + kg] = (uint8_t)lut_byte(lut, (pn >> 12) & 15u);
+                        SF[brow_of(4 * s2 + 3) * 4 + kg] = (uint8_t)lut_byte(lut, (pn >> 8) & 15u);
+                    }
                 };
                 auto decode_chunk = [&](int kc, int stage, uint32_t m16) {
                     if (MODE != 2 && dh && !p.gate_up_shared)
@@ -3498,12 +3531,13 @@ __global__ void dense_reduce_t2(Params p) {
 template <int MODE, bool DENSE, bool SPLIT, int RL, bool TWO>
 void launch_pair(const Params& p, int grid, cudaStream_t stream, bool two_terms = false, bool pdl = false) {
     const int smem = smem_bytes(MODE, p.slot_words, p.gate_up_shared);
-    auto submit = [&](auto terms) {
+    auto submit = [&](auto terms, auto coarse) {
         constexpr bool t2 = decltype(terms)::value;
+        constexpr bool coarse_scale = decltype(coarse)::value;
         // Opt in at the two-table size, as the LUT launcher does.
-        opt_in_smem<routed_fused_fp4_kernel<MODE, DENSE, SPLIT, RL, TWO, t2>>(smem_bytes(MODE, p.slot_words));
+        opt_in_smem<routed_fused_fp4_kernel<MODE, DENSE, SPLIT, RL, TWO, t2, coarse_scale>>(smem_bytes(MODE, p.slot_words));
         if (!pdl) {
-            routed_fused_fp4_kernel<MODE, DENSE, SPLIT, RL, TWO, t2><<<grid, THREADS, smem, stream>>>(p);
+            routed_fused_fp4_kernel<MODE, DENSE, SPLIT, RL, TWO, t2, coarse_scale><<<grid, THREADS, smem, stream>>>(p);
             return;
         }
         // Start while the previous class launch runs (tessera#2734).
@@ -3517,9 +3551,13 @@ void launch_pair(const Params& p, int grid, cudaStream_t stream, bool two_terms 
         config.stream = stream;
         config.attrs = &attribute;
         config.numAttrs = 1;
-        C10_CUDA_CHECK(cudaLaunchKernelEx(&config, routed_fused_fp4_kernel<MODE, DENSE, SPLIT, RL, TWO, t2>, p));
+        C10_CUDA_CHECK(cudaLaunchKernelEx(&config, routed_fused_fp4_kernel<MODE, DENSE, SPLIT, RL, TWO, t2, coarse_scale>, p));
     };
-    if (two_terms) submit(std::true_type{}); else submit(std::false_type{});
+    auto dispatch = [&](auto terms) {
+        if (p.scale_shift == 0) submit(terms, std::false_type{});
+        else submit(terms, std::true_type{});
+    };
+    if (two_terms) dispatch(std::true_type{}); else dispatch(std::false_type{});
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
@@ -3549,11 +3587,20 @@ void launch(const Params& p, int grid, cudaStream_t stream, bool pdl = false) {
                 k.r_lo, (k.two ? ", two runs" : ", one run"), ") that tile_words ", p.tile_words, " fixes at K ", p.K);
 }
 
+constexpr int MAX_SCALE_SHIFT = 4;
+
+int64_t scale_plane_bytes(int64_t K, int64_t N, int64_t scale_shift, const char* name) {
+    TORCH_CHECK(scale_shift >= 0 && scale_shift <= MAX_SCALE_SHIFT, name, ": scale_shift must be in [0, 4], got ", scale_shift);
+    const int64_t scale_k = int64_t(16) << scale_shift;
+    TORCH_CHECK(K % scale_k == 0, name, ": K ", K, " must be a multiple of scale_group_k ", scale_k);
+    return (N / 2) * (K >> (4 + scale_shift));
+}
+
 // The tensors one projection passes, checked by shape, dtype and alignment.
 void check_projection(const torch::Tensor& words, const torch::Tensor& codes, const torch::Tensor& init,
                       const torch::Tensor& has_init, const torch::Tensor& plane, const torch::Tensor& lut,
                       const torch::Tensor& ratio, const torch::Tensor& runs, const torch::Tensor& dsc,
-                      int64_t E, int64_t K, int64_t N, int64_t tile_words, int64_t rows_p, const char* name) {
+                      int64_t E, int64_t K, int64_t N, int64_t tile_words, int64_t rows_p, int64_t scale_shift, const char* name) {
     // rows_p tuples: whole tiles, then whole items up to N's last tuple and at most its whole tile.
     TORCH_CHECK(rows_p > 0 && rows_p % TAIL_TUPLES == 0 && 2 * rows_p >= N
                 && rows_p <= ceil_blocks(N / 2, TILE_TUPLES) * TILE_TUPLES, name, ": rows_p ", rows_p,
@@ -3569,10 +3616,11 @@ void check_projection(const torch::Tensor& words, const torch::Tensor& codes, co
                 && init.is_contiguous(), name, ": init must be int32 [E, K]");
     TORCH_CHECK(has_init.numel() == E && has_init.is_contiguous() && has_init.scalar_type() == torch::kInt32,
                 name, ": has_init must be contiguous int32 [E]");
+    const int64_t expected_plane = scale_plane_bytes(K, N, scale_shift, name);
     TORCH_CHECK(plane.is_cuda() && plane.dim() == 2 && plane.size(0) == E && plane.scalar_type() == torch::kUInt8
-                && plane.is_contiguous() && plane.size(1) >= N * (K / 16) / 2 && plane.size(1) % 16 == 0
+                && plane.is_contiguous() && plane.size(1) == expected_plane && plane.size(1) % 16 == 0
                 && reinterpret_cast<uintptr_t>(plane.data_ptr()) % 16 == 0,
-                name, ": plane must be a 16-byte aligned uint8 [E, S], S >= N * K / 32 and a multiple of 16");
+                name, ": plane must be a 16-byte aligned uint8 [E, ", expected_plane, "]");
     TORCH_CHECK(lut.is_cuda() && lut.dim() == 2 && lut.size(0) == E && lut.size(1) == 16
                 && lut.scalar_type() == torch::kUInt8 && lut.is_contiguous()
                 && reinterpret_cast<uintptr_t>(lut.data_ptr()) % 16 == 0, name, ": lut must be uint8 [E, 16]");
@@ -3669,6 +3717,7 @@ struct GatherParams {
     const void* table;              // the dense launch's table; E2M1: the code bytes
     const float* scale;             // fp32 [N] row scale; E2M1: the fp32 [1] weight global
     const uint8_t *plane, *lut;     // E2M1 only
+    int scale_shift;
 };
 
 struct GatherMap { int rate, p, col; int64_t cw0; };
@@ -3731,7 +3780,7 @@ __device__ __forceinline__ bool gather_weight(const GatherParams& g, int n, int 
     const uint32_t code = static_cast<const uint8_t*>(g.table)[state];
     const uint32_t nib = (n & 1) ? code & 15u : code >> 4, e = (nib >> 1) & 3u, mant = nib & 1u;
     const float mag = e ? __uint_as_float(((e + 126u) << 23) | (mant << 22)) : 0.5f * float(mant);
-    const uint32_t sb = g.plane[int64_t(c.col >> 4) * (g.N >> 1) + (n >> 1)];
+    const uint32_t sb = g.plane[int64_t(c.col >> (4 + g.scale_shift)) * (g.N >> 1) + (n >> 1)];
     const float value = (nib & 8u) ? -mag : mag;
     const float group = gather_e4m3(g.lut[(n & 1) ? sb & 15u : sb >> 4]);
     const float scale = __fmul_rn(group, g.scale[0]);
@@ -3821,7 +3870,7 @@ void gather_launch(const GatherParams& g, const torch::Tensor& out) {
 
 #if TESSERA_ROUTED_FUSED_FP4
 // BF16 rows ``ids`` of one dense E2M1 role (``dense_forward_fp4``'s planes) and its weight global.
-void dense_gather_fp4(torch::Tensor ids, torch::Tensor out, torch::Tensor words, torch::Tensor codes,
+void dense_gather_fp4(int64_t scale_shift, torch::Tensor ids, torch::Tensor out, torch::Tensor words, torch::Tensor codes,
                       torch::Tensor init, torch::Tensor has_init, torch::Tensor plane, torch::Tensor lut,
                       torch::Tensor weight_global, torch::Tensor runs, torch::Tensor desc,
                       int64_t N, int64_t tile_words) {
@@ -3829,8 +3878,9 @@ void dense_gather_fp4(torch::Tensor ids, torch::Tensor out, torch::Tensor words,
     TORCH_CHECK(N % 2 == 0, "gather rows must hold whole E2M1 tuples");
     TORCH_CHECK(codes.dim() == 2 && codes.size(0) == 1 && codes.size(1) == fp4::TABLE_BYTES
                 && codes.scalar_type() == torch::kUInt8 && codes.is_contiguous(), "gather codes must be uint8 [1, 16384]");
+    const int64_t expected_plane = fp4::scale_plane_bytes(g.K, N, scale_shift, "gather");
     TORCH_CHECK(plane.dim() == 2 && plane.size(0) == 1 && plane.scalar_type() == torch::kUInt8 && plane.is_contiguous()
-                && plane.size(1) >= N * (g.K / 16) / 2, "gather plane must be contiguous uint8 [1, S], S >= N * K / 32");
+                && plane.size(1) == expected_plane, "gather plane must be contiguous uint8 [1, ", expected_plane, "]");
     TORCH_CHECK(lut.numel() == 16 && lut.scalar_type() == torch::kUInt8 && lut.is_contiguous(), "gather lut must be uint8 [1, 16]");
     TORCH_CHECK(weight_global.numel() == 1 && weight_global.scalar_type() == torch::kFloat32
                 && weight_global.is_contiguous(), "gather weight_global must be fp32 [1]");
@@ -3839,6 +3889,7 @@ void dense_gather_fp4(torch::Tensor ids, torch::Tensor out, torch::Tensor words,
                    {"plane", plane}, {"lut", lut}, {"weight_global", weight_global}, {"runs", runs}, {"desc", desc}});
     g.table = codes.data_ptr();
     g.plane = plane.data_ptr<uint8_t>();
+    g.scale_shift = (int)scale_shift;
     g.lut = lut.data_ptr<uint8_t>();
     g.scale = f32_ptr(weight_global);
     gather_launch(g, out);
@@ -4255,7 +4306,7 @@ void dense_forward_roles_t2(
 // gate/up, the hidden size for down).
 template <typename... Extra>
 void routed_fused_forward_fp4(
-    int64_t mode, torch::Tensor x, torch::Tensor sfa,
+    int64_t scale_shift, int64_t mode, torch::Tensor x, torch::Tensor sfa,
     torch::Tensor words0, torch::Tensor words1,
     torch::Tensor codes0, torch::Tensor codes1,
     torch::Tensor init0, torch::Tensor init1,
@@ -4282,10 +4333,10 @@ void routed_fused_forward_fp4(
     TORCH_CHECK(N > 0 && N <= CLAIM_MAX && N % (two ? fp4::HALF_ROWS : fp4::BN) == 0, "the ", (two ? "intermediate" : "down"),
                 " rows must be a positive multiple of ", (two ? fp4::HALF_ROWS : fp4::BN));
     fp4::check_projection(words0, codes0, init0, has_init0, plane0, lut0, ratio0, runs0, desc0, E, K, N, tile_words,
-                          rows_p, "projection 0");
+                          rows_p, scale_shift, "projection 0");
     if (two) {
         fp4::check_projection(words1, codes1, init1, has_init1, plane1, lut1, ratio1, runs1, desc1, E, K, N, tile_words,
-                              rows_p, "projection 1");
+                              rows_p, scale_shift, "projection 1");
         TORCH_CHECK(words1.sizes() == words0.sizes() && plane1.sizes() == plane0.sizes(),
                     "gate and up must carry one word and plane layout");
         TORCH_CHECK(codes1.data_ptr() != codes0.data_ptr() || codes1.sizes() == codes0.sizes(),
@@ -4353,6 +4404,7 @@ void routed_fused_forward_fp4(
     p.inter = (int)N;
     p.rows_x = (int)hi.size(0);
     p.rows_p = (int)rows_p;
+    p.scale_shift = (int)scale_shift;
     if (p.executed && mode == 2) p.executed += 2;
     p.k_split = 1;
     p.partial = nullptr;
@@ -4371,7 +4423,7 @@ void routed_fused_forward_fp4(
 // vectors.
 template <typename... Extra>
 void dense_forward_fp4(
-    torch::Tensor x, torch::Tensor sfa,
+    int64_t scale_shift, torch::Tensor x, torch::Tensor sfa,
     torch::Tensor words, torch::Tensor codes, torch::Tensor init, torch::Tensor has_init,
     torch::Tensor plane, torch::Tensor lut, torch::Tensor ratio, torch::Tensor runs, torch::Tensor dsc,
     int64_t N, int64_t tile_words, int64_t slot_words, torch::Tensor counter, int64_t k_split,
@@ -4393,7 +4445,7 @@ void dense_forward_fp4(
     TORCH_CHECK(rows_p * tile_words == held * fp4::TILE_TUPLES, "the role's ", held, " words are not whole tuples at ",
                 tile_words, " words per ", fp4::TILE_TUPLES, " tuples");
     fp4::check_projection(words, codes, init, has_init, plane, lut, ratio, runs, dsc, 1, K, N, tile_words, rows_p,
-                          "the role");
+                          scale_shift, "the role");
     auto executed = terms.counters(M, 1);
     check_buffers(x.device(), {{"out", out}, {"counter", counter}, {"partial", partial}, {"counters", executed}},
                   {{"x", x}, {"globals", terms.globals}, {"sfa", sfa}, {"words", words}, {"codes", codes}, {"init", init}, {"has_init", has_init},
@@ -4443,6 +4495,7 @@ void dense_forward_fp4(
     p.inter = (int)N;
     p.rows_x = (int)M;
     p.rows_p = (int)rows_p;
+    p.scale_shift = (int)scale_shift;
     p.k_split = (int)k_split;
     p.partial = k_split > 1 ? partial.data_ptr<float>() : nullptr;
 
@@ -4577,6 +4630,16 @@ void token_sum_shared(torch::Tensor routed, torch::Tensor shared, torch::Tensor 
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
+#if TESSERA_ROUTED_FUSED_FP4
+// Keep the existing positional arguments of both T1 and T2. Only scale_shift has a default.
+template <typename... Args>
+void bind_fp4(pybind11::module_& m, const char* name, void (*entry)(int64_t, Args...)) {
+    m.def(name, [entry](Args... args, int64_t scale_shift) {
+        entry(scale_shift, std::move(args)...);
+    }, (static_cast<void>(sizeof(Args)), pybind11::arg())..., pybind11::arg("scale_shift") = 0);
+}
+#endif
+
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("token_sum", &token_sum);
     m.def("token_sum_shared", &token_sum_shared);
@@ -4644,15 +4707,16 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     // The E2M1 family's library: its own entries and geometry.
     m.attr("BM_T2") = fp4::BM_T2;
     m.def("quantize_t2", &fp4::quantize_t2);
-    m.def("routed_fused_forward_fp4", &routed_fused_forward_fp4<>);
-    m.def("routed_fused_forward_fp4_t2", &routed_fused_forward_fp4<torch::Tensor, std::optional<torch::Tensor>>);
-    m.def("dense_forward_fp4", &dense_forward_fp4<>);
-    m.def("dense_gather_fp4", &dense_gather_fp4);
-    m.def("dense_forward_fp4_t2", &dense_forward_fp4<torch::Tensor, std::optional<torch::Tensor>>);
+    bind_fp4(m, "routed_fused_forward_fp4", &routed_fused_forward_fp4<>);
+    bind_fp4(m, "routed_fused_forward_fp4_t2", &routed_fused_forward_fp4<torch::Tensor, std::optional<torch::Tensor>>);
+    bind_fp4(m, "dense_forward_fp4", &dense_forward_fp4<>);
+    bind_fp4(m, "dense_gather_fp4", &dense_gather_fp4);
+    bind_fp4(m, "dense_forward_fp4_t2", &dense_forward_fp4<torch::Tensor, std::optional<torch::Tensor>>);
     m.attr("BM") = BM;
     m.attr("BN") = fp4::BN;
     m.attr("HALF_ROWS") = fp4::HALF_ROWS;
     m.attr("TAIL_TUPLES") = fp4::TAIL_TUPLES;
+    m.attr("MAX_SCALE_SHIFT") = fp4::MAX_SCALE_SHIFT;
     // The routed launch takes a programmatic-dependent-launch flag (tessera#2734).
     m.attr("ROUTED_PDL") = true;
     m.attr("BK") = fp4::BK;

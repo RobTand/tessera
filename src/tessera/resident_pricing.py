@@ -28,6 +28,8 @@ DENSE_NATIVE_LANES: tuple[str, ...] = ("fused", "triton")
 #: so this module stays a zero-dependency pure-stdlib leaf (pinned equal by
 #: ``tests/test_rdna_resident_pricing.py``).
 RDNA_PRICING_PLATFORMS: frozenset[str] = frozenset({"gfx1151", "gfx1201"})
+#: Keep this leaf independent. Tests pin the widths to manifest.SCALE_GROUP_KS.
+SCALE_GROUP_KS: tuple[int, ...] = (16, 32, 64, 128, 256)
 #: Restated from ``metadata.NVFP4_T2`` for the same zero-dependency leaf boundary.
 _NVFP4_T2 = "e2m1_group16_ue4m3_dynamic_t2"
 
@@ -91,6 +93,16 @@ def _exact_int(value, name: str) -> int:
         raise ValueError(f"{name} must be an integer, got {value!r}") from None
 
 
+def _lut_scale_bytes(rows, cols, half):
+    """The wire packs two row indices per byte. Paired projections have even rows."""
+    half = _exact_int(half, "half")
+    if half not in SCALE_GROUP_KS:
+        raise ValueError(f"half must be in {SCALE_GROUP_KS}, got {half}")
+    if cols % half:
+        raise ValueError(f"{cols} columns must be divisible by half={half}")
+    return rows * (cols // half) // 2
+
+
 def rdna_group_rates(rates) -> tuple[tuple[int, ...], ...]:
     """Validate 1D or per-expert 2D column rates for RDNA K=16 Wave32 groups."""
     seq = tuple(rates)
@@ -136,6 +148,8 @@ def rdna_regdirect_stack_bytes(
     table_experts: int | None = None,
     tables_per_expert: int | None = None,
     backend: str = "gfx1201",
+    half: int = 16,
+    table_index: bool = False,
 ) -> int:
     """Exact resident GPU bytes of one RDNA Wave32 register-direct stack.
 
@@ -161,7 +175,11 @@ def rdna_regdirect_stack_bytes(
         raise ValueError("RDNA rates need one schedule or one per expert")
     te = e if table_experts is None else _exact_int(table_experts, "table_experts")
     pt = p if tables_per_expert is None else _exact_int(tables_per_expert, "tables_per_expert")
-    if te not in (0, 1, e):
+    if type(table_index) is not bool:
+        raise ValueError("RDNA table_index must be a bool for pricing")
+    if table_index and family != "TESSERA_NVFP4":
+        raise ValueError("RDNA table_index requires paired E2M1 weights")
+    if te not in (0, 1, e) and not (table_index and 0 < te < e):
         raise ValueError("RDNA table_experts must be 0, 1 or the expert count")
     if pt not in (1, p):
         raise ValueError("RDNA tables_per_expert must be 1 or the projection count")
@@ -169,10 +187,13 @@ def rdna_regdirect_stack_bytes(
     g = len(groups[0])
     rate_sum = sum(sum(sched) for sched in groups) * (e // len(groups))
     if family == "TESSERA_NVFP4":
-        return (64 * tiles * p * (rate_sum + e * g) + 4 * e * (2 * g + 1) + 8 * (e + 1)
+        # Only tile zero stores seeds. All tiles store packed scale indices.
+        scales = _lut_scale_bytes(tiles * RDNA_TILE_ROWS, g * RDNA_GROUP_COLS, half)
+        return (64 * tiles * p * rate_sum + e * p * (32 * g + scales)
+                + 4 * e * (2 * g + 1 + table_index) + 8 * (e + 1)
                 + te * pt * (1 << wb) + 20 * e * p)
     table_elem = 2 if family == "TESSERA_BF16" else 1
-    return (128 * tiles * p * (rate_sum + e * g) + 4 * e * (2 * g + 1) + 8 * (e + 1)
+    return (128 * tiles * p * rate_sum + 32 * p * e * g + 4 * e * (2 * g + 1) + 8 * (e + 1)
             + table_elem * te * pt * (1 << wb) + 4 * e * p * n)
 
 
@@ -237,12 +258,11 @@ def rdna_dense_resident_bytes(
         bits = _require_native_window_bits(role["window_bits"], "invalid RDNA dense window layout")
         if family == "TESSERA_NVFP4":
             arity = _exact_int(role.get("arity", 2), "arity")
-            half = _exact_int(role.get("half", 16), "half")
-            if arity != 2 or half != 16 or count % 2:
+            if arity != 2 or count % 2:
                 raise ValueError("invalid RDNA W4A4 dense role layout")
         total += rdna_regdirect_stack_bytes(
             family, count, rates, projection_group="down", window_bits=bits,
-            experts=1, table_experts=1, tables_per_expert=1, backend=backend,
+            experts=1, table_experts=1, tables_per_expert=1, backend=backend, half=role.get("half", 16),
         )
         role_rows += count
     if role_rows != rows:
@@ -265,8 +285,8 @@ def rdna_routed_stack_resident_bytes(
     ``ResidentRdnaA4MoE.resident_bytes()``) across the packed ``w13`` and ``w2``
     stacks. ``stack_bytes`` counts ``moe_route._expert_inverse`` (``4 * experts``)
     for ``TESSERA_BF16``/``TESSERA_FP8`` and ``0`` for ``TESSERA_NVFP4``.
-    ``table_plan`` is the runtime's rule (``table_plan.rdna_routed_table_plan``,
-    passed down so this module stays a leaf) over each layout's ``table_sha256``:
+    Pass ``rdna_table_bank_plan`` for NVFP4 and ``rdna_routed_table_plan`` otherwise.
+    The plan uses each layout's ``table_sha256`` to price
     the banks ``rdna_target.pack_routed_stacks`` holds (tessera#2560).  A stack
     prices every gate, up and down projection of every expert, or nothing.
     Each group is priced at its own window width, as the owner packs it.
@@ -282,7 +302,12 @@ def rdna_routed_stack_resident_bytes(
     layouts = list(layouts)
     if not layouts:
         return 0, 0
-    experts13, tables13, experts2, shared = table_plan(routed_table_keys(layouts, experts))
+    plan = table_plan(routed_table_keys(layouts, experts))
+    if family == "TESSERA_NVFP4":
+        experts13, tables13, experts2, shared, idx13, idx2 = plan
+    else:
+        experts13, tables13, experts2, shared = plan
+        idx13 = idx2 = None
     parts = {}
     for part in layouts:
         projection, group = part["projection"], "w2" if part["projection"] == "down_proj" else "w13"
@@ -292,27 +317,31 @@ def rdna_routed_stack_resident_bytes(
         rates = tuple(_exact_int(r, "rate") for r in part["rates"])
         if len(rates) != cols:
             raise ValueError(f"RDNA routed expert {part['expert']} {projection}: rates length {len(rates)} != cols {cols}")
-        parts[projection, _exact_int(part["expert"], "expert")] = (rows, cols, _exact_int(part["window_bits"],
-                                                                                          "window_bits")), rates
+        half = _exact_int(part.get("half", 16), "half") if family == "TESSERA_NVFP4" else 16
+        shape = rows, cols, _exact_int(part["window_bits"], "window_bits"), half
+        parts[projection, _exact_int(part["expert"], "expert")] = shape, rates
 
     def stack(projection):
         shape = parts[projection, 0][0]
         if any(parts[projection, e][0] != shape for e in range(experts)):
-            raise ValueError(f"RDNA routed {projection}: experts disagree on shape or window_bits")
+            raise ValueError(f"RDNA routed {projection}: experts disagree on shape, window_bits or half")
         return shape, [parts[projection, e][1] for e in range(experts)]
 
-    (inter, _, bits13), gate = stack("gate_proj")
-    if stack("up_proj") != stack("gate_proj"):
-        raise ValueError("RDNA routed gate_proj and up_proj must share one shape, window_bits and rate schedule "
+    gate_shape, gate = stack("gate_proj")
+    inter, _, bits13, half13 = gate_shape
+    if stack("up_proj") != (gate_shape, gate):
+        raise ValueError("RDNA routed gate_proj and up_proj must share one shape, window_bits, half and rate schedule "
                          "per expert")
-    (hidden, _, bits2), down = stack("down_proj")
+    (hidden, _, bits2, half2), down = stack("down_proj")
     if shared and bits13 != bits2:
         raise ValueError(f"RDNA routed w2 cannot read the w13 tables: their windows are {bits13} and {bits2} bits")
     units_bytes = (
-        rdna_regdirect_stack_bytes(family, inter, gate, projection_group="gate_up", window_bits=bits13,
-                                   experts=experts, table_experts=experts13, tables_per_expert=tables13, backend=backend)
-        + rdna_regdirect_stack_bytes(family, hidden, down, projection_group="down", window_bits=bits2,
-                                     experts=experts, table_experts=0 if shared else experts2, backend=backend))
+        rdna_regdirect_stack_bytes(family, inter, gate, projection_group="gate_up", window_bits=bits13, half=half13,
+                                   experts=experts, table_index=idx13 is not None,
+                                   table_experts=experts13, tables_per_expert=tables13, backend=backend)
+        + rdna_regdirect_stack_bytes(family, hidden, down, projection_group="down", window_bits=bits2, half=half2,
+                                     experts=experts, table_index=idx2 is not None,
+                                     table_experts=0 if shared else experts2, backend=backend))
     return units_bytes, 0 if family == "TESSERA_NVFP4" else 4 * experts
 
 
@@ -325,7 +354,7 @@ E2M1_TAIL_TUPLES = 128
 
 
 def routed_window_unit_resident_bytes(family: str, rows: int, cols: int, rates,
-                                      *, window_bits: int, tile_rows: int, backend: str = "cuda") -> int:
+                                      *, window_bits: int, tile_rows: int, backend: str = "cuda", half: int = 16) -> int:
     """Price packed words, weight scales, init and has_init for one rank-local projection."""
     require_resident_pricing_backend(backend)
     if family not in _WINDOW_FAMILIES:
@@ -338,13 +367,13 @@ def routed_window_unit_resident_bytes(family: str, rows: int, cols: int, rates,
     if any(rate < 1 or rate > FUSED_RATE_MAX for rate in rates):
         raise ValueError("invalid native routed window layout")
     if family == "TESSERA_NVFP4":
-        if tile != 512 or rows % 2 or cols % 16:
+        if tile != 512 or rows % 2:
             raise ValueError("invalid paired LUT window layout")
         # Whole tiles, then a last tile of whole items (``compact_prep``'s ``tail``).
         padded = -(-(rows // 2) // E2M1_TAIL_TUPLES) * E2M1_TAIL_TUPLES
         words = padded * sum(rates) // 8
         # The 2^bits code table is the stack's (held_table_bytes, tessera#2560).
-        return (words + rows * cols // 32 + 16 + 4
+        return (words + _lut_scale_bytes(rows, cols, half) + 16 + 4
                 + len(set(rates)) * 16 + cols * 8 + 16)
     padded = -(-rows // tile) * tile
     words = padded * sum(rates) // 8
@@ -561,18 +590,19 @@ def routed_table_keys(layouts, experts: int) -> list[tuple]:
     return [tuple(row[e] for e in range(experts)) for row in keys.values()]
 
 
-def held_table_bytes(layouts, experts, *, element_bytes: int, table_plan, backend="cuda") -> int:
+def held_table_bytes(layouts, experts, *, element_bytes: int, table_plan, backend="cuda", expert_classes=None) -> int:
     """The bytes of the routed decode tables a stack holds: each table the
     runtime's ``table_plan`` (``table_plan.routed_table_plan``) keeps, over
     each layout's ``table_sha256`` (tessera#2560).  ``element_bytes`` is 2
     for the 16-bit LUT libraries and 1 for the E4M3 instruction and E2M1."""
     table = routed_fused_table_bytes(NATIVE_WINDOW_BITS, element_bytes=element_bytes, backend=backend)
-    plan = table_plan(routed_table_keys(layouts, _exact_int(experts, "experts")))
+    keys = routed_table_keys(layouts, _exact_int(experts, "experts"))
+    plan = table_plan(keys) if expert_classes is None else table_plan(keys, expert_classes=expert_classes)
     return table * sum(rows for p, (rows, owner) in enumerate(plan) if owner == p)
 
 
 def lut_stack_resident_bytes(family, experts, layouts, *, tile_rows, table_element_bytes, table_plan,
-                             backend="cuda"):
+                             backend="cuda", expert_classes=None, half=16):
     """Price the rank-local projections, their held tables and inverse expert map.
 
     ``table_plan`` is the runtime's rule (``table_plan.routed_table_plan``,
@@ -584,12 +614,22 @@ def lut_stack_resident_bytes(family, experts, layouts, *, tile_rows, table_eleme
     layouts = list(layouts)
     experts = _exact_int(experts, "experts")
     units = launch = 0
+    previous = None
     for part in layouts:
-        units += routed_window_unit_resident_bytes(family, part["rows"], part["cols"], part["rates"],
-                                                   window_bits=part["window_bits"], tile_rows=tile_rows, backend=backend)
-        launch += _lut_descriptor_bytes(part["cols"])
+        rows, cols, rates = part["rows"], part["cols"], part["rates"]
+        bits, k = part["window_bits"], part.get("half", half)
+        # A projection can share one immutable schedule across all experts.
+        inputs = rows, cols, bits, k, rates
+        if previous is None or any(a is not b for a, b in zip(previous, inputs)):
+            size = routed_window_unit_resident_bytes(family, rows, cols, rates, window_bits=bits,
+                                                      tile_rows=tile_rows, backend=backend, half=k)
+            immutable = (type(rates) is tuple and all(type(v) is int for v in (rows, cols, bits, k, tile_rows))
+                         and all(type(r) is int for r in rates))
+            previous = inputs if immutable else None
+        units += size
+        launch += _lut_descriptor_bytes(cols)
     if not units:
         return 0, 0
     tables = held_table_bytes(layouts, experts, element_bytes=table_element_bytes, table_plan=table_plan,
-                              backend=backend)
+                              backend=backend, expert_classes=expert_classes)
     return units, tables + launch + 4 * experts

@@ -43,6 +43,7 @@ from typing import Sequence
 
 import torch
 
+from .e2m1_scale_groups import E2M1_SCALE_GROUPS, scale_group_reason, scale_plane_offsets
 from .errors import GrammarError
 from .moe_activation import checked_swiglu_limit
 from .kernel_window_gemv import WindowGemvUnit
@@ -259,7 +260,7 @@ class WindowUnitAxis:
     FAMILIES = ("value", "e4m3", "e2m1")
 
     def __init__(self, experts: int, parts: Sequence[str], *, family: str,
-                 word_runs: "dict | None" = None):
+                 word_runs: "dict | None" = None, scale_group_ks: "dict | None" = None):
         if family not in self.FAMILIES:
             raise GrammarError(f"window unit axis families are {self.FAMILIES}, got {family!r}")
         self.experts = int(experts)
@@ -270,12 +271,18 @@ class WindowUnitAxis:
         self._filled: dict = {}
         self._meta: dict = {}
         self._word_layout: dict = {}
-        # Predeclared per-unit (word, run) sizes (#967), when the caller
-        # derives them from the schema: they let a MIXED per-unit stack
-        # allocate its exact flat storage once, at its first put, so no
-        # per-unit weight outlives its callback and nothing is padded to a
-        # common size or retained until finish.  A part whose sizes are all
-        # equal takes the uniform path verbatim.
+        # Widths and word counts can vary independently. Allocate each plane
+        # once at the first put. Uniform parts keep their rectangular layout.
+        self._scale_group_ks = {}
+        self._scale_offsets = {}
+        if scale_group_ks is not None:
+            if family != "e2m1" or not isinstance(scale_group_ks, dict):
+                raise GrammarError("scale_group_ks requires an e2m1 projection map")
+            for part, ks in scale_group_ks.items():
+                if (part not in self.parts or not isinstance(ks, Sequence) or len(ks) != self.experts
+                        or any(type(k) is not int or k not in E2M1_SCALE_GROUPS for k in ks)):
+                    raise GrammarError(f"scale_group_ks[{part!r}] requires one valid width per expert of {self.parts}")
+                self._scale_group_ks[part] = tuple(ks)
         self._sizes: dict = {}
         self._flat: dict = {}
         self._offsets: dict = {}
@@ -307,8 +314,8 @@ class WindowUnitAxis:
         """
         rep = unit.rep
         if self.family == "e2m1":
-            state = (int(unit.codes.numel()), int(unit.scale_plane.numel()),
-                     int(unit.arity), int(unit.half))
+            state = ((int(unit.codes.numel()), int(unit.arity)) if part in self._scale_group_ks else
+                     (int(unit.codes.numel()), int(unit.scale_plane.numel()), int(unit.arity), int(unit.half)))
         else:
             state = (int(unit.table.numel()), int(unit.scale.numel()))
         shared = (self.family, int(unit.rows), int(unit.cols), int(unit.window_bits),
@@ -327,6 +334,13 @@ class WindowUnitAxis:
         rows, cols, L = int(unit.rows), int(unit.cols), int(unit.window_bits)
         device = words.device
         e2m1 = self.family == "e2m1"
+        ks = self._scale_group_ks.get(part)
+        mixed = ks is not None and len(set(ks)) > 1
+        if mixed:
+            for k in set(ks):
+                if reason := scale_group_reason(cols, k):
+                    raise GrammarError(f"{part} scale_group_k: {reason}")
+            self._scale_offsets[part] = scale_plane_offsets(rows, cols, ks)
         sizes = self._sizes.get(part)
         flat = bool(sizes and len(set(sizes)) != 1)
         if flat:
@@ -369,8 +383,10 @@ class WindowUnitAxis:
             slot["table"] = torch.zeros(0, dtype=torch.bfloat16, device=device)
             slot["codes"] = torch.empty((e, unit.codes.numel()), dtype=torch.uint8, device=device)
             slot["native"] = empty_u8
-            slot["scale_plane"] = torch.empty((e, unit.scale_plane.numel()), dtype=torch.uint8,
-                                              device=device)
+            shape = (self._scale_offsets[part][-1],) if mixed else (e, unit.scale_plane.numel())
+            slot["half"] = ks[0] if mixed else int(unit.half)
+            slot["expert_halves"] = ks if mixed else None
+            slot["scale_plane"] = torch.empty(shape, dtype=torch.uint8, device=device)
             slot["scale_lut"] = torch.empty((e, 16), dtype=torch.uint8, device=device)
             slot["global_scale"] = torch.empty(e, dtype=torch.float32, device=device)
         slot["tile_words"] = torch.empty(e, dtype=torch.int32, device=device)
@@ -399,6 +415,11 @@ class WindowUnitAxis:
                 f"{part!r} expert {expert}: the {self.family} axis takes "
                 f"{'a LUT-plane window unit' if self.family == 'e2m1' else 'a window GEMV unit'}, "
                 f"got {type(unit).__name__}")
+        if ks := self._scale_group_ks.get(part):
+            k = ks[expert]
+            if (unit.half != k or scale_group_reason(unit.cols, unit.half)
+                    or unit.scale_plane.numel() != unit.rows * (unit.cols // k) // 2):
+                raise GrammarError(f"{part} expert {expert}: scale plane disagrees with scale_group_k={k}")
         slot = self._slots.get(part) or self._alloc(part, unit)
         rep = unit.rep
         if self._signature(part, unit) != self._layout[part]:
@@ -431,7 +452,9 @@ class WindowUnitAxis:
             slot["words"][expert] = rep.words
             slot["runs"][expert] = rep.runs
         if self.family == "e2m1":
-            slot["scale_plane"][expert] = unit.scale_plane.reshape(-1)
+            offsets = self._scale_offsets.get(part)
+            index = slice(offsets[expert], offsets[expert + 1]) if offsets else expert
+            slot["scale_plane"][index] = unit.scale_plane.reshape(-1)
             slot["scale_lut"][expert] = unit.scale_lut.reshape(-1).view(torch.uint8)
             slot["global_scale"][expert] = float(unit.global_scale)
         else:

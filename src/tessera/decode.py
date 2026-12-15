@@ -23,6 +23,7 @@ import os
 import threading
 import warnings
 import weakref
+from operator import index
 
 import torch
 
@@ -46,6 +47,7 @@ __all__ = [
     "release_order",
     "replay_body",
     "decode_codes",
+    "unpack_mxfp4",
     "decode_codes_mixed",
     "dequantize",
     "materialize_nvfp4",
@@ -835,17 +837,49 @@ def _decode_window(unit: "EncodedUnit", grid: PayloadGrid, code_dtype) -> torch.
 
 
 def _replay_window_codes(unit, table, code_dtype):
-    # Gather from the table in the code dtype, not int64 then narrowed: the
-    # caller (``_decode_window``) or metadata reader (``_window_table`` on the
-    # framed path) range-checked every entry below the grid size, which
-    # ``code_dtype`` holds.
-    table = table.to(code_dtype)
-    start = getattr(unit, "initial_state", None)
-    native = native_wire.window_codes(unit.body_bits, unit.rates, unit.window_bits, start, table)
-    if native is not None:
-        return native
+    bits, start = unit.body_bits, getattr(unit, "initial_state", None)
+    if bits.is_cuda:
+        return _window_codes_torch(unit, table.to(code_dtype), start)
+    rows, cols = bits.shape
+    width = index(unit.window_bits)
+    if not 1 <= width <= native_wire._MAX_WINDOW_BITS:
+        raise GrammarError(f"window bits must be in 1..{native_wire._MAX_WINDOW_BITS}, got {width}")
+    rates = tuple(map(index, unit.rates))
+    if len(rates) != cols:
+        raise GrammarError(f"{len(rates)} rates for {cols} columns")
+    for rate in rates:
+        if not 1 <= rate <= width:
+            raise GrammarError(f"rate {rate} does not fit a {width}-bit window")
+    if not rows * cols:
+        return torch.empty((rows, cols), dtype=code_dtype, device=bits.device)
+    table = table.to(device=bits.device, dtype=code_dtype)
+    if max(rates) > 8:
+        # ABI 3 reads one byte per symbol, even for an int32 code table.
+        if table.shape != (1 << width,) or (start is not None and start.shape != (cols,)):
+            raise GrammarError("invalid window table or start state shape")
+        return _window_codes_torch(unit, table, start)
+    if bits.dtype != torch.uint8:
+        if bits.is_floating_point() or bits.is_complex() or bits.dtype == torch.bool:
+            raise GrammarError(f"window BODY bits must be an integer tensor, got {bits.dtype}")
+        # Torch lacks CPU min/max kernels for unsigned integers wider than a byte.
+        values = bits.detach().resolve_neg().numpy()
+        low, high = int(values.min()), int(values.max())
+        if low < 0 or high > 255:
+            raise GrammarError(f"window BODY bits out of uint8 range: [{low}, {high}]")
+        bits = bits.to(torch.uint8)
+    if start is not None:
+        start = start.to(device=bits.device, dtype=torch.int64)
+    codes = native_wire.window_codes(bits, rates, width, start, table)
+    if codes is None:
+        raise GrammarError("tessera-wire-rs declined window table or start state")
+    return codes
+
+
+def _window_codes_torch(unit, table, start):
+    assert unit.body_bits.is_cuda or max(unit.rates) > 8
     device = unit.body_bits.device
     rows, cols = unit.body_bits.shape
+    code_dtype = table.dtype
     groups = _rate_columns(tuple(unit.rates), device)
     if len(groups) == 1 and groups[0][1] == slice(None):
         present = groups[0][0]
@@ -867,6 +901,20 @@ def _replay_window_codes(unit, table, code_dtype):
         )
         codes[:, which] = table[states]
     return codes
+
+
+def unpack_mxfp4(parsed) -> tuple[torch.Tensor, torch.Tensor]:
+    """Recover the two source byte tensors from a verified identity-v1 unit."""
+    if parsed.manifest.body_recipe != "identity-v1":
+        raise GrammarError("MXFP4 recovery requires identity-v1")
+    unit = parsed.unit
+    pairs = unit.body_bits
+    even, odd = pairs[:, ::2], pairs[:, 1::2]
+    packed = torch.stack(((even >> 4) | (odd & 0xf0), (even & 15) | (odd << 4)), 1).flatten(0, 1)
+    ratio = parsed.manifest.scale_plane.global_scale
+    g = ratio.numerator.bit_length() - ratio.denominator.bit_length()
+    words = (unit.scale_lut[unit.scale_refine.long()] >> 3) + (127 + g - 7)
+    return packed, words.view(packed.shape[0], -1)
 
 
 def decode_codes(

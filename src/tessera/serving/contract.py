@@ -112,6 +112,7 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Mapping
 
+from ..source_descriptor import is_lm_head_weight
 from ..metadata import (
     fused_module, glm_mtp_vocab_weights,
     ACTIVATION_OPERATORS, ROUTES, SUPPORTED_QUANT_METHODS,
@@ -130,7 +131,7 @@ from ..metadata import (
     derive_smoke_attribution,
     derive_smoke_status,
     manifest_role_source,
-    module_activation_contract,
+    module_activation_selection,
     parse_smoke_record,
     require_manifest_roles,
     route_wire_spelling,
@@ -497,7 +498,8 @@ def _validate_platform_entries(block: Mapping[str, Any],
             supported = entry["activation_contracts"]
             _require_keys(supported, where + ".activation_contracts", required=set(contracts_by_family))
             for family, ids in supported.items():
-                compatible = ROUTES[_FAMILY_TO_ROUTE[family]]["activation_contracts"]
+                route = ROUTES[_FAMILY_TO_ROUTE[family]]
+                compatible = route.get("published_activation_contracts", route["activation_contracts"])
                 if (not isinstance(ids, list) or any(i not in compatible for i in ids)
                         or len(set(ids)) != len(ids)):
                     raise ValueError(f"{where}.activation_contracts[{family!r}] must list distinct operators from {compatible!r}, got {ids!r}")
@@ -1840,7 +1842,7 @@ def validate_serving_contract(contract: Mapping[str, Any], *,
                 "(tessera.serving.scheme.ROUTES). The route is the authority; a document that "
                 "disagreed with it would price an A side the runtime does not execute.")
         if v72 or "activation_contracts" in entry:
-            compatible = list(ROUTES[route]["activation_contracts"])
+            compatible = list(ROUTES[route].get("published_activation_contracts", ROUTES[route]["activation_contracts"]))
             if entry.get("activation_contracts") != compatible:
                 raise ValueError(f"{where}.activation_contracts must list {compatible!r}, got {entry.get('activation_contracts')!r}")
         if entry["kind"] != FORMAT_KIND:
@@ -4051,10 +4053,6 @@ def _mapped_parameters(entry, keys):
         yield key, mapped
 
 
-def is_lm_head_weight(key):
-    return key.rsplit(".", 2)[-2:] == ["lm_head", "weight"]
-
-
 def mapped_head_owner(entry, key, offered, *, required=False):
     required = required and is_lm_head_weight(key)
     if offered and key.endswith(".weight"):
@@ -4148,9 +4146,11 @@ def require_part_runtime_names(config, output_keys, *, source_keys=(), modules=N
                     if (choice["grid"] not in ROUTES[family]["grids"]
                             or family != module["family"] or family != role.get("family", family)):
                         raise ValueError(f"{source}: LM head scheme family disagrees with the sealed plan or manifest")
-                    operator = module_activation_contract(family, scheme, name)
-                    if (operator != module_activation_contract(family, choice, source)
-                            or operator != role.get("activation_contract", operator)):
+                    selection = module_activation_selection(family, scheme, name)
+                    priced = scheme.get("activation_contract", selection)
+                    declarations = (choice, role) if "activation_operators" in role else (choice,)
+                    if (any(module_activation_selection(family, r, source) != selection for r in declarations)
+                            or any(r.get("activation_contract", priced) != priced for r in (choice, role))):
                         raise ValueError(f"{source}: LM head scheme activation_contract disagrees with the sealed plan or role")
                     if source in owners:
                         raise ValueError(f"explicit plan tensor {source}: expected one emitted role, got more than one")

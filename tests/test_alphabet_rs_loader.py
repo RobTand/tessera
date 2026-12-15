@@ -93,15 +93,21 @@ def test_a_malformed_request_is_refused_before_any_file_is_opened(quiet_env, no_
     assert alphabet._ENGINE is before
 
 
-def test_a_pin_without_a_path_is_refused(quiet_env, no_read, monkeypatch):
-    monkeypatch.setenv(PIN_ENV, PIN)
-    with pytest.raises(AlphabetEngineError, match=f"names no library although {PIN_ENV} is set"):
-        _alphabet_rs.enable()
+@pytest.fixture
+def manifest(monkeypatch):
+    monkeypatch.setattr(_alphabet_rs.rust, "locate", lambda *args: ("/bundle/lib.so", PIN))
 
 
-def test_a_path_without_a_pin_is_refused(quiet_env, no_read, monkeypatch):
-    monkeypatch.setenv(PATH_ENV, "/opt/libtessera_alphabet_rs.so")
-    with pytest.raises(AlphabetEngineError, match=f"{PIN_ENV} is required"):
+@pytest.mark.parametrize("env,field", [
+    ({PIN_ENV: PIN}, f"names no library although {PIN_ENV} is set"),
+    ({PATH_ENV: "/opt/lib.so"}, f"{PIN_ENV} is required"),
+    ({PATH_ENV: "/opt/lib.so", PIN_ENV: "bad"}, "64 lowercase hex"),
+    ({PATH_ENV: ""}, "names no library"),
+    ({PIN_ENV: ""}, "names no library")])
+def test_invalid_environment_stops_before_manifest(quiet_env, manifest, no_read, monkeypatch, env, field):
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    with pytest.raises(AlphabetEngineError, match=field):
         _alphabet_rs.enable()
 
 
@@ -262,7 +268,7 @@ needs_engine = pytest.mark.skipif(
 
 
 @needs_engine
-def test_the_real_engine_is_scoped_and_sealed(monkeypatch):
+def test_the_real_engine_is_scoped_and_sealed(monkeypatch, manifest):
     monkeypatch.setattr(alphabet, "_ENGINE", None)
     with _alphabet_rs.use_alphabet_rs() as engine:
         assert alphabet._active_engine() is engine

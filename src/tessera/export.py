@@ -42,7 +42,9 @@ from typing import Sequence
 
 import torch
 
-from .alphabet import PayloadGrid, grid_digest
+from .alphabet import PayloadGrid, grid_digest, grid_for_name
+from . import decode
+from .encode import InitialLutScales, identity_v1_unit, prepare_initial_lut_scales
 from .checkpoint_identity import _file_stamp, output_part_stamp, sha256_file, source_part_identity
 from .container import SCHEMA_MINOR
 from .errors import GrammarError
@@ -50,14 +52,15 @@ from .errors import GrammarError
 # exporter reads it rather than restating it.
 from .slicing import tp_agnostic_at_minor
 from .hessian_capture import CAPTURE_CONTEXT, HESSIAN_IDENTITY
-from .manifest import BodyKind, RotationState, ScalePlaneKind
+from .manifest import BodyKind, IDENTITY_V1_SHA256, RotationState, ScalePlaneKind
 from .trellis import ConvCode
 from .encoder_identity import _resolve_fixture_id, encoder_fixture_id, stamped_fixture_id
-from .unit_artifact import build_unit_artifact, read_unit_artifact
+from .unit_artifact import build_unit_artifact, parse_unit_artifact, read_unit_artifact
 
 from .activation_source import (
     ActivationSource, DEFAULT_LDLQ_BLOCK, DEFAULT_LDLQ_SIGMA, DEFAULT_REFIT_OBJECTIVE,
     _SEAL_PREFETCH_ENV, _prefetch_seal_digests, _tensor_signature, device_fingerprint,
+    HoutDiagsSubset, build_hout_diags_index, load_hout_diags_subset,
 )
 from .wire_recipes import (
     BF16_CHANNEL_SIGMA, BF16_RECIPE, BF16_WINDOW_BITS, DEFAULT_BODY, DEFAULT_CHANNEL_SIGMA,
@@ -70,6 +73,7 @@ from .wire_recipes import (
 from .linear_encoding import (
     DEFAULT_CODE, DEFAULT_GROUP, DEFAULT_HALF, DEFAULT_SCALE_REFIT, DEFAULT_TRELLIS_WEIGHTING,
     ExportedUnit, SHARED_PER_UNIT_SETTINGS, _plan_for, plan_cache_bound,
+    ColumnImportanceScores, prepare_column_importance_scores,
 )
 from . import linear_encoding
 
@@ -79,6 +83,8 @@ __all__ = [
     "DEFAULT_SCALE_PLANE",
     "ExportReport",
     "ExportedUnit",
+    "ColumnImportanceScores",
+    "prepare_column_importance_scores",
     "WireRecipe",
     "wire_recipe",
     "served_recipe",
@@ -89,6 +95,9 @@ __all__ = [
     "DEFAULT_REFIT_OBJECTIVE",
     "HESSIAN_IDENTITY",
     "ActivationSource",
+    "HoutDiagsSubset",
+    "build_hout_diags_index",
+    "load_hout_diags_subset",
     "E4M3_RECIPE",
     "BF16_RECIPE",
     "E2M1X2_SUBCAP_RECIPE",
@@ -104,6 +113,7 @@ __all__ = [
     "PER_RUNG",
     "plan_for",
     "encode_linear",
+    "repack_mxfp4", "unpack_mxfp4",
     "encode_settings_from_config",
     "export_checkpoint",
     "export_checkpoint_streaming",
@@ -147,6 +157,18 @@ class ExportReport:
     @property
     def total_bytes(self) -> int:
         return self.passthrough_bytes + self.quantized_bytes
+
+
+def repack_mxfp4(packed: torch.Tensor, scales: torch.Tensor, *, name: str = "unit") -> bytes:
+    """Write an exact K32 unit. The complete transition table is this recipe's fixture."""
+    unit = identity_v1_unit(packed, scales)
+    return build_unit_artifact(unit, name, grid_for_name("E2M1x2"), 2048,
+                               fixture_id=IDENTITY_V1_SHA256)[2]
+
+
+def unpack_mxfp4(blob: bytes, *, shared_tables=None) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return horizontal packed bytes and E8M0 words on the CPU."""
+    return decode.unpack_mxfp4(parse_unit_artifact(blob, shared_tables=shared_tables))
 
 
 def encode_linear_planes(weight: torch.Tensor, *, grid: PayloadGrid, q256: int, **kwargs):

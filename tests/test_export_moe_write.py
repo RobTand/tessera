@@ -762,6 +762,8 @@ def test_an_nvfp4_stack_writes_a_static_input_scale_beside_each_wire(tmp_path, m
     manifest = json.loads((after / "tessera_serving_manifest.json").read_text())
     stack_record = manifest["modules"][STACK]
     assert stack_record["family"] == TESSERA_NVFP4
+    assert "scale_group_k" not in stack_record["expert_classes"][0]
+    assert all("scale_group_k" not in role for role in stack_record["roles"])
     for name, axis in (("w13", "column"), ("w2", "row")):
         assert declared["groups"][name]["tp_axis"] == stack_record["groups"][name]["tp_axis"] == axis
     scale_of = {f"{STACK}.{record['expert']}.{record['role']}.input_global_scale":
@@ -1351,3 +1353,107 @@ def test_unpack_refuses_a_stride_beyond_what_the_lengths_imply():
     padded[:, :, :packed.w13_wire.shape[2]] = packed.w13_wire
     with pytest.raises(GrammarError, match=r"w13.*stride.*is not what.*lengths imply"):
         unpack_moe_wires(dataclasses.replace(packed, w13_wire=padded))
+
+
+@pytest.mark.parametrize("field", ["class", "routed", "dense"])
+def test_explicit_plan_rejects_unplanned_scale_group_k(field):
+    from tessera.serving_parts import validate_explicit_plan
+
+    spec = dict(grid="E2M1x2", q256=896)
+    dense = "model.layers.0.mlp.down_proj"
+    plan = {STACK: spec, dense + ".weight": spec}
+    roles = [dict(spec, expert=0, storage_expert=0, role=p, tensor=f"{STACK}.0.{p}.weight",
+                  wire=f"{STACK}.0.{p}.wire") for p in ("gate_proj", "up_proj", "down_proj")]
+    desc = dict(start=0, end=1, q256={"w13": [896, 896], "w2": [896]})
+    stack = dict(spec, family="TESSERA_NVFP4", structure="routed_moe", experts=1,
+                 expert_ids=[0], expert_classes=[desc])
+    scheme = dict(stack, body="WINDOW", plane="LUT", groups={
+        "w13": dict(rows=512, columns=256, q256=896, wire_stride=4096, roles=[["gate_proj", 256], ["up_proj", 256]]),
+        "w2": dict(rows=256, columns=256, q256=896, wire_stride=4096, roles=[["down_proj", 256]])})
+    modules = {STACK: dict(stack, roles=roles),
+               dense: dict(family="TESSERA_NVFP4", roles=[dict(spec, tensor=dense + ".weight")])}
+    groups = {STACK: dict(targets=[STACK], scheme=scheme),
+              dense: dict(targets=[dense], scheme=dict(family="TESSERA_NVFP4"))}
+    validate_explicit_plan(plan, modules, groups)
+    if field == "class":
+        desc["scale_group_k"] = {"w13": [16, 16], "w2": [16]}
+    else:
+        modules[STACK if field == "routed" else dense]["roles"][0]["scale_group_k"] = 16
+    error = "class" if field == "class" else "emitted role"
+    with pytest.raises(ValueError, match=f"{error} scale_group_k differs from plan"):
+        validate_explicit_plan(plan, modules, groups)
+
+
+@pytest.mark.parametrize("batch", [1, 6])
+def test_per_class_scale_export(tmp_path, monkeypatch, cpu_trellis_patch, batch):
+    from tessera.serving_parts import validate_explicit_plan
+
+    monkeypatch.setattr(*cpu_trellis_patch)
+    for name in ("encode_linear_planes", "encode_linears_planes"):
+        monkeypatch.setattr(export, name, partial(getattr(export, name), scale_refit=0))
+    dense = "model.language_model.layers.0.mlp.down_proj"
+    tensors = _nvfp4_stack_tensors(2)
+    tensors[dense + ".weight"] = torch.randn(256, 512, generator=torch.Generator().manual_seed(3145))
+    scales = _nvfp4_scales(2)
+    scales[dense + ".input_global_scale"] = 1.
+    donor = _input_scales_file(tmp_path, scales)
+    widths = {f"{STACK}.1.{p}": 64 for p in ("gate_proj", "up_proj")}
+    widths[f"{STACK}.0.down_proj"] = 32
+    plan = {STACK: dict(grid="E2M1x2", q256=896, scale_group_k=256, unit_scale_group_k=widths),
+            dense + ".weight": dict(grid="E2M1x2", q256=896, scale_group_k=128)}
+    out = _export(tmp_path, monkeypatch, tensors, plan, "--device", "cpu", "--encode-batch", str(batch),
+                  "--input-scales", str(donor), config=_nvfp4_config(2))
+    groups = json.loads((out / "config.json").read_text())["quantization_config"]["config_groups"]
+    manifest = json.loads((out / "tessera_serving_manifest.json").read_text())
+    modules = manifest["modules"]
+    record = modules[STACK]
+    assert record["expert_ids"] == [1, 0]
+    assert [c["scale_group_k"] for c in record["expert_classes"]] == [
+        {"w13": [64, 64], "w2": [256]}, {"w13": [256, 256], "w2": [32]}]
+    assert modules[dense]["roles"][0]["scale_group_k"] == 128
+    validate_explicit_plan(plan, modules, groups)
+    with monkeypatch.context() as patch:
+        patch.setitem(record["roles"][0], "scale_group_k", 16)
+        with pytest.raises(ValueError, match="emitted role scale_group_k"):
+            validate_explicit_plan(plan, modules, groups)
+    for entry in plan:
+        with pytest.raises(ValueError, match="scale_group_k"):
+            validate_explicit_plan({**plan, entry: dict(plan[entry], scale_group_k=16)}, modules, groups)
+    tables = checkpoint_tables(out)
+    payload = safetensors_torch.load_file(str(out / "model.safetensors"))
+    def read(name):
+        return payload[name].numpy().tobytes()
+    priced = export.reprice_routed_tables(manifest, read, shared_tables=tables)
+    assert priced["modules"][STACK]["resident_bytes_resident_mode"] == record["resident_bytes_resident_mode"]
+    record["expert_classes"][0]["scale_group_k"]["w2"] = [16]
+    with pytest.raises(ValueError, match="scale_group_k"):
+        export.reprice_routed_tables(manifest, read, shared_tables=tables)
+
+
+def test_per_class_scale_fit_and_pricing_refusals():
+    shapes = _unpacked_shapes(2, 256, 768)
+    config = dict(hidden_size=256, moe_intermediate_size=768, n_routed_experts=2)
+    choice = dict(grid="E2M1x2", q256=896, scale_group_k=256,
+                  unit_scale_group_k={f"{STACK}.0.down_proj": 16})
+    record = export.project_expert_plan(shapes, config, {STACK: choice})["stacks"][STACK]
+    for spec in (dict(grid="E2M1x2", q256=896, unit_scale_group_k={}),
+                 dict(grid="E2M1x2", q256=896, scale_group_k=16)):
+        default = export.project_expert_plan(shapes, config, {STACK: spec})["stacks"][STACK]
+        assert default["expert_classes"][0]["scale_group_k"] == {"w13": [16, 16], "w2": [16]}
+    with pytest.raises(SystemExit, match="scale_group_k"):
+        export.check_native_class_geometry(record, fit_tp_size=2)
+    with pytest.raises(SystemExit, match="RDNA.*one expert class"):
+        export.project_expert_plan(shapes, config, {STACK: choice}, target_platform="gfx1201")
+    choice["unit_scale_group_k"][f"{STACK}.0.gate_proj"] = 32
+    with pytest.raises(SystemExit, match="scale_group_k"):
+        export.project_expert_plan(shapes, config, {STACK: choice})
+    classes = [dict(start=0, end=2, q256={"w13": [512, 512], "w2": [512]})]
+    layouts = [dict(expert=e, group="w13", projection=p, rows=256, cols=256, half=16,
+                    window_bits=14, rates=(4,) * 256, table_sha256="a" * 64)
+               for e in range(2) for p in ("gate_proj", "up_proj", "down_proj")]
+    for row in layouts[2::3]:
+        row["group"] = "w2"
+    for indexes in ((0,), (0, 3)):
+        bad = [dict(row, half=32) if i in indexes else row for i, row in enumerate(layouts)]
+        with pytest.raises(SystemExit, match="scale_group_k"):
+            export._e2m1_stack_resident_bytes(2, bad, expert_classes=classes)

@@ -122,7 +122,7 @@ def test_one_specialization_opts_in_at_the_two_table_size(tmp_path):
 #include <vector>
 namespace c10::cuda { int current_device() { return 0; } int device_count() { return 1; } }
 using cudaStream_t = int;
-struct Params { int slot_words, rows_x, dense_sb_group, gate_up_shared; };
+struct Params { int slot_words, rows_x, dense_sb_group, gate_up_shared, scale_shift; };
 constexpr int cudaFuncAttributeMaxDynamicSharedMemorySize = 0;
 std::vector<int> opted, launched;
 template <auto...> void routed_fused_kernel() {}
@@ -144,13 +144,14 @@ template <class... A> int cudaLaunchKernelEx(const cudaLaunchConfig_t* c, void(*
 """ + source[ceil_start:source.index("\n}", ceil_start) + 2] + "\n" + launchers + r"""
 int main() {
     for (int shared : {1, 0}) launch_variant<false,0,false,false,4,false,64,false>({8, 0, 0, shared}, 1, 0);
-    for (int shared : {1, 0}) launch_pair<0,false,false,4,false>({8, 0, 0, shared}, 1, 0, false, bool(shared));
+    for (int shift : {0, 1, 2, 3, 4}) for (int shared : {1, 0})
+        launch_pair<0,false,false,4,false>({8, 0, 0, shared, shift}, 1, 0, false, bool(shared));
     for (int v : opted) std::printf("o%d ", v);
     for (int v : launched) std::printf("l%d ", v);
 }
 """
     assert _compile(tmp_path, program, "opt-in").split() == [
-        "o90000", "o60000", "l57232", "l90000", "l43616", "l60000"]
+        "o90000", "o60000", "o60000", "l57232", "l90000", *(["l43616", "l60000"] * 5)]
 
 
 # ----------------------------------------------------------------------------- one table, held once
@@ -185,8 +186,8 @@ def test_composed_tables_are_held_once_and_fall_back_per_expert(monkeypatch, fam
     allow_cpu(monkeypatch)
     if choice is not None:
         monkeypatch.setenv(rf.ENV_E4M3_MMA, choice)
-    packed = PackedWindowMoeBundles(*[projection(family=family) for _ in range(3)], family=family,
-                                    expert_classes=descriptors())
+    packed = PackedWindowMoeBundles(*[projection((3,) * 4, family=family) for _ in range(3)], family=family,
+                                    expert_classes=descriptors(((0, 4, 768),)))
     if flip is not None:
         _flip(packed, *flip, family)
     adapter = packed.adapter()
@@ -209,6 +210,29 @@ def test_composed_tables_are_held_once_and_fall_back_per_expert(monkeypatch, fam
     from tessera.serving.residency import resident_storage_bytes
     assert resident_storage_bytes(owner.named_tensors()) == resident_storage_bytes(
         (n, t) for n, t in owner.named_tensors() if "table" not in n.split(".")[-1]) + tables
+
+
+    # The same change affects only the class that contains the modified expert.
+    mixed = PackedWindowMoeBundles(*[projection(family=family) for _ in range(3)], family=family,
+                                   expert_classes=descriptors())
+    if flip is not None:
+        _flip(mixed, *flip, family)
+    adapter = mixed.adapter()
+    shared = None
+    for cls in adapter.classes:
+        for role in ("gate", "up", "down"):
+            view = getattr(cls, f"table_{role}")
+            changed = flip and role == flip[0] and cls.start <= flip[1] < cls.end
+            assert view.shape == (2 if changed else 1, rf.TABLE_ENTRIES)
+            want = rf.compose_table(getattr(mixed, role), adapter.library)[cls.start:cls.end]
+            assert torch.equal(view.expand_as(want).view(torch.uint8), want.view(torch.uint8))
+            if not changed:
+                if shared is None:
+                    shared = view
+                assert view is shared
+    tensors = list(mixed.native_owner().named_tensors())
+    other = resident_storage_bytes((n, t) for n, t in tensors if "table" not in n.split(".")[-1])
+    assert resident_storage_bytes(tensors) - other == (3 if flip else 1) * rf.TABLE_ENTRIES * element_bytes
 
 
 def _layouts(keys):

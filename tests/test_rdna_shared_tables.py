@@ -1,6 +1,6 @@
 """RDNA routed decode tables held once (tessera#2560 on the RDNA register-direct lane).
 
-``table_plan.rdna_routed_table_plan`` decides which tables a routed RDNA stack holds:
+The RDNA table plans decide which tables a routed stack holds.
 the dispatcher packs ``w13`` and ``w2`` by it, the gate/up launch then holds one LDS
 table where gate and up share one, and the exporter prices the stack by it over each
 layout's ``table_sha256``.  The CPU tests pin the packed banks, the decoded weights and
@@ -141,6 +141,11 @@ def test_routed_stack_holds_each_table_once_and_is_priced_so(cpu_rdna, config, p
     decoded weights are those of the per-expert layout, and the price is the owner's bytes."""
     family, _, published, contract = CONFIGS[config]
     et13, pt13, et2, shared = PATTERNS[pattern][1]
+    if family == "e2m1":
+        if pattern == "gate_differs":
+            et13 = 2
+        if pattern == "down_one_bit":
+            et2 = 2
     units = _units(family, pattern)
     owner = _owner(config, units, torch.device("cpu"))
     assert tuple(owner.w13.tables.shape) == (et13, pt13, SIZE)
@@ -153,12 +158,12 @@ def test_routed_stack_holds_each_table_once_and_is_priced_so(cpu_rdna, config, p
     assert storages.isdisjoint(callers), "a bank aliases a caller's table (#2592)"
     for served, reference in zip((owner.w13, owner.w2), _per_expert_stacks(family, units, torch.device("cpu"))):
         assert torch.equal(_decoded(family, served), _decoded(family, reference))
-    from tessera.table_plan import rdna_routed_table_plan
+    from tessera.table_plan import rdna_routed_table_plan, rdna_table_bank_plan
 
     for platform in sorted(RDNA_PRICING_PLATFORMS):
         assert rdna_routed_stack_resident_bytes(
             published, EXPERTS, _layouts(units), backend=platform, activation_contract=contract,
-            table_plan=rdna_routed_table_plan,
+            table_plan=rdna_table_bank_plan if family == "e2m1" else rdna_routed_table_plan,
         ) == (owner.resident_bytes(), 0 if family == "e2m1" else 4 * EXPERTS)
 
 
@@ -369,3 +374,22 @@ def test_cpu_staging_ignores_default_device(family):
         actual = list(planes())
     for got, want in zip(actual, expected, strict=True):
         assert got.device.type == "cpu" and torch.equal(got, want)
+
+
+@pytest.mark.parametrize("gate, down, slots", [("aba", "baa", [1, 0, 0]), ("abc", "cba", [2, 1, 0])])
+def test_a4_shared_bank_maps_down_experts(cpu_rdna, gate, down, slots):
+    tables = _tables("e2m1", gate)
+    device = torch.device("cpu")
+    units = [[_unit("e2m1", tables[k], rows=64, cols=64, seed=i, device=device)
+              for i, k in enumerate(keys)] for keys in (gate, gate, down)]
+    owner = _owner("nvfp4_t1", units, device)
+    assert owner.w2.tables is owner.w13.tables
+    assert owner.w2.table_index.tolist() == slots
+    assert dict(owner.named_tensors())["w2.table_index"] is owner.w2.table_index
+    for wire, ref in zip((owner.w13, owner.w2), _per_expert_stacks("e2m1", units, device)):
+        rebuilt = type(wire).from_planes(wire.planes(), wire.rows, wire.window_bits).to(device).tile_rows([0])
+        assert torch.equal(decode_a4_fragment(rebuilt), decode_a4_fragment(ref))
+    export = importlib.import_module("tessera.export_serving")
+    assert export.routed_stack_resident_bytes("TESSERA_NVFP4", EXPERTS, _layouts(units), expert_classes=None,
+                                              native_library=None, activation_contract=BF16_ACTIVATION_CONTRACT,
+                                              backend="gfx1201") == (owner.resident_bytes(), 0)

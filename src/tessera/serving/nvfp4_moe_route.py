@@ -1,8 +1,8 @@
-"""Native fused routed W4A4 over paired WINDOW L14 and LUT16 expert bytes.
+"""Routed NVFP4 weights with W4A4 or RDNA BF16 inputs.
 
-Each projection keeps its own code table, group-16 scale nibbles, UE4M3
-table and weight global. Compact preparation fills one WindowUnitAxis per
-group, then FusedRoutedE2M1MoE owns the native eager and graph forwards.
+Each projection keeps scale nibbles, a UE4M3 table and a weight global.
+Compact preparation fills one WindowUnitAxis per group. RDNA packs the
+distinct code tables into banks and can read BF16 activations directly.
 No whole weight, TCQ reader, stock backend or compact FP8/BF16 substitute
 is part of this serving route.
 
@@ -10,7 +10,7 @@ T2 quantizes both GEMM inputs per row. T1 reduces the static checkpoint globals:
 invert each calibrated capacity-over-amax, take the maximum reciprocal over
 all experts and projections of a GEMM input, then invert back. Weight globals
 are never joined across gate/up or experts. Rank-local row cuts carry WINDOW
-start states; column cuts preserve paired group-16 placement. Shared experts
+start states; column cuts preserve complete scale groups. Shared experts
 and tensor-parallel reduction stay with vLLM's runner.
 
 The declared reader/launch support is not a serving attestation. Historical
@@ -23,14 +23,13 @@ from typing import Mapping
 
 import torch
 
-from .padding_mask import local_routed_inputs, require_routing_shape
-from .rdna_routing import RdnaRoutingMethod, routing_model_config
+from .padding_mask import require_routing_shape
 from .short_conv_profile import install_short_conv_profile_output
 from ..errors import GrammarError
 from ..moe_layout import W13_PROJECTIONS, validate_moe_wire_lengths
-from .scheme import MODE_RESIDENT, MODES, checkpoint_shared_tables
+from .scheme import BF16_ACTIVATION_CONTRACT, MODE_RESIDENT, MODES, checkpoint_shared_tables
 from .residency import layer_resident_tensors
-from .moe_route import (SHARD_TO_GROUP, _bind_module_prefix, _packed_group_shard_plan,
+from .moe_route import (SHARD_TO_GROUP, _RoutedMethod, _bind_module_prefix, _packed_group_shard_plan,
                         routed_group_record)
 from .scheme import (GROUP_SIZE, MOE_GROUPS, ROUTES, ROUTED_FUSED_WINDOW_E2M1_SYMBOL,
                      STRUCTURE_ROUTED_MOE, TESSERA_NVFP4, expert_role_declarations,
@@ -104,25 +103,32 @@ class _ExpertIntake:
         self.plans = {g: _packed_group_shard_plan(declared, g, target, tp_rank, tp_size)
                       for g in MOE_GROUPS}
         self.roles = {g: expert_role_declarations(declared["groups"][g]) for g in MOE_GROUPS}
+        self._scales = [c.get("scale_group_k", {}) for c in declared["expert_classes"]
+                        for _ in range(c["start"], c["end"])]
         self._scratch: dict = {}
         self._memo: dict = {}
 
-    def take(self, group, index, expert, blob: bytes, device, axes=None):
+    def take(self, group, index, expert, blob: bytes, device, axes=None, slot=None):
         from ..compact_prep import prepare_window_lut_compact
         from ..routed_fused_e2m1 import e2m1_tail
         from .rdna_target import is_rdna_device
         from .scheme import parse_compact_tessera_expert_blob
 
-        if is_rdna_device(device) and len(self.declared["expert_classes"]) > 1:
+        on_rdna = is_rdna_device(device)
+        w4a16 = self.declared["activation_contract"] == BF16_ACTIVATION_CONTRACT
+        if w4a16 and not on_rdna:
+            raise ValueError(f"{self.target}: {BF16_ACTIVATION_CONTRACT} with NVFP4 weights requires an RDNA device")
+        if on_rdna and len(self.declared["expert_classes"]) > 1:
             raise GrammarError(
-                f"{self.target}: RDNA W4A4 serves one expert class per stack; this one declares "
+                f"{self.target}: RDNA {'W4A16' if w4a16 else 'W4A4'} serves one expert class per stack; this one declares "
                 f"{len(self.declared['expert_classes'])} (tessera#2726 adds them on CUDA only)")
         declared_role = expert_role_declarations(self.declared["groups"][group], expert=expert,
                                                  logical=self.declared["expert_ids"][expert],
-                                                 stack=self.declared["source_target"])[index]
+                                                 stack=self.declared["source_target"],
+                                                 scale_group_k=self._scales[expert].get(group))[index]
         validated = parse_compact_tessera_expert_blob(
             blob, declared_role, f"{self.target} {group} expert {expert}",
-            device=device, memo=self._memo, shared_tables=checkpoint_shared_tables())
+            device=device, memo=self._memo, shared_tables=checkpoint_shared_tables(), rdna=on_rdna)
         if len(validated) != 1:
             raise GrammarError(
                 f"{self.target} {group} expert {expert}: an expert projection container "
@@ -133,12 +139,12 @@ class _ExpertIntake:
         rows = (shard.lo, shard.hi) if plan.axis == "row" else None
         cols = (shard.lo, shard.hi) if plan.axis == "column" else None
         unit = prepare_window_lut_compact(member, rows=rows, cols=cols, device=device, scratch=self._scratch,
-                                          tail=e2m1_tail(is_rdna_device(device)))
+                                          tail=e2m1_tail(on_rdna))
         if axes is None:
             return name, unit
         # Scratch-backed temporary words are copied into their one resident
         # axis slot now, before the next compact preparation can reuse them.
-        axes[group].put(name, expert, unit)
+        axes[group].put(name, expert if slot is None else slot, unit)
         return None
 
     def release(self):
@@ -169,7 +175,7 @@ def _window_bundles(axes, experts, expert_classes):
             perm_all=slot["perm"], rows=slot["rows"], cols=slot["cols"],
             experts=experts, window_bits=slot["window_bits"], family="e2m1",
             scale_plane_all=slot["scale_plane"], scale_lut_all=slot["scale_lut"],
-            global_all=slot["global_scale"],
+            global_all=slot["global_scale"], half=slot["half"], expert_halves=slot.get("expert_halves"),
             word_layout=str(slot.get("word_layout", "legacy")))
 
     return PackedWindowMoeBundles(gate=bundle("w13", "gate_proj"),
@@ -199,6 +205,7 @@ def build_tessera_nvfp4_moe_method(scheme: Mapping, prefix: str, mode: str, laye
             f"tessera target {prefix!r}: this builder serves {TESSERA_NVFP4} expert stacks "
             f"and the sidecar declares {family}; scheme.MOE_BUILDERS names each family's own")
     operator = declared["activation_contract"]
+    w4a16 = operator == BF16_ACTIVATION_CONTRACT
     two_term = window_nvfp4_two_term(declared, prefix, mode)
     # The route trace names a module by ``layer.prefix`` and vLLM's fused MoE
     # stores none; ``moe_route._bind_module_prefix`` says why and what it keeps.
@@ -225,12 +232,11 @@ def build_tessera_nvfp4_moe_method(scheme: Mapping, prefix: str, mode: str, laye
     from vllm.model_executor.utils import set_weight_attrs
 
     groups = declared["groups"]
-    experts = int(declared["experts"])
     hidden = int(declared["hidden_size"])
     full_intermediate = int(declared["intermediate_size"])
 
-    class TesseraNvFp4MoEMethod(RdnaRoutingMethod, FusedMoEMethodBase):
-        """NVFP4 W4A4 routed experts, decoded from Tessera E2M1x2 wires."""
+    class TesseraNvFp4MoEMethod(_RoutedMethod, FusedMoEMethodBase):
+        """Routed experts decoded from Tessera E2M1x2 wires."""
 
         note_dispatch = None
 
@@ -238,7 +244,7 @@ def build_tessera_nvfp4_moe_method(scheme: Mapping, prefix: str, mode: str, laye
             if getattr(moe, "has_bias", False):
                 raise ValueError(f"{prefix}: native NVFP4 does not execute expert bias")
             super().__init__(moe)
-            self._routing_config = routing_model_config()
+            self._init_experts(declared)
             parallel = moe.moe_parallel_config
             if not moe.is_act_and_mul:
                 raise ValueError(
@@ -246,13 +252,6 @@ def build_tessera_nvfp4_moe_method(scheme: Mapping, prefix: str, mode: str, laye
                     "False), so its w13 is one shard rather than the gate/up pair the "
                     "sidecar's groups describe. Refusing rather than loading a pair into a "
                     "single-shard tile.")
-            if (getattr(parallel, "use_ep", False) or int(getattr(parallel, "ep_size", 1)) != 1
-                    or getattr(parallel, "enable_eplb", False)):
-                raise ValueError(
-                    f"tessera target {prefix!r}: expert parallelism / EPLB is refused. The "
-                    "wire stride is the maximum over EVERY expert's blob and the parameter "
-                    "holds one row per global expert id, so a rank holding a subset or a "
-                    "redundant physical expert cannot be checked against the sidecar.")
             self._tp_size = int(parallel.tp_size)
             self._tp_rank = int(parallel.tp_rank)
             if self._tp_size < 1 or not 0 <= self._tp_rank < self._tp_size:
@@ -265,33 +264,11 @@ def build_tessera_nvfp4_moe_method(scheme: Mapping, prefix: str, mode: str, laye
             self._tiles = None
             self._w13_len = self._w2_len = None
             self._input_global = None
-            self._expert_inverse = None
-
-        @property
-        def supports_eplb(self) -> bool:
-            return False
-
-        @property
-        def topk_indices_dtype(self) -> "torch.dtype | None":
-            """The router's own ids are consumed as given (int32/int64)."""
-            return None
-
-        @property
-        def mk_can_overlap_shared_experts(self) -> bool:
-            """The runner owns shared experts; this method runs none."""
-            return False
 
         # -- load -------------------------------------------------------
         def create_weights(self, layer, num_experts, hidden_size,
                            intermediate_size_per_partition, params_dtype, **extra):
-            global_experts = int(extra.get("global_num_experts", num_experts))
-            if int(num_experts) != experts or global_experts != experts:
-                raise ValueError(
-                    f"tessera target {prefix!r}: this rank holds {num_experts} of "
-                    f"{global_experts} experts and the sidecar declares {experts}. The wire "
-                    "stride is the maximum over EVERY expert's blob, so a rank holding a "
-                    "subset cannot check it -- expert parallelism is refused here rather "
-                    "than served on an unverifiable stride.")
+            experts = self._partition_experts(layer, declared, num_experts, extra)
             if int(hidden_size) != hidden:
                 raise ValueError(
                     f"tessera target {prefix!r}: vLLM builds hidden_size="
@@ -304,8 +281,10 @@ def build_tessera_nvfp4_moe_method(scheme: Mapping, prefix: str, mode: str, laye
                     f"{full_intermediate} at TP{self._tp_size}. Runtime padding or a cut "
                     "the sidecar's geometry does not divide into is refused.")
             local = full_intermediate // self._tp_size
+            from ..expert_classes import class_scale_group_reason
             from .dispatch_spec import e2m1_rank_shape_reason
-            reason = e2m1_rank_shape_reason(hidden, full_intermediate, self._tp_size)
+            reason = (class_scale_group_reason(self._local_classes, hidden, local)
+                      or e2m1_rank_shape_reason(hidden, full_intermediate, self._tp_size))
             if reason is not None:
                 raise ValueError(f"tessera target {prefix!r} rank {self._tp_rank}: {reason}")
             n_rows = 2 * local
@@ -323,7 +302,7 @@ def build_tessera_nvfp4_moe_method(scheme: Mapping, prefix: str, mode: str, laye
             # NaN until loaded: the finalizer refuses any expert projection
             # whose scale never arrived rather than serving it at 1.0.
             self._input_global = {}
-            if not two_term:
+            if not (two_term or w4a16) or scheme.get("load_input_global_scale", False):
                 for group, shape in (("w13", (experts, W13_PROJECTIONS)), ("w2", (experts,))):
                     param = torch.nn.Parameter(torch.full(shape, math.nan, dtype=torch.float32), requires_grad=False)
                     layer.register_parameter(f"{group}_input_global_scale", param)
@@ -355,20 +334,23 @@ def build_tessera_nvfp4_moe_method(scheme: Mapping, prefix: str, mode: str, laye
 
             # A mixed stack (more than one class) declares each expert's word
             # and run counts at the CUDA lane's cut tail; RDNA refuses it at intake.
-            word_runs = _mixed_axis_word_runs(declared, self._intake.plans, tail=TAIL_TUPLES) or {}
-            self._axes = {
-                group_name: WindowUnitAxis(
-                    experts, [role["roles"][0][0] for role in self._intake.roles[group_name]],
-                    family="e2m1", word_runs=word_runs.get(group_name))
-                for group_name in MOE_GROUPS
-            }
+            word_runs = _mixed_axis_word_runs(declared, self._intake.plans, tail=TAIL_TUPLES, slots=self._slots) or {}
+            self._axes = {}
+            for group in MOE_GROUPS:
+                parts = [role["roles"][0][0] for role in self._intake.roles[group]]
+                widths = None
+                if "scale_group_k" in self._local_classes[0]:
+                    widths = {part: [c["scale_group_k"][group][i] for c in self._local_classes
+                                     for _ in range(c["start"], c["end"])] for i, part in enumerate(parts)}
+                self._axes[group] = WindowUnitAxis(experts, parts, family="e2m1",
+                                                   word_runs=word_runs.get(group), scale_group_ks=widths)
             layer.tessera_mode = mode
             layer.tessera_family = family
             layer.tessera_structure = declared["structure"]
             layer.tessera_activation_contract = operator
             layer.tessera_rows = n_rows
             layer.tessera_columns = hidden
-            layer.tessera_routed_groups = routed_group_record(declared, hidden, local)
+            layer.tessera_routed_groups = routed_group_record(declared, hidden, local, experts)
 
         def intake_axes(self) -> dict:
             """The actual e2m1 axes while loading; empty after native ownership."""
@@ -387,11 +369,7 @@ def build_tessera_nvfp4_moe_method(scheme: Mapping, prefix: str, mode: str, laye
                 raise ValueError(
                     f"tessera target {prefix!r}: shard_id {shard_id!r} is not one of the "
                     f"shards the expert groups hold ({sorted(SHARD_TO_GROUP)})")
-            if type(expert_id) is not int or not 0 <= expert_id < experts:
-                raise ValueError(
-                    f"tessera target {prefix!r}: expert id {expert_id!r} is outside the "
-                    f"{experts} experts the sidecar declares")
-            return group, index
+            return group, index, self._local_slot(expert_id)
 
         def _decode_device(self):
             device = self._tiles["w13_weight"].device
@@ -406,7 +384,9 @@ def build_tessera_nvfp4_moe_method(scheme: Mapping, prefix: str, mode: str, laye
             (no stock tile is built on this route)."""
             if self._intake is None:
                 raise RuntimeError(f"tessera target {prefix!r}: wires arrived after finalize")
-            group, index = self._group_of(shard_id, expert_id)
+            group, index, local = self._group_of(shard_id, expert_id)
+            if local is None:
+                return False if return_success else None
             blob = loaded_weight.reshape(-1)
             if blob.dtype != torch.uint8:
                 raise ValueError(
@@ -419,7 +399,7 @@ def build_tessera_nvfp4_moe_method(scheme: Mapping, prefix: str, mode: str, laye
                     f"tessera target {prefix!r} expert {expert_id} {shard_id}: a {length}-byte "
                     f"wire does not fit the group's declared wire_stride={stride}; the sidecar "
                     "and the bytes disagree about the row width")
-            previous = self._w13_len[expert_id, index] if group == "w13" else self._w2_len[expert_id]
+            previous = self._w13_len[local, index] if group == "w13" else self._w2_len[local]
             if int(previous) != 0:
                 raise ValueError(
                     f"tessera target {prefix!r}: expert {expert_id} {shard_id} already loaded")
@@ -430,18 +410,17 @@ def build_tessera_nvfp4_moe_method(scheme: Mapping, prefix: str, mode: str, laye
                 require_window_nvfp4_t2_device(device, prefix)
             self._intake.take(
                 group, index, expert_id, blob.detach().cpu().contiguous().numpy().tobytes(),
-                device, axes=self._axes)
-            if group == "w13":
-                self._w13_len[expert_id, index] = length
-            else:
-                self._w2_len[expert_id] = length
+                device, axes=self._axes, slot=local)
+            previous.fill_(length)
             return True if return_success else None
 
         def _load_input_global_scale(self, param, loaded_weight, weight_name, shard_id,
                                      expert_id, return_success: bool = False):
             if self._input_global is None:
                 raise RuntimeError(f"tessera target {prefix!r}: scales arrived after finalize")
-            group, index = self._group_of(shard_id, expert_id)
+            group, index, local = self._group_of(shard_id, expert_id)
+            if local is None:
+                return False if return_success else None
             value = loaded_weight.reshape(-1)
             if value.numel() != 1 or not value.is_floating_point():
                 raise ValueError(
@@ -457,22 +436,19 @@ def build_tessera_nvfp4_moe_method(scheme: Mapping, prefix: str, mode: str, laye
             if id(param) != id(target):
                 raise ValueError(
                     f"tessera target {prefix!r}: {weight_name!r} does not belong to group {group}")
-            slot = target.data[expert_id, index] if group == "w13" else target.data[expert_id]
+            slot = target.data[local, index] if group == "w13" else target.data[local]
             if not bool(torch.isnan(slot)):
                 raise ValueError(
                     f"tessera target {prefix!r}: expert {expert_id} {shard_id} "
                     f"{INPUT_GLOBAL_SCALE_SUFFIX} already loaded")
-            if group == "w13":
-                target.data[expert_id, index] = scale
-            else:
-                target.data[expert_id] = scale
+            slot.fill_(scale)
             return True if return_success else None
 
         def process_weights_after_loading(self, layer) -> None:
             if self._intake is None:
                 raise RuntimeError(f"tessera target {prefix!r}: already finalized")
             validate_moe_wire_lengths(
-                self._w13_len, self._w2_len, experts=experts,
+                self._w13_len, self._w2_len, experts=self._local_experts, partial_stack=self._use_ep,
                 stride13=int(groups["w13"]["wire_stride"]),
                 stride2=int(groups["w2"]["wire_stride"]))
             globals_ = {}
@@ -486,7 +462,8 @@ def build_tessera_nvfp4_moe_method(scheme: Mapping, prefix: str, mode: str, laye
                         f"{group} carry no {INPUT_GLOBAL_SCALE_SUFFIX} (first {where[:8]}). W4A4 "
                         "needs a static A-side scale per expert projection; refusing rather "
                         "than quantising activations at 1.0.")
-                globals_[group] = _static_input_global(scales, self._decode_device())
+                if not (two_term or w4a16):
+                    globals_[group] = _static_input_global(scales, self._decode_device())
             from ..routed_fused_e2m1 import FusedRoutedE2M1MoE
             from ..native_window_moe import checked_swiglu_limit
 
@@ -507,7 +484,7 @@ def build_tessera_nvfp4_moe_method(scheme: Mapping, prefix: str, mode: str, laye
             if getattr(layer, "apply_router_weight_on_input", False) and int(self.moe.experts_per_token) != 1:
                 raise ValueError(
                     f"tessera target {prefix!r}: apply_router_weight_on_input requires topk=1")
-            bundles = _window_bundles(self._axes, experts, declared["expert_classes"])
+            bundles = _window_bundles(self._axes, self._local_experts, self._local_classes)
             from . import rdna_a4_dispatch as rd_a4
             from . import rdna_target as rd_target
 
@@ -517,27 +494,16 @@ def build_tessera_nvfp4_moe_method(scheme: Mapping, prefix: str, mode: str, laye
                         f"tessera target {prefix!r}: two-term W4A4 routed experts are not supported on RDNA"
                     )
 
-                def _warm_rdna_a4(dev):
-                    from .. import rdna_quant, rdna_regdirect_a4
-
-                    probe = torch.empty(1, device=dev, dtype=torch.bfloat16)
-                    rdna_quant._extension(probe)
-                    rdna_regdirect_a4._extension(probe)
-
                 layer.tessera_routed_fused = rd_a4.prepare_rdna_a4_moe_from_packed(
-                    bundles, gs13=float(globals_["w13"]), gs2=float(globals_["w2"]),
-                    context=prefix, warm=_warm_rdna_a4,
+                    bundles, gs13=globals_.get("w13"), gs2=globals_.get("w2"), w4a16=w4a16, context=prefix,
                 )
             else:
+                if w4a16:
+                    raise ValueError(f"{prefix}: {operator} with NVFP4 weights requires an RDNA device")
                 layer.tessera_routed_fused = FusedRoutedE2M1MoE.from_bundles(
-                    bundles.gate, bundles.up, bundles.down, expert_classes=declared["expert_classes"],
+                    bundles.gate, bundles.up, bundles.down, expert_classes=self._local_classes,
                     gs13=globals_.get("w13"), gs2=globals_.get("w2"), two_term_act=two_term)
-                if len(declared["expert_classes"]) > 1:
-                    # One class orders storage as the router does; more order it by class.
-                    from ..expert_classes import inverse_expert_ids
-
-                    self._expert_inverse = torch.tensor(inverse_expert_ids(declared["expert_ids"]),
-                                                        dtype=torch.int32, device=bundles.device)
+            self._finish_experts(bundles.device)
             self._axes = None
             self._intake.release()
             del layer.w13_wire, layer.w2_wire
@@ -591,24 +557,13 @@ def build_tessera_nvfp4_moe_method(scheme: Mapping, prefix: str, mode: str, laye
         def apply(self, layer, x, topk_weights, topk_ids, shared_experts,
                   shared_experts_input):
             """Native routed output; the runner alone evaluates shared experts."""
-            if layer.expert_map is not None:
-                raise ValueError(
-                    f"tessera target {prefix!r}: expert parallelism carries an expert "
-                    "map and the native E2M1 route serves global expert ids only")
             if x.ndim != 2 or x.shape[1] != hidden:
                 raise ValueError(
                     f"tessera target {prefix!r}: the routed activation must be "
                     f"[tokens, {hidden}], got {tuple(x.shape)}")
             require_routing_shape(self.moe, x, topk_ids, topk_weights)
-            x, topk_ids, topk_weights = local_routed_inputs(self.moe, x, topk_ids, topk_weights)
-            if self._expert_inverse is not None:
-                from ..expert_classes import storage_expert_ids
-
-                topk_ids = storage_expert_ids(self._expert_inverse, topk_ids)
-            out = layer.tessera_routed_fused(
-                x, topk_ids, topk_weights,
-                apply_router_weight_on_input=bool(getattr(layer, "apply_router_weight_on_input", False)),
-                swiglu_limit=getattr(layer, "swiglu_limit", None))
+            out = self._run_experts(layer.tessera_routed_fused, layer, x, topk_ids, topk_weights,
+                                    getattr(layer, "swiglu_limit", None))
             if x.shape[0]:
                 self._record(layer, x)
             return out

@@ -1,17 +1,18 @@
-"""Standalone folded-FP16 Wave32 projections for quantized E2M1 activations."""
+"""Wave32 E2M1 weights with packed E2M1 or BF16 activations."""
 from collections.abc import Mapping
 from math import inf
 
 from .errors import GrammarError
 from .rdna_index_check import check_rdna_indices
 from .rdna_fragment_wire_a4 import (
-    _geometry, _integer, _positive_fp32, decode_a4_fragment, physical_table_counts, prepared_bytes, repack_a4_stack,
-    repack_a4_unit, resident_bytes,
+    _integer, _is_identity_table, _positive_fp32, decode_a4_fragment, physical_table_counts, prepared_bytes, repack_a4_stack,
+    repack_a4_unit, resident_bytes, scale_shift,
 )
 from .lazy_neg import resolve_neg_float as _resolve_neg
 from .tensor_storage import views_overlap
 
-__all__ = ["decode_a4_fragment", "dense", "dense_gate_up", "dense_gate_up_quant", "dump", "gather", "physical_table_counts",
+__all__ = ["dense_bf16", "dense_gate_up_bf16", "routed_gate_up_bf16", "routed_down_bf16", "routed_down_sum_bf16",
+           "decode_a4_fragment", "dense", "dense_gate_up", "dense_gate_up_quant", "dump", "gather", "physical_table_counts",
            "prepared_bytes", "repack_a4_stack", "repack_a4_unit", "resident_bytes", "route", "routed_down",
            "routed_down_sum", "routed_gate_up", "routed_gate_up_quant", "token_sum", "token_sum_shared"]
 
@@ -42,24 +43,31 @@ def _resolve_all(tensors):
 def _wire(w):
     import torch
 
-    t = _geometry(w.rows, w.window_bits)
-    if w.seeds.ndim != 5 or w.tables.ndim != 3:
-        raise GrammarError("invalid seed or code table dimensions")
-    e, _, p, g, _ = w.seeds.shape
+    t = w.tile_count()
+    if w.tables.ndim != 3:
+        raise GrammarError("invalid code table dimensions")
+    e, seed_tiles, p, g, _ = w.seeds.shape
     te, nt = w.tables.shape[:2]
-    if min(e, g) <= 0 or p not in (1, 2) or te not in (1, e) or nt not in (1, p):
+    valid_bank = te in (1, e) if w.table_index is None else 1 <= te <= e
+    if min(e, g) <= 0 or p not in (1, 2) or not valid_bank or nt not in (1, p):
         raise GrammarError("invalid expert, group, projection or table dimensions")
     device = w.words.device
+    if w.table_index is not None:
+        _tensor(w.table_index, (e,), torch.int32, device, "table_index")
+        if w.table_index.is_neg():
+            raise GrammarError("table_index must not be a negative view")
     for name, shape, dtype in (
-        ("words", (w.words.numel(),), torch.int32), ("seeds", (e, t, p, g, 16), torch.int16),
+        ("words", (w.words.numel(),), torch.int32), ("seeds", (e, seed_tiles, p, g, 16), torch.int16),
         ("kperm", (e, g), torch.int32), ("rate_offsets", (e, g+1), torch.int32),
         ("expert_offsets", (e+1,), torch.int64), ("tables", (te, nt, 1 << w.window_bits), torch.uint8),
-        ("scale_plane", (e, t, p, g, 32), torch.uint8), ("scale_lut", (e, p, 16), torch.uint8),
+        ("scale_plane", (e, t, p, g >> w.scale_shift, 32), torch.uint8), ("scale_lut", (e, p, 16), torch.uint8),
         ("weight_global", (e, p), torch.float32),
     ):
         _tensor(getattr(w, name), shape, dtype, device, name)
     if w.words.data_ptr() % 16:
         raise GrammarError("words must be 16-byte aligned")
+    if w.seeds.data_ptr() % 8:
+        raise GrammarError("seeds must be 8-byte aligned")
     check_rdna_indices(w, experts=e, tiles=t, projections=p, groups=g, words_per_slot_rate=16)
     return e, p, g
 
@@ -87,7 +95,8 @@ def dump(wire):
 
     e, p, g = _wire(wire)
     out = wire.words.new_empty((e, p, wire.rows, 16*g), dtype=torch.uint8)
-    _extension(wire.words).run(_resolve_all(wire.planes()), (), (), out, wire.rows, wire.window_bits, 1, inf, 1., 0)
+    _extension(wire.words).run(_resolve_all(wire.planes()), (), (), out, wire.rows, wire.window_bits, 1, inf, 1., 0,
+                               identity_table=_is_identity_table(wire.tables, wire.window_bits))
     return out
 
 
@@ -101,29 +110,28 @@ def gather(ids, wire):
     from .alphabet import E2M1_VALUES
     from .vocab_gather import gather_rows, validate_a4_gather_metadata
 
-    tiles, g = validate_a4_gather_metadata(ids, *wire.planes(), wire.rows, wire.window_bits)
-    check_rdna_indices(wire, experts=1, tiles=tiles, projections=1, groups=g, words_per_slot_rate=16)
+    _, g = validate_a4_gather_metadata(ids, *wire.planes()[:9], wire.rows, wire.window_bits, scale_shift=scale_shift)
+    _wire(wire)
 
     def native(flat, out):
-        _extension(flat).gather(_resolve_all(wire.planes()), flat, out, wire.rows, wire.window_bits)
+        _extension(flat).gather(_resolve_all(wire.planes()[:9]), flat, out, wire.rows, wire.window_bits,
+                                identity_table=_is_identity_table(wire.tables, wire.window_bits))
 
     def reference(tile_list, rows):
         sub = wire.tile_rows(tile_list)
         values = torch.tensor(E2M1_VALUES)[decode_a4_fragment(sub)[0, 0].long()]
-        # scale_plane holds one nibble per row pair and sorted slot: even row high.
+        # scale_plane holds one nibble per row pair and original scale group: even row high.
         local = torch.arange(len(rows))
         nibbles = sub.scale_plane[0, local // 64, 0, :, local % 64 // 2].long()
         nibbles = torch.where((rows % 2 == 0)[:, None], nibbles >> 4, nibbles & 15)
         scale = wire.scale_lut[0, 0].view(torch.float8_e4m3fn).float() * _resolve_neg(wire.weight_global)[0, 0]
-        slot = torch.empty(g, dtype=torch.long)
-        slot[wire.kperm[0].long()] = torch.arange(g)
-        return (values.reshape(len(rows), g, 16) * scale[nibbles][:, slot, None]).reshape(len(rows), -1)
+        return values * scale[nibbles].repeat_interleave(wire.half, dim=1)
 
     return gather_rows(ids, wire.rows, 16 * g, native, reference)
 
 
 def _forward(wire, a_codes, a_scales, projections, routing, input_global, limit, *,
-             output_global=None, sum_tokens=False, shared=None, out=None):
+             output_global=None, sum_tokens=False, shared=None, out=None, bf16_act=False):
     import torch
 
     gs = _positive_fp32(input_global, "input_global")
@@ -135,11 +143,20 @@ def _forward(wire, a_codes, a_scales, projections, routing, input_global, limit,
     if output_global is not None and wire.rows % 16:
         raise GrammarError("rows must be a positive multiple of 16 for quantized SwiGLU")
     if a_codes.ndim != 2:
-        raise GrammarError("activations need [rows, K/2] packed E2M1 bytes")
+        raise GrammarError("activations need a matrix")
     rows, device = a_codes.size(0), wire.words.device
-    _tensor(a_codes, (rows, 8*g), torch.uint8, device, "activation codes")
-    _tensor(a_scales, (rows, g), torch.float8_e4m3fn if a_scales.dtype == torch.float8_e4m3fn else torch.uint8,
-            device, "activation scales")
+    if bf16_act:
+        _tensor(a_codes, (rows, 16*g), torch.bfloat16, device, "BF16 activations")
+        if a_codes.data_ptr() % 16:
+            raise GrammarError("BF16 activations must be 16-byte aligned")
+        operands = (a_codes,)
+    else:
+        if not isinstance(a_scales, torch.Tensor):
+            raise GrammarError("activation scales must be a tensor")
+        _tensor(a_codes, (rows, 8*g), torch.uint8, device, "activation codes")
+        _tensor(a_scales, (rows, g), torch.float8_e4m3fn if a_scales.dtype == torch.float8_e4m3fn else torch.uint8,
+                device, "activation scales")
+        operands = (a_codes, a_scales)
     top, routes, bm, args = 1, rows, 0, []
     if routing is not None:
         top, routes = routing.top_k, routing.routes
@@ -171,16 +188,39 @@ def _forward(wire, a_codes, a_scales, projections, routing, input_global, limit,
             shared = _resolve_neg(shared)
         if out is None:
             out = a_codes.new_empty(shape, dtype=torch.bfloat16)
-        elif out.shape != shape or out.dtype != torch.bfloat16 or out.device != device or out.stride(-1) != 1:
+        elif out.shape != shape or out.dtype != torch.bfloat16 or out.device != device or out.stride(-1) != 1 or out.stride(0) < wire.rows:
             raise GrammarError("out must be BF16 [M, rows] with unit column stride on the activation device")
-        elif any(_overlaps(out, t) for t in (a_codes, a_scales, *wire.planes())):
+        elif out.is_neg():
+            raise GrammarError("out must not be a negative view")
+        elif any(_overlaps(out, t) for t in (*operands, *wire.planes(), *args)):
             raise GrammarError("out overlaps the activations or a weight plane")
-    if a_scales.dtype == torch.float8_e4m3fn:  # only after the overlap check, which reads the caller's own view
-        a_scales = _resolve_neg(a_scales).view(torch.uint8)
-    _extension(a_codes).run(_resolve_all(wire.planes()), _resolve_all((a_codes, a_scales)), _resolve_all(args),
+    if not bf16_act and a_scales.dtype == torch.float8_e4m3fn:
+        operands = (a_codes, _resolve_neg(a_scales).view(torch.uint8))
+    _extension(a_codes).run(_resolve_all(wire.planes()), _resolve_all(operands), _resolve_all(args),
                             out, wire.rows, wire.window_bits, top, inf if limit is None else limit, gs, bm, scales,
-                            1. if output_global is None else output_global, sum_tokens, shared)
+                            1. if output_global is None else output_global, sum_tokens, shared,
+                            identity_table=_is_identity_table(wire.tables, wire.window_bits))
     return out if scales is None else (out, scales)
+
+
+def dense_bf16(wire, x, *, out=None):
+    return _forward(wire, x, None, 1, None, 1., None, out=out, bf16_act=True)
+
+
+def dense_gate_up_bf16(wire, x, *, limit=None):
+    return _forward(wire, x, None, 2, None, 1., limit, bf16_act=True)
+
+
+def routed_gate_up_bf16(wire, x, routing, *, limit=None):
+    return _forward(wire, x, None, 2, routing, 1., limit, bf16_act=True)
+
+
+def routed_down_bf16(wire, x, routing):
+    return _forward(wire, x, None, 1, routing, 1., None, bf16_act=True)
+
+
+def routed_down_sum_bf16(wire, x, routing, *, shared=None):
+    return _forward(wire, x, None, 1, routing, 1., None, sum_tokens=True, shared=shared, bf16_act=True)
 
 
 def dense(wire, a_codes, a_scales, *, input_global=1., out=None):

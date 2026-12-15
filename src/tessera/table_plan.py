@@ -7,22 +7,43 @@ from __future__ import annotations
 from .errors import GrammarError
 
 
-def routed_table_plan(keys) -> "tuple[tuple[int, int], ...]":
+def routed_table_plan(keys, *, expert_classes=None) -> "tuple[tuple[int, int], ...]":
     """The physical tables of one routed stack (tessera#2560).
 
     ``keys[p][e]`` is an equality key of the table that projection ``p`` of
     expert ``e`` reads: equal keys are equal bytes.  A projection whose experts
     all carry one key holds one row; any other holds one row per expert.  A
     projection whose held rows equal an earlier projection's reads that
-    projection's table.  Return ``(rows, owner)`` per projection, ``owner``
-    being the index of the projection whose table it reads.  The runtime holds
+    projection's table. With classes, apply the rule to each storage range
+    and share equal results across ranges. Return ``(rows, owner)`` in class
+    then projection order. The owner is the first equal entry. The runtime holds
     its tables by this plan (``routed_fused.shared_tables``) and the exporter prices
     them by it (``resident_pricing.lut_stack_resident_bytes``).
     """
-    held = [row[:1] if len(set(row)) == 1 else row for row in map(tuple, keys)]
-    if not held or not all(held):
+    keys = tuple(map(tuple, keys))
+    if not keys or not all(keys):
         raise GrammarError("a routed table plan needs one key per expert of every projection")
-    return tuple((len(rows), held.index(rows)) for rows in held)
+    if expert_classes is not None:
+        keys = _class_rows(keys, expert_classes)
+    owners = {}
+    result = []
+    for row in keys:
+        held = row[:1] if len(set(row)) == 1 else row
+        result.append((len(held), owners.setdefault(held, len(result))))
+    return tuple(result)
+
+
+def _class_rows(keys, classes):
+    """Only storage ranges affect placement. Check coverage before slicing the rows."""
+    end = 0
+    for c in classes:
+        start, stop = c["start"], c["end"]
+        if type(start) is not int or type(stop) is not int or start != end or stop <= start:
+            raise ValueError("expert classes must form contiguous nonempty ranges")
+        yield from (row[start:stop] for row in keys)
+        end = stop
+    if any(len(row) != end for row in keys):
+        raise ValueError("expert classes must cover each projection exactly")
 
 
 def rdna_routed_table_plan(keys) -> "tuple[int, int, int, bool]":
@@ -42,6 +63,28 @@ def rdna_routed_table_plan(keys) -> "tuple[int, int, int, bool]":
         raise GrammarError("an RDNA routed table plan needs gate, up and down keys for one positive count of experts")
     (gate, _), (up, up_owner), (down, down_owner) = routed_table_plan(keys)
     return max(gate, up), 1 if up_owner == 0 else 2, down, up_owner == down_owner == 0
+
+
+def rdna_table_bank_plan(keys):
+    """Return (U13, Pt13, U2, shared, index13, index2) for paired E2M1 tables."""
+    keys = tuple(map(tuple, keys))
+    if len(keys) != 3 or not keys[0] or len({len(row) for row in keys}) != 1:
+        raise GrammarError("an RDNA table bank needs gate, up and down keys for one positive count of experts")
+    gate, up, down = keys
+    pairs = tuple(zip(gate, up))
+    slots = {key: i for i, key in enumerate(dict.fromkeys(pairs))}
+    pt = 1 if all(g == u for g, u in slots) else 2
+    single = {g: i for (g, _), i in slots.items()} if pt == 1 else {}
+    shared = all(key in single for key in down)
+    down_slots = single if shared else {key: i for i, key in enumerate(dict.fromkeys(down))}
+
+    def index(bank, row):
+        if len(bank) == 1:
+            return None
+        mapping = tuple(map(bank.__getitem__, row))
+        return None if mapping == tuple(range(len(row))) else mapping
+
+    return len(slots), pt, len(down_slots), shared, index(slots, pairs), index(down_slots, down)
 
 
 def physical_table_counts(tables, *, equal) -> "tuple[int, int]":

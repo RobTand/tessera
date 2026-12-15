@@ -15,5 +15,6 @@ def _e2m1_role(seed):
     # A retained slice charges its full backing storage, not its logical size.
     backing = torch.full((16,), float(seed))
     tensors["words"] = backing[:4]
+    tensors["plane"] = torch.full((1, 32 * 256 // 32), seed, dtype=torch.uint8)
     role = DenseE2M1Role(rows=32, cols=256, tile_words=1024, slot_words=8, **tensors)
     return role, tensors

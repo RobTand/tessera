@@ -1606,3 +1606,189 @@ def test_whole_dense_wire_must_match_planned_layer(encoded):
                                   filename="wrong.tessera")
     with pytest.raises(ValueError, match="wire unit_id"):
         api.verify_cached_unit(blob, dict(record, identity=identity), identity)
+
+
+def _legacy_inputs():
+    class Legacy:
+        grid_for_name = staticmethod(_api().grid_for_name)
+
+        @staticmethod
+        def dense_identity(weight, name, grid, q256, *, activation):
+            return _api().encoding_input_identity(weight, name, grid, q256, activation=activation)
+
+        input_identity = staticmethod(_api().unit_input_identity)
+
+    return Legacy()
+
+
+def test_supplied_source_is_validated_and_matches_historical_hash(monkeypatch):
+    api, derive = _api(), _exporter().cached_input_identity
+    w = torch.ones(DIM, DIM)
+    args = w, TENSOR, None, E4M3_GRID, 1024
+    legacy = _legacy_inputs()
+    expected = derive(legacy, *args)
+    source = expected["source"]
+    assert derive(legacy, *args, source_identity=source) == expected
+    with pytest.raises(ValueError, match="source_identity"):
+        derive(legacy, *args, source_identity=dict(source, sha256="0" * 64))
+    short = {key: source[key] for key in ("dtype", "shape", "sha256")}
+    for bad in ([], {}, dict(short, extra=1), dict(source, algorithm="other"),
+                dict(short, shape=None), dict(short, shape=[DIM, 1]), dict(short, shape=[DIM, float(DIM)]),
+                dict(short, dtype="torch.int8"), dict(short, sha256=None), dict(short, sha256="A" * 64),
+                dict(short, sha256="g" * 64), dict(short, sha256="0" * 63)):
+        with pytest.raises(ValueError, match="source_identity"):
+            derive(None, *args, source_identity=bad)
+    projected = derive(None, w, TENSOR, _projection(), E4M3_GRID, 1024)
+    monkeypatch.setattr(api.tensor_digest, "tensor_identity", lambda w: pytest.fail("rehashed weight"))
+    assert derive(None, *args, source_identity=short) == expected
+    for producer in (None, legacy):
+        assert derive(producer, w, TENSOR, _projection(), E4M3_GRID, 1024, source_identity=source) == projected
+
+
+def test_scale_identity_preserves_defaults_and_binds_gate_c(tmp_path):
+    api, derive = _api(), _exporter().cached_input_identity
+    grid = api.grid_for_name("E2M1x2")
+    weight = torch.ones(DIM, DIM)
+    args = weight, TENSOR, grid, 896
+    base = api.encoding_input_identity(*args)
+    assert base["recipe"] == dict(grid=grid.name, q256=896, **api.served_recipe(grid, 896).to_config())
+    assert json.dumps(api.encoding_input_identity(*args, scale_refit=4)) == json.dumps(base)
+    for projection in (None, _projection()):
+        def identity(**kw):
+            return derive(None, weight, TENSOR, projection, grid, 896, **kw)
+
+        assert identity(scale_refit=4) == identity()
+        for refits in range(4):
+            result = identity(scale_refit=refits)
+            assert result["recipe"].pop("scale_refit") == refits
+            assert result == identity()
+        assert identity(scale_group_k=32) == identity(scale_grid="ue4m3", scale_group_k=32)
+        assert identity(scale_grid="po2") == identity(scale_grid="po2", scale_group_k=16)
+        for bad in (dict(scale_refit=True), dict(scale_refit=-1), dict(scale_refit=4.),
+                    dict(scale_group_k=16.), dict(scale_group_k=8), dict(scale_grid="")):
+            with pytest.raises(ValueError, match="scale_"):
+                identity(**bad)
+    with pytest.raises(ValueError, match="scale_grid"):
+        api.encoding_input_identity(weight, TENSOR, E4M3_GRID, 896, scale_grid="po2")
+    with pytest.raises(ValueError, match="scale_group_k"):
+        api.encoding_input_identity(weight[:, :-1], TENSOR, grid, 896, scale_group_k=32)
+    legacy = _legacy_inputs()
+    assert derive(legacy, weight, TENSOR, None, grid, 896, scale_refit=4) == base
+    for override in (dict(scale_refit=3), dict(scale_grid="po2"), dict(scale_group_k=32)):
+        with pytest.raises(ValueError, match="scale_"):
+            derive(legacy, weight, TENSOR, None, grid, 896, **override)
+
+    h = torch.eye(DIM)
+    path = build_reference(tmp_path, H={"w1": h, "w3": h})[0]
+    source = ActivationSource.from_capture(path, canonical_capture=CANONICAL_CAPTURE)
+    with source.hessians:
+        cached = api.CachedUnitIdentity(lambda *a, **kw: derive(None, *a, **kw), source)
+        for name, refits in (("w1", 3), ("w3", 0)):
+            options = dict(scale_refit=refits, scale_grid="po2", scale_group_k=32)
+            assert cached(weight, name, None, grid, 896, **options) == api.encoding_input_identity(
+                weight, name, grid, 896, activation=source, **options)
+
+
+@pytest.mark.parametrize("k", [16, 32, 64, 128, 256])
+@pytest.mark.parametrize("spelling", ["po2", "ue4m3"])
+@pytest.mark.parametrize("refits", [0, 2, 4])
+def test_cached_scale_grid_embedding(k, spelling, refits):
+    from tessera import embedding_export as ee
+
+    api = _api()
+    weight = torch.randn(4, 256, generator=torch.Generator().manual_seed(3119))
+    grid = api.grid_for_name("E2M1x2")
+    opts = dict(grid=grid, q256=256, scale_refit=refits, scale_grid=spelling, scale_group_k=k)
+    identity = api.encoding_input_identity(weight, ee.EMBEDDING_WEIGHT, **opts)
+    wire = encode_linear(weight, name=ee.EMBEDDING_WEIGHT, **opts)
+    observed = wire.observed_wire
+    assert isinstance(observed, api.ObservedWire)
+    record = api.make_unit_record(wire.blob, identity, filename="unit.wire", observed_wire=observed)
+    accepted = api.verify_cached_unit(wire.blob, record, identity, observed_wire=observed)
+    assert (accepted.manifest.geometry.half_weights, accepted.manifest.scale_grid) == (k, spelling)
+    plan = ee.EmbeddingPlan(grid, 256, api.served_recipe(grid, 256), ee.STRUCTURE_EMBEDDING, None, "cuda")
+    _, _, packed, twin = ee.pack_embedding(wire, plan, fit_tp=1, stock_twin=True)
+    assert packed["resident_bytes_by_rank"] == [packed["resident_bytes_resident_mode"]]
+    assert torch.equal(twin, ee.read_unit_artifact(accepted.blob).bfloat16())
+
+
+@pytest.mark.parametrize("k, spelling", [(16, "ue4m3"), (32, "po2"), (64, "ue4m3"), (128, "po2"), (256, "ue4m3")])
+def test_verify_cached_minor10_rechecks_wire_even_if_record_matches(k, spelling):
+    api = _api()
+    weight = torch.randn(4, max(k, 64), generator=torch.Generator().manual_seed(3119))
+    opts = dict(grid=api.grid_for_name("E2M1x2"), q256=896, scale_refit=3,
+                scale_grid=spelling, scale_group_k=k)
+    identity = api.encoding_input_identity(weight, TENSOR, **opts)
+    blob = encode_linear(weight, name=TENSOR, **opts).blob
+    record = api.make_unit_record(blob, identity, filename="unit.tessera")
+    accepted = api.verify_cached_unit(blob, record, identity)
+    assert accepted.blob == blob
+    assert accepted.manifest.geometry.half_weights == k and accepted.manifest.scale_grid == spelling
+    default = api.encoding_input_identity(weight, TENSOR, **dict(opts, scale_refit=4))
+    with pytest.raises(ValueError, match="recipe"):
+        api.verify_cached_unit(blob, record, default)
+    for change in (dict(scale_grid="ue4m3" if spelling == "po2" else "po2"),
+                   dict(scale_group_k=16 if k != 16 else 32), dict(scale_grid=None, scale_group_k=None)):
+        wrong = api.encoding_input_identity(weight, TENSOR, **{**opts, **change})
+        with pytest.raises(ValueError, match="scale_"):
+            api.verify_cached_unit(blob, dict(record, identity=wrong), wrong)
+
+
+def test_verified_framing_hands_off_one_parse_and_digest(tmp_path, monkeypatch):
+    from dataclasses import fields
+
+    api, exporter = _api(), _exporter()
+    w = torch.randn(16, 32, generator=torch.Generator().manual_seed(3119))
+    opts = dict(grid=E4M3_GRID, q256=1024, scale_refit=0)
+    identity = api.encoding_input_identity(w, "dense", **opts)
+    plain = encode_linear(w, name="dense.weight", verify=False, **opts)
+    assert plain.observed_wire is None
+    assert api.ObservedWire is container.ObservedWire
+    assert [f.name for f in fields(plain)] == ["name", "blob", "rows", "columns", "q256", "exact_bytes"]
+    filename = "dense.tessera"
+    record = api.make_unit_record(plain.blob, identity, filename=filename)
+    accepted = api.verify_cached_unit(plain.blob, record, identity)
+    tables = {}
+    body = accepted.manifest.body
+    stripped = exporter.stored_unit(plain.blob, body, tables)
+    parsed, hashed = [], []
+    parse, sha = container.parse, hashlib.sha256
+
+    def read(blob):
+        parsed.append(id(blob))
+        return parse(blob)
+
+    def digest(data=b""):
+        if len(data) == len(plain.blob):
+            hashed.append(id(data))
+        return sha(data)
+
+    for module in (api, container, unit_codec):
+        monkeypatch.setattr(module, "parse", read)
+    monkeypatch.setattr(hashlib, "sha256", digest)
+    verified = encode_linear(w, name="dense.weight", **opts)
+    assert verified == plain and plain.observed_wire is None
+    blob, obs = verified.blob, verified.observed_wire
+    assert obs.sha256 == record["blob_sha256"]
+    assert api.make_unit_record(blob, identity, filename=filename, observed_wire=obs) == record
+    actual = {}
+    assert exporter.stored_unit(blob, body, actual, observed_wire=obs) == stripped
+    assert actual == tables
+    checked = api.verify_cached_unit(blob, record, identity, observed_wire=obs)
+    assert checked == accepted
+    object.__setattr__(checked.manifest.branch, "unit_id", "wrong")
+    object.__setattr__(checked.manifest.terminals[0].exact_bpp, "_numerator", -1)
+    assert api.verify_cached_unit(blob, record, identity, observed_wire=obs) == accepted
+    with pytest.raises(ValueError, match="unit_id"):
+        api.make_unit_record(blob, dict(identity, unit="wrong"), filename=filename, observed_wire=obs)
+    assert parsed == hashed == [id(blob)]
+    path = tmp_path / filename
+    path.write_bytes(blob)
+    disk = path.read_bytes()
+    for other in (disk, bytearray(blob), blob[:-1]):
+        with pytest.raises(ValueError, match="observed wire does not bind this bytes object"):
+            api.make_unit_record(other, identity, filename=filename, observed_wire=obs)
+        with pytest.raises(ValueError, match="observed wire does not bind this bytes object"):
+            exporter.stored_unit(other, body, {}, observed_wire=obs)
+    assert api.verify_cached_unit(disk, record, identity) == accepted
+    assert parsed == hashed == [id(blob), id(disk)]

@@ -50,6 +50,13 @@ def _warm_window_extensions(device: torch.device, family: str) -> None:
         raise ValueError(f"unsupported RDNA window family {family!r}")
 
 
+def _dense_columns(seeds, role_rows):
+    from ..rdna_fragment_wire import window_shape
+
+    shapes = [window_shape(s, n) for s, n in zip(seeds, role_rows, strict=True)]
+    return 16 * shapes[0][3]
+
+
 @torch.library.custom_op(RDNA_DENSE_BF16_PAIR[0], mutates_args=())
 def _rdna_dense_bf16(
     x: torch.Tensor,
@@ -67,7 +74,7 @@ def _rdna_dense_bf16(
     from ..rdna_regdirect_bf16 import BF16Stack, dense
 
     total = int(sum(role_rows))
-    cols = 16 * int(seeds[0].shape[3])
+    cols = _dense_columns(seeds, role_rows)
     if x.ndim != 2 or int(x.shape[1]) != cols or x.dtype != torch.bfloat16 or x.device != words[0].device:
         raise ValueError(
             f"RDNA BF16 dense expects BF16 [M, {cols}] on {words[0].device}, "
@@ -94,6 +101,7 @@ def _rdna_dense_bf16(
 def _rdna_dense_bf16_fake(
     x, words, seeds, kperm, rate_offsets, expert_offsets, tables, scales, role_rows, window_bits,
 ):
+    _dense_columns(seeds, role_rows)
     return torch.empty((x.shape[0], int(sum(role_rows))), dtype=torch.bfloat16, device=x.device)
 
 
@@ -115,7 +123,7 @@ def _rdna_dense_e4m3(
     from ..rdna_fragment_wire import RDNAFragmentWire
 
     total = int(sum(role_rows))
-    cols = 16 * int(seeds[0].shape[3])
+    cols = _dense_columns(seeds, role_rows)
     if x.ndim != 2 or int(x.shape[1]) != cols or x.device != words[0].device:
         raise ValueError(
             f"RDNA FP8 dense expects [M, {cols}] on {words[0].device}, got {tuple(x.shape)} on {x.device}"
@@ -149,6 +157,7 @@ def _rdna_dense_e4m3(
 def _rdna_dense_e4m3_fake(
     x, a_scale, words, seeds, kperm, rate_offsets, expert_offsets, tables, scales, role_rows, window_bits,
 ):
+    _dense_columns(seeds, role_rows)
     return torch.empty((x.shape[0], int(sum(role_rows))), dtype=torch.bfloat16, device=x.device)
 
 
@@ -169,7 +178,7 @@ def _rdna_dense_e4m3_t2(
     from ..rdna_fragment_wire import RDNAFragmentWire
 
     total = int(sum(role_rows))
-    cols = 16 * int(seeds[0].shape[3])
+    cols = _dense_columns(seeds, role_rows)
     if x.ndim != 2 or int(x.shape[1]) != cols or x.dtype != torch.bfloat16 or x.device != words[0].device:
         raise ValueError(
             f"RDNA two-term FP8 dense expects BF16 [M, {cols}] on {words[0].device}, "
@@ -194,6 +203,7 @@ def _rdna_dense_e4m3_t2(
 def _rdna_dense_e4m3_t2_fake(
     x, words, seeds, kperm, rate_offsets, expert_offsets, tables, scales, role_rows, window_bits,
 ):
+    _dense_columns(seeds, role_rows)
     return torch.empty((x.shape[0], int(sum(role_rows))), dtype=torch.bfloat16, device=x.device)
 
 
@@ -309,6 +319,8 @@ def _project_e4m3(x_in, rt, shared, w13_planes, w2_planes, inter, hidden,
 
 
 def _window_routed_op(symbol, backend, project, dtypes):
+    from ..rdna_fragment_wire import window_shape
+
     @torch.library.custom_op(symbol, mutates_args=())
     def op(
         x: torch.Tensor, expert_ids: Optional[torch.Tensor], routing_weights: Optional[torch.Tensor],
@@ -319,6 +331,8 @@ def _window_routed_op(symbol, backend, project, dtypes):
         renormalize: bool = True, routed_scaling_factor: float = 1.0, bias: Optional[torch.Tensor] = None,
         expert_inverse: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
+        window_shape(w13_planes[1], inter)
+        window_shape(w2_planes[1], hidden)
         return run_routed(backend, project, x, expert_ids, routing_weights, shared, w13_planes, w2_planes,
                           inter, hidden, w13_window_bits, w2_window_bits, (), input_weight, swiglu_limit,
                           router_logits, top_k, scoring_func, renormalize, routed_scaling_factor, bias,
@@ -329,6 +343,8 @@ def _window_routed_op(symbol, backend, project, dtypes):
              w13_window_bits, w2_window_bits, input_weight, swiglu_limit, router_logits=None,
              top_k=0, scoring_func="sigmoid", renormalize=True, routed_scaling_factor=1.0, bias=None,
              expert_inverse=None):
+        window_shape(w13_planes[1], inter)
+        window_shape(w2_planes[1], hidden)
         return routed_fake(x, expert_ids, routing_weights, shared, w13_planes, w2_planes, inter, hidden,
                            w13_window_bits, w2_window_bits, input_weight, swiglu_limit, router_logits,
                            top_k, scoring_func, renormalize, routed_scaling_factor, bias, expert_inverse,

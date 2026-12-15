@@ -372,8 +372,7 @@ def test_window_nvfp4_platform_trace(platform):
             kind = "dense" if structure == spec.STRUCTURE_DENSE else "moe"
             expected = {family: {**members, "kinds": {kind: members}}}
             record = entry(family, symbol=symbol, decoder=decoder, names=["layer"])
-            members["activation_contract"] = record["contract"] = (
-                "e2m1_group16_ue4m3_dynamic_t2" if t2 else NVFP4_ACTIVATION_CONTRACT)
+            members["activation_contract"] = record["contract"] = row["activation_contract"]
             routes = dict(trace(dict(record, kind=kind)), platform=platform)
             if allowed and row in current:
                 result = qualify_dispatch(routes, mode="resident", expected_modules=expected)

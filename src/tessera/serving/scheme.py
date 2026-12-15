@@ -69,12 +69,13 @@ from ..errors import GrammarError
 from ..grammar import require_column_groups, vocab_parallel_rows
 
 from ..metadata import (
-    BF16_ACTIVATION_CONTRACT, FP8_ACTIVATION_CONTRACT, FP8_T2, NVFP4_ACTIVATION_CONTRACT, NVFP4_T2,
+    BF16_ACTIVATION_CONTRACT, FP8_ACTIVATION_CONTRACT, FP8_T1_UNFLOORED, FP8_T2, NVFP4_ACTIVATION_CONTRACT, NVFP4_T2,
     DECODE_ONCE_MIN_M, FUSED, GLM_FUSED, QWEN4_FUSED, TESSERA_FAMILIES, decide_lane_requirements,
-    dense_native_library, module_activation_contract, routed_native_library,
+    dense_native_library, module_activation_contract, module_activation_operators, routed_native_library,
 )
 from ..rdna_regdirect_launch import RDNA_REGDIRECT_PLATFORMS
 from ..shared_alphabet import checkpoint_shared_tables
+from ..e2m1_scale_groups import scale_group_reason
 from .dispatch_spec import (
     A4_DENSE_GEMM_SYMBOL, A4_GROUPED_GEMM_SYMBOL,
     DENSE_WINDOW_FP8_F16, DENSE_WINDOW_FP8_T2, DENSE_WINDOW_FP8_E4M3MMA_T2, FUSED_WINDOW_DENSE_T2_SYMBOL,
@@ -880,6 +881,8 @@ def require_activation_execution(declared: Mapping, target: str) -> None:
 
 
 def window_nvfp4_two_term(declared: Mapping, target: str, mode: str) -> bool:
+    if declared["activation_contract"] == BF16_ACTIVATION_CONTRACT:
+        return False
     return _window_two_term(declared, target, mode, NVFP4_T2)
 
 
@@ -947,7 +950,7 @@ def require_head_source_shape(name, shape, config) -> None:
 def require_head_admission(scheme, prefix, grid, source_shape, *, body, plane, span, window_bits,
                            fit_tp_size, target_platform, runtime_image, required_lanes, wire_facts) -> int:
     """Check the planned or parsed head and return its row count per rank."""
-    from .contract import (PAYLOAD_FAMILY_BY_ROUTE, cached_serving_contract, cell_activation_contract,
+    from .contract import (PAYLOAD_FAMILY_BY_ROUTE, cached_serving_contract,
                            cell_covers_rung, cell_matches_runtime_image, format_entry, platform_backs,
                            require_lane_route)
 
@@ -983,11 +986,10 @@ def require_head_admission(scheme, prefix, grid, source_shape, *, body, plane, s
     if (isinstance(target_platform, str) and target_platform in RDNA_REGDIRECT_PLATFORMS
             and not platform_backs(payload, target_platform, contract)):
         raise ValueError(f"{prefix}: platform {target_platform!r} does not back {payload} in runtime_contract.json")
-    for cell in attested_cells(payload, STRUCTURE_DENSE, contract):
+    platforms = None if target_platform is None else frozenset((target_platform,))
+    for cell in attested_cells(payload, STRUCTURE_DENSE, contract, platforms=platforms, activation_contract=operator):
         platform = cell["platform"]
-        if (cell_activation_contract(cell) != operator
-                or (target_platform is not None and platform != target_platform)
-                or not cell_covers_rung(cell, q256, entry)
+        if (not cell_covers_rung(cell, q256, entry)
                 or not cell_matches_runtime_image(cell, runtime_image, allow_portable=True)):
             continue
         if target_platform is None:
@@ -1006,7 +1008,35 @@ def require_head_admission(scheme, prefix, grid, source_shape, *, body, plane, s
                      f"with --partition-runtime-image={runtime_image!r}{lanes}")
 
 
-def validate_tessera_scheme(scheme: Mapping, target: str, *, lm_head: bool = False) -> dict:
+def checked_activation_map(family, fields, target, contract=None):
+    """Check each binding against the supplied contract or the local serving implementation."""
+    from .contract import PAYLOAD_FAMILY_BY_ROUTE, cached_serving_contract
+
+    bindings = module_activation_operators(family, fields, target)
+    tied = fields.get("structure") == STRUCTURE_TIED_VOCAB
+    if tied and family == TESSERA_NVFP4:
+        for operator in bindings.values() if bindings else (fields.get("activation_contract"),):
+            if operator in (NVFP4_T2, BF16_ACTIVATION_CONTRACT):
+                raise ValueError(f"{target}: tied_vocab does not support activation_contract {operator!r}")
+    if bindings:
+        platforms = (contract if contract is not None else cached_serving_contract())["lane_eligibility"]["platforms"]
+        payload = PAYLOAD_FAMILY_BY_ROUTE[family]
+        for token, operator in bindings.items():
+            # The tied projection takes the high term from the T2 quantizer on both backends.
+            required = FP8_T2 if tied and operator == FP8_T1_UNFLOORED else operator
+            if (contract is None and family == TESSERA_NVFP4 and operator == BF16_ACTIVATION_CONTRACT and not tied
+                    and token in platforms and launch_pairs(family, platform=token, activation_contract=operator,
+                                                           structure=fields.get("structure", STRUCTURE_DENSE),
+                                                           include_experimental=True)):
+                # Local RDNA dispatch support does not qualify an export or a runtime cell.
+                continue
+            if required not in platforms.get(token, {}).get("activation_contracts", {}).get(payload, ()):
+                raise ValueError(f"{target}: platform {token!r} does not support {operator!r} for {payload}")
+    return bindings
+
+
+def validate_tessera_scheme(scheme: Mapping, target: str, *, lm_head: bool = False,
+                            platform: str | None = None) -> dict:
     """Resolve a declared Tessera scheme without parsing the blob.
 
     Returns the normalised scheme; raises ``ValueError`` on anything no route
@@ -1026,7 +1056,7 @@ def validate_tessera_scheme(scheme: Mapping, target: str, *, lm_head: bool = Fal
             f"tessera target {target!r}: structure {structure!r} is not served; this plugin "
             f"serves {(*STRUCTURES, STRUCTURE_EMBEDDING, STRUCTURE_TIED_VOCAB)} today. No method is registered for this structure.")
     if structure == STRUCTURE_ROUTED_MOE:
-        return validate_tessera_moe_scheme(scheme, target)
+        return validate_tessera_moe_scheme(scheme, target, platform=platform)
     missing = [f for f in _REQUIRED if f not in scheme]
     if missing:
         raise ValueError(
@@ -1035,13 +1065,15 @@ def validate_tessera_scheme(scheme: Mapping, target: str, *, lm_head: bool = Fal
     declared = _validate_group(scheme, family, target, byte_field="wire_bytes")
     if "tp_axis" in scheme:
         declared["tp_axis"] = declared_tp_axis(scheme, target, vocab=lm_head)
-    declared["activation_contract"] = module_activation_contract(family, scheme, target)
+    if "activation_operators" in scheme or structure == STRUCTURE_TIED_VOCAB:
+        checked_activation_map(family, scheme, target)
+    declared["activation_contract"] = module_activation_contract(family, scheme, target, platform=platform)
     if structure == STRUCTURE_DENSE and "native_library" in scheme:
         declared["native_library"] = dense_native_library(family, scheme, target)
     if structure == STRUCTURE_TIED_VOCAB:
         if target != VOCAB_OWNER or declared["roles"] != [("embed_tokens", declared["rows"])]:
             raise ValueError(f"{target}: tied_vocab requires {VOCAB_OWNER} with one embed_tokens role")
-        if "activation_contract" not in scheme or declared["activation_contract"] == NVFP4_T2:
+        if "activation_contract" not in scheme and "activation_operators" not in scheme:
             raise ValueError(f"{target}: tied_vocab requires a supported explicit activation_contract")
         if declared["columns"] % 16:
             raise ValueError(f"{target}: tied_vocab requires complete 16-column groups on every platform")
@@ -1053,7 +1085,7 @@ def validate_tessera_scheme(scheme: Mapping, target: str, *, lm_head: bool = Fal
     return declared
 
 
-def validate_tessera_moe_scheme(scheme: Mapping, target: str) -> dict:
+def validate_tessera_moe_scheme(scheme: Mapping, target: str, *, platform: str | None = None) -> dict:
     """Resolve a routed-MoE scheme: E experts, two groups, one route.
 
     THE SHAPE, AND WHY IT IS NOT THE DENSE ONE.  A dense scheme describes one
@@ -1098,8 +1130,10 @@ def validate_tessera_moe_scheme(scheme: Mapping, target: str) -> dict:
             "fused-MoE kernel reads, so a third group names a tile no kernel takes and a "
             "missing one names a tile with no bytes")
     shared = {k: scheme.get(k) for k in ("family", "grid", "body", "plane")}
-    operator = module_activation_contract(family, scheme, target)
-    library = routed_native_library(family, scheme, target)
+    if "activation_operators" in scheme:
+        checked_activation_map(family, scheme, target)
+    operator = module_activation_contract(family, scheme, target, platform=platform)
+    library = routed_native_library(family, scheme, target, platform=platform)
     declared_groups: dict[str, dict] = {}
     for name in MOE_GROUPS:
         group = groups[name]
@@ -1147,14 +1181,20 @@ def validate_tessera_moe_scheme(scheme: Mapping, target: str) -> dict:
             f"tessera target {target!r}: w13 takes {declared_groups['w13']['columns']} input "
             f"columns and w2 stacks {declared_groups['w2']['rows']} rows; both are the model's "
             "hidden size, so they are one number")
-    from tessera.expert_classes import normalize_expert_metadata, validate_gate_up_schedule
+    from tessera.expert_classes import class_scale_group_reason, normalize_expert_metadata, validate_gate_up_schedule
 
     matrices = {name: group.get("expert_role_q256", [group["role_q256"]] * experts)
                 for name, group in declared_groups.items()}
     metadata = normalize_expert_metadata(
         scheme.get("expert_ids"), scheme.get("expert_classes"), matrices, target=target)
+    classes = metadata["expert_classes"]
+    if "scale_group_k" in classes[0]:
+        if family != TESSERA_NVFP4:
+            raise ValueError(f"{target}: scale_group_k requires TESSERA_NVFP4")
+        if reason := class_scale_group_reason(classes, declared_groups["w13"]["columns"], declared_groups["w2"]["columns"]):
+            raise ValueError(f"{target}: {reason}")
     if family in (TESSERA_FP8, TESSERA_BF16) and shared["body"] == "WINDOW":
-        for descriptor in metadata["expert_classes"]:
+        for descriptor in classes:
             validate_gate_up_schedule(
                 *descriptor["q256"]["w13"], declared_groups["w13"]["columns"],
                 target=f"{target} class {descriptor['start']}:{descriptor['end']}")
@@ -1221,7 +1261,7 @@ def _role_expected(declared: Mapping, member, member_q256: int) -> dict:
                 "columns": declared["columns"],
                 "span": ROUTES[declared["family"]]["span"]}
     if declared["family"] == TESSERA_NVFP4:
-        expected.update(window_bits=ROUTES[TESSERA_NVFP4]["window_bits"], half=GROUP_SIZE)
+        expected["window_bits"] = ROUTES[TESSERA_NVFP4]["window_bits"]
     return expected
 
 
@@ -1275,7 +1315,7 @@ def _dense_unit_ids(source, roles):
 
 
 def _parse_container(blob: bytes, declared: Mapping, target: str, device="cpu",
-                     expect_bytes=None, *, compact=False, memo=None, shared_tables=None) -> list:
+                     expect_bytes=None, *, compact=False, memo=None, shared_tables=None, rdna=False) -> list:
     """Check the same role facts and source identities for both readers.
 
     ``shared_tables`` (sha256 hex -> bytes) supplies a minor-9 member's ALPHABET."""
@@ -1303,7 +1343,12 @@ def _parse_container(blob: bytes, declared: Mapping, target: str, device="cpu",
             "rows": geometry.rows, "columns": geometry.columns, "span": int(manifest.span),
         }
         if declared["family"] == TESSERA_NVFP4:
-            actual.update(window_bits=int(manifest.window_bits), half=int(geometry.half_weights))
+            actual["window_bits"] = int(manifest.window_bits)
+            if "scale_group_k" in declared and geometry.half_weights != declared["scale_group_k"]:
+                raise ValueError(f"{target}: {member.name} wire half_weights={geometry.half_weights} "
+                                 f"differs from declared scale_group_k={declared['scale_group_k']}")
+            if reason := scale_group_reason(geometry.columns, geometry.half_weights):
+                raise ValueError(f"{target}: {member.name} {reason}")
         _require_role_facts(actual, _role_expected(declared, member, member_q256), target, member.name)
         unit_id = manifest.branch.unit_id
         if "logical_expert" in declared:
@@ -1352,7 +1397,7 @@ def _require_expert_identity(unit_id: str, logical: int, role: str, target: str,
 
 
 def parse_compact_blob_for_scheme(blob: bytes, scheme: Mapping, target: str,
-                                  device="cuda", *, lm_head: bool = False, shared_tables=None) -> list:
+                                  device="cuda", *, lm_head: bool = False, shared_tables=None, platform=None, rdna=False) -> list:
     """The compact twin of ``parse_tessera_blob_for_scheme``: a module's fused
     container, validated against the scheme it declares, with no weight plane
     expanded and no reference decode.  ``[(role, CompactWire)]``.
@@ -1360,14 +1405,14 @@ def parse_compact_blob_for_scheme(blob: bytes, scheme: Mapping, target: str,
     (It imports ``unit_artifact``, which imports torch, so it lives here as a
     function and the module stays torch-free at import.)
     """
-    declared = validate_tessera_scheme(scheme, target, lm_head=lm_head)
+    declared = validate_tessera_scheme(scheme, target, lm_head=lm_head, platform=platform)
     return _parse_container(blob, declared, target, device, declared["wire_bytes"], compact=True,
-                            shared_tables=shared_tables)
+                            shared_tables=shared_tables, rdna=rdna)
 
 
 def parse_compact_tessera_expert_blob(blob: bytes, declared_role: Mapping, target: str,
                                       device="cpu", memo: "dict | None" = None,
-                                      shared_tables=None) -> list:
+                                      shared_tables=None, rdna=False) -> list:
     """The compact twin of ``parse_tessera_expert_blob``, signature for signature.
 
     ``declared_role`` is one entry of :func:`expert_role_declarations`.  The
@@ -1384,12 +1429,12 @@ def parse_compact_tessera_expert_blob(blob: bytes, declared_role: Mapping, targe
             f"group's declared wire_stride={stride} -- the parameter row it was copied into "
             "ends before the blob does, so this is truncated data rather than a shorter read")
     return _parse_container(blob, declared_role, target, device, compact=True, memo=memo,
-                            shared_tables=shared_tables)
+                            shared_tables=shared_tables, rdna=rdna)
 
 
 def expert_role_declarations(declared_group: Mapping, *,
                              expert: int = 0, logical: "int | None" = None,
-                             stack: "str | None" = None) -> "list[dict]":
+                             stack: "str | None" = None, scale_group_k=None) -> "list[dict]":
     """One single-member declaration per projection, in the group's row order,
     resolved for ONE expert.
 
@@ -1426,8 +1471,9 @@ def expert_role_declarations(declared_group: Mapping, *,
         # bound here, and the caller's expert loop stays the authority.
         row = declared_group["role_q256"]
     out = []
-    for (name, rows), rung in zip(declared_group["roles"], row):
+    for i, ((name, rows), rung) in enumerate(zip(declared_group["roles"], row)):
         out.append({
+            **({} if scale_group_k is None else {"scale_group_k": scale_group_k[i]}),
             "family": declared_group["family"], "grid": declared_group["grid"],
             "body": declared_group["body"], "plane": declared_group["plane"],
             "columns": declared_group["columns"], "rows": int(rows),

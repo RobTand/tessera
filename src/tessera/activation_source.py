@@ -2,11 +2,16 @@
 from __future__ import annotations
 
 import collections.abc
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 import hashlib
 import json
 import math
+import os
+from pathlib import Path
+import sys
 import threading
+import weakref
 from types import MappingProxyType
 from typing import Mapping, NamedTuple
 
@@ -15,7 +20,9 @@ import torch
 from .diagonals import checked_ldl_for_encode, rotation_block_for, transport_metric
 from .errors import GrammarError
 from .row_weight import check_row_weight
-from .hessian_capture import CAPTURE_CONTEXT, HESSIAN_IDENTITY
+from .hessian_capture import (CAPTURE_CONTEXT, HESSIAN_IDENTITY, REFERENCE_OWNER_TYPES,
+                              READ_BYTES, _HeldFile, _pairs, _sha)
+from . import tensor_digest
 from .manifest import RotationState, ScalePlaneKind
 from .wire_recipes import _PLANE_NAMES, _plane_name
 
@@ -86,6 +93,76 @@ DEFAULT_REFIT_OBJECTIVE = MappingProxyType({
 })
 
 
+# Keep up to two batches of eight small metrics. Eight 5120-column FP32
+# matrices with LDL factors and diagonals fit in 2 GiB. Reserve at most
+# one eighth of CUDA memory for this cache. Caller copies have separate owners.
+DEFAULT_METRIC_CACHE_ENTRIES = 16
+DEFAULT_METRIC_CACHE_BYTES = 2 * 1024**3
+
+
+class _UnitMetric(NamedTuple):
+    regularized: torch.Tensor | None
+    ldl: torch.Tensor | None
+    diagonal: torch.Tensor | None
+    block: int | None
+    held: bool
+    zero_hessian: bool | None
+    captured: torch.Tensor | None
+
+    def tensors(self):
+        return (t for t in (self.regularized, self.ldl, self.diagonal) if t is not None)
+
+
+class _MetricCache:
+    """Share private disk metrics by content. Serialize only identical misses."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        # The last reader releases the lock for this key. Keep no history of misses.
+        self.loads = weakref.WeakValueDictionary()
+        self.entries = collections.OrderedDict()
+        self.nbytes = 0
+
+    def load_lock(self, slot):
+        with self.lock:
+            return self.loads.setdefault(slot, threading.Lock())
+
+    def clear(self):
+        with self.lock:
+            self.entries.clear()
+            self.nbytes = 0
+
+    def get(self, slot):
+        with self.lock:
+            entry = self.entries.get(slot)
+            if entry is None:
+                return None
+            self.entries.move_to_end(slot)
+        _, metric, ready = entry
+        if ready is not None:
+            stream = torch.cuda.current_stream(metric.regularized.device)
+            stream.wait_event(ready)
+            for tensor in metric.tensors():
+                tensor.record_stream(stream)
+        return metric
+
+    def put(self, slot, metric):
+        H_reg = metric.regularized
+        size = sum(t.nbytes for t in metric.tensors())
+        limit = DEFAULT_METRIC_CACHE_BYTES
+        if H_reg.is_cuda:
+            limit = min(limit, torch.cuda.get_device_properties(H_reg.device).total_memory // 8)
+        if DEFAULT_METRIC_CACHE_ENTRIES <= 0 or limit <= 0 or size > limit:
+            return
+        ready = torch.cuda.current_stream(H_reg.device).record_event() if H_reg.is_cuda else None
+        with self.lock:
+            while len(self.entries) >= DEFAULT_METRIC_CACHE_ENTRIES or self.nbytes + size > limit:
+                _, (removed, _, _) = self.entries.popitem(last=False)
+                self.nbytes -= removed
+            self.entries[slot] = size, metric, ready
+            self.nbytes += size
+
+
 class _CaptureSeal(NamedTuple):
     """What ``ActivationSource`` sealed, kept so a later read can be proved
     against it: the published digest, the identity fields it covered, and one
@@ -97,6 +174,7 @@ class _CaptureSeal(NamedTuple):
     sha256: str
     identity: "Mapping[str, object]"
     units: "Mapping[str, str]"
+    unit_names: frozenset[str]
 
 
 _SEAL_PREFETCH_ENV = "TESSERA_SEAL_PREFETCH"
@@ -131,8 +209,6 @@ class _UnitDigest(NamedTuple):
 
 def _resolve_seal_prefetch() -> bool:
     """``TESSERA_SEAL_PREFETCH``: ``1`` (unset) digests ahead, ``0`` inline."""
-    import os
-
     raw = os.environ.get(_SEAL_PREFETCH_ENV)
     if raw is None or raw == "1":
         return True
@@ -242,6 +318,195 @@ class _Copies(collections.abc.Mapping):
 
     def __len__(self) -> int:
         return len(self._held)
+
+
+_HOUT_SCHEMA = "tessera.hout_diags_index.v1"
+_HOUT_DTYPES = {"F32": torch.float32, "F64": torch.float64}
+
+
+def _hout_digest(identities):
+    digest = hashlib.sha256()
+    for key in sorted(identities):
+        digest.update(b"\0" + key.encode() + b"\0" + identities[key]["sha256"].encode())
+    return digest.hexdigest()
+
+
+def _check_hout(key, tensor):
+    try:
+        check_row_weight(tensor)
+    except GrammarError as error:
+        raise GrammarError(f"hout_diags[{key!r}]: {error}") from None
+
+
+def _read_range(held, offset, size):
+    data = os.pread(held.fd, size, offset)
+    if len(data) != size:
+        raise GrammarError(f"short hout_diags read at byte {offset}")
+    return data
+
+
+def _hout_layout(units, size, *, indexed=False):
+    """Check the closed vector schema and exact coverage of the data region."""
+    fields = {"dtype", "shape", "data_offsets"}
+    if indexed:
+        fields.add("sha256")
+    if not isinstance(units, Mapping) or not units:
+        raise GrammarError("hout_diags needs a nonempty unit map")
+    ranges = []
+    for name, item in units.items():
+        if not isinstance(name, str) or not name or not isinstance(item, Mapping) or set(item) != fields:
+            raise GrammarError(f"invalid hout_diags fields for {name!r}")
+        dtype, shape, offsets = item["dtype"], item["shape"], item["data_offsets"]
+        if (not isinstance(dtype, str) or dtype not in _HOUT_DTYPES
+                or not isinstance(shape, list) or len(shape) != 1 or type(shape[0]) is not int or shape[0] <= 0
+                or not isinstance(offsets, list) or len(offsets) != 2 or any(type(i) is not int for i in offsets)
+                or offsets[1] - offsets[0] != shape[0] * _HOUT_DTYPES[dtype].itemsize
+                or indexed and not _sha(item["sha256"])):
+            raise GrammarError(f"invalid hout_diags dtype, shape, data_offsets or sha256 for {name!r}")
+        ranges.append((*offsets, name))
+    ranges.sort()
+    cursor = 0
+    for begin, end, name in ranges:
+        if begin != cursor or end > size:
+            raise GrammarError(f"invalid hout_diags data_offsets for {name!r}")
+        cursor = end
+    if cursor != size:
+        raise GrammarError("hout_diags data_offsets disagree with file size")
+    return ranges
+
+
+@contextmanager
+def _hout_file(path):
+    """Keep the same regular file open through header, payload and final path checks."""
+    try:
+        with closing(_HeldFile(Path(path).absolute(), cap=sys.maxsize)) as held:
+            prefix = _read_range(held, 0, 8)
+            length = int.from_bytes(prefix, "little")
+            # Safetensors limits the JSON header to 100 MB.
+            if not 0 < length <= min(100_000_000, held.stat.st_size - 8):
+                raise GrammarError("invalid hout_diags safetensors header length")
+            raw = _read_range(held, 8, length)
+            units = json.loads(raw.decode("utf-8"), object_pairs_hook=_pairs)
+            if not raw.startswith(b"{") or not isinstance(units, dict):
+                raise GrammarError("invalid hout_diags safetensors header")
+            metadata = units.pop("__metadata__", {})
+            if not isinstance(metadata, dict) or not all(isinstance(v, str) for v in metadata.values()):
+                raise GrammarError("invalid hout_diags safetensors metadata")
+            ranges = _hout_layout(units, held.stat.st_size - 8 - length)
+            yield held, prefix, raw, units, ranges
+            held.check()
+    except (OSError, ValueError, RecursionError) as error:
+        raise GrammarError(f"cannot read hout_diags from {path}: {error}") from error
+
+
+def build_hout_diags_index(path) -> dict:
+    """Read one safetensors file once. Bind its full digest, header and each row vector.
+
+    Save this index with the trusted capture. The per-unit digest uses the same
+    dtype, shape and contiguous bytes as tensor_identity.
+    """
+    with _hout_file(path) as (held, prefix, raw, units, ranges):
+        digest = hashlib.sha256(prefix)
+        digest.update(raw)
+        start = 8 + len(raw)
+        for begin, end, name in ranges:
+            entry = units[name]
+            dtype = _HOUT_DTYPES[entry["dtype"]]
+            unit = tensor_digest._contiguous_tensor_hasher(str(dtype), entry["shape"])
+            for pos in range(begin, end, READ_BYTES):
+                data = bytearray(_read_range(held, start + pos, min(READ_BYTES, end - pos)))
+                digest.update(data)
+                unit.update(data)
+                _check_hout(name, torch.frombuffer(data, dtype=dtype))
+            entry["sha256"] = unit.hexdigest()
+        return dict(schema=_HOUT_SCHEMA, file_bytes=held.stat.st_size, file_sha256=digest.hexdigest(),
+                    header_sha256=hashlib.sha256(raw).hexdigest(), hout_diag_sha256=_hout_digest(units),
+                    units=units)
+
+
+def _check_hout_index(index, size, raw, header, expected):
+    fields = {"schema", "file_bytes", "file_sha256", "header_sha256", "hout_diag_sha256", "units"}
+    if (not isinstance(index, Mapping) or set(index) != fields or index["schema"] != _HOUT_SCHEMA
+            or type(index["file_bytes"]) is not int or index["file_bytes"] != size
+            or not _sha(index["file_sha256"]) or index["header_sha256"] != hashlib.sha256(raw).hexdigest()
+            or expected is not None and expected != index["file_sha256"]):
+        raise GrammarError("hout_diags index schema, file size or sha256 mismatch")
+    units = index["units"]
+    _hout_layout(units, size - 8 - len(raw), indexed=True)
+    if units.keys() != header.keys():
+        raise GrammarError("hout_diags index unit names differ from the header")
+    for name, entry in header.items():
+        if units[name] != dict(entry, sha256=units[name]["sha256"]):
+            raise GrammarError(f"hout_diags index metadata differs for {name!r}")
+        entry["sha256"] = units[name]["sha256"]
+    parent = _hout_digest(header)
+    if parent != index["hout_diag_sha256"]:
+        raise GrammarError("hout_diags index parent sha256 mismatch")
+    return parent
+
+
+@dataclass(frozen=True, init=False, eq=False, slots=True, repr=False)
+class HoutDiagsSubset(collections.abc.Mapping):
+    """Authenticated row weights. Each lookup gives the caller a private tensor."""
+
+    _vectors: Mapping[str, tuple[torch.dtype, bytes]]
+    _identities: Mapping[str, Mapping]
+    hout_diag_sha256: str | None
+
+    def __init__(self, path, units, *, expected_file_sha256=None, index=None):
+        if index is None and expected_file_sha256 is None:
+            raise GrammarError("hout_diags requires a trusted index or expected_file_sha256")
+        if expected_file_sha256 is not None and not _sha(expected_file_sha256):
+            raise GrammarError("invalid hout_diags expected_file_sha256")
+        names = (units,) if isinstance(units, str) else tuple(units)
+        if not names or not all(isinstance(name, str) and name for name in names):
+            raise GrammarError("hout_diags requires nonempty unit names")
+        vectors, identities = {}, {}
+        with _hout_file(path) as (held, _, raw, header, _):
+            for name in names:
+                if name not in header:
+                    raise GrammarError(f"no hout_diag for {name!r}")
+            if index is None:
+                held.read(expected=expected_file_sha256)
+                parent = None
+            else:
+                parent = _check_hout_index(index, held.stat.st_size, raw, header, expected_file_sha256)
+            for name in dict.fromkeys(names):
+                entry = header[name]
+                begin, end = entry["data_offsets"]
+                data = _read_range(held, 8 + len(raw) + begin, end - begin)
+                dtype = _HOUT_DTYPES[entry["dtype"]]
+                value = torch.frombuffer(bytearray(data), dtype=dtype)
+                _check_hout(name, value)
+                identity = tensor_digest.tensor_identity(value)
+                if index is not None and identity["sha256"] != entry["sha256"]:
+                    raise GrammarError(f"hout_diags sha256 mismatch for {name!r}")
+                vectors[name] = dtype, data
+                identities[name] = MappingProxyType(dict(identity, shape=tuple(identity["shape"])))
+        object.__setattr__(self, "_vectors", MappingProxyType(vectors))
+        object.__setattr__(self, "_identities", MappingProxyType(identities))
+        object.__setattr__(self, "hout_diag_sha256", parent)
+
+    def __getitem__(self, key):
+        dtype, data = self._vectors[key]
+        return torch.frombuffer(bytearray(data), dtype=dtype)
+
+    def __iter__(self):
+        return iter(self._vectors)
+
+    def __len__(self):
+        return len(self._vectors)
+
+
+def load_hout_diags_subset(path, units, *, expected_file_sha256: str | None = None,
+                           index: Mapping | None = None) -> HoutDiagsSubset:
+    """Load exact unit names. Supply a trusted index to read only selected ranges.
+
+    With an index, the optional file pin checks the index's source identity.
+    Unselected bytes are never read. Without an index, stream the file against
+    the required pin. This mode can identify units but cannot sign a checkpoint.
+    """
+    return HoutDiagsSubset(path, units, expected_file_sha256=expected_file_sha256, index=index)
 
 
 def _check_refit_objective(obj: str) -> None:
@@ -453,13 +718,11 @@ class ActivationSource:
     Fisher diagonal ``[out_features]`` -- PACT Stage 1's per-Linear vector --
     and ``for_unit`` hands it to the encoder as ``row_weight``
     (``encode_unit``).  A unit it does not name is refused, as a missing H
-    is.  Each vector is checked by ``row_weight.check_row_weight`` -- the
-    rule a direct ``encode_unit`` call meets -- and then copied once, here,
-    to private CPU storage at its own dtype, so the bytes the identity digests
-    (``hout_identity``) are the bytes the encode reads.  Read back,
-    ``hout_diags`` hands out a fresh copy of a vector on every read
-    (``_Copies``), so no caller can write to what the identity digested.  ``None`` adds nothing to ``config_block`` or to any
-    identity: an unweighted source is the source that was always here.
+    is. Each vector must pass ``check_row_weight`` at its original precision.
+    Keep private CPU storage for a full map. An authenticated subset already
+    owns immutable bytes and unit identities. Both mappings give callers
+    a fresh tensor on every read. Only an indexed subset can supply the
+    whole-map digest for a checkpoint. None leaves all identities unchanged.
     """
 
     hessians: "Mapping[str, torch.Tensor]"
@@ -473,6 +736,8 @@ class ActivationSource:
     hout_diags: "Mapping[str, torch.Tensor] | None" = None
 
     def __post_init__(self) -> None:
+        if isinstance(self.hessians, REFERENCE_OWNER_TYPES):
+            object.__setattr__(self, "_metrics", _MetricCache())
         if not isinstance(self.provenance, dict):
             raise GrammarError(
                 "an ActivationSource needs the capture's provenance dict: without "
@@ -534,28 +799,24 @@ class ActivationSource:
                                         "refit_objective_trailing"))
         object.__setattr__(self, "refit_gauss_seidel",
                            _coerce_refit_gauss_seidel(self.refit_gauss_seidel))
-        if self.hout_diags is not None:
-            # The encoder's own rule, before any copy: a copy would resolve a
-            # lazily negated view that a direct call refuses.
+        if type(self.hout_diags) is HoutDiagsSubset:
+            # Keep the subset's scope when another source uses this mapping.
+            subset = self.hout_diags
+            object.__setattr__(self, "_hout", (subset._identities, subset.hout_diag_sha256))
+        elif self.hout_diags is not None:
+            frozen = {}
             for k, v in self.hout_diags.items():
-                try:
-                    check_row_weight(v)
-                except GrammarError as error:
-                    raise GrammarError(f"hout_diags[{k!r}]: {error}") from None
-            from .tensor_digest import tensor_identity
-
-            frozen = {k: v.detach().to("cpu").clone() for k, v in self.hout_diags.items()}
-            identities = {k: tensor_identity(v) for k, v in frozen.items()}
-            digest = hashlib.sha256()
-            for key in sorted(identities):
-                digest.update(b"\0" + key.encode() + b"\0" + identities[key]["sha256"].encode())
+                # Check before copying. A copy would resolve a lazy negation.
+                _check_hout(k, v)
+                frozen[k] = v.detach().to("cpu", copy=True)
+            identities = {k: tensor_digest.tensor_identity(v) for k, v in frozen.items()}
             object.__setattr__(self, "hout_diags", _Copies(frozen))
-            object.__setattr__(self, "_hout", (identities, digest.hexdigest()))
+            object.__setattr__(self, "_hout", (identities, _hout_digest(identities)))
 
     def _slice_hout(self, key: str, row_slice: "tuple[int, int] | None" = None,
                     parent_rows: "int | None" = None) -> torch.Tensor:
         """Return a private copy of ``key``'s ``hout_diag``, optionally sliced to ``(offset, count)``."""
-        if key not in self.hout_diags:
+        if key not in self._hout[0]:
             raise GrammarError(
                 f"no hout_diag for {key!r}: this source weights output rows, and "
                 "encoding one unit unweighted would price a different artifact")
@@ -588,7 +849,8 @@ class ActivationSource:
             return None
         if row_slice is None:
             self._slice_hout(key, row_slice=None, parent_rows=parent_rows)
-            return dict(self._hout[0][key])
+            identity = self._hout[0][key]
+            return dict(identity, shape=list(identity["shape"]))
         from .tensor_digest import tensor_identity
 
         return tensor_identity(self._slice_hout(key, row_slice=row_slice, parent_rows=parent_rows))
@@ -776,45 +1038,42 @@ class ActivationSource:
         return kwargs
 
     def _unit_metric(self, key, in_features, device, rotation, with_diagonals,
-                     weight, scale_plane) -> tuple:
-        """Share the regularised metric across refits and LDLQ in the working basis.
+                     weight, scale_plane) -> _UnitMetric:
+        """Use the sealed digest before opening a payload. Membership checks owner freshness.
 
-        Keep the original diagonal for rate allocation. Only a verified
-        private disk read can occupy the slot. A hit reuses that snapshot
-        across planes and rates. Clone each exposed tensor on a held unit.
+        Only private verified reads can supply other names, planes or rates.
+        Weight-dependent metrics bypass the cache. A resident binding invalidates it.
         """
+        rotation = RotationState(rotation)
         seal = self._seal()
-        from .hessian_capture import REFERENCE_OWNER_TYPES
+        if not isinstance(self.hessians, REFERENCE_OWNER_TYPES):
+            return self._read_metric(seal, key, in_features, device, rotation,
+                                     with_diagonals, weight, scale_plane)
+        device = torch.empty(0, device=device).device
+        block = self.ldlq_block
+        slot = (seal.units.get(key), in_features, device, rotation, self.ldlq_sigma,
+                block if isinstance(block, int) else tuple(sorted(block.items())))
+        with self._metrics.load_lock(slot):
+            if self.hessians.resident_mapping() is not None:
+                self._metrics.clear()
+            elif not with_diagonals:
+                metric = self._metrics.get(slot)
+                if metric is not None:
+                    return metric
+            metric = self._read_metric(seal, key, in_features, device, rotation,
+                                       with_diagonals, weight, scale_plane)
+            if metric.held:
+                self._metrics.put(slot, metric)
+            return metric
 
-        slot = None
+    def _read_metric(self, seal, key, in_features, device, rotation, with_diagonals,
+                     weight, scale_plane) -> _UnitMetric:
         if isinstance(self.hessians, REFERENCE_OWNER_TYPES):
-            if not with_diagonals and self.hessians.resident_mapping() is None:
-                slot = (key, in_features, torch.empty(0, device=device).device,
-                        rotation)
-                held = getattr(self, "_held_unit", None)
-                if held is not None and held[0] == slot:
-                    H_reg, ldl, hessian_diag, block, ready, zero_hessian = held[1]
-                    if ready is not None:
-                        stream = torch.cuda.current_stream(H_reg.device)
-                        stream.wait_event(ready)
-                        H_reg.record_stream(stream)
-                        hessian_diag.record_stream(stream)
-                        if ldl is not None:
-                            ldl.record_stream(stream)
-                    return H_reg, ldl, hessian_diag, block, True, zero_hessian, None
-            object.__setattr__(self, "_held_unit", None)
-            # ``_read_and_verify`` returns a fresh private clone and the sha256
-            # it just verified from disk; when seal prefetch is enabled the
-            # tensor has never been exposed to external code, so
-            # ``_require_sealed_unit`` need not re-hash it.
             H, verified_sha256 = self.hessians._read_and_verify(key)
         else:
             H, verified_sha256 = self.hessians[key], None
-        use_verified = (
-            verified_sha256
-            if getattr(self, "_seal_memo", None) is not None
-            else None
-        )
+        # With prefetch disabled, prove the seal inline even on a private disk read.
+        use_verified = verified_sha256 if getattr(self, "_seal_memo", None) is not None else None
         self._require_sealed_unit(seal, key, H, _verified_sha256=use_verified)
         captured = H
         H = H.to(device=device, dtype=torch.float32)
@@ -822,7 +1081,6 @@ class ActivationSource:
             raise GrammarError(
                 f"{key}: H is {tuple(H.shape)} for {in_features} input features"
             )
-        rotation = RotationState(rotation)
         rotate = rotation is not RotationState.NONE
         H = _check_metric(H, f"{key}: Hessian", captured=True, symmetrize=rotate)
         if rotate:
@@ -846,10 +1104,10 @@ class ActivationSource:
             _check_metric(H, f"{key}: transported Hessian")
         from .compensate import _block_ldl, block_ldl, regularize_hessian
 
-        held = slot is not None and verified_sha256 is not None
+        held = not with_diagonals and verified_sha256 is not None
         if (not held and self.ldlq_sigma is None and self.objective_for(scale_plane) == "plain"
                 and self.trailing_objective_for(scale_plane) in (None, "plain")):
-            return None, None, None, None, False, None, None
+            return _UnitMetric(None, None, None, None, False, None, None)
         hessian_diag = H.diagonal().contiguous()
         H_reg = regularize_hessian(H, sigma_reg=float(self.ldlq_sigma or DEFAULT_LDLQ_SIGMA))
         if not bool(H_reg.diagonal().isfinite().all()):
@@ -865,13 +1123,8 @@ class ActivationSource:
                 raise GrammarError(f"{key}: block_ldl must return a contiguous {H_reg.dtype} "
                                    f"factor of shape {tuple(H_reg.shape)} on {H_reg.device}")
             ldl = checked_ldl_for_encode(ldl, block)
-        if not held:
-            return H_reg, ldl, hessian_diag, block, False, None, captured
-        zero_hessian = _is_zero_hessian(captured)
-        ready = torch.cuda.current_stream(H_reg.device).record_event() if H_reg.is_cuda else None
-        state = H_reg, ldl, hessian_diag, block, ready, zero_hessian
-        object.__setattr__(self, "_held_unit", (slot, state))
-        return H_reg, ldl, hessian_diag, block, True, zero_hessian, None
+        return _UnitMetric(H_reg, ldl, hessian_diag, block, held,
+                           _is_zero_hessian(captured) if held else None, None if held else captured)
 
     @classmethod
     def from_capture(cls, path, *, resident_hessians=None, canonical_capture=None,
@@ -988,7 +1241,7 @@ class ActivationSource:
         from .tensor_digest import tensor_identity
 
         identity = self._sealed_identity()
-        from .hessian_capture import REFERENCE_OWNER_TYPES, v1_seal_header
+        from .hessian_capture import v1_seal_header
         if isinstance(self.hessians, REFERENCE_OWNER_TYPES):
             self.hessians.require_provenance(self.provenance)
         prefetch = _resolve_seal_prefetch()
@@ -1018,7 +1271,7 @@ class ActivationSource:
             digest.update(unit_sha256.encode())
         sealed = _CaptureSeal(digest.hexdigest(),
                               MappingProxyType(copy.deepcopy(identity)),
-                              MappingProxyType(units))
+                              MappingProxyType(units), frozenset(units))
         object.__setattr__(self, "_capture_seal", sealed)
         if prefetch:
             self._start_seal_prefetch(memo, sorted(units))
@@ -1041,9 +1294,6 @@ class ActivationSource:
         ``TESSERA_SEAL_PREFETCH=0`` keeps the inline digest, which is the
         control an A/B measures against.
         """
-        import weakref
-
-        from .hessian_capture import REFERENCE_OWNER_TYPES
 
         lock = threading.Lock()
         stop = threading.Event()
@@ -1112,14 +1362,9 @@ class ActivationSource:
         return sha256
 
     def _require_sealed_roster(self, seal: _CaptureSeal) -> None:
-        """Refuse to publish a seal whose identity fields or unit roster moved.
-
-        Cheap by construction -- a handful of scalars and a key set -- so the
-        publication path can afford it per unit.  Content is NOT re-digested
-        here: that is paid once per unit, where the unit is consumed.
-        """
-        from .hessian_capture import REFERENCE_OWNER_TYPES
-        if isinstance(self.hessians, REFERENCE_OWNER_TYPES):
+        """Check live keys only for mutable mappings. Reference owners fix their roster at load."""
+        reference = isinstance(self.hessians, REFERENCE_OWNER_TYPES)
+        if reference:
             self.hessians.require_provenance(self.provenance)
         identity = self._sealed_identity()
         if identity != dict(seal.identity):
@@ -1130,10 +1375,9 @@ class ActivationSource:
                 f"A config carrying the edited fields beside the old seal would "
                 f"misdescribe the bytes; build a fresh ActivationSource over the "
                 f"capture as it now is")
-        names = set(self.hessians)
-        if names != set(seal.units):
-            gained = sorted(names - set(seal.units))
-            lost = sorted(set(seal.units) - names)
+        if not reference and (names := set(self.hessians)) != seal.unit_names:
+            gained = sorted(names - seal.unit_names)
+            lost = sorted(seal.unit_names - names)
             raise GrammarError(
                 f"the Hessian mapping's roster moved after it was sealed: "
                 f"gained {gained}, lost {lost}. capture_sha256 "
@@ -1190,8 +1434,8 @@ class ActivationSource:
         the per-unit H content itself, through ``tensor_digest.tensor_identity``
         -- the same digest mechanism the exact-unit cache already seals H
         with.  Stamped into ``config_block()['hessian']['capture_sha256']``
-        and compared by the legacy part-merge guard; computed once per source
-        (an export calls ``config_block`` per unit through the cache intake).
+        and compared by the legacy part-merge guard. Compute it once per source.
+        Cache intake uses the same digest for each unit.
 
         Once is the point, and it is also the hazard (tessera#302): the
         mapping and its tensors are the caller's, and ``for_unit`` reads them
@@ -1208,7 +1452,6 @@ class ActivationSource:
 
     def reference_binding(self) -> "dict | None":
         """The canonical source commitment for opt-in indexed H inputs."""
-        from .hessian_capture import REFERENCE_OWNER_TYPES
         return self.hessians.binding() if isinstance(self.hessians, REFERENCE_OWNER_TYPES) else None
 
     def config_block(self) -> dict:
@@ -1220,6 +1463,20 @@ class ActivationSource:
         the sealed ``capture_sha256`` stamped beside it, because the three
         token fields alone cannot certify two captures identical (#214).
         """
+        block = self._unit_config_block()
+        if self.hout_diags is not None:
+            if self._hout[1] is None:
+                raise GrammarError("whole-checkpoint hout_diag_sha256 requires a trusted hout_diags index")
+            block["hout_diag_sha256"] = self._hout[1]
+        return {
+            **block,
+            "note": "encoder-side only: the wire, the decoder and the lane are "
+                    "unchanged, but this encode is not reproducible from the "
+                    "weights alone -- it needs this Hessian.",
+        }
+
+    def _unit_config_block(self) -> dict:
+        """A cache key binds the unit's own vector separately from these shared settings."""
         return {
             "ldlq_sigma": self.ldlq_sigma,
             # An int is written as the int it always was, so a stated-block
@@ -1248,10 +1505,6 @@ class ActivationSource:
                                    if isinstance(self.refit_gauss_seidel, bool)
                                    else dict(self.refit_gauss_seidel)),
             "hessian": dict(self.provenance, capture_sha256=self.capture_sha256()),
-            **({} if self.hout_diags is None else {"hout_diag_sha256": self._hout[1]}),
-            "note": "encoder-side only: the wire, the decoder and the lane are "
-                    "unchanged, but this encode is not reproducible from the "
-                    "weights alone -- it needs this Hessian.",
         }
 
 

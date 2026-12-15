@@ -936,3 +936,77 @@ def test_r1_unconditional_diag_metric_and_rotated_psd_parity():
 
 
 
+
+
+def test_column_importance_reuses_one_host_vector_across_rates(monkeypatch):
+    import tessera.linear_encoding as le
+    from tessera.export import prepare_column_importance_scores
+
+    w, h = _spiky_weight_and_hessian(16, 64, seed=3119)
+    transform = dict(rotation=RotationState.R_IN_ONLY, with_diagonals=True)
+    source = ActivationSource({"u": h}, PROVENANCE, refit_objective="plain",
+                              hout_diags={"u": torch.arange(1., 17.)})
+    kw = source.for_unit("u", 64, scale_plane=ScalePlaneKind.LUT, weight=w, **transform)
+    opts = dict(grid=E4M3_GRID, window_bits=6, scale_plane=ScalePlaneKind.LUT,
+                scale_refit=0, **transform)
+    calls = []
+    ei.encoder_fixture_id()
+    compute = le.column_importance_tensor
+
+    def count(*args, **kwargs):
+        calls.append(1)
+        return compute(*args, **kwargs)
+
+    monkeypatch.setattr(le, "column_importance_tensor", count)
+    rungs = (320, 448, 576, 704, 832, 768)
+    baseline = [encode_linear_planes(w, q256=q, **opts, **kw) for q in rungs]
+    assert len(calls) == 5
+    calls.clear()
+    scores, = prepare_column_importance_scores([w], per_unit=[kw], **transform)
+    assert isinstance(scores.scores, tuple)
+    for q, (exported, unit, _) in zip(rungs, baseline):
+        result, actual, _ = encode_linear_planes(w, q256=q, column_importance=scores, **opts, **kw)
+        assert actual.rates == unit.rates
+        assert result.blob == exported.blob
+    assert len(calls) == 1
+    batch = [w, torch.zeros_like(w)]
+    extras = [kw, kw]
+    prepared = prepare_column_importance_scores(batch, per_unit=extras)
+    assert prepared[1].scores is None
+    opts = dict(grid=E4M3_GRID, q256=640, window_bits=6, scale_refit=0, per_unit=extras)
+    ordinary = encode_linears_planes(batch, **opts)
+    reused = encode_linears_planes(batch, column_importance=prepared, **opts)
+    assert [u.blob for u, _, _ in reused] == [u.blob for u, _, _ in ordinary]
+    assert reused[1][1].rates == bresenham_rate_schedule(Fraction(5, 2), 64, cap=8)
+
+
+def test_column_importance_binds_every_tensor_and_setting():
+    from dataclasses import replace
+    from tessera.export import prepare_column_importance_scores
+
+    w, h = _spiky_weight_and_hessian(16, 32)
+    inputs = dict(ldl=[torch.eye(32)], hessian_diag=[h.diagonal().clone()],
+                  refit_metric=[h], row_weight=[torch.arange(1., 17.)])
+    opts = dict(grid=E4M3_GRID, q256=768, scale_refit=0)
+    prepared = prepare_column_importance_scores([w], **inputs)
+
+    with pytest.raises((TypeError, GrammarError), match="scores|column_importance"):
+        forged = replace(prepared[0], scores=None)
+        encode_linears_planes([w], grid=E4M3_GRID, q256=640, scale_refit=1,
+                              column_importance=[forged], **inputs)
+    for change in (dict(ldl_block=16), dict(rotation=RotationState.R_IN_ONLY),
+                   dict(with_diagonals=True), dict(column_importance=[]), dict(column_importance=[None]),
+                   dict(ldl=[inputs["ldl"][0].clone()]), dict(row_weight=[None])):
+        with pytest.raises(GrammarError, match="column_importance"):
+            encode_linears_planes([w], **(opts | inputs | dict(column_importance=prepared) | change))
+    for tensor in [w, *(seq[0] for seq in inputs.values())]:
+        handles = prepare_column_importance_scores([w], **inputs)
+        tensor.add_(0)
+        with pytest.raises(GrammarError, match="column_importance"):
+            encode_linears_planes([w], column_importance=handles, **opts, **inputs)
+    with torch.inference_mode(), pytest.raises(GrammarError, match="version"):
+        prepare_column_importance_scores([w.clone()], **inputs)
+    for key, bad in (("row_weight", torch.zeros(16)), ("hessian_diag", -torch.ones(32)),
+                     ("refit_metric", torch.full((32,), float("inf"))), ("refit_metric", -torch.eye(32))):
+        with pytest.raises(GrammarError, match=key):
+            prepare_column_importance_scores([w], **(inputs | {key: [bad]}))

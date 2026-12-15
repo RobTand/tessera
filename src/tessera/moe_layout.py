@@ -172,8 +172,8 @@ def _check_lengths_shape(packed: MoePacked) -> int:
     return experts
 
 
-def validate_moe_wire_lengths(w13_wire_len, w2_wire_len, *, experts, stride13, stride2):
-    """Validate complete original lengths without allocating their padded bank."""
+def validate_moe_wire_lengths(w13_wire_len, w2_wire_len, *, experts, stride13, stride2, partial_stack=False):
+    """Check every length. Only a complete stack must attain the global strides."""
     if (not isinstance(w13_wire_len, torch.Tensor)
             or not isinstance(w2_wire_len, torch.Tensor)
             or tuple(w13_wire_len.shape) != (experts, W13_PROJECTIONS)
@@ -205,6 +205,8 @@ def validate_moe_wire_lengths(w13_wire_len, w2_wire_len, *, experts, stride13, s
                 f"moe w2 expert {expert}: wire length {w2_lengths[expert]} is longer than "
                 f"the declared stride {stride2} -- the row ends before the blob does, so "
                 "the blob is truncated data, not a shorter read")
+    if partial_stack:
+        return w13_lengths, w2_lengths
     implied13, implied2 = max(n for row in w13_lengths for n in row), max(w2_lengths)
     if stride13 != implied13:
         raise GrammarError(

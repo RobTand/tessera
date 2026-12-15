@@ -1,5 +1,4 @@
-"""Fixtures the tessera-wire-rs test files share: whether an engine is loaded, and the
-engine calls one test served."""
+"""Count real Rust calls by ABI symbol."""
 
 import atexit
 import collections
@@ -13,32 +12,11 @@ from tessera import native_wire
 SERVED = collections.Counter()
 
 if os.environ.get("TESSERA_RUST_ENGINES"):
-    # The Bazel lane (tools/bazel/runtime.py) builds the library from this crate and requires
-    # it. Load that build now with the real loader, as the engine this process decided on: a
-    # missing or broken library raises here instead of comparing Python with itself. PINNED
-    # stays the published pin, so the serving contract still validates.
-    native_wire._CACHE = (tuple(map(os.environ.get, native_wire._ENV)), native_wire.load(
-        os.environ["TESSERA_WIRE_RS_BUILT"], os.environ["TESSERA_WIRE_RS_BUILT_SHA256"]))
     atexit.register(lambda: SERVED and print("tessera-wire-rs served:", dict(SERVED)))
 
 
-def loaded() -> bool:
-    """Whether the configuration (or this machine's pin) loads an engine; the Bazel lane must have one."""
-    engine = native_wire.engine()
-    if engine is None and os.environ.get("TESSERA_RUST_ENGINES"):
-        raise RuntimeError("the Bazel lane requires the engine, and native_wire.engine() gives none")
-    return engine is not None
-
-
-@pytest.fixture
-def enabled() -> bool:
-    """Whether this test runs against a loaded engine."""
-    return loaded()
-
-
 def calls(**names: int) -> "collections.Counter":
-    """The engine calls a test expects served, by C symbol: none when no engine is loaded."""
-    return collections.Counter({"ok": sum(names.values()), **names} if loaded() else {})
+    return collections.Counter({"ok": sum(names.values()), **names})
 
 
 @pytest.fixture

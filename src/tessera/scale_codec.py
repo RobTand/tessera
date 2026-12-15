@@ -267,19 +267,17 @@ def classify_group(base: int, refinement: int, clip_exponent: int = 0) -> GroupC
 
 
 def _group_ordinals(clip_exponent: int) -> bytes:
-    """Each of the 65,536 words' class ordinal, in ascending ``(base, refinement)`` order.
-
-    The native census answers first (``tessera.native_wire``); this loop is the
-    reference and the differential oracle.
-    """
-    native = native_wire.scale_classes(clip_exponent)
-    if native is not None:
-        return native
-    return bytes(
-        _ORDINALS[classify_group(base, refinement, clip_exponent)]
-        for base in range(256)
-        for refinement in range(256)
-    )
+    """Return S6b class ordinals in ascending (base, refinement) order."""
+    if isinstance(clip_exponent, bool):
+        raise ScaleCodecError("clip exponent must be an exact integer, got bool")
+    try:
+        clip_exponent = require_index(clip_exponent, "clip exponent")
+    except TypeError as error:
+        raise ScaleCodecError(str(error)) from error
+    # Even the extreme base bytes underflow or overflow at these exponents.
+    if clip_exponent not in native_wire._INT32:
+        clip_exponent = -1000 if clip_exponent < 0 else 1000
+    return native_wire.scale_classes(clip_exponent)
 
 
 _ORDINALS = {

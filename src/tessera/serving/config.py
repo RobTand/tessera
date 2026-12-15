@@ -57,9 +57,11 @@ unqualified.
 """
 from __future__ import annotations
 
+import copy
 import hashlib
+import inspect
 import json
-from typing import Any, Mapping
+from typing import Any, Mapping, get_args
 
 import torch
 
@@ -70,8 +72,9 @@ from vllm.model_executor.layers.quantization.base_config import (
 
 from ..structure import STRUCTURE_TIED_VOCAB
 from ..vocab_geometry import VOCAB_OWNER
-from ..metadata import SUPPORTED_QUANT_METHODS, activation_quant_method
-from . import stock_interface
+from ..activation_operators import activation_quant_method_for_operators, require_rank_operator_agreement
+from ..metadata import SUPPORTED_QUANT_METHODS, passthrough_quant_method, requires_input_global_scale
+from . import backend, stock_interface
 from .contract import construction_entry
 from .compile_identity import declare_compile_identity, note_traced_dispatch
 from .lane import build_tessera_method, serve_mode
@@ -82,6 +85,7 @@ from .sharding import require_a_cutter, require_a_cuttable_artifact
 __all__ = ["TesseraConfig", "QUANT_METHOD"]
 
 QUANT_METHOD = SUPPORTED_QUANT_METHODS[0]
+_UNSET = object()
 
 
 #: Names vLLM has used for its routed-experts layer.  A SEED, not the gate:
@@ -96,6 +100,40 @@ _MOE_SEED_NAMES = ("RoutedExperts", "FusedMoE", "SharedFusedMoE")
 
 def _compile_digest(value: Mapping) -> str:
     return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def _resolve_passthrough_quant_config(passthrough_cfg, hf_config=None):
+    """Use vLLM's override order. A custom method can claim a stock checkpoint."""
+    from vllm.model_executor.layers import quantization
+
+    resolved = passthrough_quant_method(passthrough_cfg)
+    builtins = get_args(getattr(quantization, "QuantizationMethods", None))
+    methods = (name for name in quantization.QUANTIZATION_METHODS if name not in SUPPORTED_QUANT_METHODS)
+    for name in sorted(methods, key=lambda name: name in builtins):
+        try:
+            cls = quantization.get_quantization_config(name)
+        except (ImportError, NotImplementedError):
+            if name == resolved:
+                raise
+            continue
+        probe = cls.override_quantization_method
+        params = inspect.signature(probe).parameters
+        accepts_hf = "hf_config" in params or any(p.kind == p.VAR_KEYWORD for p in params.values())
+        kwargs = {"hf_config": hf_config} if accepts_hf else {}
+        override = probe(copy.deepcopy(passthrough_cfg), None, **kwargs)
+        if override is not None and override != "":
+            resolved = passthrough_quant_method({"quant_method": override})
+            break
+    inner = quantization.get_quantization_config(resolved).from_config(copy.deepcopy(passthrough_cfg))
+    if isinstance(inner, TesseraConfig):
+        raise ValueError(f"passthrough_quantization_config method {resolved!r} returned a TesseraConfig")
+    return inner
+
+
+def _apply_passthrough_mapper(inner, mapper):
+    apply = getattr(inner, "apply_vllm_mapper", None)
+    if apply is not None:
+        apply(mapper)
 
 
 def _require_qwen4_gdn(mapper, targets):
@@ -219,6 +257,32 @@ def _looks_like_moe_layer(layer: torch.nn.Module) -> bool:
         "moe" in type(layer).__name__.lower() or "expert" in type(layer).__name__.lower())
 
 
+def _bind_scheme(scheme, target, platform):
+    """Give route builders a single operator and the checkpoint's scale requirement."""
+    declared = validate_tessera_scheme(scheme, target, platform=platform)
+    bound = dict(scheme, activation_contract=declared["activation_contract"])
+    bound.pop("load_input_global_scale", None)
+    if bindings := bound.pop("activation_operators", None):
+        bound["load_input_global_scale"] = requires_input_global_scale(bindings)
+        if declared["structure"] == STRUCTURE_TIED_VOCAB and platform.startswith("gfx"):
+            bound.pop("native_library", None)
+        if declared["structure"] == STRUCTURE_ROUTED_MOE:
+            bound["native_library"] = declared["native_library"]
+            bound["groups"] = {name: {k: v for k, v in group.items()
+                                      if k not in ("activation_contract", "activation_operators")}
+                               for name, group in scheme["groups"].items()}
+    return bound
+
+
+def _check_rank_operators(group, local):
+    if group.world_size == 1:
+        return
+    peers = [None] * group.world_size
+    torch.distributed.all_gather_object(peers, local, group=group.cpu_group)
+    for name in sorted(set().union(*peers)):
+        require_rank_operator_agreement(name, [rank.get(name) for rank in peers])
+
+
 class TesseraConfig(QuantizationConfig):
     """Dispatch declared projections, routed experts and input embeddings for both Tessera checkpoint methods."""
 
@@ -226,8 +290,19 @@ class TesseraConfig(QuantizationConfig):
                  full_config: Mapping[str, Any]):
         super().__init__()
         self._full_config = dict(full_config)
+        source = full_config.get("passthrough_quantization_config")
+        if source is not None:
+            passthrough_quant_method(source)
+        # Keep an immutable checkpoint snapshot across model and mapper changes.
+        self._source_passthrough_config = json.dumps(source) if source is not None else None
+        self._passthrough_config = None
+        self._passthrough_hf_config = _UNSET
+        self._passthrough_mappers: list = []
         self.ignore = tuple(str(i) for i in ignore)
         self.target_scheme: dict[str, dict] = {}
+        self._portable = {}
+        self._platform = None
+        operators = set()
         for name, group in config_groups.items():
             scheme = group.get("scheme")
             targets = [str(t) for t in group.get("targets", ())]
@@ -238,14 +313,20 @@ class TesseraConfig(QuantizationConfig):
                     "written for another runtime, not a group to skip")
             if not targets:
                 raise ValueError(f"config group {name!r} names no target")
+            if "activation_operators" in scheme and self._platform is None:
+                self._platform = backend.platform_of_this_process() or ""
             for target in targets:
-                operator = validate_tessera_scheme(scheme, target)["activation_contract"]
-                required = activation_quant_method(operator)
-                if full_config.get("quant_method", QUANT_METHOD) == QUANT_METHOD and required != QUANT_METHOD:
-                    raise ValueError(f"{target}: activation_contract {operator!r} requires quant_method {required!r}")
                 if target in self.target_scheme:
                     raise ValueError(f"target {target!r} is declared by two config groups")
-                self.target_scheme[target] = dict(scheme, activation_contract=operator)
+                self.target_scheme[target] = _bind_scheme(scheme, target, self._platform)
+                if bindings := scheme.get("activation_operators"):
+                    self._portable[target] = copy.deepcopy(scheme)
+                    operators.update(bindings.values())
+                else:
+                    operators.add(self.target_scheme[target]["activation_contract"])
+        required = activation_quant_method_for_operators(operators)
+        if (self._portable or required != QUANT_METHOD) and full_config.get("quant_method", QUANT_METHOD) != required:
+            raise ValueError(f"activation_contract selections {sorted(operators)} require quant_method {required!r}")
         self._check_overlap()
         self._tied_scheme = self.target_scheme.get(VOCAB_OWNER, {})
         if self._tied_scheme.get("structure") != STRUCTURE_TIED_VOCAB:
@@ -282,6 +363,29 @@ class TesseraConfig(QuantizationConfig):
         if overlap:
             raise ValueError(
                 f"targets {overlap} are both declared and ignored; one of the two is a mistake")
+
+    def _ensure_passthrough_config(self):
+        from vllm.config import get_current_vllm_config_or_none
+
+        current = get_current_vllm_config_or_none()
+        hf_config = getattr(getattr(current, "model_config", None), "hf_config", None)
+        if hf_config is None and self._passthrough_config is not None:
+            hf_config = self._passthrough_hf_config
+        if hf_config is not self._passthrough_hf_config:
+            inner = _resolve_passthrough_quant_config(json.loads(self._source_passthrough_config), hf_config)
+            for mapper in self._passthrough_mappers:
+                _apply_passthrough_mapper(inner, mapper)
+            self._passthrough_config = inner
+            self._passthrough_hf_config = hf_config
+        packed = self.__dict__.get("packed_modules_mapping")
+        if packed is not None:
+            self._passthrough_config.packed_modules_mapping = packed
+        return self._passthrough_config
+
+    def __getattr__(self, name: str):
+        if name.startswith("_") or self.__dict__.get("_source_passthrough_config") is None:
+            raise AttributeError(name)
+        return getattr(self._ensure_passthrough_config(), name)
 
     # -- checkpoint names are not module names ----------------------------
     def apply_vllm_mapper(self, hf_to_vllm_mapper) -> None:
@@ -338,6 +442,9 @@ class TesseraConfig(QuantizationConfig):
         if self._body_mapper is None:
             # The target model is configured first in the stock engine. Keep
             # its public tables stable while the draft adds a second view.
+            if self._source_passthrough_config is not None:
+                _apply_passthrough_mapper(self._passthrough_config, hf_to_vllm_mapper)
+                self._passthrough_mappers.append(hf_to_vllm_mapper)
             self.target_scheme, self.ignore = view
             self._target_origins = origin
             self._body_mapper = hf_to_vllm_mapper
@@ -434,8 +541,25 @@ class TesseraConfig(QuantizationConfig):
     def _declare_once(self) -> None:
         if self._declared:
             return
-        # The mode selects a different compiled forward over the same files, so
-        # it must be in vLLM's compile-cache key before any hash is computed.
+        if self._portable:
+            from vllm import distributed
+
+            # A worker can inherit a config parsed on a different device. All mapped views share these dicts.
+            platform = backend.platform_of_this_process() or ""
+            if platform != self._platform:
+                for name, scheme in self._portable.items():
+                    bound = _bind_scheme(scheme, name, platform)
+                    self._source_target_scheme[name].clear()
+                    self._source_target_scheme[name].update(bound)
+                self._platform = platform
+            state = getattr(distributed, "parallel_state", None)
+            if torch.distributed.is_initialized() and getattr(state, "model_parallel_is_initialized", lambda: True)():
+                local = {name: self._source_target_scheme[name]["activation_contract"] for name in self._portable}
+                _check_rank_operators(distributed.get_tp_group(), local)
+                routed = {name: op for name, op in local.items()
+                          if self._portable[name].get("structure") == STRUCTURE_ROUTED_MOE}
+                if routed:
+                    _check_rank_operators(distributed.get_ep_group(), routed)
         contracts = {name: scheme["activation_contract"] for name, scheme in self._source_target_scheme.items()}
         facts = {"serve_mode": self._mode, "activation_contracts": _compile_digest(contracts)}
         if self._research_selected_moe is not None:
@@ -602,6 +726,8 @@ class TesseraConfig(QuantizationConfig):
             if (current := get_current_vllm_config_or_none()) is not None:
                 install_mhc_fusion(current)
         install_glm53_graphs()
+        if self._portable:
+            self._declare_once()
         lookup_prefix, target_scheme, ignored = self._module_lookup(prefix)
 
         if self._tied_scheme:
@@ -652,10 +778,8 @@ class TesseraConfig(QuantizationConfig):
                 type(layer).__name__ in _moe_class_names() or \
                 _looks_like_moe_layer(layer):
             if lookup_prefix in ignored:
-                # The checkpoint DECLARED these experts BF16 (the exporter names
-                # a passed-through expert stack in ``ignore``), so vLLM's own
-                # unquantized MoE method is the right answer and saying so is
-                # not a silent fallback.
+                if self._source_passthrough_config is not None:
+                    return self._ensure_passthrough_config().get_quant_method(layer, prefix)
                 return None
             if scheme is not None and scheme.get("structure") == STRUCTURE_ROUTED_MOE:
                 self._declare_once()
@@ -700,6 +824,8 @@ class TesseraConfig(QuantizationConfig):
                 method = build_tessera_method(scheme, prefix, self._mode)
                 return _track_dispatch(adapt_method(method, scheme, prefix, layer))
             if lookup_prefix in ignored:
+                if self._source_passthrough_config is not None:
+                    return self._ensure_passthrough_config().get_quant_method(layer, prefix)
                 return UnquantizedLinearMethod()
             raise ValueError(
                 f"tessera checkpoint declares no wire for Linear {prefix!r} and does not ignore "

@@ -6,6 +6,7 @@ from typing import Any
 
 from ..e4m3_operands import DENSE_F16_DECODER, decoder_matches_platform
 from ..rdna_regdirect_launch import (
+    RDNA_DENSE_A4_BF16_PAIR, RDNA_ROUTED_A4_BF16_PAIR,
     is_rdna_regdirect_decoder, RDNA_DENSE_A4_PAIR, RDNA_DENSE_BF16_PAIR, RDNA_DENSE_FP8_PAIR, RDNA_DENSE_FP8_T2_PAIR,
     RDNA_REGDIRECT_A4_MODULE_PREFIX, RDNA_REGDIRECT_BF16_MODULE_PREFIX,
     RDNA_REGDIRECT_E4M3_MODULE_PREFIX, RDNA_ROUTED_A4_PAIR,
@@ -48,13 +49,8 @@ TESSERA_SCHEME_KEY = "family"
 #: ``cached_unit`` read without importing this plugin layer.
 #: The expert groups live there too: ``expert_classes`` reads them below this layer.
 from ..structure import (  # noqa: E402,F401
-    MOE_GROUP_ROLES, MOE_GROUP_SHARDS, MOE_GROUPS, STRUCTURE_DENSE, STRUCTURE_ROUTED_MOE, STRUCTURES)
+    MOE_GROUP_ROLES, MOE_GROUP_SHARDS, MOE_GROUPS, MOE_SHARD_PROJECTIONS, STRUCTURE_DENSE, STRUCTURE_ROUTED_MOE, STRUCTURES)
 
-#: The canonical wire role for each runtime shard. Source checkpoints may
-#: spell their tensors with either vocabulary, but wire roles are descriptive.
-#: The exporter and sidecar reader share this table so a self-consistent pair
-#: of sidecar and blobs cannot reinterpret the runtime's gate/up row order.
-MOE_SHARD_PROJECTIONS = {"w1": "gate_proj", "w3": "up_proj", "w2": "down_proj"}
 MOE_GROUP_PROJECTIONS = {
     group: tuple(MOE_SHARD_PROJECTIONS[shard] for shard in shards)
     for group, shards in MOE_GROUP_SHARDS.items()
@@ -404,9 +400,10 @@ def dense_lane_shape_reason(symbol: str, rows: int, columns: int) -> str | None:
         return fused_dense_shape_reason(rows, columns)
     if symbol in (FUSED_WINDOW_DENSE_E2M1_SYMBOL, DENSE_WINDOW_NVFP4_T2[0]):
         return e2m1_shape_reason(rows, columns)
-    if symbol in (RDNA_DENSE_BF16_PAIR[0], RDNA_DENSE_FP8_PAIR[0],
-                  RDNA_DENSE_FP8_T2_PAIR[0], RDNA_DENSE_A4_PAIR[0]):
-        return rdna_shape_reason(rows, columns, paired=symbol == RDNA_DENSE_A4_PAIR[0])
+    if symbol in (RDNA_DENSE_A4_PAIR[0], RDNA_DENSE_A4_BF16_PAIR[0]):
+        return rdna_shape_reason(rows, columns, paired=True)
+    if symbol in (RDNA_DENSE_BF16_PAIR[0], RDNA_DENSE_FP8_PAIR[0], RDNA_DENSE_FP8_T2_PAIR[0]):
+        return rdna_shape_reason(rows, columns)
     return f"no dense geometry rule for {symbol!r}"
 
 
@@ -523,6 +520,10 @@ ROUTE_LAUNCHES: dict[str, tuple[dict, ...]] = {
         _rdna_launch(RDNA_DENSE_A4_PAIR, NVFP4_ACTIVATION_CONTRACT, STRUCTURE_DENSE, _ALL_MODES,
                      RDNA_REGDIRECT_A4_MODULE_PREFIX),
         _rdna_launch(RDNA_ROUTED_A4_PAIR, NVFP4_ACTIVATION_CONTRACT, STRUCTURE_ROUTED_MOE, ("resident",),
+                     RDNA_REGDIRECT_A4_MODULE_PREFIX),
+        _rdna_launch(RDNA_DENSE_A4_BF16_PAIR, BF16_ACTIVATION_CONTRACT, STRUCTURE_DENSE, _ALL_MODES,
+                     RDNA_REGDIRECT_A4_MODULE_PREFIX),
+        _rdna_launch(RDNA_ROUTED_A4_BF16_PAIR, BF16_ACTIVATION_CONTRACT, STRUCTURE_ROUTED_MOE, ("resident",),
                      RDNA_REGDIRECT_A4_MODULE_PREFIX),
     ),
     # The dense half is TWO launches since contract v43: ``fp8_route.apply``
@@ -723,9 +724,11 @@ ROUTE_LAUNCHES: dict[str, tuple[dict, ...]] = {
 #: receipts match on platform, so a gfx1151 cell naming one is still refused.
 #:
 # v68 scopes BF16 dense and class receipts to TP1, IMG-N and the named rungs.
+# RDNA A4 W4A16 pairs (tessera#3131) stay experimental until a served census adds contract cells.
 EXPERIMENTAL_LAUNCHES: frozenset = frozenset({
     DENSE_WINDOW_NVFP4_T2, ROUTED_WINDOW_NVFP4_T2, DENSE_WINDOW_FP8_T2, DENSE_WINDOW_FP8_E4M3MMA_T2,
     REGDIRECT_T2_PAIR, DENSE_WINDOW_FP8_F16,
+    RDNA_DENSE_A4_BF16_PAIR, RDNA_ROUTED_A4_BF16_PAIR,
     (DECODE_ONCE_DENSE_SYMBOL, _DECODER_NATIVE_WINDOW_DECODE_ONCE_E4M3),
     (WINDOW_GEMM_SYMBOL, _DECODER_NATIVE_WINDOW_GEMM_BF16),
     (FUSED_WINDOW_DENSE_SYMBOL, _DECODER_NATIVE_FUSED_WINDOW_DENSE_BF16),

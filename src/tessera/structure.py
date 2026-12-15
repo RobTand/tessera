@@ -6,6 +6,8 @@ Historical producer packages keep that import boundary.
 """
 from __future__ import annotations
 
+from .source_descriptor import DEFAULT_LAYOUT
+
 STRUCTURE_DENSE = "dense"
 STRUCTURE_ROUTED_MOE = "routed_moe"
 STRUCTURES = (STRUCTURE_DENSE, STRUCTURE_ROUTED_MOE)
@@ -28,6 +30,12 @@ MOE_GROUP_SHARDS: dict[str, tuple[str, ...]] = {"w13": ("w1", "w3"), "w2": ("w2"
 #: runtime loads into it.
 MOE_GROUP_ROLES: dict[str, int] = {g: len(s) for g, s in MOE_GROUP_SHARDS.items()}
 
+#: The canonical wire role for each runtime shard. Source checkpoints may
+#: spell their tensors with either vocabulary, but wire roles are descriptive.
+#: The exporter and sidecar reader share this table so a self-consistent pair
+#: of sidecar and blobs cannot reinterpret the runtime's gate/up row order.
+MOE_SHARD_PROJECTIONS = {"w1": "gate_proj", "w3": "up_proj", "w2": "down_proj"}
+
 ROUTED_UNIT_ASSIGNMENT = {
     "schema": "tessera.routed-unit-assignment.v1",
     "plannable_unit": "expert_projection",
@@ -37,9 +45,9 @@ ROUTED_UNIT_ASSIGNMENT = {
 }
 
 STRUCTURE_TIED_VOCAB = "tied_vocab"
-VOCAB_OWNER = "model.embed_tokens"
-EMBEDDING_OWNERS = (VOCAB_OWNER, "model.language_model.embed_tokens", "language_model.model.embed_tokens")
-EMBEDDING_WEIGHTS = tuple(owner + ".weight" for owner in EMBEDDING_OWNERS)
+EMBEDDING_WEIGHTS = DEFAULT_LAYOUT.embedding_weights
+EMBEDDING_OWNERS = tuple(name.removesuffix(".weight") for name in EMBEDDING_WEIGHTS)
+VOCAB_OWNER = EMBEDDING_OWNERS[0]
 
 
 # Column-parallel layers cut output rows. Row-parallel layers cut input columns.

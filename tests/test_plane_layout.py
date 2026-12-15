@@ -21,7 +21,7 @@ from pathlib import Path
 import pytest
 
 from artifact_fixtures import ALPHABET_BLOB, DESCENDANT_BLOB, make_artifact
-from tessera.container import SCHEMA_MINOR, SCHEMA_MINORS_READ, SHARED_ALPHABET_SCHEMA_MINOR, parse, serialize
+from tessera.container import SCHEMA_MINOR, SCHEMA_MINORS_READ, SCALE_GRID_SCHEMA_MINOR, parse, serialize
 from tessera.errors import GrammarError, ManifestError, PlaneLayoutError, TesseraError
 from tessera.grammar import (
     bresenham_rate_schedule,
@@ -367,10 +367,8 @@ def test_the_header_minor_is_the_layout():
     manifest, region, blob = make_artifact()
     assert manifest.layout is PlaneLayout.LADDER
     assert manifest.schema_minor == SCHEMA_MINOR == 7
-    # Minors 8 (the MX scale plane) and 9 (a shared WINDOW table) are opt-in
-    # over this same LADDER layout, so the readable range runs past the minor
-    # every recipe writes, to the last opt-in one.
-    assert blob[10] == 7 and tuple(SCHEMA_MINORS_READ) == tuple(range(SHARED_ALPHABET_SCHEMA_MINOR + 1))
+    # Minors 8 through 10 keep the LADDER layout.
+    assert blob[10] == 7 and tuple(SCHEMA_MINORS_READ) == tuple(range(SCALE_GRID_SCHEMA_MINOR + 1))
     assert parse(blob).manifest.layout is PlaneLayout.LADDER
     assert parse(blob).manifest.plane_order is CANONICAL_PLANE_ORDER
     with pytest.raises(ManifestError, match="LADDER plane layout; needs minor 7"):

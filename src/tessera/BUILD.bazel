@@ -24,6 +24,7 @@ ts_py_library(
     ],
     deps = [
         ":__init__",
+        ":_rust_library",
         ":alphabet",
     ],
 )
@@ -98,9 +99,20 @@ ts_py_library(
 )
 
 ts_py_library(
+    name = "_rust_library",
+    srcs = [
+        "_rust_library.py",
+    ],
+)
+
+ts_py_library(
     name = "activation_operators",
     srcs = [
         "activation_operators.py",
+    ],
+    deps = [
+        ":__init__",
+        ":platform_token",
     ],
 )
 
@@ -129,6 +141,7 @@ ts_py_library(
     ],
     deps = [
         ":__init__",
+        ":e2m1_values",
         ":errors",
         ":grammar",
     ],
@@ -138,6 +151,10 @@ ts_py_library(
     name = "arithmetic_models",
     srcs = [
         "arithmetic_models.py",
+    ],
+    deps = [
+        ":__init__",
+        ":platform_token",
     ],
 )
 
@@ -355,6 +372,13 @@ ts_py_library(
 )
 
 ts_py_library(
+    name = "e2m1_scale_groups",
+    srcs = [
+        "e2m1_scale_groups.py",
+    ],
+)
+
+ts_py_library(
     name = "e2m1_scales",
     srcs = [
         "e2m1_scales.py",
@@ -362,6 +386,13 @@ ts_py_library(
     deps = [
         ":__init__",
         ":errors",
+    ],
+)
+
+ts_py_library(
+    name = "e2m1_values",
+    srcs = [
+        "e2m1_values.py",
     ],
 )
 
@@ -507,8 +538,20 @@ ts_py_library(
     ],
     deps = [
         ":__init__",
+        ":e2m1_scale_groups",
         ":grammar",
         ":structure",
+    ],
+)
+
+ts_py_library(
+    name = "expert_parallel",
+    srcs = [
+        "expert_parallel.py",
+    ],
+    deps = [
+        ":__init__",
+        ":expert_classes",
     ],
 )
 
@@ -523,6 +566,8 @@ ts_py_library(
         ":alphabet",
         ":checkpoint_identity",
         ":container",
+        ":decode",
+        ":encode",
         ":encoder_identity",
         ":errors",
         ":hessian_capture",
@@ -552,11 +597,13 @@ ts_py_library(
         ":checkpoint_identity",
         ":container",
         ":control",
+        ":e2m1_scale_groups",
         ":e2m1_scales",
         ":embedding_export",
         ":encoder_identity",
         ":errors",
         ":expert_classes",
+        ":expert_parallel",
         ":export",
         ":fragment_geometry",
         ":fused",
@@ -581,6 +628,7 @@ ts_py_library(
         ":shared_alphabet",
         ":shared_candidate",
         ":slicing",
+        ":source_descriptor",
         ":source_digest_cache",
         ":source_profiles",
         ":stock",
@@ -590,6 +638,7 @@ ts_py_library(
         ":unit_codec",
         ":window_geometry",
         ":window_layout",
+        ":wire_recipes",
     ],
 )
 
@@ -1051,6 +1100,7 @@ ts_py_library(
     deps = [
         ":__init__",
         ":activation_operators",
+        ":source_descriptor",
         ":structure",
     ],
 )
@@ -1252,6 +1302,7 @@ ts_py_library(
     ],
     deps = [
         ":__init__",
+        ":e2m1_scale_groups",
         ":errors",
         ":expert_classes",
         ":kernel_window_gemv",
@@ -1271,6 +1322,10 @@ ts_py_library(
     srcs = [
         "native_wire.py",
     ],
+    deps = [
+        ":__init__",
+        ":_rust_library",
+    ],
 )
 
 ts_py_library(
@@ -1284,6 +1339,13 @@ ts_py_library(
         ":errors",
         ":exact",
         ":grammar",
+    ],
+)
+
+ts_py_library(
+    name = "platform_token",
+    srcs = [
+        "platform_token.py",
     ],
 )
 
@@ -1361,6 +1423,7 @@ ts_py_library(
     ],
     deps = [
         ":__init__",
+        ":e2m1_scale_groups",
         ":errors",
         ":kernel_window_gemv",
         ":rdna_fragment_wire",
@@ -1623,6 +1686,7 @@ ts_py_library(
     ],
     deps = [
         ":__init__",
+        ":e2m1_scale_groups",
         ":e4m3_operands",
         ":errors",
         ":expert_classes",
@@ -1652,6 +1716,7 @@ ts_py_library(
     ],
     deps = [
         ":__init__",
+        ":e2m1_scale_groups",
         ":e2m1_scales",
         ":errors",
         ":expert_classes",
@@ -1985,9 +2050,11 @@ ts_py_library(
     ],
     deps = [
         ":__init__",
+        ":activation_operators",
         ":e4m3_operands",
         ":metadata",
         ":serving/__init__",
+        ":serving/backend",
         ":serving/compile_identity",
         ":serving/contract",
         ":serving/embedding",
@@ -2067,6 +2134,7 @@ ts_py_library(
         ":serving/activation_attestation",
         ":serving/dispatch_spec",
         ":serving/ext",
+        ":source_descriptor",
         ":structure",
     ],
 )
@@ -2374,6 +2442,7 @@ ts_py_library(
         ":decode",
         ":errors",
         ":expert_classes",
+        ":expert_parallel",
         ":fragment_geometry",
         ":grammar",
         ":kernel_window_gemv",
@@ -2503,8 +2572,6 @@ ts_py_library(
         ":expert_classes",
         ":moe_layout",
         ":native_window_moe",
-        ":rdna_quant",
-        ":rdna_regdirect_a4",
         ":routed_fused_e2m1",
         ":serving/__init__",
         ":serving/backend",
@@ -2514,7 +2581,6 @@ ts_py_library(
         ":serving/native_ops",
         ":serving/padding_mask",
         ":serving/rdna_a4_dispatch",
-        ":serving/rdna_routing",
         ":serving/rdna_target",
         ":serving/residency",
         ":serving/scheme",
@@ -2547,10 +2613,9 @@ ts_py_library(
     deps = [
         ":__init__",
         ":compact_prep",
+        ":e2m1_scale_groups",
         ":kernel_a4",
         ":kernel_buffers",
-        ":rdna_quant",
-        ":rdna_regdirect_a4",
         ":routed_fused_e2m1",
         ":serving/__init__",
         ":serving/contract",
@@ -2690,6 +2755,7 @@ ts_py_library(
     deps = [
         ":__init__",
         ":compact_prep",
+        ":e2m1_scale_groups",
         ":errors",
         ":kernel_window_gemv",
         ":rdna_regdirect_launch",
@@ -2754,6 +2820,7 @@ ts_py_library(
     deps = [
         ":__init__",
         ":activation_operators",
+        ":e2m1_scale_groups",
         ":errors",
         ":expert_classes",
         ":fused",
@@ -2858,6 +2925,21 @@ ts_py_library(
 )
 
 ts_py_library(
+    name = "serving/table_tier_offload",
+    srcs = [
+        "serving/table_tier_offload.py",
+    ],
+    deps = [
+        ":__init__",
+        ":serving/__init__",
+        ":serving/host_topology",
+        ":serving/rdma_numa",
+        ":serving/tier_store",
+        ":tensor_storage",
+    ],
+)
+
+ts_py_library(
     name = "serving/telemetry",
     srcs = [
         "serving/telemetry.py",
@@ -2888,6 +2970,7 @@ ts_py_library(
         ":alphabet",
         ":checkpoint_files",
         ":compact_prep",
+        ":e2m1_scale_groups",
         ":lane_planes",
         ":metadata",
         ":rdna_quant",
@@ -2955,6 +3038,10 @@ ts_py_library(
     srcs = [
         "serving/weights_mapper.py",
     ],
+    deps = [
+        ":__init__",
+        ":source_descriptor",
+    ],
 )
 
 ts_py_library(
@@ -2981,9 +3068,11 @@ ts_py_library(
     ],
     deps = [
         ":__init__",
+        ":activation_operators",
         ":checkpoint_files",
         ":checkpoint_identity",
         ":container",
+        ":e2m1_scale_groups",
         ":e2m1_scales",
         ":embedding_layout",
         ":errors",
@@ -3003,6 +3092,7 @@ ts_py_library(
         ":shard_geometry",
         ":shared_alphabet",
         ":shared_candidate",
+        ":source_descriptor",
         ":structure",
         ":unit_codec",
         ":vocab_geometry",
@@ -3018,6 +3108,7 @@ ts_py_library(
     deps = [
         ":__init__",
         ":alphabet",
+        ":e2m1_scale_groups",
         ":errors",
         ":export",
         ":metadata",
@@ -3103,6 +3194,17 @@ ts_py_library(
 )
 
 ts_py_library(
+    name = "source_descriptor",
+    srcs = [
+        "source_descriptor.py",
+    ],
+    deps = [
+        ":__init__",
+        ":e2m1_values",
+    ],
+)
+
+ts_py_library(
     name = "source_digest_cache",
     srcs = [
         "source_digest_cache.py",
@@ -3142,6 +3244,10 @@ ts_py_library(
     name = "structure",
     srcs = [
         "structure.py",
+    ],
+    deps = [
+        ":__init__",
+        ":source_descriptor",
     ],
 )
 
@@ -3419,6 +3525,7 @@ ts_py_library(
     ],
     deps = [
         ":__init__",
+        ":e2m1_scale_groups",
         ":errors",
         ":kernel_buffers",
         ":kernel_window_gemv",
