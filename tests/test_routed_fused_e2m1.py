@@ -1631,7 +1631,7 @@ def test_live_native_scale_planes(shift, routed):
     scales = lut.view(torch.float8_e4m3fn).float()
     weight = scales[(rows + (j[:, None] >> shift)) % 16]
     want = weight * (48 + j).byte().view(torch.float8_e4m3fn).float()[:, None]
-    modes = ((2, want[:, None, :]), (1, want.repeat(1, 2)[:, None, :])) if routed else ((None, want),)
+    modes = ((2, want), (1, want.repeat(1, 2)[:, None, :])) if routed else ((None, want),)
     for mode, expected in modes:
         if mode is not None:
             a["mode"] = mode
