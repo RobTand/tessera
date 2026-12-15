@@ -22,9 +22,9 @@ if __package__:
     from . import DISTRIBUTION
     from .checkpoint_identity import (  # noqa: F401 -- this module's public names before #1588
         OUTPUT_PART_SCHEMA, SOURCE_PART_SCHEMA, SOURCE_ROSTER_FIELDS, SourceSnapshot, _HashAhead, _leaf,
-        output_part_identity, output_part_stamp, prove_source_part, read_serving_manifest,
+        file_size, output_part_identity, output_part_stamp, prove_source_part, read_serving_manifest,
         require_json, sha256_file, sha256_files, source_identity, source_inventory,
-        source_part_identity, source_roster_identity, tensor_names, unique_json_pairs,
+        source_part_identity, source_roster_identity, stamps_sha256, tensor_names, unique_json_pairs,
         write_serving_manifest)
     from .resident_pricing import (
         DENSE_BF16_RATE_MAX, DENSE_FUSED_LIBRARIES, DENSE_NATIVE_LANES, DenseLaneError, DenseLibraryError,
@@ -1036,12 +1036,40 @@ def _require_part_carriers(part, manifest):
             raise ValueError(f"partition {rank}: encode_batch disagrees with integer sealed export identity")
 
 
+def _part_digests(rank, part, release) -> bool:
+    """Whether a part binds its shards by sha256 (``True``) or by size (tessera#3157).
+
+    The part's sealed ``verify_digests`` option decides -- a part written
+    before the option binds by sha256 -- and its source stamp and its output
+    field must say the same. A ``release`` (``verify_digests=True`` on the
+    merge) refuses a part bound by size.
+    """
+    sealed = part["identity"]["options"].get("verify_digests", True)
+    if type(sealed) is not bool:
+        raise ValueError(f"partition {rank}: verify_digests must be a boolean")
+    field = "output_sha256" if sealed else "output_sizes"
+    carried = sorted({"output_sha256", "output_sizes"} & part.keys())
+    if carried != [field]:
+        raise ValueError(f"partition {rank}: a part sealed with verify_digests={sealed} carries "
+                         f"{carried}; it needs exactly {field}")
+    stamp = part["identity"].get("source")
+    if not isinstance(stamp, dict) or stamps_sha256(stamp) != sealed:
+        raise ValueError(f"partition {rank}: its source stamp does not bind shards the way "
+                         f"its seal (verify_digests={sealed}) does")
+    if release and not sealed:
+        raise ValueError(f"partition {rank}: binds its shards by size; a release needs sha256 "
+                         "parts, re-export with --verify-digests")
+    return sealed
+
+
 def validate_serving_part(path, source, *, partition=None, producer=None, encode_batch=None,
-                          source_digest_cache=None):
+                          source_digest_cache=None, verify_digests=False):
     """Prove one completed part with the same contents owner as assembly.
 
     Source inventory/config/auxiliary coverage is whole; only the owned input
-    shards need body hashes. A reused digest is exposed in source_proof.
+    shards need body hashes, or sizes for a part bound by size. A reused
+    digest is exposed in source_proof. ``verify_digests`` refuses a part bound
+    by size (:func:`_part_digests`).
     """
     path, source = Path(path), Path(source)
     manifest = read_serving_manifest(path / "tessera_serving_manifest.json")
@@ -1056,15 +1084,17 @@ def validate_serving_part(path, source, *, partition=None, producer=None, encode
         raise ValueError("manifest producer receipt differs from fresh authentication")
     if encode_batch is not None and manifest.get("encode_batch") != encode_batch:
         raise ValueError("manifest encode_batch differs from requested batch")
+    digests = _part_digests(rank, part, verify_digests)
     stamped_files = part["identity"]["source"]["files"]
-    whole = source_part_identity(source, stamped_files, digest_cache=source_digest_cache)
+    whole = source_part_identity(source, stamped_files, digest_cache=source_digest_cache,
+                                 verify_digests=digests)
     prove_source_part(part["identity"]["source"], whole, f"partition {rank}")
     index = read_serving_manifest(path / "model.safetensors.index.json")
     config = read_serving_manifest(path / "tessera_part_config.json")
     source_config = read_serving_manifest(source / "config.json")
     source_config.pop("quantization_config", None)
-    _prove_part_contents(rank, count, path, part, manifest, index, whole, source, source_config, sha256_file,
-                         config=config)
+    _prove_part_contents(rank, count, path, part, manifest, index, whole, source, source_config,
+                         sha256_file if digests else None, config=config)
     return {"manifest_sha256": sha256_file(path / "tessera_serving_manifest.json"),
             "source_proof": source_digest_cache.receipt() if source_digest_cache is not None else None}
 
@@ -1227,7 +1257,13 @@ def _prove_head_container(shard, scheme, module, target, source_shard, source_na
 
 
 def _prove_part_contents(rank, count, path, part, manifest, index, whole, source, source_config, hash_file, *, config):
-    """The single-part ownership and written-payload proof used by assembly."""
+    """The single-part ownership and written-payload proof used by assembly.
+
+    ``hash_file`` proves each output shard against ``output_sha256``; ``None``
+    proves a part bound by size against ``output_sizes`` instead, with no
+    payload read: a regular file of the exact size, whose header names the
+    tensors the index names (tessera#3157).
+    """
     from .serving_plan import SERVING_PLAN_SCHEMA
 
     _require_part_carriers(part, manifest)
@@ -1290,15 +1326,16 @@ def _prove_part_contents(rank, count, path, part, manifest, index, whole, source
     if SIDECAR_NAME in files:
         raise ValueError(f"partition {rank}: the index names {SIDECAR_NAME} as a weight shard; "
                          "that file name is reserved for the part's shared WINDOW tables")
-    if files != set(part["output_sha256"]):
-        raise ValueError(f"partition {rank}: output sha256 coverage disagrees with index")
+    mode, stamped = ("sha256", part["output_sha256"]) if hash_file else ("size", part["output_sizes"])
+    if files != set(stamped):
+        raise ValueError(f"partition {rank}: output {mode} coverage disagrees with index")
 
     actual, payloads = {}, []
     for filename in sorted(files):
         filename = _leaf(filename)
         payload = path / filename
-        if hash_file(payload) != part["output_sha256"][filename]:
-            raise ValueError(f"partition {rank}: output sha256 mismatch: {filename}")
+        if (hash_file or file_size)(payload) != stamped[filename]:
+            raise ValueError(f"partition {rank}: output {mode} mismatch: {filename}")
         for name in tensor_names(payload):
             if name in actual:
                 raise ValueError(f"tensor appears in two files: {name}")
@@ -1563,7 +1600,7 @@ def checkpoint_shared_tables(label, path: Path, manifest, referenced) -> tuple:
 
 
 def merge_serving_parts(paths, out: Path, source: Path, *, move=False,
-                        source_digest_cache=None) -> dict:
+                        source_digest_cache=None, verify_digests=False) -> dict:
     """Prove identities, ownership and written tensor coverage before publishing.
 
     ``source_digest_cache`` (a :class:`tessera.source_digest_cache.SourceDigestCache`)
@@ -1571,7 +1608,9 @@ def merge_serving_parts(paths, out: Path, source: Path, *, move=False,
     re-reading every shard; the merged manifest then records ``source_proof``
     with the receipt, whose ``mode`` is ``stat-bound`` when any digest was
     reused. Without it the pass hashes every shard and no ``source_proof`` is
-    written. Output shards are always hashed.
+    written. A part bound by sha256 has every output shard hashed; parts
+    bound by size (tessera#3157) are proved by size, source and output alike,
+    with no payload read, and ``verify_digests`` -- a release -- refuses them.
     """
     from .container import SCALE_GRID_SCHEMA_MINOR, SHARED_ALPHABET_SCHEMA_MINOR
     from .shared_alphabet import SIDECAR_NAME, checkpoint_sidecar
@@ -1604,8 +1643,10 @@ def merge_serving_parts(paths, out: Path, source: Path, *, move=False,
     shared_identity = shared(identity)
     if any(not _same_json(shared(row[2]["identity"]), shared_identity) for row in loaded[1:]):
         raise ValueError("serving partition identity mismatch (plan, encoder or runtime)")
+    # Equal identities seal one digest mode; each part's fields must carry it.
+    digests = [_part_digests(rank, part, verify_digests) for rank, _path, part, *_ in loaded][0]
     # The one pass over the whole source; every part's stamp is held to it.
-    whole = source_part_identity(source, digest_cache=source_digest_cache)
+    whole = source_part_identity(source, digest_cache=source_digest_cache, verify_digests=digests)
     for rank, path, part, *_ in loaded:
         prove_source_part(part["identity"].get("source"), whole, f"partition {rank}")
     expected_source = set(whole["tensors"])
@@ -1628,10 +1669,11 @@ def merge_serving_parts(paths, out: Path, source: Path, *, move=False,
     # Every part's output shards hash ahead on a bounded pool (tessera#499);
     # each digest is still taken, and each refusal raised, where the serial
     # loop hashed that file, so a refusal names the file it named before.
-    with _HashAhead(_output_payloads(loaded)) as hashed:
+    with _HashAhead(_output_payloads(loaded) if digests else ()) as hashed:
         for rank, path, part, manifest, config, index in loaded:
             owned, local_map, payloads, research_execution, part_tables = _prove_part_contents(
-                rank, count, path, part, manifest, index, whole, source, source_config, hashed.sha256, config=config)
+                rank, count, path, part, manifest, index, whole, source, source_config,
+                hashed.sha256 if digests else None, config=config)
             # A digest key names its bytes, so two parts that share a table agree on it.
             tables.update(part_tables)
             if not _same_json(manifest.get("plan_schema"), plan_schema):
@@ -1697,8 +1739,8 @@ def merge_serving_parts(paths, out: Path, source: Path, *, move=False,
         # A partial observation is not a histogram of the whole merged run.
         manifest.pop("encode_batch_observed", None)
     manifest["modules"] = modules
-    manifest["merged_from"] = [{"index": r[0], "path": str(r[1]),
-                                 "output_sha256": r[2]["output_sha256"]} for r in loaded]
+    field = "output_sha256" if digests else "output_sizes"
+    manifest["merged_from"] = [{"index": r[0], "path": str(r[1]), field: r[2][field]} for r in loaded]
     # The published artifact records the whole source this merge proved, not
     # part 0's subset.
     manifest["export_identity"] = {**identity, "source": whole}
