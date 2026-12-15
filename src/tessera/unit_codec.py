@@ -52,6 +52,8 @@ from .manifest import (
     TerminalRecord,
     check_scale_plane_shape,
     lut_span,
+    require_mx_scale_group_k,
+    scale_block_columns,
     scale_plane_terminal_flags,
 )
 from .planes import NORMATIVE_ELEMENT_BITS, PlaneKind, PlaneLayout
@@ -257,6 +259,10 @@ def encoder_profile_id(
         parts.append(f"trellis:span={span}")
     if ScalePlaneKind(scale_plane) is not ScalePlaneKind.S6B:
         parts.append(f"scale:{ScalePlaneKind(scale_plane).name.lower()}")
+    if ScalePlaneKind(scale_plane) is ScalePlaneKind.MX and scale_group_k is not None:
+        # The original minor-8 profile already implies K32.
+        if require_mx_scale_group_k(scale_group_k) != GROUP_WEIGHTS:
+            parts.append(f"mx:K={scale_group_k}")
     if channel_sigma is not None:
         parts.append(f"reach:channel_sigma={float(channel_sigma)!r}")
     if scale_grid is not None:
@@ -498,6 +504,8 @@ def prepare_unit(
     # the wire's, and a 48-column S6b unit wrote, parsed and decoded while
     # ``slicing._slice_block_plane`` refused every cut of it including the
     # identity slice (tessera#260).  Same function, same words, one rule.
+    if plane_kind is ScalePlaneKind.MX:
+        require_mx_scale_group_k(unit.group)
     if plane_kind in (ScalePlaneKind.S6B, ScalePlaneKind.MX):
         require_scale_groups(cols, int(unit.group))
     if plane_kind is ScalePlaneKind.LUT:
@@ -524,11 +532,6 @@ def prepare_unit(
         from .alphabet import require_mx_grid
 
         require_mx_grid(grid, purpose="writing an MX scale plane")
-        if int(unit.group) != GROUP_WEIGHTS:
-            raise GrammarError(
-                f"an MX scale plane is one E8M0 word per {GROUP_WEIGHTS} weights "
-                f"(OCP K32); the unit declares group {int(unit.group)}"
-            )
         if unit.diagonals is not None:
             raise GrammarError("an MX scale plane cannot carry segment 2a diagonals")
         if unit.scale_refine.numel():
@@ -751,7 +754,8 @@ def prepare_unit(
             encoder_profile_id=encoder_profile_id(
                 code, rates, grid, span, plane_kind, body, window_bits,
                 seed, wsigma, csigma, scale_grid=scale_grid,
-                scale_group_k=geometry.half_weights, body_recipe=body_recipe,
+                scale_group_k=scale_block_columns(plane_kind, geometry.group_weights, geometry.half_weights),
+                body_recipe=body_recipe,
             ),
             branch=BranchIdentity(
                 unit_id=unit_id,
@@ -963,6 +967,8 @@ def _resolve_tcq_profile(manifest: Manifest, memo: "dict | None" = None) -> "tup
     """
     span = manifest.span
     plane = manifest.scale_plane
+    g = manifest.geometry
+    k = scale_block_columns(plane.kind, g.group_weights, g.half_weights)
     body, window_bits = manifest.body, manifest.window_bits
     seed, wsigma, csigma = _reach_attrs(manifest)
     rates = manifest.rates
@@ -971,7 +977,7 @@ def _resolve_tcq_profile(manifest: Manifest, memo: "dict | None" = None) -> "tup
         if table is not None:
             key = (manifest.encoder_profile_id, span, plane.kind.name,
                    body.name, window_bits, seed, wsigma, csigma,
-                   len(rates), hash(rates))
+                   k, len(rates), hash(rates))
             stored = table.get(key)
             if stored is not None and stored[1] == rates:
                 return stored[0]
@@ -980,7 +986,7 @@ def _resolve_tcq_profile(manifest: Manifest, memo: "dict | None" = None) -> "tup
         for known in SERIALISABLE_GRIDS.values():
             if encoder_profile_id(
                 candidate, manifest.rates, known, span, plane.kind, body,
-                window_bits, seed, wsigma, csigma,
+                window_bits, seed, wsigma, csigma, scale_group_k=k,
             ) == manifest.encoder_profile_id:
                 code, grid = candidate, known
                 break
@@ -989,7 +995,7 @@ def _resolve_tcq_profile(manifest: Manifest, memo: "dict | None" = None) -> "tup
     if code is not None and memo is not None:
         table = memo.setdefault("__tcq_profile", {})
         table[(manifest.encoder_profile_id, span, plane.kind.name, body.name,
-               window_bits, seed, wsigma, csigma, len(rates), hash(rates))] = (
+               window_bits, seed, wsigma, csigma, k, len(rates), hash(rates))] = (
             (code, grid), rates)
     if code is None:
         raise GrammarError(
@@ -1020,6 +1026,8 @@ def _resolve_window_grid(
     """
     span = manifest.span
     plane = manifest.scale_plane
+    g = manifest.geometry
+    k = scale_block_columns(plane.kind, g.group_weights, g.half_weights)
     body, window_bits = manifest.body, manifest.window_bits
     seed, wsigma, csigma = _reach_attrs(manifest)
     rates = manifest.rates
@@ -1027,7 +1035,7 @@ def _resolve_window_grid(
     if memo is not None:
         key = (manifest.encoder_profile_id, span, plane.kind.name,
                body.name, window_bits, seed, wsigma, csigma,
-               manifest.scale_grid, manifest.geometry.half_weights, manifest.body_recipe,
+               manifest.scale_grid, k, manifest.body_recipe,
                len(rates), hash(rates))
         table = memo.get("__window_grid")
         if table is not None:
@@ -1041,7 +1049,7 @@ def _resolve_window_grid(
         if encoder_profile_id(
             None, rates, known, span, plane.kind, body, window_bits,
             seed, wsigma, csigma, scale_grid=manifest.scale_grid,
-            scale_group_k=manifest.geometry.half_weights, body_recipe=manifest.body_recipe,
+            scale_group_k=k, body_recipe=manifest.body_recipe,
         ) == manifest.encoder_profile_id:
             grid = known
             break

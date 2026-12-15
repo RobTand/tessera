@@ -201,10 +201,16 @@ def test_calculator_validates_the_wire_geometry():
         rate = terminal_rate(512, 256, 768, group_weights=group, half_weights=half,
                              with_scale_base=False, with_scale_refine=True)
         assert rate == 2 + 4 / half
-    for group, half in ((64, 16), (32, 64), (16, 16), (32, 8), (32., 32), (32, 16.),
-                        (64, 128), (128, 64), (32, 128), (256, 128), (512, 512)):
+    for group, half in ((64, 16), (128, 64), (256, 128)):
+        assert terminal_rate(512, 256, 1024, group_weights=group, half_weights=half) == 2 + 8 / group
+        with pytest.raises(ValueError, match="group|half"):
+            terminal_rate(512, 256, 1024, group_weights=group, half_weights=half,
+                          with_scale_base=False, with_scale_refine=True)
+    for group, half in ((32, 64), (16, 16), (32, 8), (32., 32), (32, 16.), (64, 128), (32, 128), (512, 512)):
         with pytest.raises(ValueError, match="group|half"):
             terminal_rate(512, 256, 1024, group_weights=group, half_weights=half)
+    with pytest.raises(ValueError, match="columns"):
+        terminal_rate(512, 256, 192, group_weights=128)
 
 
 def test_invalid_scale_width_and_partial_groups_refuse():

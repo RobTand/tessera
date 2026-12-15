@@ -2086,8 +2086,10 @@ ts_py_library(
         "//experiments:audit_byte_baseline",
         "//src/tessera:__init__",
         "//src/tessera:alphabet",
+        "//src/tessera:calculator",
         "//src/tessera:compact_prep",
         "//src/tessera:container",
+        "//src/tessera:decode",
         "//src/tessera:e4m3_operands",
         "//src/tessera:embedding_export",
         "//src/tessera:encode",
@@ -3501,6 +3503,7 @@ ts_py_library(
         "test_multi_term_nvfp4.py",
         "test_multi_term_nvfp4_cuda.py",
         "test_mx_plane.py",
+        "test_mx_scale_groups.py",
         "test_native_a4_loader_staging.py",
         "test_native_a4_serving.py",
         "test_native_census_plan.py",
@@ -11995,6 +11998,7 @@ ts_py_library(
         "test_multi_term_nvfp4.py",
         "test_multi_term_nvfp4_cuda.py",
         "test_mx_plane.py",
+        "test_mx_scale_groups.py",
         "test_native_a4_loader_staging.py",
         "test_native_a4_serving.py",
         "test_native_census_plan.py",
@@ -15323,6 +15327,57 @@ ts_py_library(
         "//src/tessera:stock",
         "//src/tessera:unit_artifact",
         "//src/tessera:wire",
+    ],
+)
+
+ts_py_test(
+    name = "test_mx_scale_groups",
+    path = "tests/test_mx_scale_groups.py",
+    library = ":test_mx_scale_groups_lib",
+    data = [
+        "//src/tessera:identity.py",
+        "//src/tessera:projection.py",
+    ],
+    lane = "torch",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_test(
+    name = "test_mx_scale_groups.bytes",
+    path = "tests/test_mx_scale_groups.py",
+    library = ":test_mx_scale_groups_lib",
+    data = [
+        "//src/tessera:identity.py",
+        "//src/tessera:projection.py",
+    ],
+    lane = "bytes",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_library(
+    name = "test_mx_scale_groups_lib",
+    srcs = [
+        "test_mx_scale_groups.py",
+    ],
+    deps = [
+        "//src/tessera:__init__",
+        "//src/tessera:alphabet",
+        "//src/tessera:cached_unit",
+        "//src/tessera:decode",
+        "//src/tessera:errors",
+        "//src/tessera:export",
+        "//src/tessera:manifest",
+        "//src/tessera:resident_pricing",
+        "//src/tessera:slicing",
+        "//src/tessera:table_plan",
+        "//src/tessera:unit_codec",
+        "//src/tessera:wire_recipes",
     ],
 )
 

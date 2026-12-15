@@ -1539,3 +1539,26 @@ def test_per_class_scale_plane_storage():
     assert prepare_grouped_window_gemm_from_soa(**uniform).expert_halves is None
     with pytest.raises(GrammarError, match="half"):
         prepare_grouped_window_gemm_from_soa(**dict(uniform, half=32))
+
+
+def test_mx_widths_price_the_materialized_words():
+    from tessera import calculator, container, decode, manifest
+    from tessera.alphabet import E4M3_GRID
+    from tessera.unit_codec import parse_unit_artifact
+
+    w = torch.randn(4, 512, generator=torch.Generator().manual_seed(443))
+    w[:, 256:] *= 64
+    profiles = set()
+    for k in (32, 64, 128, 256):
+        blob = encode_linear(w, grid=E4M3_GRID, q256=1024, scale_group_k=k, window_bits=8).blob
+        parsed = parse_unit_artifact(blob)
+        m = parsed.manifest
+        assert m.schema_minor == 8 and m.geometry.group_weights == k and m.geometry.half_weights == 16
+        profiles.add(m.encoder_profile_id)
+        price = calculator.terminal_rate(1024, 4, 512, cap=8, window_bits=8, group_weights=k)
+        assert price == container.parse(blob).terminal.exact_bpp
+        tile, scales = decode.materialize_mxfp8(parsed.unit, E4M3_GRID, None)
+        assert scales.shape == (4, 512 // k) and scales.dtype == torch.uint8
+        assert torch.equal(decode.mxfp8_dequantize(tile, scales),
+                           decode.reconstruct_unit(parsed.unit, E4M3_GRID, None))
+    assert len(profiles) == len(manifest.MX_SCALE_GROUP_KS)

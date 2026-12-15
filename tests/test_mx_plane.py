@@ -1,6 +1,6 @@
 """Schema minor 8: the OCP MXFP8 scale plane (tessera#443, bullets 1 and 2).
 
-``ScalePlaneKind.MX`` is one E8M0 byte per 32 consecutive columns of one
+The original K32 profile uses one E8M0 byte per 32 consecutive columns of one
 output row on SCALE_BASE and nothing else: no refinement plane, no rank-1
 pair, no global.  A weight is ``e4m3(code) * 2^(E-127)`` in fp32, exactly, on
 the E4M3 grid alone.  These tests hold the two acceptance bullets the plane
@@ -11,8 +11,8 @@ was built against:
     initial plane is chosen by measured error and the refit step is monotone;
     zero blocks take byte 0x00 and nonfinite weights are refused by name;
     boundary blocks never straddle rows; every unsupported combination (grid,
-    diagonals, group, coupled metric, stock tensor, kernel lane, config
-    spelling, served route) is refused where its bytes would be decided.
+    diagonals, group, coupled metric, stock tensor, kernel lane, served route)
+    is refused where its bytes would be decided.
   * **Exact accounting and decoder parity.**  ``priced == written == served``
     across rates, shapes and padding: the plane costs exactly a quarter bit
     per weight before padding, the reported total is the physical byte count,
@@ -492,7 +492,7 @@ def test_unsupported_combinations_are_refused_where_bytes_are_decided():
         encode_unit(w, BF16_GRID, rates16, None, body=WINDOW, window_bits=12, scale_plane=MX)
     with pytest.raises(GrammarError, match="DIAG_SU/DIAG_SV"):
         _mx_unit(w, with_diagonals=True)
-    with pytest.raises(GrammarError, match="K32"):
+    with pytest.raises(GrammarError, match="MX scale_group_k"):
         _mx_unit(w, group=16, half=16)
     with pytest.raises(GrammarError, match="couples"):
         _mx_unit(w, refit_metric=torch.eye(256))
@@ -519,7 +519,7 @@ def test_the_writer_refuses_a_unit_that_is_not_the_plane_it_claims():
         _blob(short, 6 * 256)
     wrong_group = _mx_unit(w)
     wrong_group.group = 16
-    with pytest.raises(GrammarError, match="K32"):
+    with pytest.raises(GrammarError, match="MX scale_group_k"):
         _blob(wrong_group, 6 * 256)
     with_global = _mx_unit(w)
     with_global.scale_global = 2.0
@@ -561,8 +561,8 @@ def test_no_consumer_falls_through_to_another_plane_s_layout():
         materialize_mxfp8(channel, E4M3_GRID, None)
 
 
-def test_the_exporter_writes_the_unit_and_refuses_the_checkpoint():
-    """``encode_linear`` is the opt-in surface; no config can spell the plane."""
+def test_the_exporter_spells_mx_without_enabling_a_serving_route():
+    """The checkpoint config names the plane. The serving contract stays frozen."""
     w = _weights()
     exported = encode_linear(w, grid=E4M3_GRID, q256=6 * 256, scale_plane=MX, scale_refit=1)
     art = parse(exported.blob)
@@ -572,11 +572,9 @@ def test_the_exporter_writes_the_unit_and_refuses_the_checkpoint():
     assert torch.equal(mxfp8_dequantize(tile, scales),
                        reconstruct_unit(parsed.unit, parsed.forests, parsed.code))
     recipe = WireRecipe(body=WINDOW, span=1, scale_plane=MX, window_bits=8)
-    with pytest.raises(GrammarError, match="bullet 6"):
-        recipe.to_config()
+    assert WireRecipe.from_config(recipe.to_config()) == recipe
     table = recipe_table(E4M3_GRID, lambda _grid, _q: recipe)
-    with pytest.raises(GrammarError, match="no spelling for the MX"):
-        _require_config_spellable(table)
+    _require_config_spellable(table)
     from tessera.serving import scheme as S
 
     dense = {"family": S.TESSERA_FP8, "grid": "E4M3", "body": "WINDOW", "plane": "MX",

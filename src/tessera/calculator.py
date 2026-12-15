@@ -29,7 +29,7 @@ from .grammar import (
     root_from_q256,
 )
 from .layout import TerminalSpec, build_plane_extents, build_terminal_extent
-from .manifest import SCALE_GROUP_KS, Geometry, scale_group_weights
+from .manifest import MX_SCALE_GROUP_KS, SCALE_GROUP_KS, Geometry, scale_group_weights
 
 __all__ = [
     "Provenance",
@@ -250,7 +250,12 @@ def terminal_rate(
     expected = scale_group_weights(half_weights)
     if group_weights is None:
         group_weights = expected
-    if type(group_weights) is not int or group_weights != expected:
+    if with_scale_base and not with_scale_refine:
+        if (type(group_weights) is not int or group_weights not in MX_SCALE_GROUP_KS
+                or group_weights % half_weights or columns % group_weights):
+            raise ValueError(f"MX group_weights {group_weights!r} must be in {MX_SCALE_GROUP_KS}, "
+                             f"divide {columns} columns and contain whole {half_weights}-weight halves")
+    elif type(group_weights) is not int or group_weights != expected:
         raise ValueError(f"unsupported (group_weights, half_weights) = ({group_weights!r}, {half_weights!r})")
     if with_scale_refine:
         try:
