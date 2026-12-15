@@ -565,7 +565,7 @@ def test_a_partition_part_stamps_only_the_shards_it_reads(tmp_path, monkeypatch)
         out = tmp_path / f"export{rank}"
         monkeypatch.setattr("sys.argv", ["export", str(source), str(out), "--grid", "E4M3",
             "--q256", "1024", "--layers", "0", "--device", "cpu", "--partition", f"{rank}/2",
-            "--partition-runtime-image", "test/image@sha256:" + "b" * 64])
+            "--partition-runtime-image", "test/image@sha256:" + "b" * 64, "--verify-digests"])
         exporter.main()
         stamp = json.loads((out / "tessera_serving_manifest.json").read_text())[
             "export_partition"]["identity"]["source"]
