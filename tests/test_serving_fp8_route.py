@@ -571,3 +571,77 @@ def test_mx_dense_route_holds_no_row_scale_and_refuses_decode_once(monkeypatch):
         else:
             method.process_weights_after_loading(layer)
             assert layer.tessera_native is prepared and not hasattr(layer, "scale_b")
+
+
+def _live_gfx1201():
+    from tessera.serving.backend import probed_platform_token
+
+    if not (CUDA and torch.version.hip) or probed_platform_token(torch.device("cuda:0"), torch) != "gfx1201":
+        pytest.skip("requires a live ROCm gfx1201 device, the RDNA MX tier")
+
+
+@pytest.mark.parametrize("two_term", [False, True], ids=["T1", "T2"])
+@pytest.mark.parametrize("k", [128, 256])
+def test_live_rdna_mx_dense_matches_the_decoded_weight(monkeypatch, k, two_term):
+    """gfx1201 serves an E4M3 MX dense module from its wire at the decoded weight (#3147).
+
+    The bound comes from the dtypes: one BF16 rounding of the output (2^-8 of the result) and FP32
+    accumulation of ``cols`` exact E4M3 products (``cols * 2^-24`` of their absolute sum)."""
+    _live_gfx1201()
+    from tessera import rdna_quant
+    from tessera.alphabet import E4M3_GRID
+    from tessera.export import encode_linear
+    from tessera.fused import pack_fused
+    from tessera.metadata import FP8_T2
+    from tessera.rdna_regdirect_launch import LANE_RDNA_REGDIRECT
+    from tessera.resident_pricing import rdna_dense_resident_bytes
+    from tessera.serving.native_window import prepare_dense_native_module
+    from tessera.serving.residency import resident_storage_bytes
+    from tessera.serving.sharding import plan_shard
+    from tessera.unit_artifact import read_unit_artifact
+
+    roles, cols, device = [("gate_proj", 128), ("up_proj", 64)], 512, torch.device("cuda:0")
+    gen = torch.Generator().manual_seed(3147 + k)
+    blobs = [(n, r, encode_linear(torch.randn(r, cols, generator=gen) * 0.02, name=n, grid=E4M3_GRID, q256=1024,
+                                  scale_group_k=k, scale_refit=0, verify=False).blob) for n, r in roles]
+    blob = pack_fused(blobs)
+    contract = FP8_T2 if two_term else route.ACTIVATION_CONTRACT
+    scheme = _scheme(rows=192, columns=cols, wire_bytes=len(blob), roles=[[n, r] for n, r in roles],
+                     plane="MX", scale_group_k=k, activation_contract=contract)
+    layouts = [dict(rows=r, cols=cols, rates=tuple(wire.metadata.rates), window_bits=14, tile_rows=64, scale_group_k=k)
+               for (_, r), (_, wire) in zip(roles, route.parse_compact_blob_for_scheme(blob, scheme, "live", device="cpu"))]
+    if two_term:
+        plan = plan_shard("live.mx", roles=roles, columns=cols, out_partitions=[r for _, r in roles], in_size=cols,
+                          tp_rank=0, tp_size=1, input_size=cols, output_size=192)
+        native = prepare_dense_native_module(
+            route.parse_compact_blob_for_scheme(blob, scheme, "live.mx", device=device, platform="gfx1201"), plan,
+            family=TESSERA_FP8, device=device, two_term=True)
+        apply, held = native.apply, list(native.named_tensors())
+    else:
+        _install_vllm_stubs(monkeypatch)
+        monkeypatch.setenv(TESSERA_MODE_ENV, MODE_RESIDENT)
+        method = build_tessera_method(scheme, "live.mx")
+        layer = _Layer()
+        method.create_weights(layer, input_size_per_partition=cols, output_partition_sizes=[r for _, r in roles],
+                              input_size=cols, output_size=192, params_dtype=torch.bfloat16)
+        layer.wire_bytes.data = torch.frombuffer(bytearray(blob), dtype=torch.uint8).clone()
+        layer.to(device)
+        method.process_weights_after_loading(layer)
+        native = layer.tessera_native
+        assert not hasattr(layer, "scale_b")
+        apply, held = (lambda x: method.apply(layer, x)), list(method.resident_tensors(layer))
+    assert native.lane == LANE_RDNA_REGDIRECT and native.is_mx
+    # An MX route holds no FP32 row scale beside the stacks, so the stacks are the whole price.
+    assert resident_storage_bytes(held) == rdna_dense_resident_bytes(
+        TESSERA_FP8, 192, cols, layouts, backend="gfx1201", activation_contract=contract)
+
+    weight = torch.cat([read_unit_artifact(b).double() for _, _, b in blobs])
+    x = torch.randn(8, cols, generator=gen).bfloat16().to(device)
+    got = apply(x)
+    terms = (rdna_quant.e4m3_per_row_unfloored_t2(x) if two_term else rdna_quant.fp8_per_token_dynamic(x))
+    terms = [(q.cpu().float().double(), s.cpu().double().reshape(-1, 1)) for q, s in zip(terms[::2], terms[1::2])]
+    want = sum((q * s) @ weight.T for q, s in terms)
+    mass = sum((q * s).abs() @ weight.abs().T for q, s in terms)
+    assert bool(((got.cpu().double() - want).abs() <= 2**-8 * want.abs() + cols * 2**-24 * mass).all())
+    # Batch invariance (#1864): one token alone reads the bits it reads inside a batch.
+    assert torch.equal(apply(x[:1]), got[:1])

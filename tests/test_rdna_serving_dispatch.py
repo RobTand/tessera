@@ -2357,13 +2357,36 @@ def test_per_class_scale_rdna_refuses_mixed_widths_before_pack(monkeypatch):
             rd.prepare_rdna_a4_moe_from_units(*bad, device="cpu", w4a16=True, warm=lambda *_: None)
 
 
-def _mx_unit(rows, cols, k, seed):
+def _mx_unit(rows, cols, k, seed, device="cpu"):
     """A synthetic E4M3 window unit with an MX plane at width ``k`` (``None``: CHANNEL)."""
-    unit = _make_channel_unit(rows, cols, family="e4m3", seed=seed)
+    unit = _make_channel_unit(rows, cols, family="e4m3", seed=seed, device=device)
     if k is None:
         return unit
     plane = torch.randint(110, 140, (rows, cols // k), generator=torch.Generator().manual_seed(seed), dtype=torch.uint8)
-    return replace(unit, scale=torch.zeros(0), mx_scale=plane, scale_group_k=k)
+    return replace(unit, scale=torch.zeros(0, device=device), mx_scale=plane.to(device), scale_group_k=k)
+
+
+def _mx_routed_price(gate, up, down, k, two_term):
+    """The exporter's price of a routed MX stack of these units on gfx1201."""
+    import hashlib
+
+    from tessera.metadata import FP8_T2
+    from tessera.rdna_regdirect import served_table
+    from tessera.resident_pricing import rdna_routed_stack_resident_bytes
+    from tessera.table_plan import rdna_routed_table_plan
+
+    def layout(e, group, projection, unit):
+        table = hashlib.sha256(served_table(unit).cpu().numpy().tobytes()).hexdigest()
+        return dict(expert=e, group=group, projection=projection, rows=unit.rows, cols=unit.cols,
+                    rates=tuple(unit.rep.rates), window_bits=unit.window_bits, table_sha256=table)
+
+    layouts = [layout(e, group, projection, unit) for e in range(len(gate))
+               for group, projection, unit in (("w13", "gate_proj", gate[e]), ("w13", "up_proj", up[e]),
+                                               ("w2", "down_proj", down[e]))]
+    units, _ = rdna_routed_stack_resident_bytes(
+        "TESSERA_FP8", len(gate), layouts, backend="gfx1201", scale_group_k=k,
+        activation_contract=FP8_T2 if two_term else "fp8_per_token_dynamic", table_plan=rdna_routed_table_plan)
+    return units
 
 
 def test_mx_units_pack_into_grouped_and_rdna_stacks_and_refuse_triton(monkeypatch):
@@ -2415,6 +2438,7 @@ def test_mx_units_pack_into_grouped_and_rdna_stacks_and_refuse_triton(monkeypatc
         assert packed.w13.scales.dtype == torch.uint8 and tuple(packed.w13.scales.shape) == (2, 2, 256, 2)
         pairs = list(zip(packed.named_tensors(), direct.named_tensors(), strict=True))
         assert all(a[0] == b[0] and torch.equal(a[1], b[1]) for a, b in pairs)
+        assert packed.resident_bytes() == _mx_routed_price(gate, up, down, 128, two_term)
 
 
 def test_routed_owner_serves_mx_on_rdna_and_the_class_dispatcher(monkeypatch):
@@ -2445,3 +2469,47 @@ def test_routed_owner_serves_mx_on_rdna_and_the_class_dispatcher(monkeypatch):
     assert owner(mx, False, False) == ("classes", "owner")
     with pytest.raises(GrammarError, match="m: the resident CUDA two-term routed launcher cannot execute E4M3 MX"):
         owner(mx, False, True)
+
+
+@pytest.mark.parametrize("two_term", [False, True], ids=["T1", "T2"])
+def test_live_rdna_mx_routed_owner_matches_its_kernels_and_price(two_term):
+    """gfx1201 serves a routed E4M3 MX stack from the grouped bundles a loader fills (#3147): the
+    owner returns its kernels' bits at every M, one token alone reads the bits it reads in a batch,
+    and the owner holds the bytes the exporter prices."""
+    if _live_rdna() != "gfx1201":
+        pytest.skip("gfx1201 is the RDNA MX tier; gfx1151 has none")
+    from tessera import rdna_quant, rdna_regdirect
+    from tessera.serving import rdna_window_dispatch as rw
+    from tessera.window_gemm_grouped import prepare_grouped_window_gemm
+
+    device, k, experts, limit = torch.device("cuda:0"), 128, 3, 2.5
+    gate, up, down = ([_mx_unit(256, 256, k, seed + e, device) for e in range(experts)] for seed in (110, 120, 130))
+    bundles = SimpleNamespace(gate=prepare_grouped_window_gemm(gate, quantizer=None),
+                              up=prepare_grouped_window_gemm(up, quantizer=None),
+                              down=prepare_grouped_window_gemm(down, quantizer=None), family="e4m3", device=device)
+    owner = rw.prepare_rdna_window_moe_from_packed(bundles, two_term=two_term)
+    assert owner.w13.scales.dtype == owner.w2.scales.dtype == torch.uint8
+    assert owner.resident_bytes() == _mx_routed_price(gate, up, down, k, two_term)
+    gen = torch.Generator().manual_seed(505)
+    x_full, shared_full = (torch.randn((8, 256), generator=gen).bfloat16().to(device) for _ in range(2))
+    ids = torch.tensor([[0, 2], [1, 0], [2, 1], [0, 1], [2, 0], [1, 2], [0, 2], [1, 0]],
+                       dtype=torch.int32, device=device)
+    weights = torch.rand((8, 2), generator=gen).to(device)
+    quant = rdna_quant.e4m3_per_row_unfloored_t2 if two_term else rdna_quant.fp8_per_token_dynamic
+
+    def project(stack, x, **kw):
+        q = quant(x)
+        low = dict(x_lo=q[2], a_scale_lo=q[3]) if two_term else {}
+        return rdna_regdirect.forward(stack.wire, stack.tables, stack.scales, q[0], q[1], **low, **kw)
+
+    served = {}
+    for m in (1, 8):
+        x, sh = x_full[:m].contiguous(), shared_full[:m].contiguous()
+        got = owner(x, ids[:m], weights[:m], shared=sh, swiglu_limit=limit)
+        rt = rdna_regdirect.route(ids[:m], weights[:m], experts)
+        h = project(owner.w13, x, routing=rt, a_row_mode=0, mul_weight=False, limit=limit)
+        r = project(owner.w2, h, routing=rt, a_row_mode=1, mul_weight=True)
+        assert torch.isfinite(got).all()
+        assert torch.equal(got, rdna_regdirect.token_sum(r, ids.shape[1], shared=sh))
+        served[m] = got
+    assert torch.equal(served[1], served[8][:1])
