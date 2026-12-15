@@ -159,6 +159,7 @@ def test_mx_load_refuses_non_mma8_library_and_mismatched_scale_group_k(torch, mo
 
     class _CudaDev:
         type = "cuda"
+        index = 0
 
         def __eq__(self, other):
             return True
@@ -198,32 +199,53 @@ def test_mx_load_refuses_non_mma8_library_and_mismatched_scale_group_k(torch, mo
             rf.prepare_dense_role(dense, native_library="e4m3")
 
     # Routed MX positive control, then scale_group_k mismatch and native_library="e4m3" refusals.
-    routed = SimpleNamespace(
-        word_layout="legacy", family="e4m3", device=dev, window_bits=14, quantizer="native",
-        experts=1, rows=512, cols=512, words_all=torch.zeros(1, 32768, dtype=torch.int32),
-        word_off=torch.tensor([0, 32768], dtype=torch.int64),
-        total_words=torch.tensor([32768], dtype=torch.int64),
-        runs_all=runs, run_off=torch.tensor([0, 1], dtype=torch.int64),
-        perm_all=torch.arange(512, dtype=torch.int32).unsqueeze(0),
-        tile_words=torch.tensor([32768], dtype=torch.int64),
-        init_all=torch.zeros(1, 512, dtype=torch.int32), has_init=torch.zeros(1, dtype=torch.int32),
-        mx_scale_all=torch.full((1, 512, 4), 127, dtype=torch.uint8), scale_group_k=128, scale_all=None,
-        expert_scale_group_ks=(128,), codes_all=torch.zeros(1, 16384, dtype=torch.uint8),
-        native_all=torch.full((1, 256), 0x38, dtype=torch.uint8),
-        table_all=None, scale_plane_all=None, scale_lut_all=None, global_all=None)
+    @dataclass
+    class _Routed:
+        word_layout: str = "legacy"
+        family: str = "e4m3"
+        device: object = dev
+        window_bits: int = 14
+        quantizer: str = "native"
+        experts: int = 1
+        rows: int = 512
+        cols: int = 512
+        words_all: object = torch.zeros(1, 32768, dtype=torch.int32)
+        word_off: object = torch.tensor([0], dtype=torch.int64)
+        total_words: object = torch.tensor([32768], dtype=torch.int64)
+        runs_all: object = runs
+        run_off: object = torch.tensor([0, 1], dtype=torch.int64)
+        perm_all: object = torch.arange(512, dtype=torch.int32).unsqueeze(0)
+        tile_words: object = torch.tensor([32768], dtype=torch.int64)
+        init_all: object = torch.zeros(1, 512, dtype=torch.int32)
+        has_init: object = torch.zeros(1, dtype=torch.int32)
+        mx_scale_all: object = torch.full((1, 512, 4), 127, dtype=torch.uint8)
+        scale_group_k: int = 128
+        scale_all: object = None
+        expert_scale_group_ks: tuple = (128,)
+        codes_all: object = torch.zeros(1, 16384, dtype=torch.uint8)
+        native_all: object = torch.full((1, 256), 0x38, dtype=torch.uint8)
+        table_all: object = None
+        scale_plane_all: object = None
+        scale_lut_all: object = None
+        global_all: object = None
+
+    routed = _Routed()
     assert rf.fused_routed_window_supported(routed, routed, routed) is None
-    bad_routed = SimpleNamespace(**{**vars(routed), "scale_group_k": 256})
+    bad_routed = replace(routed, scale_group_k=256)
     assert "scale_group_k" in rf.fused_routed_window_supported(bad_routed, bad_routed, bad_routed)
     assert "e4m3" in rf.fused_routed_window_supported(routed, routed, routed, native_library="e4m3")
     classes = [{"start": 0, "end": 1, "q256": {"w13": [1024, 1024], "w2": [1024]}}]
+    cpu_routed = replace(routed, device=torch.device("cpu"))
     with pytest.raises((GrammarError, ValueError), match="e4m3"):
-        rf.FusedRoutedWindowMoE.from_bundles(routed, routed, routed, expert_classes=classes, native_library="e4m3")
+        rf.FusedRoutedWindowMoE.from_bundles(cpu_routed, cpu_routed, cpu_routed,
+                                             expert_classes=classes, native_library="e4m3")
     with monkeypatch.context() as mp:
         mp.setenv("TESSERA_FUSED_E4M3_MMA", "f16")
         assert "e4m3mma" in rf.fused_routed_window_supported(routed, routed, routed, native_library="e4m3")
         mp.setattr(rf, "fused_routed_window_supported", lambda *_a, **_k: None)
         with pytest.raises(GrammarError, match="e4m3mma"):
-            rf.FusedRoutedWindowMoE.from_bundles(routed, routed, routed, expert_classes=classes, native_library="e4m3")
+            rf.FusedRoutedWindowMoE.from_bundles(cpu_routed, cpu_routed, cpu_routed,
+                                                 expert_classes=classes, native_library="e4m3")
 
     # RDNA repack_e4m3_unit treats scale_group_k=None as unset, matching routed_fused._mx_shift.
     wire, _ = _vocab(torch)
