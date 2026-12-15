@@ -787,8 +787,8 @@ If either check fails, it names the serving image from the Qwen4 construction en
 The routed fused, routed register-direct, and window GEMV extensions use the C++ standard that the installed Torch build selects.
 An exporter holds an exclusive claim in each output directory until it finishes.
 An uncached whole export checks both the wire and stock-twin directories before it writes checkpoint data.
-A cached export copies no source shard (#2686), and it reads no shard twice to verify it (tessera#3157).
-It opens each shard once and requires that descriptor to be a regular file with the identity that the source identity pass stamped: the device, inode, size, mtime and ctime of the file that pass hashed, or, for a source bound by size, the stamped size. It then checks the planned header geometry and gives safetensors the descriptor's `/dev/fd` path, so a rename over the source path cannot change the bytes it reads.
+A cached export copies no source shard (#2686).
+It opens each shard once and requires that descriptor to be a regular file that matches its stamp. A release (`--verify-digests`) hashes the shard again through that descriptor, as before. Any other run reads no shard twice to verify it (tessera#3157): a run that is sha256 only because of its caches requires the device, inode, size, mtime and ctime of the file that the source pass hashed, and a run bound by size requires the stamped size. It then checks the planned header geometry and gives safetensors the descriptor's `/dev/fd` path, so a rename over the source path cannot change the bytes it reads.
 The reference is not immutable: after the shard's last read, the export refuses a source path whose device, inode, size, mtime or ctime moved since staging.
 A write in the same clock tick as the change before the hash is the gap that `SourceDigestCache.fingerprint` also accepts.
 The shards after the current one that fit in `--cached-intake-window-bytes` stage on a pool while the export uses the current shard.

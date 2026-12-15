@@ -3317,33 +3317,52 @@ def _file_identity(status):
     return status.st_dev, status.st_ino, status.st_size, status.st_mtime_ns, status.st_ctime_ns
 
 
-def _file_size(status):
+def _payload_sha256(handle, status):
+    """A release's stamp: the shard's sha256, read through the descriptor it serves."""
+    digest = hashlib.sha256()
+    while block := handle.read(8 * 1024 * 1024):
+        digest.update(block)
+    return digest.hexdigest()
+
+
+def _identity_stamp(handle, status):
+    """The file identity the source pass hashed: no payload read (tessera#3157)."""
+    return _file_identity(status)
+
+
+def _size_stamp(handle, status):
+    """The size a source bound by size stamped: no payload read (tessera#3157)."""
     return status.st_size
 
 
-class VerifiedShards:
-    """Bind each source shard's descriptor to the pass that stamped it, then read it there.
+_STAMP_KIND = {_payload_sha256: "digest", _identity_stamp: "identity", _size_stamp: "size"}
 
-    Nothing is copied (tessera#2686) and nothing is hashed again (tessera#3157):
-    the pass that took the source identity read every shard once. Staging
-    opens the shard, requires a regular file whose ``stamp`` of its ``fstat``
-    equals ``stamps[shard]`` -- the file identity (device, inode, size, mtime,
-    ctime) that pass hashed, or for a source bound by size (``stamp=_file_size``)
-    the size it stamped -- and checks its planned geometry; ``open`` gives
-    safetensors the descriptor's ``/dev/fd`` path, so a rename over the source
-    path cannot swap the bytes. The reference is not immutable: ``discard``,
-    after the shard's last read, refuses a source path whose identity moved
-    since staging -- an in-place write is refused, not prevented.
+
+class VerifiedShards:
+    """Bind each source shard to its stamp through the descriptor that safetensors then reads.
+
+    Nothing is copied (tessera#2686). Staging opens the shard once, requires a
+    regular file whose ``stamp`` equals ``stamps[shard]`` and checks its
+    planned geometry; ``open`` gives safetensors the descriptor's ``/dev/fd``
+    path, so a rename over the source path cannot swap the bytes. The stamp is
+    a release's sha256, hashed again through that descriptor
+    (``_payload_sha256``, the default), or, with no second read (tessera#3157),
+    the file identity of the shard that the source pass hashed
+    (``_identity_stamp``) or the size of a source bound by size
+    (``_size_stamp``). The reference is not immutable: ``discard``, after the
+    shard's last read, refuses a source path whose identity (device, inode,
+    size, mtime, ctime) moved since staging -- an in-place write is refused,
+    not prevented.
 
     Opening a shard also starts staging the shards after it in ``order`` -- the
     order the export opens them -- on a pool, while their bytes fit in
-    ``ahead_bytes``, so their header reads run while this shard's units do.
+    ``ahead_bytes``, so their reads run while this shard's units do.
     A failed stage is never kept: opening the shard stages it again, and a
     refusal surfaces when its own shard is opened.
     """
 
     def __init__(self, source, stamps, inspected_shapes, order=(), ahead_bytes=0, *, companions=None,
-                 stamp=_file_identity):
+                 stamp=_payload_sha256):
         from concurrent.futures import ThreadPoolExecutor
 
         self.source = source
@@ -3364,9 +3383,9 @@ class VerifiedShards:
         handle = (self.source / shard).open("rb")
         try:
             status = os.fstat(handle.fileno())
-            if not stat.S_ISREG(status.st_mode) or self.stamp(status) != self.stamps[shard]:
-                raise ValueError(f"source changed during export: {self.source / shard} "
-                                 "is not the file its source identity stamped")
+            if not stat.S_ISREG(status.st_mode) or self.stamp(handle, status) != self.stamps[shard]:
+                raise ValueError(f"source changed during export: source shard "
+                                 f"{_STAMP_KIND[self.stamp]} mismatch for {shard}")
             identity = _file_identity(status)
             with safe_open(f"/dev/fd/{handle.fileno()}", framework="pt") as opened:
                 for name, shape in self.inspected_shapes[shard].items():
@@ -4506,10 +4525,11 @@ def _main(resources):
     # size (tessera#3157): the run's digest mode, sealed in a part's options.
     bound = [document.get("source") for document in (cached_manifest, dense_document)
              if isinstance(document, dict)]
-    if args.verify_digests and any(isinstance(b, dict) and not stamps_sha256(b) for b in bound):
+    release = args.verify_digests
+    if release and any(isinstance(b, dict) and not stamps_sha256(b) for b in bound):
         raise SystemExit("--verify-digests: a release export needs caches bound by sha256, and a "
                          "cache given here binds its source by size")
-    args.verify_digests = args.verify_digests or any(
+    args.verify_digests = release or any(
         not isinstance(b, dict) or stamps_sha256(b) for b in bound)
     # The pass that stamps the source binds each shard it read; the export reads it there.
     fresh_shards = (ShardDigests(source_digest_cache) if args.partition and not cached_export
@@ -4764,11 +4784,14 @@ def _main(resources):
         stack_plan, input_scales, args.input_scales)
 
     def staged(order, **kwargs):
-        """The source shards, each staged against the pass that stamped it (tessera#3157)."""
+        """The source shards, each staged against its stamp (tessera#3157)."""
+        if release:
+            # A release reads each shard again, through the descriptor it serves.
+            return VerifiedShards(args.src, source["files"], inspected_shapes, order, **kwargs)
         if args.verify_digests:
             stamps = {shard: fresh_shards.stamps[args.src / shard] for shard in source["files"]}
-            return VerifiedShards(args.src, stamps, inspected_shapes, order, **kwargs)
-        return VerifiedShards(args.src, source["files"], inspected_shapes, order, stamp=_file_size, **kwargs)
+            return VerifiedShards(args.src, stamps, inspected_shapes, order, stamp=_identity_stamp, **kwargs)
+        return VerifiedShards(args.src, source["files"], inspected_shapes, order, stamp=_size_stamp, **kwargs)
 
     if args.encode_dense_only:
         write_dense_cache(resources, args, shards, roles_by_tensor, plan, source, source_snapshot,
