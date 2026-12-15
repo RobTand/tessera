@@ -130,9 +130,12 @@ def _fused_gather(ids: torch.Tensor, words: torch.Tensor, table: torch.Tensor, i
     cols, shift = _gather_columns(ids, words, table, init, has_init, wscale, runs, bdesc, rows, tile_words, library)
 
     def native(flat, out):
-        lib = _gather_ext(words.device, library)
-        entry, extra = (lib.dense_gather, ()) if shift is None else (lib.dense_gather_mx, (shift,))
-        entry(flat, out, words, table, init, has_init, wscale, runs, bdesc, rows, tile_words, *extra)
+        if shift is None:
+            _gather_ext(words.device, library).dense_gather(
+                flat, out, words, table, init, has_init, wscale, runs, bdesc, rows, tile_words)
+        else:
+            _gather_ext(words.device, library).dense_gather_mx(
+                flat, out, words, table, init, has_init, wscale, runs, bdesc, rows, tile_words, shift)
 
     def reference(_tiles, index):
         view = torch.float8_e4m3fn if library_mma8(library) else torch.float16 if library == "e4m3" else torch.bfloat16

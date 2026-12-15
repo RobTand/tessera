@@ -587,8 +587,8 @@ def test_every_library_entry_the_tied_owners_call_is_registered():
     root = Path(__file__).resolve().parents[1] / "src" / "tessera"
     called = set(re.findall(r"_ext\([^)]*\)\.(\w+)\(", (root / "serving" / "tied_vocab.py").read_text()))
     source = (root / "serving" / "csrc" / "routed_fused_window.cu").read_text()
-    defined = set(re.findall(r'(?:m\.def\(|bind_fp4\(m, )"(\w+)"', source))
-    assert len(called) == 2 and called <= defined, sorted(called - defined)
+    defined = set(re.findall(r'(?:m\.def\(|bind_(?:fp4|mx)\(m, )"(\w+)"', source))
+    assert len(called) == 3 and called <= defined, sorted(called - defined)
 
 
 def test_cuda_tied_vocab_plan_enforces_plugin_min_capability(tmp_path):
