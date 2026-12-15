@@ -1498,19 +1498,69 @@ def _merged_batch_widths(loaded) -> dict | None:
     return dict(sorted(widths.items(), key=lambda item: int(item[0])))
 
 
+def _wire_member_heads(handle, start: int, length: int) -> list:
+    """The manifest of each member of the fused wire at ``[start, start + length)`` of ``handle``.
+
+    Reads the fused member table and each member's container header and
+    manifest, and never a plane region (tessera#3157): kilobytes per wire,
+    where the whole wire is the size of its encoded weights.  The framing is
+    refused by ``fused_frame``'s own rules, and each head by ``parse_head``.
+    """
+    from .container import HEADER_BYTES, _HEADER as ARTIFACT_HEADER, parse_head
+    from .errors import GrammarError
+    from .fused_frame import FUSED_MAGIC, _HEADER, _MEMBER, _VERSION, _check_member, _check_unique_names
+
+    def read(offset, size, what):
+        if offset + size > length:
+            raise GrammarError(f"truncated fused {what}")
+        handle.seek(start + offset)
+        data = handle.read(size)
+        if len(data) != size:
+            raise GrammarError(f"truncated fused {what}")
+        return data
+
+    magic, version, count = _HEADER.unpack(read(0, _HEADER.size, "container header"))
+    if magic != FUSED_MAGIC or version != _VERSION:
+        raise GrammarError("not a Tessera fused container (v1)")
+    if count == 0:
+        raise GrammarError("a fused container with no members")
+    cursor, rows = _HEADER.size, []
+    for _ in range(count):
+        name_len, member_rows, blob_len = _MEMBER.unpack(read(cursor, _MEMBER.size, "member table"))
+        raw = read(cursor + _MEMBER.size, name_len, "member name")
+        cursor += _MEMBER.size + name_len
+        try:
+            name = raw.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise GrammarError(f"fused member name is not UTF-8: {raw!r}") from exc
+        _check_member(name, name_len, member_rows, blob_len)
+        rows.append((name, blob_len))
+    _check_unique_names([name for name, _ in rows])
+    heads = []
+    for name, blob_len in rows:
+        if cursor + blob_len > length:
+            raise GrammarError(f"fused member {name!r}: truncated blob")
+        fixed = min(blob_len, HEADER_BYTES)
+        manifest_bytes = ARTIFACT_HEADER.unpack(read(cursor, fixed, "member"))[4] if fixed == HEADER_BYTES else 0
+        heads.append(parse_head(read(cursor, min(blob_len, HEADER_BYTES + manifest_bytes), "member")).manifest)
+        cursor += blob_len
+    if cursor != length:
+        raise GrammarError(f"{length - cursor} trailing bytes after the last fused member")
+    return heads
+
+
 def _module_wire_tables(label, path: Path, local_map, modules, referenced=None, *, part_minor=None) -> dict:
     """``{sha256 hex: bytes}`` of each shared table the part's wires name (tessera#2934).
 
-    Every wire is read once, in file order, and must be a 1-D uint8
-    fused container of Tessera artifacts.  Only each member's header and
-    manifest are parsed (``container.parse_head``), so a part without a
-    shared member resolves no grid.  A shared member's table length is its
-    own grid's ``2^L`` codes (``unit_codec.window_table_bytes``).
+    Every wire is read in file order, and must be a 1-D uint8 fused
+    container of Tessera artifacts.  Only each member's header and manifest
+    are read and parsed (``_wire_member_heads``), so a part without a shared
+    member resolves no grid.  A shared member's table length is its own
+    grid's ``2^L`` codes (``unit_codec.window_table_bytes``).
     """
-    from .container import parse_head, SCALE_GRID_SCHEMA_MINOR, SHARED_ALPHABET_SCHEMA_MINOR
+    from .container import SCALE_GRID_SCHEMA_MINOR, SHARED_ALPHABET_SCHEMA_MINOR
     from .manifest import BodyKind
     from .errors import TesseraError
-    from .fused_frame import parse_fused
 
     by_file = {}
     for name, module in modules.items():
@@ -1525,9 +1575,8 @@ def _module_wire_tables(label, path: Path, local_map, modules, referenced=None, 
                 if header[wire].get("dtype") != "U8" or header[wire].get("shape") != [hi - lo]:
                     raise ValueError(f"{label}: {wire}: a wire is a one-dimensional "
                                      "uint8 tensor")
-                handle.seek(start + lo)
                 try:
-                    heads = [parse_head(member.blob).manifest for member in parse_fused(handle.read(hi - lo))]
+                    heads = _wire_member_heads(handle, start + lo, hi - lo)
                     for head in heads:
                         if (head.schema_minor == SCALE_GRID_SCHEMA_MINOR and part_minor is not None
                                 and part_minor != SCALE_GRID_SCHEMA_MINOR):

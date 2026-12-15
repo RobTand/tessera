@@ -5423,7 +5423,9 @@ exactly as before.
   refuse a size part. They also refuse a part whose seal, source stamp and
   output field disagree. `merged_from` records each part's `output_sha256` or
   `output_sizes`. A release part's output sha256 is taken once, on the shard
-  writer, from the file it has just published.
+  writer, from the file it has just published. The shared-table check reads
+  each wire's fused member table and each member's container header and
+  manifest (`serving_parts._wire_member_heads`), never a plane region.
 - **Cached units.** Each cache is proved in the mode it records. Its bundle is
   held to the run's source identity in that mode (`checkpoint_identity.bound_by_size`
   re-stamps a sha256 identity by size, one `stat` per shard), and the expected
