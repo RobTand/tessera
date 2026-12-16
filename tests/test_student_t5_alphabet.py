@@ -148,6 +148,7 @@ def test_row_excess_kurtosis_reads_row_shape_and_not_row_scale():
     assert row_excess_kurtosis(rowed) == pytest.approx(k_heavy, rel=64 * EPS32)
     assert row_excess_kurtosis(torch.cat([heavy, torch.zeros(8, 512)])) == k_heavy
     assert row_excess_kurtosis(torch.zeros(4, 8)) == 0.0
+    assert row_excess_kurtosis(torch.zeros(4, 0)) == 0.0
     assert row_excess_kurtosis(torch.ones(4, 8)) == 0.0
 
 
@@ -261,6 +262,25 @@ def test_auto_keeps_the_table_whose_decoded_bytes_score_lower():
         assert _blob(auto, E4M3_GRID, 3) == blobs[winner], (df, losses)
         outcomes.add(winner)
     assert outcomes == {"gaussian", "student_t5"}
+
+
+def test_power_of_two_scaling_moves_neither_the_screen_nor_the_choice():
+    rows, cols = 32, 128
+    # The heavy unit of the test above, which keeps the Student-t table there.
+    w = _weight(rows, cols, df=5, seed=7)
+    # Up: every row's peak squared overflows float32.  Down: the small squares are subnormal.
+    up = 2.0 ** (65 - math.frexp(float(w.abs().amax(dim=1).min()))[1])
+    down = 2.0 ** (-59 - math.frexp(float(w.abs().max()))[1])
+    assert float((w * up).abs().max()) < torch.finfo(torch.float32).max
+    k = row_excess_kurtosis(w)
+    assert k > DEFAULT_STUDENT_T5_KURTOSIS_THRESHOLD
+    assert row_excess_kurtosis(w * up) == k == row_excess_kurtosis(w * down)
+    common = dict(scale_refit=2, refit_metric=_hessian(cols, seed=9), row_weight=_row_weight(rows),
+                  window_source="auto_student_t5", **E4M3_UNIT)
+    student = window_table(E4M3_GRID, 8, sigma=default_channel_sigma(E4M3_GRID), window_source="student_t5")
+    for scale in (1.0, up, down):
+        unit = encode_unit(w * scale, E4M3_GRID, (3,) * cols, CODE, **common)
+        assert torch.equal(unit.window_codes, student), scale
 
 
 def test_auto_screen_alone_keeps_the_second_encode_away(monkeypatch):

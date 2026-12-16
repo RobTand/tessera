@@ -738,19 +738,27 @@ def row_excess_kurtosis(weight: torch.Tensor) -> float:
 
     ``auto_student_t5``'s screen: a near-Gaussian matrix reads near 0 and a
     heavy-tailed one well above it.  Zero rows carry no shape and are dropped;
-    a matrix with no nonzero row, or no spread, reads 0.  Moments in float64.
+    a matrix with no nonzero row, or no spread, reads 0.  Each row is divided
+    by its own peak before anything is squared, so a power-of-two scale of
+    the weight moves no bit of the result.  Moments in float64.
     """
     return float(_row_excess_kurtosis(weight))
 
 
 @torch.no_grad()
 def _row_excess_kurtosis(weight: torch.Tensor) -> torch.Tensor:
-    w = weight.float()
-    rms = w.square().mean(dim=1).sqrt()
-    z = (w[rms > 0] / rms[rms > 0, None]).double()
-    z = z - z.mean()
-    m2, m4 = z.square().mean(), z.pow(4).mean()
-    # An empty or constant matrix has m2 nan or 0: no shape to read.
+    if not weight.numel():
+        return torch.zeros((), dtype=torch.float64, device=weight.device)
+    w = weight if weight.dtype == torch.float64 else weight.float()
+    peak = w.abs().amax(dim=1, keepdim=True)
+    live = peak > 0
+    u = w / torch.where(live, peak, 1.0)            # within [-1, 1]: its square cannot overflow
+    rms = u.square().mean(dim=1, keepdim=True).sqrt()
+    z = (u / torch.where(live, rms, 1.0)).double()  # zero on a zero row
+    n = live.sum(dtype=torch.float64) * w.shape[1]
+    d = torch.where(live, z - z.sum() / n, 0.0)
+    m2, m4 = d.square().sum() / n, d.pow(4).sum() / n
+    # No nonzero row (n = 0) or no spread leaves m2 nan or 0: no shape to read.
     return torch.where(m2 > 0, m4 / (m2 * m2) - 3.0, 0.0)
 
 
