@@ -554,6 +554,7 @@ def encode_linears_planes(
     row_weight: "Sequence[torch.Tensor | None] | None" = None,
     window_source: str = WINDOW_SOURCE_GAUSSIAN,
     student_t5_kurtosis_threshold: float = DEFAULT_STUDENT_T5_KURTOSIS_THRESHOLD,
+    rate_schedule: str = "importance",
 ) -> "list[tuple[ExportedUnit, EncodedUnit, object]]":
     """``encode_linear_planes`` over a batch of same-shape weights at one rung.
 
@@ -580,12 +581,22 @@ def encode_linears_planes(
       refused by key: a batch whose units want different block schedules is
       two batches, not one.
 
+    ``rate_schedule`` spreads a fractional rung's rates over the columns.
+    ``"importance"`` (the default) gives the higher rates to the columns the
+    LDL or column-importance scores rank first, when the batch has them, and
+    ``"bresenham"`` always uses the even ``bresenham_rate_schedule``.
+    ``"bresenham"`` refuses ``column_importance``, which it would not read.
     ``window_source`` and ``student_t5_kurtosis_threshold`` choose the window
     table (``encode.encode_units``).
 
     ``names`` labels each artifact (``"unit"`` for all when omitted).  Returns
     ``(exported, unit, forests)`` per weight, in order.
     """
+    if rate_schedule not in ("importance", "bresenham"):
+        raise GrammarError(f"rate_schedule must be 'importance' or 'bresenham', got {rate_schedule!r}")
+    if rate_schedule == "bresenham" and column_importance is not None:
+        raise GrammarError("column_importance ranks columns for the importance schedule; "
+                           "rate_schedule='bresenham' would not read it")
     scale_plane, group, half, scale_grid = resolve_scale_settings(
         grid, scale_plane, scale_grid, scale_group_k, group, half)
     if scale_grid is not None:
@@ -644,7 +655,8 @@ def encode_linears_planes(
         raise GrammarError(f"{names[0]}: a window body has no completion axis")
     rates_arg: "tuple[int, ...] | list[tuple[int, ...]]" = rates
     if (
-        len(set(rates)) > 1
+        rate_schedule == "importance"
+        and len(set(rates)) > 1
         and all(w.shape == (rows, columns) for w in weights)
         and len({str(w.device) for w in weights}) == 1
         and all(l is not None for l in inputs["ldl"])
@@ -798,6 +810,7 @@ def encode_linear_planes(
     row_weight: "torch.Tensor | None" = None,
     window_source: str = WINDOW_SOURCE_GAUSSIAN,
     student_t5_kurtosis_threshold: float = DEFAULT_STUDENT_T5_KURTOSIS_THRESHOLD,
+    rate_schedule: str = "importance",
 ) -> "tuple[ExportedUnit, EncodedUnit, object]":
     """Encode one ``[out_features, in_features]`` weight to artifact bytes.
 
@@ -884,4 +897,5 @@ def encode_linear_planes(
         row_weight=[row_weight],
         window_source=window_source,
         student_t5_kurtosis_threshold=student_t5_kurtosis_threshold,
+        rate_schedule=rate_schedule,
     )[0]

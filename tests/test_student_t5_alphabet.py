@@ -13,12 +13,14 @@ ALPHABET plane), so these tests hold four things:
     a rotation and fitted diagonals.
 """
 import math
+from fractions import Fraction
 
 import mpmath
 import pytest
 import torch
 
 import tessera.encode as encode_module
+from tessera.activation_source import ActivationSource
 from tessera.alphabet import (
     BF16_GRID, E2M1_GRID, E4M3_GRID, STUDENT_T5_SOURCE, _student_t5_quantiles, student_t5_source, tuple_grid,
 )
@@ -28,8 +30,9 @@ from tessera.encode import (
     window_table, window_table_reach,
 )
 from tessera.errors import GrammarError
+from tessera.grammar import bresenham_rate_schedule
 from tessera.linear_encoding import encode_linear_planes, encode_linears_planes
-from tessera.manifest import BodyKind, RotationState, ScalePlaneKind
+from tessera.manifest import BodyKind, RotationState, ScalePlaneKind, body_rate_cap
 from tessera.planes import PlaneLayout
 from tessera.scale_channel import channel_scale_field, default_channel_sigma, initial_channel_scale
 from tessera.trellis import ConvCode
@@ -333,3 +336,27 @@ def test_encoder_objective_is_the_source_loss_of_the_decoded_bytes(case, source)
     assert objective != pytest.approx(_source_loss(w, blob, oracle_metric, torch.ones(rows)), rel=LOSS_RTOL)
     if metric is not oracle_metric:
         assert objective != pytest.approx(_source_loss(w, blob, metric, row_weight), rel=LOSS_RTOL)
+
+
+# ----------------------------------------------------------- rate schedule
+
+
+def test_rate_schedule_bresenham_skips_the_importance_placement():
+    rows, cols, q256 = 8, 64, 832
+    g = torch.Generator().manual_seed(21)
+    w = torch.randn(rows, cols, generator=g) * 0.05
+    hot = [j for j in range(cols) if j % 32 < 8]
+    w[:, hot] *= 2.0
+    x = torch.randn(4 * cols, cols, generator=g)
+    x[:, hot] *= 6.0
+    h = (x.T @ x) / x.shape[0]
+    provenance = {"text_sha256": "0" * 64, "fit_tokens": 256, "fit_ids_sha256": "1" * 64}
+    kw = ActivationSource({"u": h}, provenance, ldlq_block=32, refit_objective="plain").for_unit("u.weight", cols, scale_plane=CHANNEL)
+    common = dict(stamp=lambda: None, grid=E4M3_GRID, q256=q256, scale_refit=0, **E4M3_UNIT, **kw)
+    canonical = bresenham_rate_schedule(Fraction(q256, 256), cols, cap=body_rate_cap(WINDOW, E4M3_GRID))
+    assert encode_linear_planes(w, **common)[1].rates != canonical
+    assert encode_linear_planes(w, rate_schedule="bresenham", **common)[1].rates == canonical
+    with pytest.raises(GrammarError, match="rate_schedule"):
+        encode_linear_planes(w, rate_schedule="even", **common)
+    with pytest.raises(GrammarError, match="column_importance"):
+        encode_linear_planes(w, rate_schedule="bresenham", column_importance=object(), **common)

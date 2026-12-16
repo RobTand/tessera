@@ -7994,7 +7994,9 @@ calibration is active (`ActivationSource` with `ldlq_sigma is not None`, or an
 explicit `ldl` accompanied by `hessian_diag` or a 2-D `refit_metric`),
 `linear_encoding.encode_linears_planes` replaces blind Bresenham column
 placement with deterministic 2D Kronecker-Fisher importance placement
-(`grammar.importance_rate_schedule`):
+(`grammar.importance_rate_schedule`). A caller that passes
+`rate_schedule="bresenham"` keeps the Bresenham placement, and that option
+refuses `column_importance` ([issue 3173](https://github.com/RobTand/tessera/issues/3173)):
 
 - **Scoring (`activation_source.column_importance_tensor`).**
   `ActivationSource._unit_metric` validates the raw and transported Hessian

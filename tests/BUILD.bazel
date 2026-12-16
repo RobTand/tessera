@@ -28442,10 +28442,12 @@ ts_py_library(
     ],
     deps = [
         "//src/tessera:__init__",
+        "//src/tessera:activation_source",
         "//src/tessera:alphabet",
         "//src/tessera:diagonals",
         "//src/tessera:encode",
         "//src/tessera:errors",
+        "//src/tessera:grammar",
         "//src/tessera:linear_encoding",
         "//src/tessera:manifest",
         "//src/tessera:planes",
