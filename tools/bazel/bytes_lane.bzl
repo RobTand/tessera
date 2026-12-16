@@ -107,6 +107,7 @@ BYTES_UNCOLLECTABLE = {
     "tests/test_lut_fused_cuda.py": "imports torch",
     "tests/test_matched_reach.py": "imports tessera.encode, which imports torch",
     "tests/test_math_audit_scale_and_trellis.py": "skips without torch",
+    "tests/test_mcw1_gather.py": "imports torch",
     "tests/test_merge_guard.py": "imports torch",
     "tests/test_merge_tessera_parts.py": "imports torch",
     "tests/test_merged_linear_partitions.py": "skips without torch",
