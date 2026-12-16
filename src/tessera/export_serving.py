@@ -176,11 +176,12 @@ from tessera.source_descriptor import (
 )
 from tessera.wire_recipes import identity_v1_recipe
 from tessera.bf16_route import BF16_FAMILY  # noqa: E402
-from tessera.container import SHARED_ALPHABET_SCHEMA_MINOR, WINDOW_SOURCE_SCHEMA_MINOR  # noqa: E402
+from tessera.container import (  # noqa: E402
+    SCALE_GRID_SCHEMA_MINOR, SHARED_ALPHABET_SCHEMA_MINOR, WINDOW_SOURCE_SCHEMA_MINOR)
 from tessera.e2m1_scales import static_global_ratio
 from tessera.slicing import tp_agnostic_at_minor  # noqa: E402
 from tessera.export import (  # noqa: E402
-    DEFAULT_CODE, DEFAULT_LDLQ_BLOCK, DEFAULT_LDLQ_SIGMA,
+    DEFAULT_CODE, DEFAULT_GROUP, DEFAULT_HALF, DEFAULT_LDLQ_BLOCK, DEFAULT_LDLQ_SIGMA,
     ActivationSource, ShardDigests, encode_linear_planes, encode_linears_planes, served_recipe)
 from tessera.encode import (DEFAULT_WINDOW_SOURCE_KURTOSIS_THRESHOLD, MAX_AUTO_WINDOW_SOURCES,
                             WINDOW_SOURCE_GAUSSIAN, _validate_window_source_kurtosis_threshold, validate_window_source)
@@ -217,7 +218,7 @@ from tessera.unit_codec import parse_unit_metadata, served_table_sha256  # noqa:
 from tessera.checkpoint_identity import (  # noqa: E402
     bound_by_size, read_serving_manifest, stamps_sha256, unique_json_pairs)
 from tessera.resident_pricing import dense_fused_roles_eligible, mx_scale_bytes, pricing_backend  # noqa: E402
-from tessera.manifest import ScalePlaneKind  # noqa: E402
+from tessera.manifest import ScalePlaneKind, resolve_scale_settings  # noqa: E402
 from tessera.serving_parts import (  # noqa: E402
     _leaf, BODY_LAYER, RDNA_TILE_ROWS, SCHEMA as PART_SCHEMA, dense_resident_bytes_resident_mode, host_bytes_by_rank,
     canonical_required_lanes, export_identity, checkpoint_quant_method, dense_static_scale_bytes, exporter_code_root, git_hash,
@@ -1168,6 +1169,20 @@ def check_lanes(lanes, grid, q256: int, where: "str | None" = None,
 
 def module_of(tensor_name: str) -> str:
     return tensor_name[: -len(".weight")]
+
+
+def planned_schema_minor(window_source, units) -> int:
+    """The highest minor that any planned unit can write, from ``(grid, scale_group_k)`` pairs.
+
+    A non-Gaussian source can write minor 11 in any unit (tessera#3178). A LUT
+    ``scale_grid`` writes minor 10 (``manifest.resolve_scale_settings``; an E4M3
+    width selects MX and stays below 10). All other units fit in minor 9.
+    """
+    if window_source != WINDOW_SOURCE_GAUSSIAN:
+        return WINDOW_SOURCE_SCHEMA_MINOR
+    if any(resolve_scale_settings(grid, None, None, k, DEFAULT_GROUP, DEFAULT_HALF)[3] for grid, k in units):
+        return SCALE_GRID_SCHEMA_MINOR
+    return SHARED_ALPHABET_SCHEMA_MINOR
 
 
 def serving_quantization_config(config_groups, ignore, *, passthrough_quantization_config=None, embed_placement=None,
@@ -4559,6 +4574,10 @@ def _main(resources):
         if key not in input_scales:
             raise SystemExit(f"--input-scales lacks {key}")
         embedding_scale = shared_input_global_scale([input_scales[key]], [key])
+    # Read the whole plan before a partition narrows it, so that every part declares one minor.
+    declared_minor = planned_schema_minor(args.window_source, [
+        *((plan[name][0], dense_widths.get(name)) for name in plan),
+        *((record["grid"], unit.get("scale_group_k")) for record in stack_plan.values() for unit in record["units"])])
     scale_modules = modules
     if args.partition:
         index, count = args.partition
@@ -5630,13 +5649,10 @@ def _main(resources):
                          "wrote none: TesseraConfig, which serves the placement, reads only config_groups checkpoints")
     if args.partition or config_groups:
         source_quantization_config = config.get("quantization_config")
-        # A non-Gaussian policy may write a minor-11 unit in any part (tessera#3178), so every
-        # part declares 11, a Gaussian-only part included, and the parts merge.
         config["quantization_config"] = serving_quantization_config(
             config_groups, ignore, passthrough_quantization_config=(
                 source_quantization_config if source_quantization_config != {} else None),
-            embed_placement=embed_placement,
-            schema_minor=None if args.window_source == WINDOW_SOURCE_GAUSSIAN else WINDOW_SOURCE_SCHEMA_MINOR)
+            embed_placement=embed_placement, schema_minor=declared_minor)
         if research_execution is not None:
             config["quantization_config"]["research_selected_moe"] = research_execution.config.as_checkpoint()
     elif config.get("quantization_config") is None:

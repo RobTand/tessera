@@ -1397,9 +1397,12 @@ def _prove_part_contents(rank, count, path, part, manifest, index, whole, source
     if "tp_agnostic" in qconfig and type(qconfig["tp_agnostic"]) is not bool:
         raise ValueError(f"partition {rank}: quantization_config.tp_agnostic must be a boolean")
     if "schema_minor" in qconfig:
+        from .container import SCHEMA_MINORS_READ
+
         minor = qconfig["schema_minor"]
-        if type(minor) is not int or minor < 0:
-            raise ValueError(f"partition {rank}: quantization_config.schema_minor must be a non-negative integer")
+        if type(minor) is not int or minor not in SCHEMA_MINORS_READ:
+            raise ValueError(f"partition {rank}: quantization_config.schema_minor {minor!r} is not "
+                             f"in container.SCHEMA_MINORS_READ {SCHEMA_MINORS_READ}")
     ignore = qconfig.get("ignore")
     if not isinstance(ignore, list) or any(not isinstance(target, str) for target in ignore):
         raise ValueError(f"partition {rank}: quantization_config.ignore must be a list of strings")

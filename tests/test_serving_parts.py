@@ -861,6 +861,27 @@ def test_self_contained_parts_without_window_tables_need_no_sidecar(tmp_path, mi
     assert not (tmp_path / "merged" / SIDECAR_NAME).exists()
 
 
+def test_a_part_must_declare_a_minor_a_reader_takes(tmp_path):
+    """Refs #3205: a part with no shared table declared any integer minor, so a minor that no
+    reader takes merged. A part that omits the minor, or declares the highest readable one,
+    still merges."""
+    from tessera.container import SCHEMA_MINORS_READ
+
+    source, paths, _plan = _moe_plan_parts(tmp_path)
+    parts.merge_serving_parts(paths, tmp_path / "legacy", source)
+    for path in paths:
+        _declare_minor(path, SCHEMA_MINORS_READ[-1])
+    parts.merge_serving_parts(paths, tmp_path / "highest", source)
+    for minor in (SCHEMA_MINORS_READ[-1] + 1, True):
+        for path in paths:
+            _declare_minor(path, minor)
+        with pytest.raises(ValueError, match="schema_minor"):
+            parts.validate_serving_part(paths[0], source, partition=(0, 2))
+        with pytest.raises(ValueError, match="schema_minor"):
+            parts.merge_serving_parts(paths, tmp_path / "refused", source)
+        assert not (tmp_path / "refused").exists()
+
+
 def test_legacy_window_parts_merge_only_under_their_own_schema(tmp_path):
     from tessera.shared_alphabet import SIDECAR_NAME, hydrate_shared_alphabet
 

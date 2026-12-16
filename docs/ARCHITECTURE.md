@@ -8990,7 +8990,9 @@ and threshold with the same default omissions. Parts with different
 settings cannot merge. The reader takes the table from the wire, so
 `config.json` needs neither field. A non-Gaussian policy declares
 `schema_minor` 11 in every part's `quantization_config`, including a part
-whose units are all Gaussian, so the parts merge. A Gaussian export keeps 9.
+whose units are all Gaussian, so the parts merge. A Gaussian export declares
+10 when its complete plan has an E2M1x2 `scale_group_k` unit (a minor-10
+`scale_grid`), and 9 otherwise (`export_serving.planned_schema_minor`).
 A part may carry units up to its declared minor: minor 11 carries minor-9,
 minor-10 and minor-11 units, and minor 9 or 10 refuses a higher unit
 (`serving_parts._module_wire_tables`). Minors 9 to 11 may name shared tables
@@ -10277,8 +10279,8 @@ the cutter, not in the exporter's comment. Both keys go into
 `quantization_config` (`tessera.export_serving`,
 `serving_parts.merge_serving_parts`), because those are two different configs
 and only the second is what vLLM hands the plugin. Part validation and assembly
-require a Boolean `tp_agnostic` and a non-negative integer `schema_minor` when
-the keys are present. Assembly requires all parts to agree on these declarations.
+require a Boolean `tp_agnostic` and an integer `schema_minor` in
+`container.SCHEMA_MINORS_READ` when the keys are present. Assembly requires all parts to agree on these declarations.
 
 `TesseraConfig._require_a_cutter` now asks two questions, not one:
 `sharding.require_a_cutter` (does this **build** carry `slicing.slice_unit`?) and
@@ -10701,7 +10703,9 @@ names the same path. A part whose index names it as a weight shard is refused,
 and the merge does not hash that file ahead of the refusal. It records
 `shared_alphabets: {file, sha256, tables: {sha256: bytes}}` in
 `tessera_serving_manifest.json`. It
-declares `quantization_config.schema_minor = 9` in every part of the run.
+declares one `quantization_config.schema_minor` in every part of the run:
+9 by default, 10 when a Gaussian plan has a minor-10 `scale_grid` unit, and
+11 when `--window-source` is not `"gaussian"`.
 If the whole export contains no Tessera modules, it keeps the source config.
 A single-shard retry verifies the sidecar digest and the indexed shard name.
 The sidecar is absent from
@@ -10948,7 +10952,7 @@ After the minor-6 fixture field, minor 11 writes a Boolean and an optional
 minor-11 header without a reach record, or with a refused source, is
 refused. `container.SCHEMA_MINORS_READ` is 0 to 11, and
 `container.SHARED_ALPHABET_SCHEMA_MINORS` is (9, 10, 11). A Gaussian unit
-writes no source and keeps minor 7, 9 or 10 and its bytes. So every
+writes no source and keeps minor 7, 8, 9 or 10 and its bytes. So every
 existing artifact and every Gaussian winner under an automatic policy is
 byte-identical to the earlier encoder. `strip_shared_alphabet` and
 `hydrate_shared_alphabet` stay exact inverses at minor 11.
