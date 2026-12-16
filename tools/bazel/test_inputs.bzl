@@ -101,7 +101,15 @@ TEST_INPUTS = {
     ),
     "//tests:test_qwen4_v91rc_replay": struct(
         data = [
-            "//:files/docs/measurements/census/qwen4-35b-a3b-v91rc",
+            "//:docs/measurements/census/qwen4-35b-a3b-v91rc/scope.json",
+        ] + [
+            "//:docs/measurements/census/qwen4-35b-a3b-v91rc/%s/%s" % (arm, file)
+            for arm in ("bf16-ladder", "e4m3-dense-ladder")
+            for file in ("census-trace.json", "census.json", "config.json")
+        ] + [
+            "//:docs/measurements/census/qwen4-35b-a3b-v91rc/bf16-lm-head/%s" % file
+            for file in ("config.json", "lm_head_receipt.json", "route-batch.json", "route-decode.json")
+        ] + [
             "//:docs/measurements/construction/qwen4-35b-a3b-593d0337.json",
             "//:docs/measurements/construction/qwen4-35b-a3b-mtp-593d0337.json",
         ],
