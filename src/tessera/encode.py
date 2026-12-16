@@ -3805,6 +3805,28 @@ def _encode_units_auto(call: dict, threshold: float) -> "list[EncodedUnit]":
     return units
 
 
+#: The quantile of a Student-t table's ``|values|`` that the CHANNEL plane's
+#: initial row scale reads as the body's reach (``_student_t5_init_reach``).
+#: Chosen, not derived.  The one measured arm (self_attn.q_proj at R=3, Part
+#: 3B/3C report section 5.2) used a fixed reach of 4.0 sigma; this quantile is
+#: 3.69 sigma at L=14.
+STUDENT_T5_INIT_REACH_QUANTILE = 0.995
+
+
+def _student_t5_init_reach(grid, codes) -> float:
+    """The reach a Student-t table offers the initial row scale: the dense shoulder, not the peak.
+
+    The Student-t table's largest entry (about 9.6 sigma at L=14) is one of
+    16384 states.  As ``initial_channel_scale``'s reach it raises no row, and
+    an under-scaled heavy-tailed row starts the trellis in a worse minimum.
+    ``body_reach`` keeps the true peak for ``refit_reach_floor``.  Computed on
+    the host so every device starts from the same scale.  Returns 0.0 for a
+    table of zeros, which the caller replaces with the peak.
+    """
+    values = grid_vector_table(grid, "cpu")[codes.cpu().long()].abs().reshape(-1).double()
+    return float(torch.quantile(values, STUDENT_T5_INIT_REACH_QUANTILE))
+
+
 def _encoder_objective(work, reconstructed, fitted, metric, row_weight) -> torch.Tensor:
     """The loss the trailing refit minimises, in source units: a float64 scalar on the unit's device.
 
@@ -4070,12 +4092,14 @@ def _encode_unit_steps(
             reach = table_reach.realised
         else:
             _, reach = tcq_alphabet()
-        body_reach = reach
+        body_reach = init_reach = reach
+        if window_source == WINDOW_SOURCE_STUDENT_T5:
+            init_reach = _student_t5_init_reach(grid, channel_window_codes) or reach
         if _batched:
-            channel_rows, effective_rows, global_scale = yield _ChannelInit(work, channel_sigma, reach, row_weight)
+            channel_rows, effective_rows, global_scale = yield _ChannelInit(work, channel_sigma, init_reach, row_weight)
         else:
             channel_rows, effective_rows, global_scale = initial_channel_scale(
-                work, channel_sigma, reach, row_weight)
+                work, channel_sigma, init_reach, row_weight)
         base_byte = torch.zeros(0, dtype=torch.uint8, device=device)
         refine = torch.zeros(0, dtype=torch.uint8, device=device)
         effective = None

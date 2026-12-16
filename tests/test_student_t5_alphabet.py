@@ -20,18 +20,18 @@ import torch
 
 import tessera.encode as encode_module
 from tessera.alphabet import (
-    E2M1_GRID, E4M3_GRID, STUDENT_T5_SOURCE, _student_t5_quantiles, student_t5_source, tuple_grid,
+    BF16_GRID, E2M1_GRID, E4M3_GRID, STUDENT_T5_SOURCE, _student_t5_quantiles, student_t5_source, tuple_grid,
 )
 from tessera.diagonals import apply_rotation, fit_diagonals, transport_metric
 from tessera.encode import (
-    DEFAULT_STUDENT_T5_KURTOSIS_THRESHOLD, encode_unit, encode_units, row_excess_kurtosis,
+    DEFAULT_STUDENT_T5_KURTOSIS_THRESHOLD, _student_t5_init_reach, encode_unit, encode_units, row_excess_kurtosis,
     window_table, window_table_reach,
 )
 from tessera.errors import GrammarError
 from tessera.linear_encoding import encode_linear_planes, encode_linears_planes
 from tessera.manifest import BodyKind, RotationState, ScalePlaneKind
 from tessera.planes import PlaneLayout
-from tessera.scale_channel import default_channel_sigma
+from tessera.scale_channel import channel_scale_field, default_channel_sigma, initial_channel_scale
 from tessera.trellis import ConvCode
 from tessera.unit_artifact import build_unit_artifact, parse_unit_artifact, read_unit_artifact
 
@@ -159,6 +159,38 @@ def test_window_table_refuses_a_source_it_cannot_build_by_name():
             window_table(E4M3_GRID, 8, sigma=1.0, window_source=bad)
         with pytest.raises(GrammarError, match="window_source"):
             window_table_reach(E4M3_GRID, 8, sigma=1.0, window_source=bad)
+
+
+def test_student_t5_initial_row_scale_reads_the_dense_shoulder_not_the_peak():
+    sigma = 1.0
+    student = dict(sigma=sigma, window_source="student_t5")
+    codes = window_table(BF16_GRID, 14, **student)
+    reach = window_table_reach(BF16_GRID, 14, **student)
+    assert reach.requested == float(torch.tensor(student_t5_source(1 << 14, sigma)).abs().max())
+    shoulder = _student_t5_init_reach(BF16_GRID, codes)
+    assert 0 < shoulder < reach.realised
+    gaussian_peak = window_table_reach(BF16_GRID, 14, sigma=sigma).realised
+
+    rows, cols = 8, 64
+    w = _weight(rows, cols, seed=5)
+    rms0 = float(w[0].square().mean().sqrt())
+    w[0, 5] = 7.0 * rms0
+    rms0, amax0 = float(w[0].square().mean().sqrt()), float(w[0].abs().max())
+    # The fixture's outlier row is inside the Student-t peak at its RMS start,
+    # so only the shoulder raises it.
+    assert amax0 / reach.realised < rms0 / sigma < amax0 / shoulder
+    rates = (3,) * cols
+    common = dict(body=WINDOW, window_bits=14, scale_plane=CHANNEL, channel_sigma=sigma, scale_refit=0,
+                  completion=0)
+    row_scale = {}
+    for source in ("gaussian", "student_t5"):
+        unit = encode_unit(w, BF16_GRID, rates, CODE, window_source=source, **common)
+        row_scale[source] = channel_scale_field(unit.scale_rows, unit.scale_global, rows, cols)[:, 0]
+    assert float(row_scale["student_t5"][0]) * shoulder >= amax0
+    assert float(row_scale["student_t5"][0]) > rms0 / sigma
+    # The Gaussian table's row scale still starts from its realised peak.
+    start = initial_channel_scale(w, sigma, gaussian_peak)
+    assert torch.equal(row_scale["gaussian"], channel_scale_field(start[0], start[2], rows, cols)[:, 0])
 
 
 @pytest.mark.parametrize("plane", [CHANNEL, MX], ids=["channel", "mx-window-sigma"])

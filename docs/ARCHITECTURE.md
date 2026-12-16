@@ -10751,7 +10751,12 @@ neither ranking has a measurement. The screen never selects the
 Student-t table. It only removes the second encode. Its 0.5 is in the gap that
 10 Qwen4 matrices showed between routed experts (0.08 to 0.32) and dense and
 shared matrices (1.25 to 5.33). That screen used the uncentred statistic, and
-the code centres it. No export path sets `window_source`, so no served KL of a
+the code centres it. Under CHANNEL, the Student-t table's initial row scale
+reads the 0.995 quantile of the table's magnitudes
+(`encode.STUDENT_T5_INIT_REACH_QUANTILE`), not its peak. The peak is one state
+in 16384, and as a reach it raised no row. `body_reach` keeps the peak. The
+0.995 is chosen, not derived. The one measured arm (`self_attn.q_proj` at R=3)
+used a fixed reach of 4.0 sigma, and the 0.995 quantile is 3.69 sigma at L=14. No export path sets `window_source`, so no served KL of a
 Student-t checkpoint is measured. The reach record and `encoder_profile_id`
 name the seed and the sigma but not the source
 ([issue 3178](https://github.com/RobTand/tessera/issues/3178)).
