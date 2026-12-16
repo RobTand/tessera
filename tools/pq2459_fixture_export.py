@@ -54,14 +54,14 @@ def supplemental_plan(original):
 def scoped_reuse_inputs(args, original, *, publish):
     from tessera.export_serving import ROUTED_EXPERT_2D, grid_for
     from tessera.serving.contract import PAYLOAD_FAMILY_BY_ROUTE
-    from tessera.serving_plan import family_for
+    from tessera.serving_plan import family_for, is_passthrough_entry
     scope = json.loads((Path(__file__).resolve().parents[1] /
                         "experiments/pq2459/scope.json").read_bytes())
     reference_plan = json.loads(args.routed_reference_plan.read_bytes())
     plan = dict(original)
     plan.update({name: spec for name, spec in reference_plan.items() if name.endswith(".experts")})
     for name, spec in list(plan.items()):
-        if not isinstance(spec, dict):
+        if is_passthrough_entry(spec) or not isinstance(spec, dict):
             continue
         family = PAYLOAD_FAMILY_BY_ROUTE[family_for(grid_for(spec["grid"]))]
         structure = "routed_moe" if name.endswith(".experts") else "dense"

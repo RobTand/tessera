@@ -438,10 +438,21 @@ class TesseraConfig(QuantizationConfig):
                     "module cannot take two Tessera wires")
             declared[name] = scheme
             origin[name] = target
+        # A placed embedding is mapped by its weight, as the loader maps it, so a
+        # dotless owner (``embed`` -> ``model.embed_tokens``) takes the model's rules.
+        placed: dict[str, str] = {}
+        for owner in self._source_embed_placement:
+            out = hf_to_vllm_mapper.apply_list([owner + ".weight"])
+            name = out[0].removesuffix(".weight") if len(out) == 1 and out[0].endswith(".weight") else ""
+            if not name or name in placed.values() or name in declared:
+                raise ValueError(
+                    f"the model's hf_to_vllm_mapper maps the placed embedding {owner}.weight to {out}: "
+                    "not one <module>.weight that no other placement or declared target names")
+            placed[owner] = name
         # ``dict.fromkeys`` keeps the order and drops the duplicates two
         # checkpoint names can become; unlike a declared target, a doubly-named
         # ignore is harmless.
-        ignored = tuple(dict.fromkeys(mapped(i) for i in self._source_ignore))
+        ignored = tuple(dict.fromkeys(placed[i] if i in placed else mapped(i) for i in self._source_ignore))
         overlap = sorted(set(ignored) & set(declared))
         if overlap:
             raise ValueError(
@@ -459,7 +470,7 @@ class TesseraConfig(QuantizationConfig):
             self.target_scheme, self.ignore = view
             self._target_origins = origin
             self._body_mapper = hf_to_vllm_mapper
-            self.embed_placement = {mapped(owner): value for owner, value in self._source_embed_placement.items()}
+            self.embed_placement = {placed[owner]: value for owner, value in self._source_embed_placement.items()}
 
     # -- vLLM's QuantizationConfig contract -------------------------------
     @classmethod
@@ -751,7 +762,7 @@ class TesseraConfig(QuantizationConfig):
             # Declared, so it is served pinned or refused by name here, whatever the layer.
             self._declare_once()
             note_traced_dispatch(prefix, "PinnedHostEmbedding.forward")
-            return build_pinned_embedding_method(prefix, layer)
+            return build_pinned_embedding_method(prefix, layer, declared=True)
 
         if self._tied_scheme:
             from .tied_vocab import build_tied_method, gather_pair, require_tied_runtime

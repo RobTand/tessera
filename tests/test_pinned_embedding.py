@@ -1164,8 +1164,8 @@ def _placement_config(monkeypatch, placement, *, arch="Qwen4MoeForConditionalGen
     return config, fake
 
 
-def _vocab_layer(cls, prefix, *, rows=96, org=96):
-    layer = cls(rows, 64, prefix=prefix)
+def _vocab_layer(cls, prefix, *, rows=96, org=96, **kwargs):
+    layer = cls(rows, 64, prefix=prefix, **kwargs)
     layer.org_vocab_size, layer.num_embeddings, layer.embedding_dim = org, rows, 64
     layer.num_embeddings_padded = layer.num_embeddings_per_partition = 128
     layer.shard_indices = SimpleNamespace(org_vocab_start_index=0, org_vocab_end_index=org)
@@ -1300,3 +1300,130 @@ def test_storage_observation_finds_a_pinned_embedding_under_any_prefix(monkeypat
     model.second = pinned(0, 96)
     with pytest.raises(ValueError, match="2 pinned host embedding owners"):
         storage_observation(model)
+
+
+class _WeightsMapper:
+    """vLLM ``WeightsMapper`` order: each prefix rule, then each suffix rule; a None target drops the name."""
+
+    def __init__(self, prefix=None, suffix=None):
+        self.prefix, self.suffix = prefix or {}, suffix or {}
+
+    def apply_list(self, names):
+        out = []
+        for name in names:
+            for rules, matches in ((self.prefix, str.startswith), (self.suffix, str.endswith)):
+                for old, new in rules.items():
+                    if name is not None and matches(name, old):
+                        name = None if new is None else (new + name[len(old):] if matches is str.startswith
+                                                         else name[:len(name) - len(old)] + new)
+            if name is not None:
+                out.append(name)
+        return out
+
+
+#: DeepSeek V4.1 checkpoints name the input table ``embed.weight``; vLLM builds ``model.embed_tokens``.
+_DSV41 = _WeightsMapper({"": "model."}, {".embed.weight": ".embed_tokens.weight"})
+
+
+@pytest.mark.parametrize("placement, served", [("host_pinned", "PinnedHostEmbeddingMethod"), ("device", "NoneType")])
+def test_a_dotless_placement_owner_takes_the_mappers_prefix_and_suffix_rules(monkeypatch, placement, served):
+    """tessera#3169 R1: ``embed`` is mapped as ``embed.weight``, so the placement reaches ``model.embed_tokens``."""
+    from tessera.serving import lane, pinned_embedding as pe
+    from tessera.serving.host_topology import HostMemoryTopology
+
+    topology = [HostMemoryTopology(**_DISCRETE_FIELDS)]
+    try:
+        config, (_active, _target, _draft, Vocab, _Head) = _placement_config(
+            monkeypatch, {"embed": placement}, arch="DeepseekV4ForCausalLM")
+        monkeypatch.setattr(pe, "detect_host_topology", lambda *a, **kw: topology[0])
+        config.apply_vllm_mapper(_DSV41)
+        assert config.embed_placement == {"model.embed_tokens": placement}
+        assert config.ignore == ("model.embed_tokens",)
+        layer = _vocab_layer(Vocab, "model.embed_tokens")
+        assert type(config.get_quant_method(layer, "model.embed_tokens")).__name__ == served
+        topology[0] = HostMemoryTopology(**_UMA_FIELDS)
+        if placement == "host_pinned":
+            with pytest.raises(ValueError, match="requires a verified discrete GPU"):
+                config.get_quant_method(_vocab_layer(Vocab, "model.embed_tokens"), "model.embed_tokens")
+    finally:
+        sys.modules.pop("tessera.serving.config", None)
+        lane.reset_for_tests()
+
+
+@pytest.mark.parametrize("placement, mapper, needle", [
+    ({"embed": "host_pinned"}, _WeightsMapper({"embed.weight": None}), r"embed\.weight to \[\]"),
+    ({"embed": "device"}, _WeightsMapper({"": "model."}, {".embed.weight": ".embed_tokens.w"}), "embed_tokens.w'"),
+    ({"embed": "host_pinned"}, _WeightsMapper({}, {"embed.weight": ".weight"}), r"to \['\.weight'\]"),
+    ({"embed": "host_pinned", "tok": "device"},
+     _WeightsMapper({"": "model."}, {".embed.weight": ".embed_tokens.weight", ".tok.weight": ".embed_tokens.weight"}),
+     r"tok\.weight to \['model\.embed_tokens\.weight'\]"),
+])
+def test_a_placement_the_mapper_drops_malforms_or_merges_is_refused(monkeypatch, placement, mapper, needle):
+    from tessera.serving import lane
+
+    try:
+        config, _fake = _placement_config(monkeypatch, placement, arch="DeepseekV4ForCausalLM")
+        with pytest.raises(ValueError, match=needle):
+            config.apply_vllm_mapper(mapper)
+    finally:
+        sys.modules.pop("tessera.serving.config", None)
+        lane.reset_for_tests()
+
+
+def test_an_unnamed_constructor_that_passes_the_config_takes_the_declared_placement(monkeypatch):
+    """tessera#3169 R1: ``VocabParallelEmbedding(rows, cols, quant_config=config)`` with no prefix."""
+    from tessera.serving import lane, pinned_embedding as pe
+    from tessera.serving.host_topology import HostMemoryTopology
+
+    owner = "custom_backbone.tok_embeddings"
+    try:
+        for placement, fields, served in (("host_pinned", _DISCRETE_FIELDS, "PinnedHostEmbeddingMethod"),
+                                          ("host_pinned", _UMA_FIELDS, "requires a verified discrete GPU"),
+                                          ("device", _DISCRETE_FIELDS, "NoneType")):
+            config, (active, _target, draft, Vocab, _Head) = _placement_config(monkeypatch, {owner: placement})
+            topology = HostMemoryTopology(**fields)
+            monkeypatch.setattr(pe, "detect_host_topology", lambda *a, topology=topology, **kw: topology)
+            pe.install(type(config))
+            layer = _vocab_layer(Vocab, "", quant_config=config)
+            assert layer.arguments[5:] == (config, owner), placement
+            # The real constructor now asks its config for this prefix.
+            try:
+                outcome = type(config.get_quant_method(layer, layer.arguments[6])).__name__
+            except ValueError as exc:
+                outcome = str(exc)
+            assert served in outcome, (placement, fields["reason"], outcome)
+            # Once claimed, and never inside an MTP draft's own construction.
+            assert _vocab_layer(Vocab, "", quant_config=config).arguments[5:] == (config, "")
+        config, (active, _target, draft, Vocab, _Head) = _placement_config(monkeypatch, {owner: "host_pinned"})
+        pe.install(type(config))
+        active.model_config = draft
+        assert _vocab_layer(Vocab, "", quant_config=config).arguments[5:] == (config, "")
+    finally:
+        sys.modules.pop("tessera.serving.config", None)
+        lane.reset_for_tests()
+
+
+def test_a_declared_host_pinned_table_stages_and_loads_only_bf16(monkeypatch):
+    """tessera#3169 R1: it was priced as BF16, so a cast to another width is refused, not served."""
+    from tessera.serving import lane, pinned_embedding as pe
+    from tessera.serving.host_topology import HostMemoryTopology
+
+    owner = "custom_backbone.tok_embeddings"
+    try:
+        config, (_active, _target, _draft, Vocab, _Head) = _placement_config(monkeypatch, {owner: "host_pinned"})
+        monkeypatch.setattr(pe, "detect_host_topology", lambda *a, **kw: HostMemoryTopology(**_DISCRETE_FIELDS))
+        layer = _vocab_layer(Vocab, owner)
+        method = config.get_quant_method(layer, owner)
+        loader = lambda param, loaded: param.data[:96].copy_(loaded)  # noqa: E731
+        for dtype in (torch.float32, torch.float16):
+            with pytest.raises(ValueError, match="declared host_pinned table is BF16"):
+                method.create_weights(layer, 64, [128], 64, 128, dtype, loader)
+        method.create_weights(layer, 64, [128], 64, 128, torch.bfloat16, loader)
+        with pytest.raises(ValueError, match="loads BF16, got torch.float32"):
+            layer.weight.weight_loader(layer.weight, torch.ones(96, 64, dtype=torch.float32))
+        table = torch.randn(96, 64, generator=torch.Generator().manual_seed(3169)).bfloat16()
+        layer.weight.weight_loader(layer.weight, table)
+        assert torch.equal(layer.weight[:96], table)
+    finally:
+        sys.modules.pop("tessera.serving.config", None)
+        lane.reset_for_tests()

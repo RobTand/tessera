@@ -1631,10 +1631,13 @@ def test_export_places_only_an_untied_input_table_and_host_pins_only_off_unified
     from tessera import serving_parts as parts
     from tessera.embedding_export import plan_embed_placements
 
-    embed, head, dense, ints = ("custom_backbone.tok_embeddings.weight", "lm_head.weight",
-                                "model.layers.0.mlp.down_proj.weight", "x.tok_embeddings.weight")
-    tensors = {name: torch.zeros(shape, dtype=torch.int8 if name == ints else torch.bfloat16)
-               for name, shape in ((embed, (130, 8)), (head, (130, 8)), (dense, (8, 16)), (ints, (130, 8)))}
+    embed, head, dense, ints, wide = ("custom_backbone.tok_embeddings.weight", "lm_head.weight",
+                                      "model.layers.0.mlp.down_proj.weight", "x.tok_embeddings.weight",
+                                      "f32.tok_embeddings.weight")
+    dtypes = {ints: torch.int8, wide: torch.float32}
+    tensors = {name: torch.zeros(shape, dtype=dtypes.get(name, torch.bfloat16))
+               for name, shape in ((embed, (130, 8)), (head, (130, 8)), (dense, (8, 16)), (ints, (130, 8)),
+                                   (wide, (130, 8)))}
     safetensors.save_file(tensors, str(tmp_path / "model.safetensors"))
     shards = {"model.safetensors": list(tensors)}
     untied = {"text_config": {"vocab_size": 130, "hidden_size": 8, "tie_word_embeddings": False}}
@@ -1645,7 +1648,7 @@ def test_export_places_only_an_untied_input_table_and_host_pins_only_off_unified
     for platform in (None, "sm_80", "sm_89", "sm_120", "gfx1201"):
         assert plan({embed: "host_pinned"}, platform) == {
             embed: parts.host_pinned_record(embed, {"dtype": "BF16", "shape": [130, 8]}, 2)}
-    assert plan({embed: "device"}, "sm_121") == {}
+    assert plan({embed: "device"}, "sm_121") == plan({wide: "device"}) == {}
     tied = {"vocab_size": 130, "hidden_size": 8, "tie_word_embeddings": True}
     gather = SimpleNamespace(structure="embedding_gather", weight_name="model.embed_tokens.weight")
     for placements, platform, config, kwargs, needle in (
@@ -1658,7 +1661,8 @@ def test_export_places_only_an_untied_input_table_and_host_pins_only_off_unified
         ({head: "host_pinned"}, None, untied, {}, "not an output head"),
         ({head: "device"}, None, untied, {}, "not an output head"),
         ({dense: "device"}, None, untied, {}, "not the input embedding table"),
-        ({ints: "host_pinned"}, None, untied, {}, "host_pinned table is 2-D"),
+        ({ints: "host_pinned"}, None, untied, {}, "2-D BF16 table, got I8"),
+        ({wide: "host_pinned"}, None, untied, {}, f"{wide}: a host_pinned table is a 2-D BF16 table, got F32"),
         ({"missing.weight": "device"}, None, untied, {}, "found 0"),
         ({embed: "device"}, None, untied, {"embedding": gather}, "quantized embedding_gather"),
     ):
@@ -1674,6 +1678,7 @@ def test_export_places_only_an_untied_input_table_and_host_pins_only_off_unified
 
 def test_partitioned_host_pinned_export_merges_to_the_one_process_export(tmp_path, monkeypatch):
     """tessera#3169: parts carry the placement map and the owning part's record; the merge sums them."""
+    import re
     from export_moe_write_support import EMBED, host_pinned_export
     from tessera import serving_parts as parts
 
@@ -1696,16 +1701,35 @@ def test_partitioned_host_pinned_export_merges_to_the_one_process_export(tmp_pat
     assert config == json.loads((whole / "config.json").read_text())
     assert config["quantization_config"]["embed_placement"] == {owner: "host_pinned"}
     pinned = paths[parts.partition_owner(EMBED, 2)]
-    for mutate, needle in ((lambda m: m["totals"].update(host_resident_bytes=1), "host_resident_bytes"),
-                           (lambda m: m["host_pinned_modules"][owner].update(resident_bytes=1), "0 B of VRAM"),
-                           (lambda m: m.pop("host_pinned_modules"), "host_pinned owners")):
-        original = (pinned / "tessera_serving_manifest.json").read_text()
-        manifest = json.loads(original)
-        mutate(manifest)
-        (pinned / "tessera_serving_manifest.json").write_text(json.dumps(manifest))
-        with pytest.raises(ValueError, match=needle):
-            parts.merge_serving_parts(paths, tmp_path / "tampered", source)
-        (pinned / "tessera_serving_manifest.json").write_text(original)
+    table = 130 * 128 * 2
+
+    def charge_twice(manifest):
+        manifest["totals"]["passthrough_bytes"] += table
+
+    def unignore(config):
+        config["quantization_config"]["ignore"].remove(owner)
+
+    outcomes = {}
+    for name, mutate, needle in (
+            ("tessera_serving_manifest.json", lambda m: m["totals"].update(host_resident_bytes=1),
+             "host_resident_bytes"),
+            ("tessera_serving_manifest.json", lambda m: m["host_pinned_modules"][owner].update(resident_bytes=1),
+             "0 B of VRAM"),
+            ("tessera_serving_manifest.json", lambda m: m.pop("host_pinned_modules"), "host_pinned owners"),
+            # The table's bytes charged to the device pool as well as the host pool.
+            ("tessera_serving_manifest.json", charge_twice, "passthrough_bytes"),
+            ("tessera_part_config.json", unignore, "not in quantization_config.ignore")):
+        original = (pinned / name).read_text()
+        document = json.loads(original)
+        mutate(document)
+        (pinned / name).write_text(json.dumps(document))
+        try:
+            parts.merge_serving_parts(paths, tmp_path / "tampered" / str(len(outcomes)), source)
+            outcomes[needle] = "accepted"
+        except ValueError as exc:
+            outcomes[needle] = "refused" if re.search(needle, str(exc)) else f"refused otherwise: {exc}"
+        (pinned / name).write_text(original)
+    assert outcomes == dict.fromkeys(outcomes, "refused")
     other = paths[1 - parts.partition_owner(EMBED, 2)] / "tessera_part_config.json"
     written = json.loads(other.read_text())
     written["quantization_config"]["embed_placement"] = {owner: "device"}

@@ -892,14 +892,16 @@ def test_cpu_class_export_read_roundtrip_preserves_source_wire_bytes(tmp_path, m
 def test_host_pinned_embedding_prices_zero_vram_and_its_host_cut_at_tp_1_and_2(tmp_path, monkeypatch):
     """tessera#3169: a host_pinned input table is priced as 0 B of VRAM plus each rank's host cut.
 
-    The written config routes it through ``TesseraConfig`` to ``PinnedHostEmbeddingMethod``
-    on a discrete-GPU topology (mapped on the CPU here), and each rank holds exactly the
-    priced bytes, 0 B resident, and gathers its rows bit-exact.
+    The written config routes the table written on disk through ``TesseraConfig`` to
+    ``PinnedHostEmbeddingMethod`` on a discrete-GPU topology (mapped on the CPU here). Each
+    rank keeps no parameter or buffer, holds exactly the priced host bytes, and gathers
+    the source fixture's rows bit-exact.
     """
     import json
     import sys
     import types
     from types import SimpleNamespace
+    from safetensors import safe_open
     from export_moe_write_support import EMBED, STACK, host_pinned_export
     from tessera.serving import lane, pinned_embedding as pe
     from tessera.serving.host_topology import HostMemoryTopology
@@ -909,6 +911,10 @@ def test_host_pinned_embedding_prices_zero_vram_and_its_host_cut_at_tp_1_and_2(t
     manifest = json.loads((out / "tessera_serving_manifest.json").read_text())
     qconfig = json.loads((out / "config.json").read_text())["quantization_config"]
     owner, table = EMBED.removesuffix(".weight"), tensors[EMBED]
+    shard = json.loads((out / "model.safetensors.index.json").read_text())["weight_map"][EMBED] \
+        if (out / "model.safetensors.index.json").exists() else "model.safetensors"
+    with safe_open(str(out / shard), framework="pt") as handle:
+        written = handle.get_tensor(EMBED)
     record = manifest["host_pinned_modules"][owner]
     assert record == {"tensor": EMBED, "placement": "host_pinned", "dtype": "bfloat16", "rows": 130, "cols": 128,
                       "resident_bytes": 0, "resident_bytes_by_rank": [0, 0], "host_resident_bytes": table.nbytes,
@@ -964,8 +970,9 @@ def test_host_pinned_embedding_prices_zero_vram_and_its_host_cut_at_tp_1_and_2(t
                 assert type(method).__name__ == "PinnedHostEmbeddingMethod"
                 method.create_weights(layer, 128, [192 // tp], 128, 192, torch.bfloat16,
                                       lambda param, loaded: param.data[:stop - start].copy_(loaded[start:stop]))
-                layer.weight.weight_loader(layer.weight, table)
+                layer.weight.weight_loader(layer.weight, written)
                 method.process_weights_after_loading(layer)
+                assert list(layer.named_parameters()) == [] and list(layer.named_buffers()) == []
                 assert resident_storage_bytes(method.resident_tensors(layer)) == 0
                 assert record["resident_bytes_by_rank"][rank] == 0
                 assert resident_storage_bytes(method.pinned_host_tensors(layer)) == priced[rank]

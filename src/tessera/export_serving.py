@@ -5527,7 +5527,7 @@ def _main(resources):
                 plan_snapshot.entries if plan_snapshot is not None else None,
                 module_records, config_groups,
                 source_tensors={name for names in shards.values() for name in names},
-                embed_placement=embed_placement, host_pinned_modules=host_pinned_modules)
+                embed_placement=embed_placement, host_pinned_modules=host_pinned_modules, ignore=ignore)
         except ValueError as exc:
             raise SystemExit(
                 f"explicit plan verification failed before publication: {exc}. The emitted "

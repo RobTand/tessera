@@ -672,14 +672,15 @@ def summarize_modules(modules: dict, passthrough_bytes: int, checkpoint_bytes: i
 
 
 #: Safetensors dtype code -> (manifest dtype name, element bytes) of a host-pinned table.
-HOST_PINNED_DTYPES = {"BF16": ("bfloat16", 2), "F16": ("float16", 2), "F32": ("float32", 4)}
+#: BF16 only: the runtime stages ``params_dtype`` and refuses any other, so the price is the bytes served.
+HOST_PINNED_DTYPES = {"BF16": ("bfloat16", 2)}
 
 
 def host_pinned_record(tensor: str, header: dict, tp_size: int) -> dict:
     """The manifest record of a host-pinned table from its safetensors header: 0 B of VRAM
     on each rank, and each rank's ``VocabParallelEmbedding`` cut in mapped pinned host memory."""
     if header.get("dtype") not in HOST_PINNED_DTYPES or len(header.get("shape", ())) != 2:
-        raise ValueError(f"{tensor}: a host_pinned table is 2-D {sorted(HOST_PINNED_DTYPES)}, "
+        raise ValueError(f"{tensor}: a host_pinned table is a 2-D {'/'.join(HOST_PINNED_DTYPES)} table, "
                          f"got {header.get('dtype')} {header.get('shape')}")
     dtype, element_bytes = HOST_PINNED_DTYPES[header["dtype"]]
     rows, cols = header["shape"]
@@ -783,6 +784,12 @@ def _source_planes(consumed, inventory):
 
 
 def _expected_outputs(owned: set[str], modules: dict) -> set[str]:
+    consumed, outputs = _module_io(owned, modules)
+    return (owned - _source_planes(consumed, owned)) | outputs
+
+
+def _module_io(owned: set[str], modules: dict) -> tuple[set[str], set[str]]:
+    """The source tensors the modules consume, and the tensors they write."""
     from .vocab_geometry import EMBEDDING_OWNERS
 
     consumed, outputs = set(), set()
@@ -803,7 +810,7 @@ def _expected_outputs(owned: set[str], modules: dict) -> set[str]:
                 outputs.add(scale)
     if not consumed <= owned:
         raise ValueError(f"module consumes source tensors outside its partition: {sorted(consumed - owned)[:3]}")
-    return (owned - _source_planes(consumed, owned)) | outputs
+    return consumed, outputs
 
 
 def routed_role_wire(stack: str, role, declared: str | None = None) -> str:
@@ -828,7 +835,7 @@ def routed_role_wire(stack: str, role, declared: str | None = None) -> str:
 
 def validate_explicit_plan(plan, modules: dict, config_groups: dict, *, source_tensors=None,
                            partition: tuple[int, int] | None = None, embed_placement=None,
-                           host_pinned_modules=None) -> None:
+                           host_pinned_modules=None, ignore=()) -> None:
     """An explicit rung is an obligation, including a whole expert population.
 
     Implicit/default dense planning has no complete plan roster to compare.
@@ -841,10 +848,11 @@ def validate_explicit_plan(plan, modules: dict, config_groups: dict, *, source_t
     tensor the published plan says was passed through was accepted by this
     gate (#301).  A plan is complete in both directions or it is prose.
 
-    A placement entry is a passthrough that is also written twice: every
+    A placement entry is a passthrough that is also written three times: every
     placement in ``embed_placement`` (the config's map, plan-wide in every
-    part), and each owned ``host_pinned`` one in ``host_pinned_modules`` with
-    0 B of VRAM. Omitted inputs are empty, so a plan placement is refused.
+    part), each owned owner in ``ignore``, and each owned ``host_pinned`` one
+    in ``host_pinned_modules`` with 0 B of VRAM. Omitted inputs are empty, so
+    a plan placement is refused.
     """
     if plan is not None and not isinstance(plan, dict):
         raise ValueError("explicit export plan must be an object")
@@ -870,6 +878,9 @@ def validate_explicit_plan(plan, modules: dict, config_groups: dict, *, source_t
     if not _same_json(embed_placement or {}, {name.removesuffix(".weight"): p for name, p in placed.items()}):
         raise ValueError(f"explicit plan placements {placed} differ from embed_placement {embed_placement!r}")
     pinned = {name.removesuffix(".weight"): name for name, p in placed.items() if p == "host_pinned" and owned(name)}
+    if unignored := sorted(name.removesuffix(".weight") for name in placed
+                           if owned(name) and name.removesuffix(".weight") not in set(ignore)):
+        raise ValueError(f"explicit plan placements {unignored} are not in quantization_config.ignore")
     host_pinned_modules = host_pinned_modules or {}
     if host_pinned_modules.keys() != pinned.keys():
         raise ValueError(f"explicit plan host_pinned owners {sorted(pinned)} differ from "
@@ -1413,8 +1424,9 @@ def _prove_part_contents(rank, count, path, part, manifest, index, whole, source
         raise ValueError(f"partition {rank}: index disagrees with actual tensor headers")
     pinned = manifest.get("host_pinned_modules", {})
     validate_explicit_plan(plan, modules, qconfig["config_groups"], partition=(rank, count),
-                           embed_placement=qconfig.get("embed_placement"), host_pinned_modules=pinned)
-    _prove_part_host_pinned(rank, path, manifest, local_map, pinned, options.get("fit_tp_size"))
+                           embed_placement=qconfig.get("embed_placement"), host_pinned_modules=pinned, ignore=ignore)
+    _prove_part_residency(rank, path, manifest, local_map, pinned, options.get("fit_tp_size"),
+                          set(local_map) - _module_io(owned, modules)[1])
     tables = _part_tables(rank, path, manifest, qconfig, local_map)
     for target, source_name in heads.items():
         wire = f"{target}.wire_bytes"
@@ -1441,15 +1453,27 @@ def _prove_part_contents(rank, count, path, part, manifest, index, whole, source
 
 
 
-def _prove_part_host_pinned(rank, path, manifest, local_map, pinned, tp):
-    """Each host_pinned record is the price of the table header this part wrote, and the totals sum them."""
+def _prove_part_residency(rank, path, manifest, local_map, pinned, tp, passthrough):
+    """The part's passthrough and host-pinned prices are the bytes of the tables it wrote.
+
+    ``passthrough`` names every source-precision tensor the part wrote. A host_pinned
+    record is priced from its table's header; every other one is device-resident and
+    sums to ``totals.passthrough_bytes``, so a table is never charged to both pools.
+    """
+    headers = {}
+    for filename in sorted({local_map[name] for name in passthrough}):
+        headers.update(tensor_header(path / _leaf(filename))[1])
     for record in pinned.values():
         tensor = record["tensor"]
-        header = tensor_header(path / _leaf(local_map[tensor]))[1][tensor]
-        if not _same_json(record, host_pinned_record(tensor, header, tp)):
+        if not _same_json(record, host_pinned_record(tensor, headers.get(tensor, {}), tp)):
             raise ValueError(f"partition {rank}: host_pinned {tensor} disagrees with the table it wrote")
-    by_rank = host_bytes_by_rank(pinned, tp)
+    device = sum(end - begin for name in passthrough - {r["tensor"] for r in pinned.values()}
+                 for begin, end in (headers[name]["data_offsets"],))
     totals = manifest["totals"]
+    if totals.get("passthrough_bytes") != device:
+        raise ValueError(f"partition {rank}: totals.passthrough_bytes {totals.get('passthrough_bytes')!r} is not "
+                         f"the {device} B of device-resident passthrough tensors it wrote")
+    by_rank = host_bytes_by_rank(pinned, tp)
     claims = [row.get("host_resident_bytes", 0) for row in (totals.get("per_rank") or {}).get("ranks", ())]
     if totals.get("host_resident_bytes", 0) != sum(by_rank) or (pinned or any(claims)) and claims != by_rank:
         raise ValueError(f"partition {rank}: host_resident_bytes {totals.get('host_resident_bytes')} and per_rank "
@@ -1850,7 +1874,8 @@ def merge_serving_parts(paths, out: Path, source: Path, *, move=False,
     if ignore & modules.keys():
         raise ValueError("a merged target is also declared ignored")
     validate_explicit_plan(identity["options"].get("plan"), modules, groups, source_tensors=expected_source,
-                           embed_placement=placement.get("embed_placement"), host_pinned_modules=pinned)
+                           embed_placement=placement.get("embed_placement"), host_pinned_modules=pinned,
+                           ignore=ignore)
     if placement and not groups:
         raise ValueError("embed_placement needs a Tessera config group, and no part wrote one: "
                          "TesseraConfig, which serves the placement, reads only config_groups checkpoints")

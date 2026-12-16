@@ -121,24 +121,28 @@ A checkpoint that declares Tessera `embedding_gather` (`EmbeddingShard`) always 
 A plan can declare the placement instead ([tessera#3169](https://github.com/RobTand/tessera/issues/3169)).
 `tessera.serving_plan.v1` accepts `{"passthrough": "BF16", "placement": "host_pinned" | "device"}` for an input embedding tensor under any prefix.
 `embedding_export.plan_embed_placements` refuses at export, by name: an output head, a table that is not `[vocab_size, hidden_size]` of the config, a quantized `embedding_gather` or `tied_vocab` in the same plan, and a routed stack.
-For `host_pinned` it also refuses a tied vocabulary, a dtype other than BF16, F16 or F32, and a `--target-platform` that `resident_pricing.is_unified_memory_platform` names (`sm_121`/`gb10`, `gfx1151`/`strix_halo`, and Apple Silicon tokens).
+For `host_pinned` it also refuses a tied vocabulary, a stored dtype other than BF16, and a `--target-platform` that `resident_pricing.is_unified_memory_platform` names (`sm_121`/`gb10`, `gfx1151`/`strix_halo`, and Apple Silicon tokens).
 An export with no `--target-platform` is accepted; the serve-time topology probe decides.
 The tensor bytes on disk are the same as a bare `"BF16"` passthrough, and its owner stays in `quantization_config.ignore`.
 `quantization_config.embed_placement` maps each declared owner to its placement; the key is absent when no entry declares one.
 A placement needs at least one Tessera config group, because only `TesseraConfig` reads it; an export or merge with none is refused.
 The manifest prices a `host_pinned` table in `host_pinned_modules[<owner>]` (`resident_bytes` 0 on every rank, and `host_resident_bytes_by_rank` from `resident_pricing.embed_host_resident_bytes`, the `vocab_shard` cut).
 `totals.passthrough_bytes` then counts only device-resident passthrough tensors. `totals.host_resident_bytes` and `per_rank.ranks[r].host_resident_bytes` (beside the device-only `total_bytes`) carry the host bytes, and are absent at 0.
-A partition carries the whole `embed_placement` map, and only the part that writes the table carries its `host_pinned_modules` record.
-`serving_parts.validate_explicit_plan` holds both to the plan, and `_prove_part_host_pinned` holds each record to the header of the table the part wrote.
+A partition carries the whole `embed_placement` map, and only the part that writes the table carries its `host_pinned_modules` record and its `ignore` entry.
+`serving_parts.validate_explicit_plan` holds all three to the plan.
+`_prove_part_residency` holds each record to the header of the table the part wrote, and `totals.passthrough_bytes` to the headers of the other source-precision tensors the part wrote, so no table is charged to both pools.
 The merge refuses parts that disagree on `embed_placement` or that claim one table twice, and sums the host bytes.
-At serve time `TesseraConfig.embed_placement_for` reads the map through the same body mapper as `ignore`.
+At serve time `TesseraConfig.embed_placement_for` reads the map in vLLM's module names.
+`apply_vllm_mapper` maps each owner as `<owner>.weight`, as the loader maps the weight, so a dotless owner takes the model's prefix and suffix rules (DeepSeek V4.1 `embed` becomes `model.embed_tokens`).
+A mapper that drops the weight, returns a name that is not `<module>.weight`, or maps two placements, or a placement and a declared target, onto one module is refused.
 A declared `host_pinned` module is built by `build_pinned_embedding_method` before any other route, and the constructor hook binds it on every topology.
 So a UMA device, a tied or added vocabulary, a `ParallelLMHead` or an MTP draft refuses at load and never falls back to VRAM.
+A declared `host_pinned` table stages BF16 only: the builder refuses any other `params_dtype` and any non-BF16 tensor at its weight loader, because a cast would change the bytes it holds.
 The hook leaves an MTP draft's own construction unbound, as the automatic rule does; a draft that passes the quant config under the declared owner refuses.
-An unnamed constructor whose geometry is the text vocabulary takes the one declared owner, once.
+An unnamed constructor whose geometry is the text vocabulary takes the one declared owner, once. This includes a constructor that passes the Tessera config itself (`VocabParallelEmbedding(rows, cols, quant_config=config)`): it keeps that config and takes the owner's prefix, so its `get_quant_method` serves `host_pinned` or refuses, and keeps a `device` table stock.
 A declared `device` module keeps the stock embedding and suppresses the automatic offload.
 `tests/test_audit_byte_baseline.py` exports a 130-row table at fit TP 2 and proves that each rank's `pinned_host_tensors` storage is the priced host bytes and its `resident_tensors` are 0 B.
-The export prices the stored dtype, and the runtime stages at `params_dtype`; they agree when the model dtype is the stored dtype, which is the only case the harness covers.
+The harness reads the table from the written shard, so it also proves that the bytes on disk are the bytes served.
 
 Every host tier refuses unified memory through the one function `host_topology.require_discrete_mapped_host`: `build_pinned_embedding_method`, `PartitionedHostGather` and Tier 1 `PinnedHostTier` call it.
 `pinned_embedding.vocab_shard` gives the `VocabParallelEmbedding` row range of a rank (vocabulary padded to 64 rows, then split evenly). `PartitionedHostGather` holds one rank's rows of a host gather table (input embedding, PLE or Engram) and masks global IDs as vLLM does, so the sum over ranks equals the full gather for TP = 1, 2, 4 and 8. Nothing wires a PLE or Engram table to it: the Engram default does not change.
