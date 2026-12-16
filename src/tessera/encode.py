@@ -723,6 +723,13 @@ def _validate_window_source(window_source, *, allow_auto: bool = False) -> str:
     return window_source
 
 
+def _require_table_sigma(sigma):
+    """Refuse a table sigma that is not ``None`` or a positive number, by name; return it."""
+    if isinstance(sigma, bool) or (sigma is not None and not sigma > 0):
+        raise GrammarError(f"the window source sigma must be a positive number or None, got {sigma!r}")
+    return sigma
+
+
 def _group_scaled_window(scale_plane, window_sigma) -> bool:
     """Whether a window table models ``GROUP_SCALED_SOURCE`` (``sigma=None``).
 
@@ -1011,8 +1018,7 @@ def window_table(
     """
     if not 1 <= window_bits <= WINDOW_BITS_MAX:
         raise GrammarError(f"window_bits {window_bits} outside 1..{WINDOW_BITS_MAX}")
-    if sigma is not None and not sigma > 0:
-        raise GrammarError(f"the window source sigma must be positive, got {sigma}")
+    _require_table_sigma(sigma)
     table = _window_table_cpu(grid, int(window_bits), sigma, int(seed), int(half),
                               _validate_window_source(window_source))
     return table.to(device=device, copy=True) if device is not None else table.clone()
@@ -1067,7 +1073,7 @@ def window_table_reach(
     Costs nothing a table build did not already pay: table and reach share one
     cache entry.
     """
-    sigma_key = None if sigma is None else float(sigma)
+    sigma_key = None if _require_table_sigma(sigma) is None else float(sigma)
     window_source = _validate_window_source(window_source)
     key = None if _torch_mode_active() else grid_cache_key(grid)
     if key is None:

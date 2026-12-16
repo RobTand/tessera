@@ -156,6 +156,11 @@ def test_row_excess_kurtosis_reads_row_shape_and_not_row_scale():
 
 
 def test_window_table_refuses_a_source_it_cannot_build_by_name():
+    for flag in (True, False):
+        with pytest.raises(GrammarError, match="sigma"):
+            window_table(E4M3_GRID, 8, sigma=flag)
+        with pytest.raises(GrammarError, match="sigma"):
+            window_table_reach(E4M3_GRID, 8, sigma=flag)
     with pytest.raises(GrammarError, match="GROUP_SCALED_SOURCE"):
         window_table(E4M3_GRID, 8, sigma=None, window_source="student_t5")
     for bad in ("auto_student_t5", "laplace", None):
