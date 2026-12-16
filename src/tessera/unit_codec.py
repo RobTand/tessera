@@ -19,6 +19,7 @@ from .alphabet import (
 )
 from .grammar import (
     RELEASE_BITS,
+    WINDOW_SOURCE_GAUSSIAN,
     release_quota,
     require_column_groups,
     require_release_counts,
@@ -28,6 +29,7 @@ from .grammar import (
     completion_limit_from_elements,
     completion_widths as completion_widths_for,
     validate_rate_schedule,
+    validate_window_source,
 )
 from .container import ObservedWire, ParsedArtifact, _observed_artifact, parse, serialize
 from .decode import _reconstruct_framed_unit, reconstruct_unit
@@ -94,7 +96,8 @@ def _normalize_reach(
     window_sigma: "float | None",
     channel_sigma: "float | None",
     grid: "PayloadGrid | None" = None,
-) -> "tuple[int, float | None, float | None]":
+    window_source: "str | None" = None,
+) -> "tuple[int, float | None, float | None, str | None]":
     """The reach spellings that move bytes, and nothing else -- the one place
     the binding rule lives.
 
@@ -106,6 +109,11 @@ def _normalize_reach(
     binds nothing.  ``encoder_profile_id`` and ``build_unit_artifact`` both
     call this, so the digest and the manifest record cannot disagree about
     what is bound.
+
+    ``window_source`` (schema minor 11) is the table's concrete source:
+    ``None`` or ``"gaussian"`` binds nothing, and any other is returned in
+    its canonical spelling.  Unlike the slots above it is refused, not
+    dropped, where the body models no sigma, as the encoder refuses it.
     """
     if BodyKind(body) is not BodyKind.WINDOW:
         window_seed, window_sigma = 0, None
@@ -142,7 +150,15 @@ def _normalize_reach(
             resolved = default_channel_sigma(grid)
         if resolved is not None and float(window_sigma) == float(resolved):
             window_sigma = None
-    return window_seed, window_sigma, channel_sigma
+    source = None if window_source is None else validate_window_source(window_source)
+    if source in (None, WINDOW_SOURCE_GAUSSIAN):
+        return window_seed, window_sigma, channel_sigma, None
+    if BodyKind(body) is not BodyKind.WINDOW or (
+            window_sigma is None and ScalePlaneKind(scale_plane) is not ScalePlaneKind.CHANNEL):
+        raise GrammarError(f"window_source={source!r} needs a WINDOW table modelled with a sigma "
+                           f"(CHANNEL or window_sigma set), got {BodyKind(body).name} on "
+                           f"{ScalePlaneKind(scale_plane).name}")
+    return window_seed, window_sigma, channel_sigma, source
 
 
 def encoder_profile_id(
@@ -156,7 +172,7 @@ def encoder_profile_id(
     window_seed: int = 0,
     window_sigma: "float | None" = None,
     channel_sigma: "float | None" = None,
-    *, scale_grid=None, scale_group_k=None, body_recipe=None,
+    *, scale_grid=None, scale_group_k=None, body_recipe=None, window_source=None,
 ) -> bytes:
     """Digest the decisions a reader must reproduce exactly.
 
@@ -227,10 +243,18 @@ def encoder_profile_id(
     closed at the digest search -- and every artifact written before minor 5
     still verifies, because its manifest carries no record and recomputes
     the untagged digest.
+
+    The **table source** (schema minor 11) is bound the same conditional
+    way.  The payload digest covers the table, but two tables of one seed and
+    spread were modelled on different sources, and a consumer that reads id
+    equality as encoder equality must not see one id (tessera#3178).  A
+    non-Gaussian ``window_source`` adds ``reach:window_source=<canonical
+    name>`` -- the concrete source that won, never an auto policy -- and a
+    Gaussian one adds nothing, so every Gaussian unit keeps its id.
     """
     body = BodyKind(body)
-    window_seed, window_sigma, channel_sigma = _normalize_reach(
-        body, scale_plane, window_seed, window_sigma, channel_sigma, grid
+    window_seed, window_sigma, channel_sigma, window_source = _normalize_reach(
+        body, scale_plane, window_seed, window_sigma, channel_sigma, grid, window_source
     )
     if body is BodyKind.WINDOW:
         if span != 1:
@@ -245,6 +269,8 @@ def encoder_profile_id(
             parts.append(f"reach:seed={int(window_seed)}")
         if window_sigma is not None:
             parts.append(f"reach:window_sigma={float(window_sigma)!r}")
+        if window_source is not None:
+            parts.append(f"reach:window_source={window_source}")
     else:
         if code is None:
             raise GrammarError("a TCQ profile needs its convolutional code")
@@ -465,21 +491,20 @@ def prepare_unit(
     # profile.  A unit that predates the fields (or one whose body/plane
     # never reads them) normalises to the defaults and binds nothing, which
     # is what keeps its bytes and its minor exactly where they were.
-    seed, wsigma, csigma = _normalize_reach(
+    seed, wsigma, csigma, wsource = _normalize_reach(
         body,
         plane_kind,
         getattr(unit, "window_seed", 0),
         getattr(unit, "window_sigma", None),
         getattr(unit, "channel_sigma", None),
         grid,
+        getattr(unit, "window_source", None),
     )
     reach = None
-    if (body is BodyKind.WINDOW and (seed or wsigma is not None)) or (
+    if (body is BodyKind.WINDOW and (seed or wsigma is not None or wsource is not None)) or (
         plane_kind is ScalePlaneKind.CHANNEL and csigma is not None
     ):
-        reach = ReachParams(
-            window_seed=seed, window_sigma=wsigma, channel_sigma=csigma
-        )
+        reach = ReachParams(seed, wsigma, csigma, wsource)
     # A block scale plane (S6b, LUT) holds one E4M3 per ``half`` columns, so
     # a width that is not a whole number of groups has no group for the
     # remainder: a GEMV would never reach those columns and a GEMM would
@@ -755,7 +780,7 @@ def prepare_unit(
                 code, rates, grid, span, plane_kind, body, window_bits,
                 seed, wsigma, csigma, scale_grid=scale_grid,
                 scale_group_k=scale_block_columns(plane_kind, geometry.group_weights, geometry.half_weights),
-                body_recipe=body_recipe,
+                body_recipe=body_recipe, window_source=wsource,
             ),
             branch=BranchIdentity(
                 unit_id=unit_id,
@@ -1034,7 +1059,7 @@ def _resolve_window_grid(
     key = None
     if memo is not None:
         key = (manifest.encoder_profile_id, span, plane.kind.name,
-               body.name, window_bits, seed, wsigma, csigma,
+               body.name, window_bits, seed, wsigma, csigma, manifest.window_source,
                manifest.scale_grid, k, manifest.body_recipe,
                len(rates), hash(rates))
         table = memo.get("__window_grid")
@@ -1049,7 +1074,7 @@ def _resolve_window_grid(
         if encoder_profile_id(
             None, rates, known, span, plane.kind, body, window_bits,
             seed, wsigma, csigma, scale_grid=manifest.scale_grid,
-            scale_group_k=k, body_recipe=manifest.body_recipe,
+            scale_group_k=k, body_recipe=manifest.body_recipe, window_source=manifest.window_source,
         ) == manifest.encoder_profile_id:
             grid = known
             break
@@ -1384,6 +1409,7 @@ def _unit_fields(metadata, device, *, rows, cols, rates, widths, chunks, element
         window_seed=seed,
         window_sigma=wsigma,
         channel_sigma=csigma,
+        window_source=manifest.window_source or WINDOW_SOURCE_GAUSSIAN,
         **scales,
     )
     if window:

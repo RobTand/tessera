@@ -995,7 +995,8 @@ def validate_descendant_map(
         )
 
 
-#: The ALPHABET plane carries the selected table. Only the encoder needs the policy.
+#: The ALPHABET plane carries the selected table, and ``ReachParams.window_source``
+#: names a non-Gaussian one (schema minor 11).  Only the encoder reads an auto policy.
 WINDOW_SOURCE_GAUSSIAN = "gaussian"
 WINDOW_SOURCE_STUDENT_T5 = "student_t5"
 WINDOW_SOURCE_LAPLACE = "laplace"

@@ -50,7 +50,7 @@ from weakref import WeakKeyDictionary
 from .errors import PlaneLayoutError, SchemaError, TruncationError
 from .footprint import account_terminal, plane_region_bytes
 from .exact import bits_to_bytes
-from .manifest import Manifest, SCALE_GRID_SCHEMA_MINOR, TerminalRecord, lut_span
+from .manifest import Manifest, SCALE_GRID_SCHEMA_MINOR, TerminalRecord, WINDOW_SOURCE_SCHEMA_MINOR, lut_span
 from .planes import BitOrder, PlaneDescriptor, PlaneKind
 
 __all__ = [
@@ -61,6 +61,8 @@ __all__ = [
     "MX_SCHEMA_MINOR",
     "SHARED_ALPHABET_SCHEMA_MINOR",
     "SCALE_GRID_SCHEMA_MINOR",
+    "WINDOW_SOURCE_SCHEMA_MINOR",
+    "SHARED_ALPHABET_SCHEMA_MINORS",
     "SCHEMA_MINORS_READ",
     "serialize",
     "parse",
@@ -132,10 +134,17 @@ SCHEMA_MAJOR = 1
 #: (``shared_alphabet``) and not in the unit, whose ALPHABET plane is then
 #: empty. Serving exports share every WINDOW table. Standalone units
 #: keep their own tables and need no checkpoint sidecar.
+#: Minor 10 declares the E2M1x2 L14 scale grid, exponent span and body recipe.
+#: Minor 11 (2026-12-16) appends the concrete non-Gaussian source a WINDOW table
+#: was modelled on (``ReachParams.window_source``), bound into the profile id.
+#: A Gaussian table writes none and keeps its minor, so every earlier artifact
+#: is byte-identical. Minors 9-11 may name a shared table, so a checkpoint
+#: that declares one of them may carry a sidecar.
 SCHEMA_MINOR = 7
 MX_SCHEMA_MINOR = 8
 SHARED_ALPHABET_SCHEMA_MINOR = 9
-SCHEMA_MINORS_READ = tuple(range(SCALE_GRID_SCHEMA_MINOR + 1))
+SHARED_ALPHABET_SCHEMA_MINORS = (SHARED_ALPHABET_SCHEMA_MINOR, SCALE_GRID_SCHEMA_MINOR, WINDOW_SOURCE_SCHEMA_MINOR)
+SCHEMA_MINORS_READ = tuple(range(WINDOW_SOURCE_SCHEMA_MINOR + 1))
 
 _HEADER = struct.Struct("<8sHHIII")
 

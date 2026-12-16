@@ -4661,6 +4661,7 @@ def _encode_unit_steps(
         window_seed=reach_seed,
         window_sigma=reach_window_sigma,
         channel_sigma=reach_channel_sigma,
+        window_source=window_source,
         table_reach=table_reach,
     )
 

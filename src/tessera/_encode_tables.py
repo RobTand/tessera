@@ -15,7 +15,7 @@ from .alphabet import (
     grid_cache_key,
 )
 from .errors import GrammarError
-from .grammar import release_quota, require_release_counts
+from .grammar import WINDOW_SOURCE_GAUSSIAN, release_quota, require_release_counts
 from .manifest import BodyKind, RotationState, ScalePlaneKind
 from .trellis import ConvCode, TCQ
 
@@ -259,6 +259,10 @@ class EncodedUnit:
     window_seed: int = 0
     window_sigma: "float | None" = None
     channel_sigma: "float | None" = None
+    # The concrete source the window table was modelled on (schema minor 11):
+    # under an auto policy, the source that won.  A non-Gaussian one is bound
+    # into the profile id and the reach record.
+    window_source: str = WINDOW_SOURCE_GAUSSIAN
     scale_grid: str | None = None
     body_recipe: str | None = None
 
