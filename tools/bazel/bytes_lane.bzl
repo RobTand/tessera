@@ -35,6 +35,7 @@ BYTES_UNCOLLECTABLE = {
     "tests/test_dense_fused_window_t2.py": "imports torch",
     "tests/test_dense_prefill_native_closure.py": "skips without torch",
     "tests/test_dense_prepared_census.py": "skips without torch",
+    "tests/test_diag_sv_wire.py": "imports torch",
     "tests/test_diagonals.py": "skips without torch",
     "tests/test_e2m1_dense_tail.py": "imports torch",
     "tests/test_e2m1_routed_tail.py": "imports torch",

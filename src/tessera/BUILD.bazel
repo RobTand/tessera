@@ -363,6 +363,23 @@ ts_py_library(
 )
 
 ts_py_library(
+    name = "diag_sv_wire",
+    srcs = [
+        "diag_sv_wire.py",
+    ],
+    deps = [
+        ":__init__",
+        ":container",
+        ":diagonals",
+        ":errors",
+        ":fused_frame",
+        ":manifest",
+        ":mcw1_wire",
+        ":planes",
+    ],
+)
+
+ts_py_library(
     name = "diagonals",
     srcs = [
         "diagonals.py",

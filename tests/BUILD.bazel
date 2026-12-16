@@ -3359,6 +3359,7 @@ ts_py_library(
         "test_dense_prepared_census.py",
         "test_dense_schedule.py",
         "test_dev_mode_seal_check.py",
+        "test_diag_sv_wire.py",
         "test_diagonals.py",
         "test_directory_read_census.py",
         "test_doc_scope_69.py",
@@ -6192,6 +6193,54 @@ ts_py_library(
     deps = [
         "//src/tessera:__init__",
         "//src/tessera:dev_mode",
+    ],
+)
+
+ts_py_test(
+    name = "test_diag_sv_wire",
+    path = "tests/test_diag_sv_wire.py",
+    library = ":test_diag_sv_wire_lib",
+    lane = "torch",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_test(
+    name = "test_diag_sv_wire.bytes",
+    path = "tests/test_diag_sv_wire.py",
+    library = ":test_diag_sv_wire_lib",
+    lane = "bytes",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_library(
+    name = "test_diag_sv_wire_lib",
+    srcs = [
+        "test_diag_sv_wire.py",
+    ],
+    deps = [
+        "//src/tessera:__init__",
+        "//src/tessera:alphabet",
+        "//src/tessera:compact_prep",
+        "//src/tessera:container",
+        "//src/tessera:decode",
+        "//src/tessera:diag_sv_wire",
+        "//src/tessera:encode",
+        "//src/tessera:errors",
+        "//src/tessera:fused_frame",
+        "//src/tessera:manifest",
+        "//src/tessera:mcw1",
+        "//src/tessera:planes",
+        "//src/tessera:shared_alphabet",
+        "//src/tessera:unit_artifact",
+        "//src/tessera:unit_codec",
+        "//src/tessera:wire_recipes",
+        ":artifact_fixtures",
     ],
 )
 
@@ -11564,6 +11613,7 @@ ts_py_library(
         "//src/tessera:control.py",
         "//src/tessera:decode.py",
         "//src/tessera:dev_mode.py",
+        "//src/tessera:diag_sv_wire.py",
         "//src/tessera:diagonals.py",
         "//src/tessera:e2m1_scale_groups.py",
         "//src/tessera:e2m1_scales.py",
@@ -11940,6 +11990,7 @@ ts_py_library(
         "test_dense_prepared_census.py",
         "test_dense_schedule.py",
         "test_dev_mode_seal_check.py",
+        "test_diag_sv_wire.py",
         "test_diagonals.py",
         "test_directory_read_census.py",
         "test_doc_scope_69.py",
