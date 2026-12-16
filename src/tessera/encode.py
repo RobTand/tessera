@@ -57,6 +57,7 @@ from .alphabet import (
     E2M1_GRID,
     GAUSSIAN_SOURCE,
     GROUP_SCALED_SOURCE,
+    STUDENT_T5_SOURCE,
     AnchorForest,
     GridCacheKey,
     PayloadGrid,
@@ -691,6 +692,68 @@ def viterbi_columns(
                         raise
 
 
+#: The window table's modelled source (``window_table``).  ``gaussian`` is the
+#: default and every artifact built before the choice existed.
+#: ``student_t5`` is the unit-RMS Student-t (nu = 5) sample
+#: (``alphabet.student_t5_source``).  It models an unbounded per-channel
+#: (CHANNEL) or per-block (MX) source at a given sigma.  ``sigma=None`` models
+#: the amax-bounded ``GROUP_SCALED_SOURCE``, and no Student-t model of that
+#: exists.  ``auto_student_t5`` is an encode policy, not a table: it picks one
+#: of the two per unit (``encode_units``).  The table is wire either way: a
+#: reader takes it off the ALPHABET plane and never rebuilds it.
+WINDOW_SOURCE_GAUSSIAN = "gaussian"
+WINDOW_SOURCE_STUDENT_T5 = "student_t5"
+WINDOW_SOURCE_AUTO_STUDENT_T5 = "auto_student_t5"
+_WINDOW_SOURCES = (WINDOW_SOURCE_GAUSSIAN, WINDOW_SOURCE_STUDENT_T5)
+#: ``auto_student_t5``'s cost screen (``row_excess_kurtosis``).  A unit at or
+#: below it is encoded with the Gaussian table only; a unit above it is
+#: encoded with both, and the encoder objective decides.  The screen never
+#: picks the Student-t table: it only saves the second encode.  0.5 sits in the
+#: measured gap between routed experts (0.08-0.32) and heavy-tailed dense and
+#: shared matrices (1.25-5.33) on 10 Qwen4 matrices
+#: (https://github.com/RobTand/tessera/issues/3173).
+DEFAULT_STUDENT_T5_KURTOSIS_THRESHOLD = 0.5
+
+
+def _validate_window_source(window_source, *, allow_auto: bool = False) -> str:
+    """Refuse a window source this call cannot build, by name."""
+    allowed = (*_WINDOW_SOURCES, *((WINDOW_SOURCE_AUTO_STUDENT_T5,) if allow_auto else ()))
+    if not isinstance(window_source, str) or window_source not in allowed:
+        raise GrammarError(f"window_source must be one of {allowed}, got {window_source!r}")
+    return window_source
+
+
+def _group_scaled_window(scale_plane, window_sigma) -> bool:
+    """Whether a window table models ``GROUP_SCALED_SOURCE`` (``sigma=None``).
+
+    Under CHANNEL the table takes the row spread when ``window_sigma`` is
+    unset, and an unset ``channel_sigma`` resolves to the grid default, so a
+    CHANNEL table always has a sigma.
+    """
+    return window_sigma is None and ScalePlaneKind(scale_plane) is not ScalePlaneKind.CHANNEL
+
+
+def row_excess_kurtosis(weight: torch.Tensor) -> float:
+    """The excess kurtosis of ``weight`` with each row scaled to unit RMS.
+
+    ``auto_student_t5``'s screen: a near-Gaussian matrix reads near 0 and a
+    heavy-tailed one well above it.  Zero rows carry no shape and are dropped;
+    a matrix with no nonzero row, or no spread, reads 0.  Moments in float64.
+    """
+    return float(_row_excess_kurtosis(weight))
+
+
+@torch.no_grad()
+def _row_excess_kurtosis(weight: torch.Tensor) -> torch.Tensor:
+    w = weight.float()
+    rms = w.square().mean(dim=1).sqrt()
+    z = (w[rms > 0] / rms[rms > 0, None]).double()
+    z = z - z.mean()
+    m2, m4 = z.square().mean(), z.pow(4).mean()
+    # An empty or constant matrix has m2 nan or 0: no shape to read.
+    return torch.where(m2 > 0, m4 / (m2 * m2) - 3.0, 0.0)
+
+
 def _build_window_points_cpu(
     grid: PayloadGrid,
     window_bits: int,
@@ -698,13 +761,21 @@ def _build_window_points_cpu(
     seed: int,
     half: int,
     peak: float,
+    window_source: str = WINDOW_SOURCE_GAUSSIAN,
 ) -> torch.Tensor:
     size = 1 << window_bits
     # Equal-mass quantiles of the modelled source, one set per coordinate.
     # ``sigma=None`` models what the per-half scale plane actually delivers
     # to the grid -- a Gaussian normalised by its own half's maximum, bounded
-    # at the peak (``GROUP_SCALED_SOURCE``); a number is a plain Gaussian in
-    # grid units for a plane that does not bound (a per-channel scale).
+    # at the peak (``GROUP_SCALED_SOURCE``); a number is a plain Gaussian (or
+    # Student-t, ``window_source``) in grid units for a plane that does not
+    # bound (a per-channel scale).
+    if _validate_window_source(window_source) != WINDOW_SOURCE_GAUSSIAN and sigma is None:
+        raise GrammarError(
+            f"window_source={window_source!r} models an unbounded CHANNEL or MX "
+            "source at a given sigma; sigma=None is the amax-bounded "
+            "GROUP_SCALED_SOURCE a block plane delivers, which has no Student-t model"
+        )
     if sigma is None:
         # The group-scaled source is built in whole halves, so a table
         # narrower than a half takes order statistics of one half's worth.
@@ -725,7 +796,8 @@ def _build_window_points_cpu(
         quantiles = sample[picks]
     else:
         quantiles = torch.tensor(
-            GAUSSIAN_SOURCE(size, float(sigma)),
+            (STUDENT_T5_SOURCE if window_source == WINDOW_SOURCE_STUDENT_T5 else GAUSSIAN_SOURCE)(
+                size, float(sigma)),
             device="cpu",
             dtype=torch.float32,
         )
@@ -742,15 +814,17 @@ def _build_window_points_cpu(
 @functools.lru_cache(maxsize=64)
 def _window_points_cached(
     key: GridCacheKey, window_bits: int, sigma: "float | None", seed: int, half: int,
+    window_source: str = WINDOW_SOURCE_GAUSSIAN,
 ) -> torch.Tensor:
     with torch.inference_mode(False), torch.no_grad():
         return _build_window_points_cpu(
-            key.grid, window_bits, sigma, seed, half, _grid_peak_cached(key),
+            key.grid, window_bits, sigma, seed, half, _grid_peak_cached(key), window_source,
         )
 
 
 def _window_points_cpu(
     grid: PayloadGrid, window_bits: int, sigma: "float | None", seed: int, half: int,
+    window_source: str = WINDOW_SOURCE_GAUSSIAN,
 ) -> torch.Tensor:
     """The table's points **before** they are snapped: ``[2^window_bits, arity]``.
 
@@ -763,9 +837,9 @@ def _window_points_cpu(
     key = None if _torch_mode_active() else grid_cache_key(grid)
     if key is None:
         return _build_window_points_cpu(
-            grid, int(window_bits), sigma_key, int(seed), int(half), _grid_peak(grid),
+            grid, int(window_bits), sigma_key, int(seed), int(half), _grid_peak(grid), window_source,
         )
-    return _window_points_cached(key, int(window_bits), sigma_key, int(seed), int(half))
+    return _window_points_cached(key, int(window_bits), sigma_key, int(seed), int(half), window_source)
 
 
 def _window_reach_from_table(
@@ -814,10 +888,11 @@ def _build_window_table_cpu(
 @functools.lru_cache(maxsize=64)
 def _window_table_and_reach_cached(
     key: GridCacheKey, window_bits: int, sigma: "float | None", seed: int, half: int,
+    window_source: str = WINDOW_SOURCE_GAUSSIAN,
 ) -> "tuple[torch.Tensor, tuple[float, float, float, int, float, int]]":
     with torch.inference_mode(False), torch.no_grad():
         grid = key.grid
-        points = _window_points_cached(key, window_bits, sigma, seed, half)
+        points = _window_points_cached(key, window_bits, sigma, seed, half, window_source)
         vectors = _grid_vector_table_cached(key, torch.float32)  # [codes, arity]
         values_f64 = (
             _grid_vector_table_cached(key, torch.float64).squeeze(1)
@@ -837,14 +912,16 @@ def _window_table_and_reach_cached(
 
 def _window_table_cpu(
     grid: PayloadGrid, window_bits: int, sigma: "float | None", seed: int, half: int,
+    window_source: str = WINDOW_SOURCE_GAUSSIAN,
 ) -> torch.Tensor:
     sigma_key = None if sigma is None else float(sigma)
     key = None if _torch_mode_active() else grid_cache_key(grid)
     if key is None:
-        points = _window_points_cpu(grid, int(window_bits), sigma_key, int(seed), int(half))
+        points = _window_points_cpu(grid, int(window_bits), sigma_key, int(seed), int(half), window_source)
         vectors = _grid_vector_table_cpu(grid, torch.float32)
         return _build_window_table_cpu(grid, points, vectors)
-    return _window_table_and_reach_cached(key, int(window_bits), sigma_key, int(seed), int(half))[0]
+    return _window_table_and_reach_cached(
+        key, int(window_bits), sigma_key, int(seed), int(half), window_source)[0]
 
 
 def _nearest_scalar_code(
@@ -902,6 +979,7 @@ def window_table(
     seed: int = 0,
     half: int = 16,
     device=None,
+    window_source: str = WINDOW_SOURCE_GAUSSIAN,
 ) -> torch.Tensor:
     """The window body's table: ``2^window_bits`` grid codes, one per state.
 
@@ -915,7 +993,10 @@ def window_table(
     the stored one at every width, so the table is stored, on the ALPHABET
     plane, and priced there.
 
-    Deterministic in ``(grid, window_bits, sigma, seed, half)`` and cached:
+    ``window_source`` names the modelled source (``WINDOW_SOURCE_GAUSSIAN``,
+    the default, or ``WINDOW_SOURCE_STUDENT_T5``, which needs a ``sigma``).
+
+    Deterministic in ``(grid, window_bits, sigma, seed, half, window_source)`` and cached:
     every unit on one grid at one width shares the table, and a table that
     changed run to run would make artifacts irreproducible.  The table is
     wire regardless -- a reader takes it off the plane, never rebuilds it.
@@ -924,7 +1005,8 @@ def window_table(
         raise GrammarError(f"window_bits {window_bits} outside 1..{WINDOW_BITS_MAX}")
     if sigma is not None and not sigma > 0:
         raise GrammarError(f"the window source sigma must be positive, got {sigma}")
-    table = _window_table_cpu(grid, int(window_bits), sigma, int(seed), int(half))
+    table = _window_table_cpu(grid, int(window_bits), sigma, int(seed), int(half),
+                              _validate_window_source(window_source))
     return table.to(device=device, copy=True) if device is not None else table.clone()
 
 
@@ -955,6 +1037,7 @@ def window_table_reach(
     sigma: "float | None" = None,
     seed: int = 0,
     half: int = 16,
+    window_source: str = WINDOW_SOURCE_GAUSSIAN,
 ) -> WindowTableReach:
     """The spread a window table was asked for against the one the grid gave.
 
@@ -977,16 +1060,16 @@ def window_table_reach(
     cache entry.
     """
     sigma_key = None if sigma is None else float(sigma)
+    window_source = _validate_window_source(window_source)
     key = None if _torch_mode_active() else grid_cache_key(grid)
     if key is None:
-        points = _window_points_cpu(grid, int(window_bits), sigma_key, int(seed), int(half))
-        table = _window_table_cpu(grid, int(window_bits), sigma_key, int(seed), int(half))
+        points = _window_points_cpu(grid, int(window_bits), sigma_key, int(seed), int(half), window_source)
+        table = _window_table_cpu(grid, int(window_bits), sigma_key, int(seed), int(half), window_source)
         return _window_reach_from_table(
             points, table, _grid_vector_table_cpu(grid, torch.float32), _grid_peak(grid),
         )
-    return WindowTableReach(
-        *_window_table_and_reach_cached(key, int(window_bits), sigma_key, int(seed), int(half))[1]
-    )
+    return WindowTableReach(*_window_table_and_reach_cached(
+        key, int(window_bits), sigma_key, int(seed), int(half), window_source)[1])
 
 
 # Triton fallback crossover from the GB10 L=14, 1024x1024 front-form scan.
@@ -1972,9 +2055,9 @@ def _tcq_alphabet(grid, forests, rates, completion, device, *, mx):
     return torch.stack([padded[r] for r in rates]).to(device), reach
 
 
-def _mx_alphabet(grid, window_bits, window_sigma, window_seed, group, device):
+def _mx_alphabet(grid, window_bits, window_sigma, window_seed, group, device, window_source):
     # The MX window models the whole scale group.
-    opts = dict(sigma=window_sigma, seed=window_seed, half=group)
+    opts = dict(sigma=window_sigma, seed=window_seed, half=group, window_source=window_source)
     codes = window_table(grid, window_bits, device="cpu", **opts)
     emit = grid_vector_table(grid, "cpu")[codes.long()].float().unique()
     return emit.to(device, non_blocking=True), float(emit.abs().max()), window_table_reach(
@@ -3223,6 +3306,8 @@ def encode_unit(
     row_weight: "torch.Tensor | None" = None,
     scale_grid: str | None = None,
     initial_lut_scales: InitialLutScales | None = None,
+    window_source: str = WINDOW_SOURCE_GAUSSIAN,
+    student_t5_kurtosis_threshold: float = DEFAULT_STUDENT_T5_KURTOSIS_THRESHOLD,
 ) -> EncodedUnit:
     """Encode one Linear.  ``weights`` is ``[rows, cols]`` in the source dtype.
 
@@ -3239,6 +3324,17 @@ def encode_unit(
     ``viterbi_window``), which needs no forest, no completion axis and span
     1.  ``window_seed``/``window_sigma`` parameterise the table and are
     recorded by the exporter so a replay rebuilds the same one.
+
+    ``window_source`` is the table's modelled source: ``"gaussian"`` (the
+    default, byte for byte the table every earlier artifact carries),
+    ``"student_t5"`` (``alphabet.student_t5_source``), or ``"auto_student_t5"``,
+    which encodes the unit with the Gaussian table and, when its
+    ``row_excess_kurtosis`` exceeds ``student_t5_kurtosis_threshold``, also
+    with the Student-t table, and keeps the encode with the strictly lower
+    encoder objective (``encode_units``).  The Student-t table needs a sigma:
+    a CHANNEL plane, or ``window_sigma`` set.  ``"student_t5"`` refuses any
+    other unit; ``"auto_student_t5"`` encodes it with the Gaussian table.  The
+    table is wire (the ALPHABET plane), so the decoder is unchanged.
 
     ``trellis_weighting`` is the branch-metric weight the Viterbi runs under:
     ``"none"`` minimises the per-half normalised error (the encoder as first
@@ -3371,6 +3467,8 @@ def encode_unit(
         refit_lut_exact=refit_lut_exact,
         refit_coupled_landing=refit_coupled_landing,
         row_weight=[row_weight],
+        window_source=window_source,
+        student_t5_kurtosis_threshold=student_t5_kurtosis_threshold,
     )[0]
 
 
@@ -3431,6 +3529,9 @@ def encode_units(
     _verification_scales: list | None = None,
     scale_grid: str | None = None,
     initial_lut_scales: Sequence[InitialLutScales] | None = None,
+    window_source: str = WINDOW_SOURCE_GAUSSIAN,
+    student_t5_kurtosis_threshold: float = DEFAULT_STUDENT_T5_KURTOSIS_THRESHOLD,
+    _objectives: "Sequence[list | None] | None" = None,
 ) -> "list[EncodedUnit]":
     """Encode ``len(weights)`` same-shape Linears through ONE trellis schedule.
 
@@ -3479,11 +3580,32 @@ def encode_units(
     buffers, and during batched LUT fits ``B * entries * n * 4`` bytes for
     the swap suffix scratch; the caller sizes ``B`` to the device.
 
+    ``window_source="auto_student_t5"`` keeps the batch's joined passes: the
+    whole batch is encoded once with the Gaussian table, exactly as
+    ``"gaussian"`` encodes it.  The units whose ``row_excess_kurtosis``
+    exceeds ``student_t5_kurtosis_threshold`` are encoded again, as one batch,
+    with the Student-t table.  Each of those units keeps the Student-t encode
+    only when its encoder objective (``_encoder_objective``) is strictly lower.
+
     Returns the ``EncodedUnit`` per unit, in order.
     """
+    call = dict(locals())
     count = len(weights)
     if count == 0:
         raise GrammarError("encode_units needs at least one unit")
+    window_source = _validate_window_source(window_source, allow_auto=True)
+    if isinstance(student_t5_kurtosis_threshold, bool) or not isinstance(
+            student_t5_kurtosis_threshold, (int, float)) or not math.isfinite(student_t5_kurtosis_threshold):
+        raise GrammarError(
+            f"student_t5_kurtosis_threshold must be a finite number, got {student_t5_kurtosis_threshold!r}")
+    if window_source != WINDOW_SOURCE_GAUSSIAN and (
+            BodyKind(body) is not BodyKind.WINDOW or _group_scaled_window(scale_plane, window_sigma)):
+        if window_source == WINDOW_SOURCE_STUDENT_T5:
+            raise GrammarError(
+                f"window_source='student_t5' is a WINDOW table over a source with a sigma (a CHANNEL "
+                f"plane, or window_sigma set); this unit has a {BodyKind(body).name} body over the "
+                f"{ScalePlaneKind(scale_plane).name} plane with window_sigma={window_sigma!r}")
+        window_source = WINDOW_SOURCE_GAUSSIAN
 
     def per_unit(name, values):
         if values is None:
@@ -3508,6 +3630,7 @@ def encode_units(
         shared_rates = tuple(rates)
         rates_ = [shared_rates] * count
     diagonals_ = per_unit("diagonals", diagonals)
+    objectives_ = per_unit("_objectives", _objectives)
     starts = per_unit("initial_lut_scales", initial_lut_scales)
     if initial_lut_scales is not None:
         first = next(iter(forest.values())) if isinstance(forest, dict) else forest
@@ -3546,6 +3669,13 @@ def encode_units(
                 "factor or none does. The block schedule is what keeps the "
                 "units' trellis calls in step"
             )
+
+    if window_source == WINDOW_SOURCE_AUTO_STUDENT_T5:
+        return _encode_units_auto(dict(
+            call, weights=weights, rates=rates_, diagonals=diagonals_, ldl=ldl_,
+            refit_metric=refit_metric_, refit_metric_trailing=refit_metric_trailing_, row_weight=row_weight_,
+            initial_lut_scales=None if initial_lut_scales is None else starts,
+        ), student_t5_kurtosis_threshold)
 
     ldl_checked = False
     if count > 1 and ldl_[0] is not None and weights[0].ndim == 2:
@@ -3615,6 +3745,8 @@ def encode_units(
             _verification_scales=_verification_scales,
             _shared_tables=shared_tables,
             _batched=count > 1,
+            window_source=window_source,
+            _objective=objectives_[i],
         )
         for i in range(count)
     ]
@@ -3632,6 +3764,74 @@ def encode_units(
         if not isinstance(error, NonFiniteWindowCost) and bool(nonfinite):
             raise _invalid_cost(body) from error
         raise
+
+
+#: ``encode_units``' per-unit arguments, which ``auto_student_t5`` subsets.
+_PER_UNIT_ARGS = ("weights", "rates", "diagonals", "ldl", "refit_metric", "refit_metric_trailing",
+                  "row_weight", "initial_lut_scales")
+
+
+def _encode_units_auto(call: dict, threshold: float) -> "list[EncodedUnit]":
+    """``auto_student_t5`` over one batch: ``call`` is ``encode_units``' arguments, per-unit ones listed."""
+    weights = call["weights"]
+    kurtosis = torch.stack([_row_excess_kurtosis(w) for w in weights]).tolist()
+    heavy = [i for i, k in enumerate(kurtosis) if k > threshold]
+    gaussian = dict(call, window_source=WINDOW_SOURCE_GAUSSIAN)
+    if not heavy:
+        return encode_units(**gaussian)
+    if _LUT_LANDING_SINK is not None:
+        raise GrammarError("lut_landing's sink records one encode, and auto_student_t5 runs two")
+    scales = call["_verification_scales"]
+    sinks = [[] if i in heavy else None for i in range(len(weights))]
+    chosen_scales = None if scales is None else []
+    units = encode_units(**dict(gaussian, _objectives=sinks, _verification_scales=chosen_scales))
+    student_sinks = [[] for _ in heavy]
+    student_scales = None if scales is None else []
+    student = encode_units(**dict(
+        call, window_source=WINDOW_SOURCE_STUDENT_T5, _objectives=student_sinks,
+        _verification_scales=student_scales,
+        **{name: None if call[name] is None else [call[name][i] for i in heavy] for name in _PER_UNIT_ARGS},
+    ))
+    losses = torch.stack([sinks[i][0] for i in heavy] + [sink[0] for sink in student_sinks]).tolist()
+    for j, i in enumerate(heavy):
+        gauss, student_loss = losses[j], losses[len(heavy) + j]
+        # Strictly lower and both finite: a tie keeps the Gaussian table.
+        if math.isfinite(gauss) and math.isfinite(student_loss) and student_loss < gauss:
+            units[i] = student[j]
+            if chosen_scales is not None:
+                chosen_scales[i] = student_scales[j]
+    if scales is not None:
+        scales.extend(chosen_scales)
+    return units
+
+
+def _encoder_objective(work, reconstructed, fitted, metric, row_weight) -> torch.Tensor:
+    """The loss the trailing refit minimises, in source units: a float64 scalar on the unit's device.
+
+    ``metric`` is the trailing refit's (``refit_metric_trailing``, else
+    ``refit_metric``), already in the working basis: ``H' = Du R^T H R Du``
+    (``diagonals.transport_metric``).  A working-coordinate error ``E`` then
+    costs ``sum_r sv_r^2 E_r H' E_r^T`` in source units.  With no metric the
+    loss is the plain squared error that ``sse`` reports, ``Dv E Du``: a
+    rotation moves no row norm.  ``row_weight`` weights each row by its exact
+    Fisher mass, not by the trellis's bounded ``shared_row_weight``.  ``ldl``
+    is not a term: it feeds each block's residual forward, and the quadratic
+    cannot be rebuilt from its unit factor alone.  ``hessian_diag`` only
+    schedules rates.  Under ``ActivationSource``'s defaults the CHANNEL plane's
+    metric is the regularised full Hessian, the LUT plane's ``h^1.0`` a
+    diagonal, and S6b has none.
+    """
+    error = work.double() - reconstructed.double()
+    if metric is None:
+        if fitted is not None:
+            error = undo_diagonals(error, fitted)
+        per_row = error.square().sum(1)
+    else:
+        m = metric.to(error.device, torch.float64)
+        per_row = (error.square() * m).sum(1) if m.ndim == 1 else ((error @ m) * error).sum(1)
+        if fitted is not None:
+            per_row = per_row * fitted.sv.to(error.device, torch.float64).square()
+    return per_row.sum() if row_weight is None else per_row @ row_weight.to(error.device, torch.float64)
 
 
 def _encode_unit_steps(
@@ -3674,6 +3874,8 @@ def _encode_unit_steps(
     _batched: bool = False,
     scale_grid: str | None = None,
     initial_lut_scales: InitialLutScales | None = None,
+    window_source: str = WINDOW_SOURCE_GAUSSIAN,
+    _objective: list | None = None,
 ):
     """``encode_unit``'s body as a generator: every trellis pass is yielded.
 
@@ -3840,13 +4042,14 @@ def _encode_unit_steps(
             reach_sigma = channel_sigma if window_sigma is None else window_sigma
             channel_window_codes = window_table(
                 grid, window_bits, sigma=reach_sigma, seed=window_seed, half=half,
+                window_source=window_source,
             )
             key = None if _torch_mode_active() else grid_cache_key(grid)
             sigma_key = None if reach_sigma is None else float(reach_sigma)
             cached_codes = cached_reach = None
             if key is not None:
                 cached_codes, cached_reach = _window_table_and_reach_cached(
-                    key, int(window_bits), sigma_key, int(window_seed), int(half),
+                    key, int(window_bits), sigma_key, int(window_seed), int(half), window_source,
                 )
             if (cached_codes is not None
                     and channel_window_codes.device.type == "cpu"
@@ -3855,7 +4058,7 @@ def _encode_unit_steps(
                 table_reach = WindowTableReach(*cached_reach)
             else:
                 points = _window_points_cpu(
-                    grid, int(window_bits), reach_sigma, int(window_seed), int(half),
+                    grid, int(window_bits), reach_sigma, int(window_seed), int(half), window_source,
                 )
                 vectors_live = grid_vector_table(grid, channel_window_codes.device)
                 table_reach = _window_reach_from_table(
@@ -3896,10 +4099,11 @@ def _encode_unit_steps(
         if body is BodyKind.TCQ:
             emit, body_reach = tcq_alphabet()
         else:
-            if "mx_alphabet" not in _shared_tables:
-                _shared_tables["mx_alphabet"] = _mx_alphabet(
-                    grid, window_bits, window_sigma, window_seed, group, device)
-            emit, body_reach, table_reach = _shared_tables["mx_alphabet"]
+            mx_key = ("mx_alphabet", window_source)
+            if mx_key not in _shared_tables:
+                _shared_tables[mx_key] = _mx_alphabet(
+                    grid, window_bits, window_sigma, window_seed, group, device, window_source)
+            emit, body_reach, table_reach = _shared_tables[mx_key]
         base_byte, effective = _pack_scales_mx(work, group, emit, body_reach)
         refine = torch.zeros(0, dtype=torch.uint8, device=device)
     else:
@@ -3946,8 +4150,9 @@ def _encode_unit_steps(
         # The MX plane's block is the group, and its branch above already
         # built (and cached) this exact table.
         table_half = group if scale_plane is ScalePlaneKind.MX else half
-        window_table_key = (grid, window_bits, table_sigma, window_seed, table_half)
-        wkey = ("window_codes", id(grid), window_bits, table_sigma, window_seed, table_half, device)
+        window_table_key = (grid, window_bits, table_sigma, window_seed, table_half, window_source)
+        wkey = ("window_codes", id(grid), window_bits, table_sigma, window_seed, table_half,
+                window_source, device)
         window_codes = _shared_tables.get(wkey)
         if window_codes is None:
             window_codes = _shared_tables[wkey] = (
@@ -3955,6 +4160,7 @@ def _encode_unit_steps(
                 if channel_window_codes is not None
                 else window_table(
                     grid, window_bits, sigma=table_sigma, seed=window_seed, half=table_half, device=device,
+                    window_source=window_source,
                 )
             )
         # Under a block plane the CHANNEL branch above never ran, so this is
@@ -3964,6 +4170,7 @@ def _encode_unit_steps(
         if table_reach is None:
             table_reach = window_table_reach(
                 grid, window_bits, sigma=table_sigma, seed=window_seed, half=table_half,
+                window_source=window_source,
             )
 
     def current_scale() -> torch.Tensor:
@@ -4367,6 +4574,8 @@ def _encode_unit_steps(
     if _verification_scales is not None:
         # Keep the compact scale that priced the final codes, including releases.
         _verification_scales.append((final_scale, final_scale_repeat))
+    if _objective is not None:
+        _objective.append(_encoder_objective(work, reconstructed, fitted, trailing_metric, row_weight))
     error = work - reconstructed
     if fitted is not None:
         error = undo_diagonals(error, fitted)

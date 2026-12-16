@@ -10726,6 +10726,38 @@ by that less the sidecar file, and `checkpoint_bytes` is the sum of the
 `.safetensors` files, the sidecar included. Not measured here: a served
 GPU load of a minor-9 checkpoint, and the download and load time on Qwen4-35B.
 
+**The table's source ([issue 3173](https://github.com/RobTand/tessera/issues/3173)).**
+`encode.window_table` builds the table from equal-mass quantiles of a
+modelled source. `window_source="gaussian"` is the default, and its bytes do
+not change. `window_source="student_t5"` uses `alphabet.student_t5_source`:
+Student-t (nu = 5) quantiles, inverted from the closed-form CDF in float64 and
+scaled to RMS sigma. The source needs a sigma, so it applies to a CHANNEL plane
+or to a set `window_sigma`. A block plane with `window_sigma=None` models
+`GROUP_SCALED_SOURCE`, and the encoder refuses a Student-t table there by
+name. The table goes on the ALPHABET plane as before. No wire field, reader or
+kernel changes, and the sidecar holds a Student-t table as one more distinct
+table. `window_source="auto_student_t5"` selects the table for each unit.
+`encode_units` encodes the whole batch with the Gaussian table. A unit whose
+row-normalised excess kurtosis (`encode.row_excess_kurtosis`) is above
+`student_t5_kurtosis_threshold` (default 0.5) is also encoded with the
+Student-t table. The unit keeps the Student-t encode only when its encoder
+objective is strictly lower. That objective is the trailing refit's quadratic
+in source units: `sum_r row_weight_r sv_r^2 E_r H' E_r^T` over the
+working-basis error, or the plain squared error that `sse` reports when there
+is no metric (`encode._encoder_objective`). Under `ActivationSource`'s defaults
+the CHANNEL metric is the regularised full Hessian, which is near the measured
+`fit` loss. The LUT plane's `h^1.0` is a diagonal and S6b has no metric, and
+neither ranking has a measurement. The screen never selects the
+Student-t table. It only removes the second encode. Its 0.5 is in the gap that
+10 Qwen4 matrices showed between routed experts (0.08 to 0.32) and dense and
+shared matrices (1.25 to 5.33). That screen used the uncentred statistic, and
+the code centres it. No export path sets `window_source`, so no served KL of a
+Student-t checkpoint is measured. The reach record and `encoder_profile_id`
+name the seed and the sigma but not the source
+([issue 3178](https://github.com/RobTand/tessera/issues/3178)).
+`student_t5_source` is not an alphabet-engine method. Evidence:
+`tests/test_student_t5_alphabet.py`.
+
 ### 3.9b Schema minor 10 for E2M1 pairs
 
 The standalone default stays at minor 7. Minor 9 still ends with an unconditional
