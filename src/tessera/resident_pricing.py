@@ -97,16 +97,22 @@ def is_unified_memory_platform(platform: str | None) -> bool:
     return platform is not None and platform.strip().lower() in UNIFIED_MEMORY_PLATFORMS
 
 
+def vocab_rank_rows(rows: int, tp_size: int) -> list[tuple[int, int]]:
+    """Each TP rank's half-open range of original rows, as vLLM pads a vocabulary to 64 rows and cuts it."""
+    rows, tp_size = _exact_int(rows, "rows"), _exact_int(tp_size, "tp_size")
+    padded = -(-rows // _VOCAB_PADDING) * _VOCAB_PADDING
+    if min(rows, tp_size) < 1 or padded % tp_size:
+        raise ValueError(f"cannot cut {rows} vocabulary rows (padded to {padded}) {tp_size} ways")
+    width = padded // tp_size
+    return [(min(r * width, rows), min((r + 1) * width, rows)) for r in range(tp_size)]
+
+
 def embed_host_resident_bytes(rows: int, cols: int, tp_size: int, *, elem_bytes: int = 2) -> list[int]:
     """Each TP rank's host bytes of a ``VocabParallelEmbedding`` table cut as vLLM pads and shards it."""
-    rows, cols, tp_size, elem_bytes = (_exact_int(v, n) for v, n in (
-        (rows, "rows"), (cols, "cols"), (tp_size, "tp_size"), (elem_bytes, "elem_bytes")))
-    padded = -(-rows // _VOCAB_PADDING) * _VOCAB_PADDING
-    if min(rows, cols, tp_size, elem_bytes) < 1 or padded % tp_size:
-        raise ValueError(f"cannot shard {rows}x{cols} (padded to {padded} rows) of {elem_bytes}-byte "
-                         f"elements {tp_size} ways")
-    width = padded // tp_size
-    return [(min((r + 1) * width, rows) - min(r * width, rows)) * cols * elem_bytes for r in range(tp_size)]
+    cols, elem_bytes = _exact_int(cols, "cols"), _exact_int(elem_bytes, "elem_bytes")
+    if min(cols, elem_bytes) < 1:
+        raise ValueError(f"cannot shard {cols} columns of {elem_bytes}-byte elements")
+    return [(stop - start) * cols * elem_bytes for start, stop in vocab_rank_rows(rows, tp_size)]
 
 
 def _require_native_window_bits(window_bits: int, context: str) -> int:
