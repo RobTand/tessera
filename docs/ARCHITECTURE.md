@@ -14998,7 +14998,10 @@ Not done: the `wire-shard` consumer hook, a capture of any real model, and the s
   An all-zero row gets scale +0.0, label 0 and no carry; a +0.0 scale on another row is refused.
   Writer rule A7: the label and the carry come from the section 4 split, and the writer decodes its own label and carry bytes and refuses a block whose point differs.
   `kind 0` clips each block that has a carry under that split, on or past a boundary of `T_k E8`, to `Q_E8(t x)` at the largest `t` in `[0, 1]` with no carry. This is Track D's rule, but it uses the canonical quantizer, not Track 3's, so the bits do not match Track D.
+  Every `|n|` is at most 2080 (at `k = 8`), far below the 8191 limit of A4: `T_k E8` holds `2**(m+1) e_i`, so `|z_i| <= 2**m`, and an escape adds at most `128 * 2**m` (`256 * 2**m` for odd `k`).
   The caller gives exactly one of `scales`, `alpha` (scale = FP16(alpha * row RMS)) or `target_bpw`. For `target_bpw`, a bisection on `alpha` ends at its float64 fixed point and returns a unit whose all-in bytes fit `floor(N * D * target_bpw / 8)`. The bytes are not proven monotone in `alpha`.
 - `tests/test_mcw1.py` checks the codec against a line-by-line port of `mcw1_block.h` and `mcw1_ref.c` and against the Lean `select`. It checks all labels for `k = 1..4` and 4,096 labels for each `k = 5..8`. The Lean proof itself does not run in the suite.
 
-Not done: a served KL with this encoder, a GPU gather (a separate change owns `mcw1_gather`), and an exporter or serving path that reads the unit.
+- The test file also feeds `mcw1_to_tensors` planes unchanged into `mcw1_gather.validate_mcw1_planes` and the CPU route of `mcw1_gather` (uniform, 2-band, `kind` 0 and 1, a sliced shard) and requires the same BF16 bits as `decode_mcw1_rows`.
+
+Not done: a served KL with this encoder, a GPU run of `mcw1_gather` on units from this encoder, and an exporter or serving path that reads the unit.

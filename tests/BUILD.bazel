@@ -14119,6 +14119,7 @@ ts_py_library(
         "//src/tessera:__init__",
         "//src/tessera:errors",
         "//src/tessera:mcw1",
+        "//src/tessera:mcw1_gather",
         "//src/tessera:mcw1_wire",
     ],
 )

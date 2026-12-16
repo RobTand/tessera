@@ -254,7 +254,8 @@ def test_block_codec_matches_oracle_and_round_trips(mc, torch, k):
     carry = e8_y2(torch, gen, (len(labels),), 8)
     L3, c3 = mc.mcw1_encode_y2(mc.mcw1_add_carry(n, carry, k), k)
     assert torch.equal(L3, labels) and torch.equal(c3, carry)
-    assert int(n.abs().max()) <= wire.MCW1_N_ABS_MAX
+    # T_k E8 holds 2**(m+1) e_i, so |z_i| <= 2**m; with |2C| <= 128 every |n| <= 2080 at k = 8, below 8191.
+    assert int(n.abs().max()) <= 2 << (k >> 1)
 
 
 def test_roots_match_block_header_and_invert(mc, torch):
@@ -444,6 +445,28 @@ def test_slices_decode_like_the_full_unit_and_price_their_tensors(mc, torch):
                        mc.decode_mcw1(flat).view(torch.int16)[2:5])
     t = mc.mcw1_to_tensors(wire.slice_mcw1_rows(flat, 2, 5))
     assert wire.mcw1_slice_resident_bytes(flat, 2, 5) == 2 * 3 + t.labels.numel() and t.hdr is None
+
+
+def test_tensors_feed_the_merged_gather_bit_exactly(mc, torch):
+    """``mcw1_to_tensors`` planes go unchanged into ``mcw1_gather`` (CPU route) and ``validate_mcw1_planes``."""
+    from tessera import mcw1_gather as g
+
+    gen = torch.Generator().manual_seed(31)
+    weight = torch.randn(6, 5120, generator=gen) * torch.exp(0.5 * torch.randn(6, 5120, generator=gen))
+    two = mc.encode_mcw1(weight, split_row=2, k_hot=3, k_cold=6, alpha=0.4)
+    units = [mc.encode_mcw1(weight, k=7, alpha=0.4), mc.encode_mcw1(weight, k=4, kind=0, alpha=0.4), two,
+             mc.encode_mcw1(weight, split_row=4, k_hot=8, k_cold=1, kind=0, alpha=0.4),
+             wire.slice_mcw1_rows(two, 1, 5)]
+    for unit in units:
+        t = mc.mcw1_to_tensors(unit)
+        h = t.header
+        bands = dict(split_row=h.split_row, k_cold=h.k_cold, cold_label_offset=h.cold_label_offset) \
+            if h.is_two_band else {}
+        args = dict(cols=h.D, k=h.k_hot, kind=h.kind, hdr=t.hdr, blob=t.blob, **bands)
+        g.validate_mcw1_planes(t.scales, t.labels, **args)
+        ids = torch.tensor([h.N - 1, 0, h.N - 1, h.N // 2], dtype=torch.int32)
+        out = g.mcw1_gather(ids, t.scales, t.labels, **args)
+        assert torch.equal(out.view(torch.int16), mc.decode_mcw1_rows(t, ids).view(torch.int16))
 
 
 # ---------------------------------------------------------------------------------------------- wire (stdlib only)
