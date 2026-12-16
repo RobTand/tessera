@@ -1,18 +1,14 @@
 """Per-platform resident byte prices for CUDA WINDOW and RDNA Wave32 projections and MCW1 row gathers.
 
-Pure-stdlib module (no torch or numpy imports) shared by ``serving_parts``,
-``residency_plan``, ``export_serving``, and ``fragment_geometry``. Its one
-first-party import is the standard-library leaf ``mcw1_wire``, which owns the
-MCW1 byte formulas this module prices per vocabulary rank.
+Pure-stdlib module (no torch or numpy imports, and no first-party import) shared
+by ``serving_parts``, ``residency_plan``, ``export_serving``, and
+``fragment_geometry``.
 """
 from __future__ import annotations
 
 import math
 import re
 from operator import index as _index
-
-from . import mcw1_wire as _mcw1
-from .errors import SchemaError
 
 
 NATIVE_WINDOW_BITS = 14
@@ -748,31 +744,40 @@ def lut_stack_resident_bytes(family, experts, layouts, *, tile_rows, table_eleme
 
 
 # ---------------------------------------------------------------------------------------- MCW1 row gathers
-MCW1_BLOCK_WEIGHTS = _mcw1.MCW1_BLOCK_ELEMS
-MCW1_TILE_WEIGHTS = _mcw1.MCW1_TILE_BLOCKS * _mcw1.MCW1_BLOCK_ELEMS
-MCW1_GUARD_BYTES = _mcw1.MCW1_GUARD_BYTES
-MCW1_K_MIN = _mcw1.MCW1_K_MIN
-MCW1_K_MAX = _mcw1.MCW1_K_MAX
+#: The MCW1 v1.4 wire constants and plane byte formula, restated from ``mcw1_wire`` so this
+#: module stays a zero-dependency leaf. ``tests/test_mcw1_serving.py`` pins each constant and
+#: the price of every rank equal to the wire's own (``mcw1_resident_bytes``).
+MCW1_BLOCK_WEIGHTS = 8
+MCW1_TILE_WEIGHTS = 2048
+MCW1_GUARD_BYTES = 16
+MCW1_K_MIN = 1
+MCW1_K_MAX = 8
+#: u32 tile headers count 4-byte words, so one unit's carry payload holds at most 4 * (2**32 - 1) bytes.
+MCW1_MAX_CARRY_BYTES = 4 * 0xFFFFFFFF
+_MCW1_TILE_BLOCKS = MCW1_TILE_WEIGHTS // MCW1_BLOCK_WEIGHTS
 
 
 def _mcw1_cols(cols) -> int:
     cols = _exact_int(cols, "cols")
-    if cols < 1 or cols % MCW1_BLOCK_WEIGHTS:
-        raise ValueError(f"MCW1 columns {cols} are not whole {MCW1_BLOCK_WEIGHTS}-weight blocks")
+    if not 0 < cols <= 0xFFFFFFFF or cols % MCW1_BLOCK_WEIGHTS:
+        raise ValueError(f"MCW1 columns {cols} are not whole {MCW1_BLOCK_WEIGHTS}-weight blocks below 2**32")
     return cols
+
+
+def _mcw1_k(value, name: str = "k") -> int:
+    if type(value) is not int or not MCW1_K_MIN <= value <= MCW1_K_MAX:
+        raise ValueError(f"MCW1 {name} is {value!r}; it must be an integer in {MCW1_K_MIN}..{MCW1_K_MAX}")
+    return value
 
 
 def mcw1_row_stride_bytes(cols: int, k: int) -> int:
     """The label bytes of one MCW1 row, ``4 * ceil(cols * k / 64)`` (``WIRE.md`` A6)."""
-    k = _exact_int(k, "k")
-    if not MCW1_K_MIN <= k <= MCW1_K_MAX:
-        raise ValueError(f"MCW1 k is {k}; it must be in {MCW1_K_MIN}..{MCW1_K_MAX}")
-    return _mcw1.mcw1_row_stride(_mcw1_cols(cols), k)
+    return 4 * -(-(_mcw1_cols(cols) * _mcw1_k(k)) // 64)
 
 
 def mcw1_ntiles(cols: int) -> int:
     """The carry tiles of one MCW1 row: one per 2048 weights, the last one partial."""
-    return _mcw1.mcw1_ntile(_mcw1_cols(cols))
+    return -(-(_mcw1_cols(cols) // MCW1_BLOCK_WEIGHTS) // _MCW1_TILE_BLOCKS)
 
 
 def _mcw1_segment_bytes(blocks: int, carries: int, escapes: int) -> int:
@@ -782,13 +787,47 @@ def _mcw1_segment_bytes(blocks: int, carries: int, escapes: int) -> int:
 
 def _mcw1_tiles(cols: int):
     blocks = cols // MCW1_BLOCK_WEIGHTS
-    return [min(_mcw1.MCW1_TILE_BLOCKS, blocks - t * _mcw1.MCW1_TILE_BLOCKS) for t in range(mcw1_ntiles(cols))]
+    return [min(_MCW1_TILE_BLOCKS, blocks - t * _MCW1_TILE_BLOCKS) for t in range(mcw1_ntiles(cols))]
 
 
 def _mcw1_rate(value, name: str, *, upper: float = math.inf) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 <= value <= upper:
         raise ValueError(f"MCW1 {name} is {value!r}; it must be a finite number in [0, {upper}]")
     return float(value)
+
+
+def _mcw1_bands(rows: int, k, k_hot, k_cold, split_row) -> tuple[int, int, int]:
+    """``(split_row, k_hot, k_cold)`` of a uniform or 2-band unit, as ``mcw1_wire._bands`` reads them.
+
+    A uniform unit names its rate as ``k`` or as ``k_hot == k_cold``."""
+    if not split_row and k is None and k_hot == k_cold:
+        k = k_hot
+    if split_row == 0:
+        k = _mcw1_k(k)
+        if k_hot not in (None, k) or k_cold not in (None, k):
+            raise ValueError(f"MCW1 k_hot {k_hot!r} and k_cold {k_cold!r} in a uniform unit must equal k = {k}")
+        return 0, k, k
+    if k not in (None, 0):
+        raise ValueError(f"MCW1 k is {k!r} in a 2-band unit; the bands carry k_hot and k_cold")
+    if type(split_row) is not int or not 0 < split_row < rows:
+        raise ValueError(f"MCW1 split_row is {split_row!r}; a 2-band unit needs 0 < split_row < N = {rows}")
+    k_hot, k_cold = _mcw1_k(k_hot, "k_hot"), _mcw1_k(k_cold, "k_cold")
+    if k_hot == k_cold:
+        raise ValueError(f"MCW1 k_hot and k_cold are both {k_hot}; a 2-band unit needs two rates")
+    return split_row, k_hot, k_cold
+
+
+def _mcw1_rank_bytes(cols: int, kind: int, bands: tuple[int, int, int], start: int, stop: int, carry: int) -> int:
+    """The planes of rows ``[start, stop)``: 2 B of scale per row, the guarded labels of each band and, for
+    kind 1, ``4 (n * ntile + 1)`` bytes of tile headers and the guarded carry payload."""
+    split_row, k_hot, k_cold = bands
+    rows = stop - start
+    if not rows:
+        return 0
+    hot = max(0, min(stop, split_row) - start)
+    labels = hot * mcw1_row_stride_bytes(cols, k_hot) + (rows - hot) * mcw1_row_stride_bytes(cols, k_cold)
+    tiles = 4 * (rows * mcw1_ntiles(cols) + 1) + carry + MCW1_GUARD_BYTES if kind else 0
+    return 2 * rows + labels + MCW1_GUARD_BYTES + tiles
 
 
 def mcw1_rank_resident_bytes(rows: int, cols: int, tp_size: int, *, kind: int, k: int | None = None,
@@ -798,13 +837,15 @@ def mcw1_rank_resident_bytes(rows: int, cols: int, tp_size: int, *, kind: int, k
     headers and the guarded carry payload of the rank's rows. An empty rank holds 0 B.
 
     ``carry_blob_bytes_by_rank`` is each rank's carry payload before its guard,
-    ``4 * (hdr[stop * ntile] - hdr[start * ntile])``; kind 0 has none. A uniform
-    unit names its rate as ``k`` or as ``k_hot == k_cold``. A rank takes the
-    bands of its own rows, so a rank wholly on one side of ``split_row`` is a
-    uniform unit at that side's rate.
+    ``4 * (hdr[stop * ntile] - hdr[start * ntile])``; kind 0 has none. A rank
+    takes the bands of its own rows, so a rank wholly on one side of
+    ``split_row`` is a uniform unit at that side's rate.
     """
     ranks = vocab_rank_rows(rows, tp_size)
     cols = _mcw1_cols(cols)
+    if rows > 0xFFFFFFFF:
+        raise ValueError(f"MCW1 N is {rows}; it must be in 1..2**32-1")
+    bands = _mcw1_bands(rows, k, k_hot, k_cold, split_row)
     if kind == 1:
         carry = carry_blob_bytes_by_rank
         if carry is None or isinstance(carry, (str, bytes)) or len(carry) != len(ranks):
@@ -813,24 +854,16 @@ def mcw1_rank_resident_bytes(rows: int, cols: int, tp_size: int, *, kind: int, k
         carry = [_exact_int(c, "carry_blob_bytes") for c in carry]
         most = sum(_mcw1_segment_bytes(blocks, blocks, blocks) for blocks in _mcw1_tiles(cols))
         for rank, ((start, stop), c) in enumerate(zip(ranks, carry)):
-            if c < 0 or c % 4 or c > (stop - start) * most:
+            if c < 0 or c % 4 or c > min((stop - start) * most, MCW1_MAX_CARRY_BYTES):
                 raise ValueError(f"MCW1 rank {rank} carry payload is {c} B; its {stop - start} rows hold a multiple "
-                                 f"of 4 in 0..{(stop - start) * most}")
+                                 f"of 4 in 0..{min((stop - start) * most, MCW1_MAX_CARRY_BYTES)}")
     elif kind == 0:
         if carry_blob_bytes_by_rank is not None and list(carry_blob_bytes_by_rank) != [0] * len(ranks):
             raise ValueError(f"MCW1 kind 0 has no carry blob, got {carry_blob_bytes_by_rank!r}")
         carry = [0] * len(ranks)
     else:
         raise ValueError(f"MCW1 kind is {kind!r}; it must be 0 (no carries) or 1 (mask carries)")
-    if not split_row and k is None and k_hot == k_cold:
-        k = k_hot
-    try:
-        whole = _mcw1.mcw1_header(rows, cols, kind, k=k, k_hot=k_hot, k_cold=k_cold, split_row=split_row)
-        return [_mcw1.mcw1_resident_bytes(stop - start, cols, kind, carry_payload_bytes=c, **_mcw1.mcw1_slice_bands(
-                    whole.split_row, whole.k_hot, whole.k_cold, start, stop)) if stop > start else 0
-                for (start, stop), c in zip(ranks, carry)]
-    except SchemaError as exc:
-        raise ValueError(str(exc)) from exc
+    return [_mcw1_rank_bytes(cols, kind, bands, start, stop, c) for (start, stop), c in zip(ranks, carry)]
 
 
 def mcw1_estimated_bytes(rows: int, cols: int, *, kind: int, k: int | None = None, k_hot: int | None = None,

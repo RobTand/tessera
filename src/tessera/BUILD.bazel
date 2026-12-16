@@ -193,7 +193,6 @@ ts_py_library(
         ":linear_encoding",
         ":manifest",
         ":mcw1_plan",
-        ":mcw1_wire",
         ":planes",
         ":scale_channel",
         ":source_profiles",
@@ -1138,10 +1137,6 @@ ts_py_library(
     srcs = [
         "mcw1_plan.py",
     ],
-    deps = [
-        ":__init__",
-        ":mcw1_wire",
-    ],
 )
 
 ts_py_library(
@@ -1725,11 +1720,6 @@ ts_py_library(
     srcs = [
         "resident_pricing.py",
     ],
-    deps = [
-        ":__init__",
-        ":errors",
-        ":mcw1_wire",
-    ],
 )
 
 ts_py_library(
@@ -2263,6 +2253,10 @@ ts_py_library(
         ":_encode_tables",
         ":compact_prep",
         ":embedding_layout",
+        ":fused_frame",
+        ":mcw1",
+        ":mcw1_gather",
+        ":mcw1_wire",
         ":planes",
         ":serving/__init__",
         ":serving/row_gather",
@@ -2883,13 +2877,6 @@ ts_py_library(
     name = "serving/row_gather",
     srcs = [
         "serving/row_gather.py",
-    ],
-    deps = [
-        ":__init__",
-        ":fused_frame",
-        ":mcw1",
-        ":mcw1_gather",
-        ":mcw1_wire",
     ],
 )
 

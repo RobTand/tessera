@@ -80,6 +80,42 @@ def vocab_rank(rank, tp):
 
 
 # --------------------------------------------------------------------------------------------- pricing
+def test_restated_mcw1_constants_and_rank_prices_equal_the_wires():
+    """``resident_pricing`` and ``mcw1_plan`` restate the MCW1 constants and plane bytes so that neither
+    imports the wire; each restatement equals ``mcw1_wire``'s over every rate, band split, kind and TP cut,
+    and the restated band rules refuse what ``mcw1_header`` refuses."""
+    from tessera import mcw1_plan, mcw1_wire, resident_pricing as pricing
+    from tessera.errors import SchemaError
+
+    assert (mcw1_plan.MCW1_MAGIC, mcw1_plan.MCW1_K_MIN, mcw1_plan.MCW1_K_MAX) == (
+        mcw1_wire.MCW1_MAGIC, mcw1_wire.MCW1_K_MIN, mcw1_wire.MCW1_K_MAX)
+    assert pricing.MCW1_MAX_CARRY_BYTES == 4 * mcw1_wire.MCW1_MAX_CARRY_WORDS
+    for cols in (8, 64, 2048, 2056, 5120):
+        assert pricing.mcw1_ntiles(cols) == mcw1_wire.mcw1_ntile(cols)
+        assert [pricing.mcw1_row_stride_bytes(cols, k) for k in range(1, 9)] == [
+            mcw1_wire.mcw1_row_stride(cols, k) for k in range(1, 9)]
+    for rows, cols, tp in ((1, 8, 1), (130, 64, 2), (130, 2056, 4), (96, 256, 8), (300, 64, 5)):
+        ranks = pricing.vocab_rank_rows(rows, tp)
+        splits = sorted({1, rows // 3, rows - 1} - {0}) if rows > 1 else []
+        for bands in [dict(k=k) for k in (1, 5, 8)] + [dict(k_hot=h, k_cold=c, split_row=split)
+                                                      for split in splits for h, c in ((2, 7), (8, 1))]:
+            split_row, k_hot, k_cold = (bands.get("split_row", 0), bands.get("k_hot", bands.get("k")),
+                                        bands.get("k_cold", bands.get("k")))
+            for kind in (0, 1):
+                carry = [4 * (stop - start) * kind for start, stop in ranks]
+                assert pricing.mcw1_rank_resident_bytes(
+                    rows, cols, tp, kind=kind, **bands, carry_blob_bytes_by_rank=carry if kind else None) == [
+                    mcw1_wire.mcw1_resident_bytes(stop - start, cols, kind, carry_payload_bytes=c,
+                                                  **mcw1_wire.mcw1_slice_bands(split_row, k_hot, k_cold, start, stop))
+                    if stop > start else 0 for (start, stop), c in zip(ranks, carry)], (rows, cols, tp, bands, kind)
+    for bands in (dict(k=0), dict(k=9), dict(k=3, k_hot=4), dict(k_hot=3, k_cold=3, split_row=5),
+                  dict(k_hot=2, k_cold=4, split_row=130), dict(k=3, k_hot=2, k_cold=4, split_row=5)):
+        with pytest.raises(ValueError):
+            pricing.mcw1_rank_resident_bytes(130, 64, 1, kind=0, **bands)
+        with pytest.raises(SchemaError):
+            mcw1_wire.mcw1_header(130, 64, 0, **bands)
+
+
 def test_mcw1_rank_pricing_follows_the_wire_formula():
     """WIRE.md v1.4 planes by hand at TP 1, 2 and 4: one label guard per rank, a carry guard on each
     nonempty kind 1 rank, 0 B on an empty rank; the producer's vectors (PrismaQuant PR 6459)."""
@@ -326,10 +362,9 @@ def test_mcw1_cached_identity_binds_its_recipe_and_its_wire_both_ways():
     identity = cached_unit.mcw1_input_identity(weight, KEY, UNIFORM)
     record = cached_unit.make_unit_record(raw, identity, filename="unit.wire")
     cached_unit.verify_cached_unit(raw, record, identity)
-    for recipe, needle in ((dict(identity["recipe"], k_hot=4, k_cold=4), "bands"),
-                           (dict(identity["recipe"], body="WINDOW"), "come together")):
-        with pytest.raises(ValueError, match=needle):
-            cached_unit.make_unit_record(raw, dict(identity, recipe=recipe), filename="unit.wire")
+    with pytest.raises(ValueError, match="come together"):
+        cached_unit.make_unit_record(raw, dict(identity, recipe=dict(identity["recipe"], body="WINDOW")),
+                                     filename="unit.wire")
     # The scale is data, not a header field: the receipt's identity is what binds it.
     with pytest.raises(ValueError, match="recipe identity mismatch"):
         cached_unit.verify_cached_unit(raw, record, dict(identity, recipe=dict(identity["recipe"], alpha=0.5)))
@@ -337,9 +372,13 @@ def test_mcw1_cached_identity_binds_its_recipe_and_its_wire_both_ways():
         cached_unit.make_unit_record(b"TSRA" + raw[4:], identity, filename="unit.wire")
     with pytest.raises(ValueError, match="calibration"):
         cached_unit.make_unit_record(raw, dict(identity, calibration={}), filename="unit.wire")
-    with pytest.raises(ValueError, match="geometry"):
-        cached_unit.make_unit_record(raw, cached_unit.mcw1_input_identity(weight[:96], KEY, UNIFORM),
-                                     filename="unit.wire")
+    # The record binds the bytes; adoption parses them and holds their shape and bands to the plan.
+    from tessera.embedding_export import Mcw1EmbeddingPlan, pack_embedding
+
+    for recipe, rows in ((dict(identity["recipe"], k_hot=4, k_cold=4), ROWS), (identity["recipe"], 96)):
+        cached_unit.make_unit_record(raw, dict(identity, recipe=recipe), filename="unit.wire")
+        with pytest.raises(ValueError, match="the plan needs"):
+            pack_embedding(raw, Mcw1EmbeddingPlan(recipe, rows, COLS), fit_tp=2, stock_twin=False)
     other = encode_mcw1(weight, k=3, kind=1, alpha=0.5)
     with pytest.raises(ValueError, match="size/sha256"):
         cached_unit.verify_cached_unit(other, record, identity)

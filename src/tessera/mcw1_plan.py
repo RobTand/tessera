@@ -14,16 +14,20 @@ and a ``{"grid", "q256"}`` trellis entry, and it shares no field with them::
 ``k_hot == k_cold`` is the canonical spelling of a uniform one. kind 1 takes
 exactly one of ``target_bpw`` (the encoder fits the scale to the rate) and
 ``alpha`` (scale = alpha * row RMS). kind 0 bytes do not depend on the scale,
-so it takes ``alpha`` alone. Standard library only, so the cached-unit
-identity can read the recipe without the plan validator.
+so it takes ``alpha`` alone. Standard library only, with no first-party import,
+so the cached-unit identity can read the recipe without the plan validator or
+the wire. ``tests/test_mcw1_serving.py`` pins the restated wire constants equal
+to ``mcw1_wire``'s.
 """
 from __future__ import annotations
 
 import math
 
-from .mcw1_wire import MCW1_K_MAX, MCW1_K_MIN
-
 MCW1_BODY = "MCW1"
+#: Restated from ``mcw1_wire``: the unit's first four bytes and its rate range.
+MCW1_MAGIC = b"MCW1"
+MCW1_K_MIN = 1
+MCW1_K_MAX = 8
 _FIELDS = frozenset({"body", "kind", "k", "k_hot", "k_cold", "split_row", "target_bpw", "alpha", "tp_axis",
                      "producer_annotations"})
 
