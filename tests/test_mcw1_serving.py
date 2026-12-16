@@ -308,49 +308,121 @@ def test_mcw1_export_refuses_a_head_or_linear_entry(tmp_path, monkeypatch):
         export_mcw1(tmp_path / "odd", monkeypatch, UNIFORM, cols=60)
 
 
-def test_mcw1_cached_unit_is_adopted_without_an_encode_and_proved_in_each_part(tmp_path, monkeypatch, plugin):
-    """``--cached-units`` frames the receipt's exact MCW1 bytes, and each ``--partition`` part proves the
-    wire, its record, scheme and role, and every rank's price before the merge."""
+def cache_mcw1(tmp_path, src, raw, weight, *, verify_digests=True):
+    """A v1 cached-unit bundle holding one MCW1 embedding unit, bound by sha256 or (internal) by size."""
     from tessera import cached_unit, serving_parts
-    import tessera.mcw1
+    from tessera.checkpoint_identity import bound_by_size
 
-    src, baseline, weight = export_mcw1(tmp_path, monkeypatch, TWO_BAND, out="baseline")
-    raw = unit_of(baseline)
-    cache = tmp_path / "cache"
+    cache = tmp_path / ("cache" if verify_digests else "cache-by-size")
     cache.mkdir()
-    identity = cached_unit.mcw1_input_identity(weight, KEY, TWO_BAND)
-    assert identity["recipe"]["body"] == "MCW1" and identity["calibration"] is None and identity["unit"] == TARGET
+    identity = cached_unit.mcw1_input_identity(weight, KEY, TWO_BAND, verify_digests=verify_digests)
     (cache / "unit-0.wire").write_bytes(raw)
     record = cached_unit.make_unit_record(raw, identity, filename="unit-0.wire")
+    source = serving_parts.source_identity(src)
+    (cache / "manifest.json").write_text(json.dumps(dict(
+        schema=cached_unit.CACHE_SCHEMA, source=source if verify_digests else bound_by_size(source, src),
+        units={TARGET: record})))
+    return cache / "manifest.json", identity, record
+
+
+@pytest.fixture(scope="module")
+def cached_part(tmp_path_factory):
+    """One export encoded, the same export adopted from its cached unit, and one ``--partition 0/1`` part."""
+    import tessera.mcw1
+
+    tmp = tmp_path_factory.mktemp("cached")
+    with pytest.MonkeyPatch.context() as patch:
+        src, baseline, weight = export_mcw1(tmp, patch, TWO_BAND, out="baseline")
+        raw = unit_of(baseline)
+        manifest, identity, record = cache_mcw1(tmp, src, raw, weight)
+        patch.setattr(tessera.mcw1, "encode_mcw1", lambda *a, **kw: pytest.fail("cached export re-encoded"))
+        patch.setattr(export_serving, "encode_embedding", lambda *a, **kw: pytest.fail("cached export encoded"))
+        cached = ("--cached-units", manifest)
+        whole = export_mcw1(tmp, patch, TWO_BAND, *cached, out="whole")[1]
+        # Every non-body tensor belongs to part 0, so one part holds this whole vocabulary-only source.
+        part = export_mcw1(tmp, patch, TWO_BAND, *cached, "--partition", "0/1",
+                           "--partition-runtime-image", "test/image@sha256:" + "a" * 64, out="part0")[1]
+    return SimpleNamespace(tmp=tmp, src=src, raw=raw, weight=weight, identity=identity, record=record,
+                           whole=whole, part=part)
+
+
+def test_mcw1_cached_unit_is_adopted_without_an_encode_and_proved_in_each_part(cached_part):
+    """``--cached-units`` frames the receipt's exact MCW1 bytes, and a ``--partition`` part proves the wire,
+    its record, scheme and role, and every rank's price before the merge."""
+    from tessera import cached_unit, serving_parts
+
+    identity, record, raw = cached_part.identity, cached_part.record, cached_part.raw
+    assert identity["recipe"]["body"] == "MCW1" and identity["calibration"] is None and identity["unit"] == TARGET
     accepted = cached_unit.verify_cached_unit(raw, record, identity)
     assert accepted.blob is raw and accepted.wire_bytes == len(raw)
-    (cache / "manifest.json").write_text(json.dumps(dict(
-        schema=cached_unit.CACHE_SCHEMA, source=serving_parts.source_identity(src), units={TARGET: record})))
-    monkeypatch.setattr(tessera.mcw1, "encode_mcw1", lambda *a, **kw: pytest.fail("cached export re-encoded"))
-    monkeypatch.setattr(export_serving, "encode_embedding", lambda *a, **kw: pytest.fail("cached export encoded"))
-    cached = ("--cached-units", cache / "manifest.json")
-    _src, whole, _ = export_mcw1(tmp_path, monkeypatch, TWO_BAND, *cached, out="whole")
-    assert unit_of(whole) == raw
-    modules = json.loads((whole / "tessera_serving_manifest.json").read_text())["modules"]
+    assert unit_of(cached_part.whole) == raw
+    modules = json.loads((cached_part.whole / "tessera_serving_manifest.json").read_text())["modules"]
     assert modules[TARGET]["roles"][0]["cached_blob_sha256"] == record["blob_sha256"]
-    # Every non-body tensor belongs to part 0, so one part holds this whole vocabulary-only source.
-    owner = export_mcw1(tmp_path, monkeypatch, TWO_BAND, *cached, "--partition", "0/1",
-                        "--partition-runtime-image", "test/image@sha256:" + "a" * 64, out="part0")[1]
-    merged = tmp_path / "merged"
-    serving_parts.merge_serving_parts([owner], merged, src)
+    merged = cached_part.tmp / "merged"
+    serving_parts.merge_serving_parts([cached_part.part], merged, cached_part.src)
     assert json.loads((merged / "tessera_serving_manifest.json").read_text())["modules"] == modules
-    manifest_path = owner / "tessera_serving_manifest.json"
-    honest = json.loads(manifest_path.read_text())
-    for field, value in (("resident_bytes_by_rank", [1, 2, 3, 4]), ("k_cold", 4), ("carry_blob_bytes_by_rank", None)):
-        lied = json.loads(json.dumps(honest))
-        if value is None:
-            del lied["modules"][TARGET][field]
-        else:
-            lied["modules"][TARGET][field] = value
-        manifest_path.write_text(json.dumps(lied))
-        with pytest.raises(ValueError, match=field):
-            serving_parts.validate_serving_part(owner, src, partition=(0, 1))
-    manifest_path.write_text(json.dumps(honest))
+
+
+def _scheme(config):
+    group, = config["quantization_config"]["config_groups"].values()
+    return group["scheme"]
+
+
+@pytest.mark.parametrize(("needle", "mutate"), [
+    ("resident_bytes_by_rank", lambda m, c: m["modules"][TARGET].update(resident_bytes_by_rank=[1, 2, 3, 4])),
+    ("k_cold", lambda m, c: m["modules"][TARGET].update(k_cold=4)),
+    ("carry_blob_bytes_by_rank", lambda m, c: m["modules"][TARGET].pop("carry_blob_bytes_by_rank")),
+    ("checkpoint_tensor_bytes", lambda m, c: m["modules"][TARGET].update(checkpoint_tensor_bytes=0)),
+    ("total_bytes", lambda m, c: m["totals"]["per_rank"]["ranks"][0].update(total_bytes=1)),
+    ("unknown", lambda m, c: _scheme(c).update(grid="E4M3")),
+    ("unknown", lambda m, c: _scheme(c).update(q256=1024)),
+], ids=["rank_price", "band", "carry_sizes", "checkpoint_tensor_bytes", "rank_total", "scheme_grid", "scheme_q256"])
+def test_a_forged_mcw1_part_claim_is_refused_by_name(cached_part, needle, mutate):
+    """Codex R1 P0/P1: each part claim about an MCW1 embedding is held to the written unit, the runtime's own
+    scheme validator and the sum of its rank items; ``checkpoint_tensor_bytes`` (a tied_vocab field) would
+    understate the disk bytes of a gather."""
+    from tessera import serving_parts
+
+    manifest_path = cached_part.part / "tessera_serving_manifest.json"
+    config_path = cached_part.part / "tessera_part_config.json"
+    honest = {path: path.read_text() for path in (manifest_path, config_path)}
+    manifest, config = json.loads(honest[manifest_path]), json.loads(honest[config_path])
+    mutate(manifest, config)
+    try:
+        manifest_path.write_text(json.dumps(manifest))
+        config_path.write_text(json.dumps(config))
+        with pytest.raises(ValueError, match=needle):
+            serving_parts.validate_serving_part(cached_part.part, cached_part.src, partition=(0, 1))
+    finally:
+        for path, text in honest.items():
+            path.write_text(text)
+    serving_parts.validate_serving_part(cached_part.part, cached_part.src, partition=(0, 1))
+
+
+def test_only_the_declared_mcw1_member_skips_the_container_head(tmp_path):
+    """Codex R1 P0: the shared-table scan skipped each member that starts with ``MCW1``, so MCW1 bytes in a
+    dense wire passed partition verification. Only the ``embed_tokens`` member of a declared MCW1
+    embedding_gather may hold an MCW1 unit; every other member is read as a container head."""
+    from tessera.fused import pack_fused
+    from tessera.mcw1 import encode_mcw1
+    from tessera.serving_parts import _module_wire_tables
+
+    raw = encode_mcw1(torch.randn(ROWS, COLS, generator=torch.Generator().manual_seed(4)), k=3, kind=0, alpha=1.0)
+
+    def scan(module, member):
+        name = "model.layers.0.mlp.down_proj" if module["structure"] == "dense" else TARGET
+        wire = name + ".wire_bytes"
+        save_file({wire: torch.frombuffer(bytearray(pack_fused([(member, ROWS, raw)])), dtype=torch.uint8)},
+                  tmp_path / "model.safetensors")
+        return _module_wire_tables("partition 0", tmp_path, {wire: "model.safetensors"}, {name: module})
+
+    declared = {"structure": "embedding_gather", "family": "TESSERA_MCW1", "body": "MCW1"}
+    assert scan(declared, "embed_tokens") == {}
+    for module, member in (({"structure": "dense", "family": "TESSERA_FP8"}, "down_proj"),
+                           (dict(declared, family="TESSERA_FP8", body="WINDOW"), "embed_tokens"),
+                           (declared, "lm_head")):
+        with pytest.raises(ValueError, match="partition 0"):
+            scan(module, member)
 
 
 def test_mcw1_cached_identity_binds_its_recipe_and_its_wire_both_ways():

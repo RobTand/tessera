@@ -1555,7 +1555,13 @@ def _prove_part_embedding(rank, path, manifest, local_map, schemes, tp, shared_t
                     else parse_unit_metadata(member.blob, shared_tables=shared_tables))
         except (SafetensorError, TesseraError) as exc:
             raise ValueError(f"{wire}: {exc}") from exc
+        if "checkpoint_tensor_bytes" in module:
+            raise ValueError(f"partition {rank}: {name}: an embedding_gather module is priced on disk by its "
+                             "container_bytes; checkpoint_tensor_bytes belongs to tied_vocab only")
         if mcw1:
+            from .serving.scheme import validate_tessera_scheme
+
+            validate_tessera_scheme(scheme, name)  # the scheme the runtime admits, and no other field
             header = meta.header
             ranks = [embedding_partition(header.N, tp, r)[1:] for r in range(tp)]
             carry = [mcw1_carry_payload_bytes(meta, start, stop) for start, stop in ranks]
@@ -1607,6 +1613,10 @@ def _prove_part_embedding(rank, path, manifest, local_map, schemes, tp, shared_t
     if not isinstance(ranks, list) or any(not isinstance(row, dict) or not isinstance(row.get("items"), dict)
                                           for row in ranks):
         raise ValueError(f"partition {rank}: totals.per_rank.ranks must be a list of item records")
+    for row in ranks:
+        if not _same_json(row.get("total_bytes"), sum(row["items"].values())):
+            raise ValueError(f"partition {rank}: per_rank rank {row.get('rank')!r} total_bytes "
+                             f"{row.get('total_bytes')!r} is not the sum of its items")
     for key in ("embedding_gather_bytes", "tied_vocab_bytes"):
         claims = [row["items"].get(key, 0) for row in ranks]
         if not _same_json(claims, claimed.get(key, [0] * len(ranks))):
@@ -1645,7 +1655,7 @@ def _merged_batch_widths(loaded) -> dict | None:
     return dict(sorted(widths.items(), key=lambda item: int(item[0])))
 
 
-def _wire_member_heads(handle, start: int, length: int) -> list:
+def _wire_member_heads(handle, start: int, length: int, *, mcw1_member: str | None = None) -> list:
     """The manifest of each member of the fused wire at ``[start, start + length)`` of ``handle``.
 
     Reads the fused member table and each member's container header and
@@ -1689,8 +1699,8 @@ def _wire_member_heads(handle, start: int, length: int) -> list:
     for name, blob_len in rows:
         if cursor + blob_len > length:
             raise GrammarError(f"fused member {name!r}: truncated blob")
-        if read(cursor, min(blob_len, len(MCW1_MAGIC)), "member") == MCW1_MAGIC:
-            cursor += blob_len  # an MCW1 row-gather unit has no container head and names no shared table
+        if name == mcw1_member and read(cursor, min(blob_len, len(MCW1_MAGIC)), "member") == MCW1_MAGIC:
+            cursor += blob_len  # the declared MCW1 unit: no container head and no shared table
             continue
         fixed = min(blob_len, HEADER_BYTES)
         manifest_bytes = ARTIFACT_HEADER.unpack(read(cursor, fixed, "member"))[4] if fixed == HEADER_BYTES else 0
@@ -1714,10 +1724,14 @@ def _module_wire_tables(label, path: Path, local_map, modules, referenced=None, 
     from .manifest import BodyKind
     from .errors import TesseraError
 
-    by_file = {}
+    by_file, mcw1 = {}, set()
     for name, module in modules.items():
         for wire, _record in _module_wires(name, module):
             by_file.setdefault(local_map[wire], []).append(wire)
+        # Only a declared MCW1 embedding_gather frames an MCW1 member; any other member is a container.
+        if (module.get("structure"), module.get("family"), module.get("body")) == (
+                "embedding_gather", "TESSERA_MCW1", "MCW1"):
+            mcw1.add(name + ".wire_bytes")
     referenced = {} if referenced is None else referenced.copy()
     for filename, wires in sorted(by_file.items()):
         start, header = tensor_header(path / filename)
@@ -1728,7 +1742,8 @@ def _module_wire_tables(label, path: Path, local_map, modules, referenced=None, 
                     raise ValueError(f"{label}: {wire}: a wire is a one-dimensional "
                                      "uint8 tensor")
                 try:
-                    heads = _wire_member_heads(handle, start + lo, hi - lo)
+                    heads = _wire_member_heads(handle, start + lo, hi - lo,
+                                               mcw1_member="embed_tokens" if wire in mcw1 else None)
                     for head in heads:
                         if (head.schema_minor == SCALE_GRID_SCHEMA_MINOR and part_minor is not None
                                 and part_minor != SCALE_GRID_SCHEMA_MINOR):
