@@ -8990,7 +8990,9 @@ and threshold with the same default omissions. Parts with different
 settings cannot merge. The reader takes the table from the wire, so
 `config.json` needs neither field. A non-Gaussian policy declares
 `schema_minor` 11 in every part's `quantization_config`, including a part
-whose units are all Gaussian, so the parts merge. A Gaussian export keeps 9.
+whose units are all Gaussian, so the parts merge. A Gaussian export declares
+10 when its complete plan has an E2M1x2 `scale_group_k` unit (a minor-10
+`scale_grid`), and 9 otherwise (`export_serving.planned_schema_minor`).
 A part may carry units up to its declared minor: minor 11 carries minor-9,
 minor-10 and minor-11 units, and minor 9 or 10 refuses a higher unit
 (`serving_parts._module_wire_tables`). Minors 9 to 11 may name shared tables
@@ -10701,7 +10703,9 @@ names the same path. A part whose index names it as a weight shard is refused,
 and the merge does not hash that file ahead of the refusal. It records
 `shared_alphabets: {file, sha256, tables: {sha256: bytes}}` in
 `tessera_serving_manifest.json`. It
-declares `quantization_config.schema_minor = 9` in every part of the run.
+declares one `quantization_config.schema_minor` in every part of the run:
+9 by default, 10 when a Gaussian plan has a minor-10 `scale_grid` unit, and
+11 when `--window-source` is not `"gaussian"`.
 If the whole export contains no Tessera modules, it keeps the source config.
 A single-shard retry verifies the sidecar digest and the indexed shard name.
 The sidecar is absent from

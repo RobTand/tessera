@@ -1146,6 +1146,51 @@ def test_window_source_reaches_the_wire_the_dense_cache_and_the_part_identity(tm
     assert sse["student_t5"] < sse["gaussian"] * (1 - torch.finfo(torch.float32).eps ** 0.5), sse
 
 
+def test_the_declared_minor_is_the_highest_a_planned_unit_can_write():
+    """Refs #3204: an E2M1x2 width is a minor-10 ``scale_grid``. An E4M3 width is MX and stays in 9."""
+    from tessera.container import SCALE_GRID_SCHEMA_MINOR, SHARED_ALPHABET_SCHEMA_MINOR, WINDOW_SOURCE_SCHEMA_MINOR
+
+    minor, pair = export_serving.planned_schema_minor, export_serving.grid_for("E2M1x2")
+    assert (minor("gaussian", []) == minor("gaussian", [(pair, None), (E4M3_GRID, 128), (E4M3_GRID, None)])
+            == SHARED_ALPHABET_SCHEMA_MINOR)
+    assert minor("gaussian", [(E4M3_GRID, 128), (pair, 32)]) == SCALE_GRID_SCHEMA_MINOR
+    assert minor("auto_student_t5", []) == minor("student_t5", [(pair, 32)]) == WINDOW_SOURCE_SCHEMA_MINOR
+
+
+def test_a_gaussian_plan_with_a_minor10_unit_declares_10_in_every_part(tmp_path, monkeypatch):
+    """Refs #3204: every part of a Gaussian export declared minor 9, so the merge refused the part
+    that holds an E2M1x2 ``scale_group_k`` unit. The minor now comes from the complete plan, so
+    the part that holds only a minor-9 unit declares 10 too, and the parts merge."""
+    from tessera.container import SCALE_GRID_SCHEMA_MINOR, parse_head
+    from tessera.serving_parts import merge_serving_parts
+
+    rng = torch.Generator().manual_seed(3204)
+    names = ["model.layers.0.feed_forward.w2.weight", "model.layers.1.feed_forward.w2.weight"]
+    src, _, run = _dense_source(tmp_path, monkeypatch, {names[0]: torch.randn(128, 128, generator=rng),
+                                                         names[1]: torch.randn(128, 256, generator=rng)})
+    monkeypatch.setattr(export_serving, "output_partitions", lambda census, module: [128])
+    (tmp_path / "plan.json").write_text(json.dumps({names[0]: {"grid": "E4M3", "q256": 1024},
+                                                    names[1]: {"grid": "E2M1x2", "q256": 896, "scale_group_k": 32}}))
+    scales = tmp_path / "input_scales.safetensors"
+    save_file({names[1].removesuffix(".weight") + ".input_global_scale": torch.ones(1)}, scales)
+    parts = [tmp_path / f"part-{index}" for index in range(2)]
+    for index, part in enumerate(parts):
+        run(part, "--partition", f"{index}/2", "--partition-runtime-image", "test/image@sha256:" + "a" * 64,
+            "--input-scales", scales)
+
+    def minors(folder):
+        index = _read(folder / "model.safetensors.index.json")["weight_map"]
+        return {parse_head(member.blob).schema_minor for name, shard in index.items() if name.endswith(".wire_bytes")
+                for member in parse_fused(load_file(folder / shard)[name].numpy().tobytes())}
+
+    # The minor-10 unit is in part 1 alone.
+    assert max(minors(parts[0])) < SCALE_GRID_SCHEMA_MINOR == max(minors(parts[1]))
+    merge_serving_parts(parts, tmp_path / "merged", src)
+    assert [_read(folder / config)["quantization_config"]["schema_minor"] for folder, config in (
+        (parts[0], "tessera_part_config.json"), (parts[1], "tessera_part_config.json"),
+        (tmp_path / "merged", "config.json"))] == [SCALE_GRID_SCHEMA_MINOR] * 3
+
+
 def test_window_source_partition_options_and_cli(tmp_path, monkeypatch, capsys):
     from tessera.serving_parts import merge_serving_parts
 
