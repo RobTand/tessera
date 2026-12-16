@@ -689,7 +689,8 @@ def _verify_cached_wire(blob: bytes, record: dict, expected_identity: dict,
     if not isinstance(observed, dict) or set(observed) != set(expected_identity):
         raise ValueError(f"{expected_identity['unit']}: cached unit input identity fields differ")
     for key, value in expected_identity.items():
-        if observed[key] != value or (key == "recipe" and
+        # Python equates JSON true with 1.0; a recipe or calibration value is compared as JSON.
+        if observed[key] != value or (key in ("recipe", "calibration") and
                                       json.dumps(observed[key], sort_keys=True) != json.dumps(value, sort_keys=True)):
             raise ValueError(f"{expected_identity['unit']}: cached unit {key} identity mismatch")
     return _check_wire(blob, expected_identity, observed_wire)

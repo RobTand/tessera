@@ -1737,3 +1737,89 @@ def test_partitioned_host_pinned_export_merges_to_the_one_process_export(tmp_pat
     with pytest.raises(ValueError, match="embed_placement"):
         parts.merge_serving_parts(paths, tmp_path / "tampered", source)
     assert not (tmp_path / "tampered").exists()
+
+
+SIGMA_DENSE = "model.language_model.layers.0.mlp.down_proj"
+
+
+def _sigma_export(tmp_path, monkeypatch, label, *flags):
+    """One dense projection beside a one-expert stack under correlated Hessians (tessera#3184).
+
+    LDLQ feedback moves bytes only where H couples columns. The plain refit
+    leaves LDLQ as the one place a sigma acts, at ``scale_refit=0``.
+    """
+    generator = torch.Generator().manual_seed(3184)
+    shapes = {SIGMA_DENSE: (32, 64), **{f"{STACK}.0.{p}": (32, 64) if p == "down_proj" else (64, 32)
+                                        for p in ("gate_proj", "up_proj", "down_proj")}}
+    tensors = {name + ".weight": torch.randn(shape, generator=generator) for name, shape in shapes.items()}
+    capture = tmp_path / "fit.pt"
+    if not capture.exists():
+        hessians = {}
+        for name, (_, cols) in shapes.items():
+            rows = torch.randn(4 * cols, cols, generator=generator)
+            rows += 0.7 * rows[:, :1]
+            hessians[name] = rows.T @ rows / rows.shape[0]
+        torch.save({"H": hessians, "provenance": {"text_sha256": "a" * 64, "fit_ids_sha256": "b" * 64,
+                                                   "fit_tokens": 32, "hessian_role": "fit"}}, capture)
+    config = _config()
+    config["text_config"].update(hidden_size=32, moe_intermediate_size=64, n_routed_experts=1)
+    plan = {STACK: {"grid": "E4M3", "q256": 1024}, SIGMA_DENSE + ".weight": {"grid": "E4M3", "q256": 1024}}
+    (tmp_path / label).mkdir()
+    out = _export(tmp_path / label, monkeypatch, tensors, plan, "--device", "cpu", "--allow-unserveable",
+                  "--no-verify", "--hessian", str(capture), "--refit-metric", "plain", *flags, config=config)
+    return out, json.loads((out / "tessera_serving_manifest.json").read_text())
+
+
+def _sigma_encodes(monkeypatch, cpu_trellis_patch):
+    monkeypatch.setattr(*cpu_trellis_patch)
+    for name in ("encode_linear_planes", "encode_linears_planes"):
+        monkeypatch.setattr(export, name, partial(getattr(export, name), scale_refit=0))
+
+
+@pytest.mark.parametrize("routed", ["1.0", "-1"])
+def test_routed_ldlq_sigma_shapes_routed_experts_and_only_them(tmp_path, monkeypatch, cpu_trellis_patch, routed):
+    """Dense bytes are the --ldlq-sigma export's; routed bytes are the routed sigma's."""
+    _sigma_encodes(monkeypatch, cpu_trellis_patch)
+    dense, other = (_sigma_export(tmp_path, monkeypatch, label, "--ldlq-sigma", sigma)
+                    for label, sigma in (("dense", "0.05"), ("routed", routed)))
+    single = {"dense": dense, "routed": other}
+    wires = {label: safetensors_torch.load_file(str(run[0] / "model.safetensors")) for label, run in single.items()}
+    for batch in ("1", "2"):
+        out, manifest = _sigma_export(tmp_path, monkeypatch, "mixed" + batch, "--ldlq-sigma", "0.05",
+                                      "--routed-ldlq-sigma", routed, "--encode-batch", batch)
+        mixed = safetensors_torch.load_file(str(out / "model.safetensors"))
+        assert mixed.keys() == wires["dense"].keys()
+        for label, prefix, against in (("dense", SIGMA_DENSE, "routed"), ("routed", STACK, "dense")):
+            names = [name for name in mixed if name.startswith(prefix)]
+            assert names and all(torch.equal(mixed[name], wires[label][name]) for name in names), label
+            assert not all(torch.equal(mixed[name], wires[against][name]) for name in names), label
+        assert manifest["activation_aware"] == {**dense[1]["activation_aware"],
+                                                "routed_ldlq_sigma": other[1]["activation_aware"]["ldlq_sigma"]}
+    assert "routed_ldlq_sigma" not in dense[1]["activation_aware"]
+
+
+def test_parts_merge_only_at_one_routed_ldlq_sigma(tmp_path, monkeypatch, cpu_trellis_patch):
+    """The effective routed sigma is sealed into a part only where it differs from --ldlq-sigma."""
+    from tessera.serving_parts import merge_serving_parts
+
+    _sigma_encodes(monkeypatch, cpu_trellis_patch)
+
+    def part(label, rank, *flags):
+        return _sigma_export(tmp_path, monkeypatch, label, "--ldlq-sigma", "0.05", "--partition", f"{rank}/2",
+                             "--partition-runtime-image", "test/image@sha256:" + "a" * 64, *flags)
+
+    experts = part("experts", 1, "--routed-ldlq-sigma", "1.0")
+    mixed = part("mixed", 0, "--routed-ldlq-sigma", "1.0")
+    omitted = part("omitted", 0)
+    equal = part("equal", 0, "--routed-ldlq-sigma", "0.05")
+    options = {name: run[1]["export_partition"]["identity"]["options"]
+               for name, run in (("mixed", mixed), ("omitted", omitted), ("equal", equal))}
+    assert options["mixed"] == {**options["omitted"], "routed_ldlq_sigma": 1.0}
+    assert options["equal"] == options["omitted"]
+    assert equal[1]["activation_aware"] == omitted[1]["activation_aware"]
+    source = tmp_path / "experts" / "src"
+    merged = merge_serving_parts([mixed[0], experts[0]], tmp_path / "merged", source)
+    assert merged["activation_aware"]["routed_ldlq_sigma"] == 1.0
+    with pytest.raises(ValueError, match="identity mismatch"):
+        merge_serving_parts([omitted[0], experts[0]], tmp_path / "refused", source)
+    assert not (tmp_path / "refused").exists()

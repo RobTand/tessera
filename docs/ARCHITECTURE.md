@@ -13476,6 +13476,14 @@ one export gives `q`/`k` b4-b8, `down_proj` **b64** -- coarser than today's
 default -- and GLM experts **b256 or coarser**, eight times cheaper than the
 constant they run today. That is the thing a global flip cannot do.
 
+`export_serving --routed-ldlq-sigma` gives routed MoE expert projections their
+own LDLQ sigma through `ActivationSource.with_ldlq_sigma`, which shares the
+opened Hessians, the metric cache and the capture seal; every other unit keeps
+`--ldlq-sigma`. Where the two sigmas differ, the export records
+`routed_ldlq_sigma` in `activation_aware` and in each part's identity options,
+and cached intake verifies dense and routed units with one identity each
+([the routed-sigma issue](https://github.com/RobTand/tessera/issues/3184)).
+
 **The default does not move, and the reason is a serve, not a preference.**
 The weight-space case for a smaller constant was strong -- 6 of 6 units, a
 geomean crossing parity -- and it mostly did not carry. Bracket `b32 -> b8 ->

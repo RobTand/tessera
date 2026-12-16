@@ -649,3 +649,53 @@ def test_ldl_feedback_scan_follows_the_checked_storage(dense, monkeypatch):
         overflow[3, 0] = 1e100
         with pytest.raises(GrammarError, match="feedback blocks must be finite"):
             encode(overflow)
+
+
+def test_a_routed_sigma_shares_the_cache_keyed_by_sigma_and_factors_as_a_fresh_source(dense, monkeypatch):
+    """``with_ldlq_sigma`` (tessera#3184): the oracle is a fresh source at each sigma."""
+    handoff, provenance, H, _ = dense
+    source = _source(handoff, ldlq_sigma=0.05)
+    assert source.with_ldlq_sigma(0.05) is source
+    routed = source.with_ldlq_sigma(1.0)
+    off = routed.with_ldlq_sigma(-1.0)
+    assert (source.ldlq_sigma, routed.ldlq_sigma, off.ldlq_sigma) == (0.05, 1.0, None)
+    assert routed.hessians is source.hessians is off.hessians
+    assert routed._metrics is source._metrics is off._metrics
+    reads = _reads(monkeypatch)
+    oracles = [ActivationSource(H, dict(provenance), ldlq_block=2, ldlq_sigma=s.ldlq_sigma)
+               for s in (source, routed, off)]
+    with source.hessians:
+        for _ in range(2):
+            for sibling, oracle in zip((source, routed, off), oracles):
+                for plane in PLANES:
+                    _same(sibling.for_unit("a.weight", 4, "cpu", scale_plane=plane),
+                          oracle.for_unit("a.weight", 4, "cpu", scale_plane=plane))
+        # One verified read per sigma; the second pass is served from the shared cache.
+        assert reads == ["a"] * 3
+    dense_ldl, routed_ldl = (o.for_unit("a", 4, scale_plane=ScalePlaneKind.CHANNEL)["ldl"] for o in oracles[:2])
+    assert not torch.equal(dense_ldl, routed_ldl)
+
+
+@pytest.mark.parametrize("first", ["root", "child", "grandchild"])
+def test_sigma_siblings_seal_once_whichever_seals_first(monkeypatch, first):
+    monkeypatch.delenv("TESSERA_SEAL_PREFETCH", raising=False)
+    root = ActivationSource({"a": _spd(1)}, PROVENANCE, ldlq_block=2, ldlq_sigma=0.05,
+                            hout_diags={"a": torch.ones(4)})
+    child = root.with_ldlq_sigma(1.0)
+    family = dict(root=root, child=child, grandchild=child.with_ldlq_sigma(-1))
+    assert not any("_capture_seal" in vars(s) for s in family.values())
+    digest = family[first].capture_sha256()
+    assert all(s.capture_sha256() == digest for s in family.values())
+    for name in ("_capture_seal", "_seal_memo", "_seal_memo_lock", "_hout", "hout_diags"):
+        assert len({id(vars(s)[name]) for s in family.values()}) == 1, name
+
+
+@pytest.mark.parametrize("sigma", [0, 0.0, -0.0, float("nan"), float("inf"), float("-inf"), True, False])
+def test_a_routed_sigma_that_is_not_finite_and_nonzero_is_refused(sigma):
+    source = ActivationSource({}, PROVENANCE, ldlq_sigma=0.05)
+    with pytest.raises(GrammarError, match="LDLQ regulariser"):
+        source.with_ldlq_sigma(sigma)
+    with pytest.raises(GrammarError, match="LDLQ regulariser"):
+        ActivationSource({}, PROVENANCE, ldlq_sigma=sigma)
+    with pytest.raises(GrammarError, match="prices nothing"):
+        ActivationSource({}, PROVENANCE, ldlq_block={"max_penalty": 1.02}).with_ldlq_sigma(-1.0)

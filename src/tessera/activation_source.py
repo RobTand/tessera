@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import collections.abc
 from contextlib import closing, contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import hashlib
 import json
 import math
@@ -178,6 +178,17 @@ class _CaptureSeal(NamedTuple):
 
 
 _SEAL_PREFETCH_ENV = "TESSERA_SEAL_PREFETCH"
+# What ``_seal`` keeps. A sibling at another sigma takes its root's (``with_ldlq_sigma``).
+_SEAL_STATE = ("_capture_seal", "_seal_memo", "_seal_memo_lock", "_seal_prefetch_stop",
+               "_seal_prefetch_thread")
+
+
+def _ldlq_sigma_setting(sigma):
+    """The drivers' spelling of the LDLQ regulariser: a finite negative value turns LDLQ off.
+
+    ``ActivationSource`` refuses every other value that is not finite and positive.
+    """
+    return None if sigma is not None and not isinstance(sigma, bool) and -math.inf < sigma < 0 else sigma
 
 
 class _UnitDigest(NamedTuple):
@@ -737,6 +748,8 @@ class ActivationSource:
     hout_diags: "Mapping[str, torch.Tensor] | None" = None
 
     def __post_init__(self) -> None:
+        # One seal and one prefetch helper per family, however many threads read first.
+        object.__setattr__(self, "_seal_lock", threading.Lock())
         if isinstance(self.hessians, REFERENCE_OWNER_TYPES):
             object.__setattr__(self, "_metrics", _MetricCache())
         if not isinstance(self.provenance, dict):
@@ -751,10 +764,11 @@ class ActivationSource:
                 "and a merge guard that compares them against another part's "
                 "missing values passes vacuously. Re-capture with capture_h_full.py"
             )
-        if self.ldlq_sigma is not None and not self.ldlq_sigma > 0:
+        sigma = self.ldlq_sigma
+        if sigma is not None and (isinstance(sigma, bool) or not math.isfinite(sigma) or sigma <= 0):
             raise GrammarError(
-                f"the LDLQ regulariser must be positive (or None to turn LDLQ off), "
-                f"got {self.ldlq_sigma}"
+                f"the LDLQ regulariser must be positive and finite (or None to turn LDLQ off), "
+                f"got {sigma!r}"
             )
         if isinstance(self.ldlq_block, int):
             if self.ldlq_block < 1:
@@ -1132,6 +1146,23 @@ class ActivationSource:
         return _UnitMetric(H_reg, ldl, hessian_diag, block, held,
                            _is_zero_hessian(captured) if held else None, None if held else captured)
 
+    def with_ldlq_sigma(self, ldlq_sigma: "float | None") -> "ActivationSource":
+        """This source at another LDLQ regulariser, in ``from_capture``'s spelling.
+
+        The same effective value returns ``self``. A sibling shares the opened
+        Hessians, row weights and metric cache, whose key holds the sigma. It
+        digests nothing here, and the first of the two to seal seals for both
+        (tessera#3157, tessera#3184).
+        """
+        sibling = replace(self, ldlq_sigma=_ldlq_sigma_setting(ldlq_sigma), hout_diags=None)
+        if sibling.ldlq_sigma == self.ldlq_sigma:
+            return self
+        for name, value in vars(self).items():
+            if name != "ldlq_sigma":
+                object.__setattr__(sibling, name, value)
+        object.__setattr__(sibling, "_seal_root", getattr(self, "_seal_root", self))
+        return sibling
+
     @classmethod
     def from_capture(cls, path, *, resident_hessians=None, canonical_capture=None,
                      **settings) -> "ActivationSource":
@@ -1216,9 +1247,7 @@ class ActivationSource:
                 "encode against it would be stamped with the fit capture's "
                 "identity and scored on the rows it was fitted to. Load it "
                 "directly for scoring; pass the fit capture here.")
-        sigma = settings.pop("ldlq_sigma", DEFAULT_LDLQ_SIGMA)
-        if sigma is not None and float(sigma) < 0:
-            sigma = None
+        sigma = _ldlq_sigma_setting(settings.pop("ldlq_sigma", DEFAULT_LDLQ_SIGMA))
         return cls(
             hessians=payload["H"],
             provenance=dict(payload.get("provenance") or {}, path=str(path)),
@@ -1242,6 +1271,18 @@ class ActivationSource:
         sealed = getattr(self, "_capture_seal", None)
         if sealed is not None:
             return sealed
+        root = getattr(self, "_seal_root", self)
+        if root is not self:
+            sealed = root._seal()
+            for name in _SEAL_STATE:
+                if hasattr(root, name):
+                    object.__setattr__(self, name, getattr(root, name))
+            return sealed
+        with self._seal_lock:
+            return getattr(self, "_capture_seal", None) or self._take_seal()
+
+    def _take_seal(self) -> _CaptureSeal:
+        """Seal under ``_seal_lock``. Publish the seal after its memo and helper."""
         import copy
 
         from .tensor_digest import tensor_identity
@@ -1278,9 +1319,9 @@ class ActivationSource:
         sealed = _CaptureSeal(digest.hexdigest(),
                               MappingProxyType(copy.deepcopy(identity)),
                               MappingProxyType(units), frozenset(units))
-        object.__setattr__(self, "_capture_seal", sealed)
         if prefetch:
             self._start_seal_prefetch(memo, sorted(units))
+        object.__setattr__(self, "_capture_seal", sealed)
         return sealed
 
     def _start_seal_prefetch(self, memo: dict, roster: list) -> None:
@@ -1326,14 +1367,15 @@ class ActivationSource:
 
     def wait_seal_prefetch(self, timeout: "float | None" = None) -> None:
         """Wait for the helper, if one runs, to finish its roster."""
-        thread = getattr(self, "_seal_prefetch_thread", None)
+        thread = getattr(getattr(self, "_seal_root", self), "_seal_prefetch_thread", None)
         if thread is not None:
             thread.join(timeout)
 
     def stop_seal_prefetch(self) -> None:
         """Stop the helper, if one runs, and wait for it; the memo stays."""
-        stop = getattr(self, "_seal_prefetch_stop", None)
-        thread = getattr(self, "_seal_prefetch_thread", None)
+        root = getattr(self, "_seal_root", self)
+        stop = getattr(root, "_seal_prefetch_stop", None)
+        thread = getattr(root, "_seal_prefetch_thread", None)
         if stop is not None:
             stop.set()
         if thread is not None:

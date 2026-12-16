@@ -3634,6 +3634,10 @@ def _main(resources):
                          "ActivationSource and cached-unit identity verification.")
     ap.add_argument("--ldlq-sigma", type=float, default=DEFAULT_LDLQ_SIGMA,
                     help="Hessian regulariser for LDLQ cross-column feedback; a negative value turns LDLQ off")
+    ap.add_argument("--routed-ldlq-sigma", type=float, default=None,
+                    help="Hessian regulariser for LDLQ cross-column feedback on routed MoE expert projections; "
+                         "defaults to --ldlq-sigma when omitted (a negative value turns LDLQ off on routed "
+                         "experts). Requires --hessian.")
     ap.add_argument("--ldlq-block", type=int, default=DEFAULT_LDLQ_BLOCK, help="LDLQ input-feature block")
     ap.add_argument("--ldlq-block-budget", type=float, default=None,
                     help="derive each unit's LDLQ block from its own Hessian instead "
@@ -3767,8 +3771,9 @@ def _main(resources):
     # itself lives in ``ActivationSource``, not here: this script and the
     # library exporters must not carry two copies of it, which is the drift
     # that let the library path encode weights-only while the script did not.
-    if args.hout_diags is not None and args.hessian is None:
-        ap.error("--hout-diags requires --hessian")
+    for flag in ("hout_diags", "routed_ldlq_sigma"):
+        if getattr(args, flag) is not None and args.hessian is None:
+            ap.error(f"--{flag.replace('_', '-')} requires --hessian")
     activation = None
     if args.hessian:
         block: "int | dict" = args.ldlq_block
@@ -3790,6 +3795,13 @@ def _main(resources):
                 raise SystemExit(str(exc)) from exc
         activation = ActivationSource.from_capture(args.hessian, canonical_capture=canonical_capture,
                                                    **settings)
+    # Routed MoE expert projections may take their own regulariser; every other unit keeps --ldlq-sigma.
+    routed_activation = activation
+    if args.routed_ldlq_sigma is not None:
+        try:
+            routed_activation = activation.with_ldlq_sigma(args.routed_ldlq_sigma)
+        except GrammarError as exc:
+            ap.error(f"--routed-ldlq-sigma: {exc}")
 
     default_grid = grid_for(args.grid)
     # THE PLAN IS READ ONCE, HERE, and this snapshot is the only plan the rest
@@ -4595,7 +4607,11 @@ def _main(resources):
                                   "source_digest_cache",
                                   # A location, which differs per checkout; its
                                   # content digest is recorded below instead.
-                                  "producer_authority"}}
+                                  "producer_authority",
+                                  # The effective value is sealed below, only where it differs.
+                                  "routed_ldlq_sigma"}}
+        if routed_activation is not activation:
+            options["routed_ldlq_sigma"] = routed_activation.ldlq_sigma
         if research_execution is not None:
             options["research_selected_moe"] = research_execution.record()
         if priced_inputs is not None:
@@ -4806,17 +4822,25 @@ def _main(resources):
             # Keep dynamic package reads out of cached_unit and the conftest import graph.
             producers = {seal: load_historical_producer(Path(bound["path"]), bound["sha256"])
                          for seal, bound in cached_units.producer_packages.items()}
-            cached_identity = ProducerCachedUnitIdentities(
-                cached_units, producers, functools.partial(input_identity, verify_digests=binds_sha256(cached_manifest)),
-                activation, mode=args.cached_hessian_identity, verify_digests=binds_sha256(cached_manifest))
+            identities = functools.partial(
+                ProducerCachedUnitIdentities, cached_units, producers,
+                functools.partial(input_identity, verify_digests=binds_sha256(cached_manifest)))
         else:
             if args.cached_producer_package is not None:
                 from tessera.historical_producer import load_historical_producer
                 historical_producer = load_historical_producer(
                     args.cached_producer_package, args.cached_producer_source_sha256)
-            cached_identity = CachedUnitIdentity(
-                functools.partial(input_identity, historical_producer, verify_digests=binds_sha256(cached_manifest)),
-                activation, mode=args.cached_hessian_identity, verify_digests=binds_sha256(cached_manifest))
+            identities = functools.partial(CachedUnitIdentity, functools.partial(
+                input_identity, historical_producer, verify_digests=binds_sha256(cached_manifest)))
+        identities = functools.partial(identities, mode=args.cached_hessian_identity,
+                                       verify_digests=binds_sha256(cached_manifest))
+        # A committed identity keeps the settings of the first unit it witnesses, so
+        # dense and routed units at two sigmas each need their own (tessera#3184).
+        # --cached-expert-units verifies routed experts only.
+        cached_identity = identities(activation if args.cached_units else routed_activation)
+        routed_cached_identity = (identities(routed_activation)
+                                  if args.cached_units and routed_activation is not activation
+                                  else cached_identity)
 
     # Check the donor values from the same snapshot as the partition digest.
     if cached_units is not None:
@@ -4962,8 +4986,8 @@ def _main(resources):
             source_weight = packed_expert_weight(read_weight(handle, name, open_scale), unit)
             k = unit.get("scale_group_k")
             recipe = served_recipe(unit_grid, unit_q256, STRUCTURE_ROUTED_MOE, scale_group_k=k)
-            expected = cached_identity(source_weight, unit["tensor"], unit, unit_grid, unit_q256,
-                                       scale_group_k=k, scale_plane=recipe.scale_plane if k is not None else None)
+            expected = routed_cached_identity(source_weight, unit["tensor"], unit, unit_grid, unit_q256,
+                                              scale_group_k=k, scale_plane=recipe.scale_plane if k is not None else None)
             cached_blob, cache_record, observed = cached_units.read_observed(expected["unit"])
             accepted = _accept_cached_unit(cached_blob, cache_record, expected, producer_for(expected["unit"]), observed)
             exported = ExportedUnit(unit["tensor"], accepted.blob, unit["rows"], unit["cols"],
@@ -5006,7 +5030,7 @@ def _main(resources):
         run's plan, activation, device and verify flag, and collects the
         effective widths the manifest records."""
         return fresh_joined_encode(
-            members, stack_plan=stack_plan, activation=activation,
+            members, stack_plan=stack_plan, activation=routed_activation,
             device=args.device, no_verify=args.no_verify,
             batch_observed=encode_batch_observed, shared_tables=shared_tables)
 
@@ -5108,7 +5132,7 @@ def _main(resources):
                             weight = source_weight.to(args.device, torch.float32).contiguous()
                             # Same call as the dense path: a missing Hessian key
                             # must refuse rather than fall through to RTN.
-                            extra = ({} if activation is None else activation.for_unit(
+                            extra = ({} if routed_activation is None else routed_activation.for_unit(
                                 unit["tensor"], weight.shape[1], args.device,
                                 scale_plane=unit_recipe.scale_plane))
                             exported, unit_artifact_, _forests = encode_linear_planes(
@@ -5643,6 +5667,8 @@ def _main(resources):
                                     # H -- and how the intake ran.  Neither changes
                                     # an accepted byte; both are stated, never implied.
                                     "hessian_identity": cached_identity.record(),
+                                    **({"routed_hessian_identity": routed_cached_identity.record()}
+                                       if routed_cached_identity is not cached_identity else {}),
                                     **({"source_digest_receipt": source_digest_cache.receipt()}
                                        if source_digest_cache is not None else {}),
                                     **({"producer_packages": cached_units.producer_packages,
@@ -5679,8 +5705,10 @@ def _main(resources):
         "input_scales_from": str(args.input_scales) if args.input_scales else None,
         # A cached run bound by size states the capture's provenance and seals no
         # H (tessera#3157); an encode reads and seals every H it uses anyway.
-        "activation_aware": None if activation is None else activation.config_block(
-            seal=args.verify_digests or not cached_export),
+        "activation_aware": None if activation is None else {
+            **activation.config_block(seal=args.verify_digests or not cached_export),
+            **({"routed_ldlq_sigma": routed_activation.ldlq_sigma}
+               if routed_activation is not activation else {})},
         # What the SERVING gate decided, in the artifact rather than in a shell
         # history: which contract version bounded it, whether the run carried
         # the override, and the verbatim refusal for every wire written anyway.
@@ -5777,6 +5805,8 @@ def _main(resources):
             # same accepted bytes.  The merged checkpoint keeps every part's
             # statement of how.
             partition_record["hessian_identity"] = cached_identity.record()
+            if routed_cached_identity is not cached_identity:
+                partition_record["routed_hessian_identity"] = routed_cached_identity.record()
         if source_digest_cache is not None:
             # Beside ``identity`` for the same reason: which source digests were
             # reused from a recorded read changes no stamped digest.
