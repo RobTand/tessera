@@ -25,7 +25,6 @@ from __future__ import annotations
 import collections
 import math
 import os
-import re
 import threading
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -83,7 +82,12 @@ from .manifest import (E2M1X2_SERVED_WINDOW_BITS, IDENTITY_V1, PO2_LUT, WINDOW_B
                        BodyKind, RotationState, ScalePlaneKind, require_mx_scale_group_k, resolve_scale_grid)
 from .errors import GrammarError, NonFiniteWindowCost
 from .window_cost import WindowCost, require_window_chunk, traceback_dtype, traceback_row_bytes, window_chunk
-from .grammar import require_release_defined, require_scale_groups
+from .grammar import (  # The WINDOW table grammar is re-exported: every caller keeps its import.
+    DEFAULT_STUDENT_T5_KURTOSIS_THRESHOLD, DEFAULT_WINDOW_SOURCE_KURTOSIS_THRESHOLD,
+    MAX_AUTO_WINDOW_SOURCES, WINDOW_SOURCE_AUTO_STUDENT_T5, WINDOW_SOURCE_GAUSSIAN, WINDOW_SOURCE_LAPLACE,
+    WINDOW_SOURCE_STUDENT_T5, _AUTO_STUDENT_T5, _WINDOW_SOURCES, is_auto_window_source,
+    require_release_defined, require_scale_groups, validate_window_source, window_source_candidates,
+)
 from .row_weight import check_row_weight, shared_row_weight
 from .scale_channel import _ChannelInit, _ChannelRefit, _refit_checks, _run_channel_inits, _run_channel_refits
 from .trellis import SUBSET_COUNT, ConvCode, TCQ
@@ -696,57 +700,7 @@ def viterbi_columns(
                         raise
 
 
-#: The ALPHABET plane carries the selected table. Only the encoder needs the policy.
-WINDOW_SOURCE_GAUSSIAN = "gaussian"
-WINDOW_SOURCE_STUDENT_T5 = "student_t5"
-WINDOW_SOURCE_LAPLACE = "laplace"
-WINDOW_SOURCE_AUTO_STUDENT_T5 = "auto_student_t5"
-MAX_AUTO_WINDOW_SOURCES = 8
-_WINDOW_SOURCES = (WINDOW_SOURCE_GAUSSIAN, WINDOW_SOURCE_STUDENT_T5, WINDOW_SOURCE_LAPLACE)
-_AUTO_STUDENT_T5 = (WINDOW_SOURCE_GAUSSIAN, WINDOW_SOURCE_STUDENT_T5)
-#: The screen separates routed experts (0.08-0.32) from heavy-tailed dense and
-#: shared matrices (1.25-5.33) on the original ten Qwen4 matrices.
-DEFAULT_WINDOW_SOURCE_KURTOSIS_THRESHOLD = 0.5
-DEFAULT_STUDENT_T5_KURTOSIS_THRESHOLD = DEFAULT_WINDOW_SOURCE_KURTOSIS_THRESHOLD
-
-
-def validate_window_source(window_source, *, allow_auto: bool = False) -> str:
-    """Return the canonical table name or ordered policy before any cache lookup."""
-    if isinstance(window_source, str):
-        if window_source in _WINDOW_SOURCES or (allow_auto and window_source == WINDOW_SOURCE_AUTO_STUDENT_T5):
-            return window_source
-        kind, _, spec = window_source.partition(":")
-        if kind == "student_t" and re.fullmatch(r"(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?", spec):
-            nu = float(spec)
-            if 2 < nu < math.inf:
-                if nu == 5:
-                    return WINDOW_SOURCE_STUDENT_T5
-                value = int(nu) if nu.is_integer() and nu < 1e16 else nu
-                return f"student_t:{value!r}"
-        if allow_auto and kind == "auto":
-            parts = spec.split(",")
-            if not 2 <= len(parts) <= MAX_AUTO_WINDOW_SOURCES:
-                raise GrammarError(f"window_source={window_source!r} needs 2 to {MAX_AUTO_WINDOW_SOURCES} candidates")
-            candidates = tuple(map(validate_window_source, parts))
-            if len(set(candidates)) != len(parts):
-                raise GrammarError(f"window_source={window_source!r} has duplicate candidates")
-            return WINDOW_SOURCE_AUTO_STUDENT_T5 if candidates == _AUTO_STUDENT_T5 else "auto:" + ",".join(candidates)
-    raise GrammarError(f"invalid window_source={window_source!r}, expected a concrete source"
-                       + (" or an auto policy" if allow_auto else ""))
-
-
 _validate_window_source = validate_window_source
-
-
-def window_source_candidates(window_source: str) -> tuple[str, ...]:
-    source = validate_window_source(window_source, allow_auto=True)
-    if source == WINDOW_SOURCE_AUTO_STUDENT_T5:
-        return _AUTO_STUDENT_T5
-    return tuple(source[5:].split(",")) if source.startswith("auto:") else (source,)
-
-
-def is_auto_window_source(window_source: str) -> bool:
-    return len(window_source_candidates(window_source)) > 1
 
 
 def _validate_window_source_kurtosis_threshold(threshold, window_source: str | None = None) -> float | None:
@@ -4707,6 +4661,7 @@ def _encode_unit_steps(
         window_seed=reach_seed,
         window_sigma=reach_window_sigma,
         channel_sigma=reach_channel_sigma,
+        window_source=window_source,
         table_reach=table_reach,
     )
 

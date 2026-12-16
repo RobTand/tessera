@@ -327,3 +327,115 @@ def test_a_reach_ratio_no_float_holds_is_refused_and_a_float_ratio_round_trips()
         )
         with pytest.raises(ManifestError, match=f"{name}.*no float holds"):
             ReachParams.decode(Reader(record(position, Fraction(1, 3))))
+
+
+# ------------------------------------------- minor 11: the WINDOW table's source
+
+
+def _ladder(unit):
+    """``_built`` in the LADDER layout, which a minor-11 record requires."""
+    return build_unit_artifact(unit, "unit0", E4M3_GRID, Q256, CODE, fixture_id=None)
+
+
+def test_the_digest_binds_a_non_gaussian_window_source():
+    """https://github.com/RobTand/tessera/issues/3178: the id binds a WINDOW table's source
+    where it moves bytes, in its canonical spelling.  ``"gaussian"`` adds no tag, so every
+    existing id stays where it is; a source the body cannot model is refused."""
+    rates, lut = (2,) * 8, ScalePlaneKind.LUT
+
+    def profile(*args, **kw):
+        return encoder_profile_id(*(args or (None, rates, E4M3_GRID, 1, CHANNEL, WINDOW, 6)), **kw)
+
+    base = profile()
+    assert profile(window_source=None) == profile(window_source="gaussian") == base
+    ids = {source: profile(window_source=source) for source in ("student_t5", "student_t:3", "laplace")}
+    assert len({base, *ids.values()}) == 4
+    assert profile(window_source="student_t:5") == ids["student_t5"]
+    sigma = (None, rates, E4M3_GRID, 1, lut, WINDOW, 6, 0, 1.0)
+    assert profile(*sigma, window_source="laplace") != profile(*sigma)
+    for source in ("auto_student_t5", "auto:gaussian,laplace", "cauchy", 5):
+        with pytest.raises(TesseraError, match="window_source"):
+            profile(window_source=source)
+    for args in ((CODE, rates, E4M3_GRID, 1, CHANNEL, BodyKind.TCQ, 0), (None, rates, E4M3_GRID, 1, lut, WINDOW, 6)):
+        assert profile(*args, window_source="gaussian") == profile(*args)
+        with pytest.raises(TesseraError, match="window_source"):
+            profile(*args, window_source="student_t5")
+
+
+def test_a_non_gaussian_window_unit_writes_minor_11_and_reads_from_bytes_alone():
+    """Refs #3178: a non-Gaussian unit names its concrete source in the reach record (minor
+    11) and the profile id, and the reader recomputes the id from the record alone.  A
+    Gaussian unit writes no record and keeps its minor and its id."""
+    from dataclasses import replace
+
+    from tessera.container import serialize
+    from tessera.manifest import ReachParams
+
+    built = {}
+    for source in ("gaussian", "student_t5", "student_t:3", "laplace"):
+        unit = _window_unit(_weights(), window_source=source)
+        assert unit.window_source == source
+        manifest, _region, blob = _ladder(unit)
+        tag = None if source == "gaussian" else source
+        assert blob[10] == manifest.schema_minor == (7 if tag is None else 11)
+        assert (manifest.reach is None) if tag is None else (manifest.reach.window_source == tag)
+        assert manifest.encoder_profile_id == encoder_profile_id(
+            None, RATES, E4M3_GRID, 1, CHANNEL, WINDOW, 6, window_source=source)
+        assert parse_unit_artifact(blob).unit.window_source == source
+        assert torch.equal(read_unit_artifact(blob), reconstruct_unit(unit, E4M3_GRID, None))
+        built[source] = manifest, blob
+    assert len({manifest.encoder_profile_id for manifest, _ in built.values()}) == 4
+    manifest, blob = built["student_t5"]
+    stale = bytearray(blob)
+    stale[10] = 10
+    with pytest.raises(TesseraError):
+        read_unit_artifact(bytes(stale))
+    # A record that disagrees with the id fails closed at the digest search.
+    region = bytes(parse(blob).plane_region)
+    for reach in (None, ReachParams(window_source="laplace")):
+        with pytest.raises(TesseraError, match="encoder_profile_id"):
+            read_unit_artifact(serialize(replace(manifest, reach=reach), region))
+
+
+def test_a_shard_keeps_its_parents_window_source():
+    """Refs #3178: the source is a property of the encoding, not of the extent.  The
+    identity cut rebuilds the parent's minor-11 bytes, and a row or column shard carries
+    the source and verifies under the parent's profile id."""
+    from tessera.slicing import slice_unit
+
+    _m, _r, blob = _ladder(_window_unit(_weights(), window_source="student_t5"))
+    parsed = parse_unit_artifact(blob)
+
+    def rebuild(cut):
+        return build_unit_artifact(cut, "unit0", parsed.forests, Q256, CODE, fixture_id=None)
+
+    assert rebuild(slice_unit(parsed))[2] == blob
+    for rows, cols in (((0, 16), None), (None, (0, 32))):
+        shard = slice_unit(parsed, rows, cols)
+        assert shard.window_source == "student_t5"
+        manifest, _region, shard_blob = rebuild(shard)
+        assert shard_blob[10] == 11 and manifest.reach.window_source == "student_t5"
+        assert manifest.encoder_profile_id == parsed.manifest.encoder_profile_id
+        r0, r1 = rows or (0, 32)
+        c0, c1 = cols or (0, 64)
+        assert torch.equal(read_unit_artifact(shard_blob), read_unit_artifact(blob)[r0:r1, c0:c1])
+
+
+def test_one_window_table_memo_reads_each_manifests_own_source():
+    """Refs #3178: ``window_table_bytes`` resolves each manifest from its own reach record,
+    so one memo serves Gaussian and Student-t units, inline and shared, in any order, and
+    each shared unit hydrates to its own bytes."""
+    from tessera.shared_alphabet import hydrate_shared_alphabet, strip_shared_alphabet
+    from tessera.unit_codec import window_table_bytes
+
+    memo = {}
+    blobs = {source: _ladder(_window_unit(_weights(), window_source=source))[2]
+             for source in ("gaussian", "student_t5")}
+    shared = {source: strip_shared_alphabet(blob) for source, blob in blobs.items()}
+    assert [parse(b).manifest.schema_minor for b in (*blobs.values(), *(s[0] for s in shared.values()))] == [
+        7, 11, 9, 11]
+    forms = [*blobs.values(), *(s[0] for s in shared.values())]
+    for blob in forms + forms[::-1]:
+        assert window_table_bytes(parse(blob).manifest, memo) == E4M3_GRID.code_bytes << 6
+    for source, (stripped, key, table) in shared.items():
+        assert hydrate_shared_alphabet(stripped, {key: table}, lambda m: window_table_bytes(m, memo)) == blobs[source]

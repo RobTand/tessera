@@ -8966,7 +8966,7 @@ and record all requested overrides.
 **Window sources in cached receipts**
 ([source](https://github.com/RobTand/tessera/issues/3178),
 [threshold](https://github.com/RobTand/tessera/issues/3188)).
-The reach record and `encoder_profile_id` omit the source.
+The wire names a non-Gaussian source at minor 11 (§3.9c).
 `cached_unit.window_source_identity` records the canonical `window_source`
 in the recipe when the encoder can use a different table (§3.9a).
 The Gaussian default adds no fields. Recipes without a sigma, including
@@ -8975,8 +8975,11 @@ E2M1x2 LUT and E4M3 MX, require a Gaussian candidate and omit both fields.
 Only an automatic policy accepts `window_source_kurtosis_threshold`.
 The receipt omits the default 0.5. It stores any other finite threshold as
 a JSON float and writes zero as `0.0`. Record creation and intake reject
-noncanonical recipes. They check the inline ALPHABET digest or the shared
-table digest against the set of candidate tables. Intake also requires
+noncanonical recipes. The wire's own source (Gaussian when it names none)
+must be a candidate of the recipe's policy, and both profile recomputations
+bind it. The inline ALPHABET digest or the shared table digest must then be
+that one source's table, not any candidate's table. So a table cannot pass
+under another source's tag, also under an automatic policy. Intake also requires
 the same policy, order and threshold as the caller. A historical producer
 must accept and record each field that affects the identity.
 
@@ -8985,7 +8988,13 @@ apply to dense and routed expert encodes. Embeddings always use Gaussian.
 The serving manifest and partition options record the canonical policy
 and threshold with the same default omissions. Parts with different
 settings cannot merge. The reader takes the table from the wire, so
-`config.json` needs neither field.
+`config.json` needs neither field. A non-Gaussian policy declares
+`schema_minor` 11 in every part's `quantization_config`, including a part
+whose units are all Gaussian, so the parts merge. A Gaussian export keeps 9.
+A part may carry units up to its declared minor: minor 11 carries minor-9,
+minor-10 and minor-11 units, and minor 9 or 10 refuses a higher unit
+(`serving_parts._module_wire_tables`). Minors 9 to 11 may name shared tables
+(`container.SHARED_ALPHABET_SCHEMA_MINORS`).
 
 For immutable bytes, the verifier keeps the parsed container while its
 `AcceptedUnit` handle lives. The accepted-wire reader checks the handle and
@@ -10790,9 +10799,10 @@ Laplace use the 0.995 quantile of absolute table values for the initial
 row scale. This is the existing Student-t choice. Gaussian and
 `body_reach` retain the peak.
 
-Each unit still carries one ALPHABET table or its shared digest. The
-sidecar stores each distinct table once. The wire, kernels and alphabet
-engine interface stay unchanged. See §3.2 for cache and export settings.
+Each unit still carries one ALPHABET table or its shared digest. A
+non-Gaussian unit also names its source at minor 11 (§3.9c). The sidecar
+stores each distinct table once. The kernels and the alphabet engine
+interface stay unchanged. See §3.2 for cache and export settings.
 `tests/test_student_t5_alphabet.py` checks the quantiles and selection.
 The byte audit compares automatic choices with their concrete encodes.
 These checks do not measure served KL.
@@ -10913,6 +10923,53 @@ recipe to `metadata.attested_wire` for the routed role. Its rate must match.
 Pricing reads the scale group width from each wire and keeps it across TP cuts.
 The CUDA table plan counts distinct tables within the declared expert classes.
 Dispatch reads the first class table dtype when the stack has no common table.
+
+### 3.9c Schema minor 11: the WINDOW table source
+
+[Issue 3178](https://github.com/RobTand/tessera/issues/3178), option 1.
+Before minor 11, one `encoder_profile_id` named a Gaussian table and a
+Student-t table of the same seed and spread. Only the table bytes told
+them apart.
+
+**The record.** `ReachParams.window_source` is the concrete source that
+modelled the table, in its canonical spelling (`grammar.validate_window_source`).
+Under an automatic policy it is the source that won, never the policy.
+It is `None` for a Gaussian table. The record refuses `"gaussian"`, an
+automatic policy, a noncanonical spelling such as `student_t:5`, and a
+value that is not a string. The manifest refuses a source on a TCQ body,
+in the LEGACY layout, or on a table without a sigma (no CHANNEL plane and
+no `window_sigma`).
+
+**The wire.** `manifest.WINDOW_SOURCE_SCHEMA_MINOR = 11` is the lowest minor
+of a manifest with a source. The minor-5 reach record keeps its bytes.
+After the minor-6 fixture field, minor 11 writes a Boolean and an optional
+32-byte shared-table digest, then a Boolean and the optional minor-10
+`scale_grid`, `max_span` and `body_recipe`, then the source text. A
+minor-11 header without a reach record, or with a refused source, is
+refused. `container.SCHEMA_MINORS_READ` is 0 to 11, and
+`container.SHARED_ALPHABET_SCHEMA_MINORS` is (9, 10, 11). A Gaussian unit
+writes no source and keeps minor 7, 9 or 10 and its bytes. So every
+existing artifact and every Gaussian winner under an automatic policy is
+byte-identical to the earlier encoder. `strip_shared_alphabet` and
+`hydrate_shared_alphabet` stay exact inverses at minor 11.
+
+**The profile.** `encoder_profile_id(..., window_source=)` appends
+`reach:window_source=<name>` for a non-Gaussian source and nothing for a
+Gaussian one. `unit_codec._normalize_reach` is the one home of the rule.
+It canonicalizes the source and refuses it where the body has no sigma,
+as the encoder does. The encoder records the winning source on
+`EncodedUnit.window_source`. `build_unit_artifact` writes it to the reach
+record and the profile. The reader recomputes the profile from the record
+(`_resolve_window_grid`, `window_table_bytes`), so a record that disagrees
+with the profile fails at the digest search. `slice_unit` and the readers
+carry the source, so a TP shard verifies under its parent's profile.
+
+The requested policy and `window_source_kurtosis_threshold` stay in the
+cached-unit recipe, the partition options and the serving manifest (§3.2).
+`tests/test_profile_reach.py`, `tests/test_shared_alphabet.py`,
+`tests/test_diag_sv_wire.py` and `tests/test_cached_producer.py` hold the
+rules. Not measured here: a served load of a minor-11 checkpoint and
+served KL.
 
 ### 4.1 The allocator proposes; nothing here re-prices quality
 

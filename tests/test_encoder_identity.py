@@ -846,12 +846,12 @@ def test_the_identity_round_trips_through_the_container(manifest_inputs):
 
 
 def test_the_identity_minor_is_readable_and_the_current_one_carries_it():
-    # Minor 6 carries the encoder identity. Opt-in units extend the readable range through minor 10.
-    from tessera.container import MX_SCHEMA_MINOR, SCALE_GRID_SCHEMA_MINOR
+    # Minor 6 carries the encoder identity. Opt-in units extend the readable range through minor 11.
+    from tessera.container import MX_SCHEMA_MINOR, WINDOW_SOURCE_SCHEMA_MINOR
 
     assert SCHEMA_MINOR == 7 and MX_SCHEMA_MINOR == 8
     assert 6 in SCHEMA_MINORS_READ and 7 in SCHEMA_MINORS_READ
-    assert tuple(SCHEMA_MINORS_READ) == tuple(range(SCALE_GRID_SCHEMA_MINOR + 1))
+    assert tuple(SCHEMA_MINORS_READ) == tuple(range(WINDOW_SOURCE_SCHEMA_MINOR + 1))
 
 
 def test_a_malformed_identity_is_refused(manifest_inputs):

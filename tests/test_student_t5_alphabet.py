@@ -34,7 +34,6 @@ from tessera.errors import GrammarError
 from tessera.grammar import bresenham_rate_schedule
 from tessera.linear_encoding import encode_linear_planes, encode_linears_planes
 from tessera.manifest import BodyKind, RotationState, ScalePlaneKind, body_rate_cap
-from tessera.planes import PlaneLayout
 from tessera.scale_channel import channel_scale_field, default_channel_sigma, initial_channel_scale
 from tessera.trellis import ConvCode
 from tessera.unit_artifact import build_unit_artifact, parse_unit_artifact, read_unit_artifact
@@ -72,8 +71,8 @@ def _row_weight(rows):
 
 
 def _blob(unit, grid, rate):
-    return build_unit_artifact(unit, "unit0", grid, rate * 256, CODE, fixture_id=None,
-                               layout=PlaneLayout.LEGACY)[2]
+    """LADDER: a non-Gaussian table names its source at minor 11, which LEGACY cannot write."""
+    return build_unit_artifact(unit, "unit0", grid, rate * 256, CODE, fixture_id=None)[2]
 
 
 def _source_loss(weight, blob, metric, row_weight):
@@ -304,7 +303,13 @@ def test_student_t5_table_rides_the_alphabet_plane_and_gaussian_bytes_do_not_mov
     after = encode_linear_planes(w, **common)
     assert before[0].blob == explicit[0].blob == after[0].blob
     assert student[0].blob != before[0].blob
-    assert len(student[0].blob) == len(before[0].blob) and student[0].exact_bytes == before[0].exact_bytes
+    # The planes keep their size; only the manifest grows, by the minor-11 source record (#3178).
+    from tessera.container import parse
+
+    plain, named = parse(before[0].blob), parse(student[0].blob)
+    assert len(named.plane_region) == len(plain.plane_region) and student[0].exact_bytes == before[0].exact_bytes
+    assert (student[0].blob[10], named.manifest.reach.window_source) == (11, "student_t5")
+    assert getattr(plain.manifest.reach, "window_source", None) is None
     table = window_table(E4M3_GRID, 8, sigma=sigma, seed=student[1].window_seed,
                          half=32 if plane is MX else 16, window_source="student_t5")
     assert torch.equal(parse_unit_artifact(student[0].blob).unit.window_codes, table)
@@ -406,6 +411,8 @@ def test_auto_keeps_the_table_whose_decoded_bytes_score_lower():
         blobs = {source: _blob(encode_unit(w, E4M3_GRID, (3,) * cols, CODE, window_source=source, **common),
                                E4M3_GRID, 3)
                  for source in ("gaussian", "student_t5")}
+        # Only a non-Gaussian table names its source, at minor 11 (#3178).
+        assert {source: blob[10] for source, blob in blobs.items()} == {"gaussian": 7, "student_t5": 11}
         losses = {source: _source_loss(w, blob, metric, row_weight) for source, blob in blobs.items()}
         winner = "student_t5" if losses["student_t5"] < losses["gaussian"] else "gaussian"
         auto = encode_unit(w, E4M3_GRID, (3,) * cols, CODE, window_source="auto_student_t5",

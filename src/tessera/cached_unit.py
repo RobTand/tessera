@@ -231,8 +231,8 @@ def _recipe(grid, q256, structure, settings, window_source=None, window_source_k
 
 
 @lru_cache(maxsize=256)
-def _window_table_sha256s(grid_name, recipe: WireRecipe, group, half, window_source) -> frozenset:
-    """The ALPHABET digests a WINDOW wire of ``recipe`` may carry under ``window_source``.
+def _window_table_sha256(grid_name, recipe: WireRecipe, group, half, window_source: str) -> bytes:
+    """The ALPHABET digest of a WINDOW wire of ``recipe`` whose table is ``window_source``'s.
 
     The table arguments restate ``encode._encode_unit_steps`` (a CHANNEL table takes
     the channel sigma, an MX table the block), and the plane bytes restate
@@ -243,11 +243,10 @@ def _window_table_sha256s(grid_name, recipe: WireRecipe, group, half, window_sou
     sigma = recipe.window_sigma
     if sigma is None and plane is ScalePlaneKind.CHANNEL:
         sigma = default_channel_sigma(grid) if recipe.channel_sigma is None else recipe.channel_sigma
-    sources = window_source_candidates(window_source or WINDOW_SOURCE_GAUSSIAN)
-    return frozenset(hashlib.sha256(window_table(
+    return hashlib.sha256(window_table(
         grid, recipe.window_bits, sigma=sigma, seed=recipe.window_seed,
-        half=group if plane is ScalePlaneKind.MX else half, window_source=source,
-    ).numpy().astype(f"<u{grid.code_bytes}").tobytes()).digest() for source in sources)
+        half=group if plane is ScalePlaneKind.MX else half, window_source=window_source,
+    ).numpy().astype(f"<u{grid.code_bytes}").tobytes()).digest()
 
 
 def encoding_input_identity(weight, unit_name: str, grid, q256: int, *,
@@ -713,6 +712,10 @@ def _check_wire(blob: bytes, identity: dict, observed_wire: ObservedWire | None)
         raise ValueError("cached unit wire scale_grid or body_recipe differs from recipe")
     if (geometry.group_weights, geometry.half_weights, geometry.superblock_columns) != (group, half, superblock):
         raise ValueError("cached unit wire scale_group_k or group geometry differs from recipe")
+    # The wire names the source that won (tessera#3178); the recipe names the policy it ran.
+    source = manifest.window_source or WINDOW_SOURCE_GAUSSIAN
+    if source not in window_source_candidates(recipe_spec.get("window_source") or WINDOW_SOURCE_GAUSSIAN):
+        raise ValueError("cached unit wire window_source differs from the recipe's window source")
     profile_scales = dict(scale_grid=scale_grid, scale_group_k=k, body_recipe=body_recipe)
     if manifest.branch.root_q256 != q256 * grid.arity:
         raise ValueError("cached unit wire rung differs from the requested rung")
@@ -723,7 +726,7 @@ def _check_wire(blob: bytes, identity: dict, observed_wire: ObservedWire | None)
     code = None if recipe.body is BodyKind.WINDOW else DEFAULT_CODE
     profile = encoder_profile_id(code, rates, grid, recipe.span, recipe.scale_plane,
                                  recipe.body, recipe.window_bits, recipe.window_seed,
-                                 recipe.window_sigma, recipe.channel_sigma, **profile_scales)
+                                 recipe.window_sigma, recipe.channel_sigma, window_source=source, **profile_scales)
     calibration = identity.get("calibration")
     calibrated_ldlq = (
         isinstance(calibration, dict)
@@ -739,18 +742,20 @@ def _check_wire(blob: bytes, identity: dict, observed_wire: ObservedWire | None)
         raise ValueError("cached unit wire encoder profile/rate schedule differs from recipe")
     wire_profile = encoder_profile_id(
         code, manifest.rates, grid, manifest.span, manifest.scale_plane.kind,
-        manifest.body, manifest.window_bits, *_reach_attrs(manifest), **profile_scales)
+        manifest.body, manifest.window_bits, *_reach_attrs(manifest), window_source=manifest.window_source,
+        **profile_scales)
     if manifest.encoder_profile_id != wire_profile:
         raise ValueError("cached unit wire recipe/reach fields disagree with encoder profile")
     if (manifest.body, manifest.span, manifest.scale_plane.kind, manifest.window_bits) != (
             recipe.body, recipe.span, recipe.scale_plane, recipe.window_bits):
         raise ValueError("cached unit wire recipe fields differ from requested recipe")
-    # The profile id does not name the table's source; the table digest does,
-    # whether the table is inline or shared (``shared_alphabet``).
+    # The table, inline or shared (``shared_alphabet``), must be the one source the
+    # wire names -- not any candidate of the policy, so a table cannot pass under
+    # another source's tag.
     if recipe.body is BodyKind.WINDOW:
         alphabet, = (plane for plane in manifest.planes if plane.kind is PlaneKind.ALPHABET)
-        if (manifest.shared_alphabet_sha256 or alphabet.content_digest) not in _window_table_sha256s(
-                grid.name, recipe, group, half, recipe_spec.get("window_source")):
+        if (manifest.shared_alphabet_sha256 or alphabet.content_digest) != _window_table_sha256(
+                grid.name, recipe, group, half, source):
             raise ValueError("cached unit wire ALPHABET table differs from the recipe's window source")
     # The ordinary campaign/export seam spends no completion or release bits.
     for kind in (PlaneKind.RELEASE, PlaneKind.COMPLETION):

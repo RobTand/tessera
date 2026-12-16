@@ -1720,7 +1720,7 @@ def _module_wire_tables(label, path: Path, local_map, modules, referenced=None, 
     member resolves no grid.  A shared member's table length is its own
     grid's ``2^L`` codes (``unit_codec.window_table_bytes``).
     """
-    from .container import SCALE_GRID_SCHEMA_MINOR, SHARED_ALPHABET_SCHEMA_MINOR
+    from .container import SCALE_GRID_SCHEMA_MINOR, SHARED_ALPHABET_SCHEMA_MINOR, WINDOW_SOURCE_SCHEMA_MINOR
     from .manifest import BodyKind
     from .errors import TesseraError
 
@@ -1745,9 +1745,11 @@ def _module_wire_tables(label, path: Path, local_map, modules, referenced=None, 
                     heads = _wire_member_heads(handle, start + lo, hi - lo,
                                                mcw1_member="embed_tokens" if wire in mcw1 else None)
                     for head in heads:
-                        if (head.schema_minor == SCALE_GRID_SCHEMA_MINOR and part_minor is not None
-                                and part_minor != SCALE_GRID_SCHEMA_MINOR):
-                            raise ValueError(f"{label}: {wire}: schema_minor {part_minor} cannot carry a minor-10 unit")
+                        # A part declares the highest minor its units need (tessera#3178).
+                        if (head.schema_minor in (SCALE_GRID_SCHEMA_MINOR, WINDOW_SOURCE_SCHEMA_MINOR)
+                                and part_minor is not None and part_minor < head.schema_minor):
+                            raise ValueError(f"{label}: {wire}: schema_minor {part_minor} cannot carry a "
+                                             f"minor-{head.schema_minor} unit")
                         if (part_minor == SHARED_ALPHABET_SCHEMA_MINOR and head.body is BodyKind.WINDOW
                                 and head.shared_alphabet_sha256 is None):
                             raise ValueError(f"{label}: {wire}: a minor-9 part requires WINDOW "
@@ -1766,12 +1768,12 @@ def _module_wire_tables(label, path: Path, local_map, modules, referenced=None, 
 
 def _part_tables(rank, path: Path, manifest, qconfig, local_map) -> dict:
     """Check each part against its declared wire minor before the merge."""
-    from .container import SCALE_GRID_SCHEMA_MINOR, SHARED_ALPHABET_SCHEMA_MINOR
+    from .container import SHARED_ALPHABET_SCHEMA_MINORS
 
     label = f"partition {rank}"
     minor = qconfig.get("schema_minor")
     referenced = _module_wire_tables(label, path, local_map, manifest["modules"], part_minor=minor or 0)
-    if referenced and minor not in (SHARED_ALPHABET_SCHEMA_MINOR, SCALE_GRID_SCHEMA_MINOR):
+    if referenced and minor not in SHARED_ALPHABET_SCHEMA_MINORS:
         raise ValueError(f"{label}: schema_minor {minor!r} cannot reference shared tables")
     return checkpoint_shared_tables(label, path, manifest, referenced)[1]
 
@@ -1836,7 +1838,7 @@ def merge_serving_parts(paths, out: Path, source: Path, *, move=False,
     bound by size (tessera#3157) are proved by size, source and output alike,
     with no payload read, and ``verify_digests`` -- a release -- refuses them.
     """
-    from .container import SCALE_GRID_SCHEMA_MINOR, SHARED_ALPHABET_SCHEMA_MINOR
+    from .container import SHARED_ALPHABET_SCHEMA_MINORS
     from .shared_alphabet import SIDECAR_NAME, checkpoint_sidecar
 
     out, source = Path(out), Path(source)
@@ -1953,7 +1955,7 @@ def merge_serving_parts(paths, out: Path, source: Path, *, move=False,
             "resident")
     execution_config = ({"research_selected_moe": research_execution.config.as_checkpoint()}
                         if research_execution is not None else {})
-    if groups or base_slicing.get("schema_minor") not in (SHARED_ALPHABET_SCHEMA_MINOR, SCALE_GRID_SCHEMA_MINOR):
+    if groups or base_slicing.get("schema_minor") not in SHARED_ALPHABET_SCHEMA_MINORS:
         config["quantization_config"] = {
             "quant_method": checkpoint_quant_method(groups), "format": base_format,
             **base_slicing, **execution_config, **passthrough, **placement, "config_groups": groups,

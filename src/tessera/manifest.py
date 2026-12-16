@@ -21,7 +21,7 @@ Identity discipline (round-7 P1-3, round-8 P1-5):
 from __future__ import annotations
 
 import hashlib
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import IntEnum
 from fractions import Fraction
 
@@ -31,11 +31,13 @@ from .exact import Fraction as _Fraction  # re-export guard
 from .exact import bits_to_bytes
 from .scale_codec import GROUP_WEIGHTS
 from .grammar import (
+    WINDOW_SOURCE_GAUSSIAN,
     RateSchedule,
     bresenham_rate_schedule,
     root_from_q256,
     superblock_quota_ok,
     validate_rate_schedule,
+    validate_window_source,
 )
 from .planes import (
     CANONICAL_PLANE_ORDER,
@@ -73,6 +75,7 @@ __all__ = [
     "E2M1X2_SUBCAP_WINDOW_BITS",
     "E2M1X2_SERVED_WINDOW_BITS",
     "ReachParams",
+    "WINDOW_SOURCE_SCHEMA_MINOR",
     "ShardOrigin",
     "TerminalExtent",
     "TerminalRecord",
@@ -338,6 +341,8 @@ WINDOW_BITS_MAX = 20
 E2M1X2_SUBCAP_WINDOW_BITS = 12
 E2M1X2_SERVED_WINDOW_BITS = 14
 SCALE_GRID_SCHEMA_MINOR = 10
+#: Minor 11 names a non-Gaussian WINDOW table's source (``ReachParams.window_source``).
+WINDOW_SOURCE_SCHEMA_MINOR = 11
 SCALE_GROUP_KS: tuple[int, ...] = (16, 32, 64, 128, 256)
 MX_SCALE_GROUP_KS: tuple[int, ...] = (32, 64, 128, 256)
 MX_FP8_TIER_KS: tuple[int, ...] = (128, 256)
@@ -563,11 +568,21 @@ class ReachParams:
     the same spelling ``ScalePlane`` globals use), so a stored spread that is
     not a positive finite float, or not exactly representable, or not
     writable to the wire, is refused here, where the field has a name.
+
+    ``window_source`` (schema minor 11) is the concrete source the WINDOW
+    table was modelled on, in its canonical spelling (``grammar.
+    validate_window_source``), and only when it is not Gaussian: ``None`` is
+    the Gaussian table every artifact before minor 11 carries.  It is never an
+    auto policy -- the record names the source that won.  ``encode`` and
+    ``decode`` below are the minor-5 record and do not carry it;
+    ``Manifest.encode`` writes it in the minor-11 tail, so every minor 5-10
+    record keeps its bytes.
     """
 
     window_seed: int = 0
     window_sigma: "float | None" = None
     channel_sigma: "float | None" = None
+    window_source: "str | None" = None
 
     def __post_init__(self) -> None:
         if isinstance(self.window_seed, bool) or not isinstance(self.window_seed, int):
@@ -596,6 +611,17 @@ class ReachParams:
                 )
             object.__setattr__(self, name, float(value))
             _require_wire_ratio(f"reach {name}", Fraction(float(value)))
+        source = self.window_source
+        if source is not None:
+            try:
+                canonical = validate_window_source(source) if type(source) is str else None
+            except GrammarError as exc:
+                raise ManifestError(f"the reach window_source: {exc}") from exc
+            if canonical in (None, WINDOW_SOURCE_GAUSSIAN) or canonical != source:
+                raise ManifestError(
+                    f"the reach window_source must be a canonical non-Gaussian source, got {source!r}"
+                    + ("" if canonical in (None, source) else f" (spelled {canonical!r})")
+                    + "; a Gaussian table records none")
 
     def encode(self, writer: Writer) -> None:
         writer.uint(self.window_seed)
@@ -892,6 +918,11 @@ class Manifest:
         )
 
     @property
+    def window_source(self) -> "str | None":
+        """The non-Gaussian WINDOW table source the reach record names, or ``None``."""
+        return None if self.reach is None else self.reach.window_source
+
+    @property
     def schema_minor(self) -> int:
         """The lowest schema minor that expresses this manifest.
 
@@ -917,7 +948,12 @@ class Manifest:
         digest, without which a reader would take the empty ALPHABET plane
         for the table, so a manifest carrying one declares the minor that can.
         Minor 10 declares the table location, scale grid, exponent span and body recipe.
+        Minor 11 (2026-12-16) appends the WINDOW table's non-Gaussian source, which an
+        earlier reader cannot recompute the profile id without; a Gaussian table keeps
+        the minor it had.
         """
+        if self.window_source is not None:
+            return WINDOW_SOURCE_SCHEMA_MINOR
         if self.scale_grid is not None:
             return SCALE_GRID_SCHEMA_MINOR
         if self.shared_alphabet_sha256 is not None:
@@ -961,9 +997,18 @@ class Manifest:
                 )
         elif self.window_bits:
             raise ManifestError("window_bits is only meaningful under a window body")
+        if self.window_source is not None and not (
+                self.body is BodyKind.WINDOW and self.layout is PlaneLayout.LADDER
+                and (self.scale_plane.kind is ScalePlaneKind.CHANNEL or self.reach.window_sigma is not None)):
+            raise ManifestError(
+                f"reach window_source={self.window_source!r} names the source of a WINDOW table "
+                "modelled with a sigma (a CHANNEL plane or window_sigma), in the LADDER layout; this "
+                f"manifest is a {self.body.name} body in the {self.layout.name} layout over a "
+                f"{self.scale_plane.kind.name} plane with window_sigma {self.reach.window_sigma!r}")
         if self.reach is not None and not (
             (self.body is BodyKind.WINDOW
-             and (self.reach.window_seed or self.reach.window_sigma is not None))
+             and (self.reach.window_seed or self.reach.window_sigma is not None
+                  or self.reach.window_source is not None))
             or (self.scale_plane.kind is ScalePlaneKind.CHANNEL
                 and self.reach.channel_sigma is not None)
         ):
@@ -1317,6 +1362,8 @@ class Manifest:
         decode a span-2 body as span 1 and produce plausible garbage.
         """
         minor = self.schema_minor if schema_minor is None else schema_minor
+        if minor > WINDOW_SOURCE_SCHEMA_MINOR:
+            raise ManifestError(f"unsupported schema minor {minor}")
         if minor >= 7 and self.layout is PlaneLayout.LEGACY:
             raise ManifestError(f"schema minor {minor} requires LADDER layout, got LEGACY")
         if minor < self.schema_minor:
@@ -1364,13 +1411,21 @@ class Manifest:
             writer.bool(self.encoder_fixture_id is not None)
             if self.encoder_fixture_id is not None:
                 writer.digest32(self.encoder_fixture_id)
-        if minor == SCALE_GRID_SCHEMA_MINOR:
-            if self.scale_grid is None:
-                raise ManifestError("schema minor 10 requires scale_grid")
+        if minor >= SCALE_GRID_SCHEMA_MINOR:
+            # Minor 10 exists for its scale grid and minor 11 for its source; each
+            # flags the fields it may write without.
+            field = "scale_grid" if minor == SCALE_GRID_SCHEMA_MINOR else "window_source"
+            if getattr(self, field) is None:
+                raise ManifestError(f"schema minor {minor} requires {field}")
             writer.bool(self.shared_alphabet_sha256 is not None)
             if self.shared_alphabet_sha256 is not None:
                 writer.digest32(self.shared_alphabet_sha256)
-            writer.text(self.scale_grid).uint(self.max_span).text(self.body_recipe)
+            if minor == WINDOW_SOURCE_SCHEMA_MINOR:
+                writer.bool(self.scale_grid is not None)
+            if self.scale_grid is not None:
+                writer.text(self.scale_grid).uint(self.max_span).text(self.body_recipe)
+            if minor == WINDOW_SOURCE_SCHEMA_MINOR:
+                writer.text(self.window_source)
         elif minor == 9:
             # Unflagged: the digest is minor 9's only reason to exist, so a
             # minor-9 manifest without one cannot be written or read.
@@ -1378,8 +1433,6 @@ class Manifest:
                 raise ManifestError(
                     f"schema minor {minor} carries a shared_alphabet_sha256; this manifest has none")
             writer.digest32(self.shared_alphabet_sha256)
-        elif minor > SCALE_GRID_SCHEMA_MINOR:
-            raise ManifestError(f"unsupported schema minor {minor}")
         return writer.bytes
 
     @classmethod
@@ -1455,11 +1508,17 @@ class Manifest:
         layout = PlaneLayout.LADDER if schema_minor >= 7 else PlaneLayout.LEGACY
         scale_grid = max_span = body_recipe = None
         shared_alphabet_sha256 = reader.digest32() if schema_minor == 9 else None
-        if schema_minor == SCALE_GRID_SCHEMA_MINOR:
-            shared_alphabet_sha256 = reader.digest32() if reader.bool() else None
-            scale_grid, max_span, body_recipe = reader.text(), reader.uint(), reader.text()
-        elif schema_minor > SCALE_GRID_SCHEMA_MINOR:
+        if schema_minor > WINDOW_SOURCE_SCHEMA_MINOR:
             raise ManifestError(f"unsupported schema minor {schema_minor}")
+        if schema_minor >= SCALE_GRID_SCHEMA_MINOR:
+            shared_alphabet_sha256 = reader.digest32() if reader.bool() else None
+            if schema_minor == SCALE_GRID_SCHEMA_MINOR or reader.bool():
+                scale_grid, max_span, body_recipe = reader.text(), reader.uint(), reader.text()
+        if schema_minor == WINDOW_SOURCE_SCHEMA_MINOR:
+            if reach is None:
+                raise ManifestError("schema minor 11 names a window_source in the reach record; this one has none")
+            # ``ReachParams`` refuses a Gaussian, non-canonical or auto source.
+            reach = replace(reach, window_source=reader.text())
         reader.finish()
         return cls(
             encoder_profile_id=profile_id,

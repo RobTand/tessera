@@ -47,7 +47,8 @@ def test_legacy_bytes_and_encoder_identity():
     assert container.parse(v89.blob).manifest.geometry.half_weights == 16
     print("encoder_fixture_id", encoder_fixture_id().hex(), "k16_sha256", hashlib.sha256(v89.blob).hexdigest(),
           "legacy_manifest_sha256", hashlib.sha256(b"".join(samples)).hexdigest())
-    assert container.SCHEMA_MINOR == 7 and container.SCHEMA_MINORS_READ == tuple(range(11))
+    assert container.SCHEMA_MINOR == 7
+    assert container.SCHEMA_MINORS_READ == tuple(range(container.WINDOW_SOURCE_SCHEMA_MINOR + 1))
 
 
 def test_all_identity_transitions_and_shaped_negative_control():
@@ -136,6 +137,50 @@ def test_part_table_presence_and_digest(tmp_path):
     sidecar.write_bytes(data[:-1])
     with pytest.raises(ValueError):
         read(shared)
+
+
+def test_a_part_declares_the_highest_minor_its_units_need(tmp_path):
+    """https://github.com/RobTand/tessera/issues/3178: a minor-11 part carries minor-9, -10 and
+    -11 units (a Qwen4 checkpoint holds all three); a lower part refuses a higher unit."""
+    weights = torch.randn(32, 64, generator=torch.Generator().manual_seed(3178))
+    common = dict(grid=E4M3_GRID, q256=1024, scale_refit=0)
+    units = {9: strip_shared_alphabet(export.encode_linear(weights, **common).blob),
+             10: strip_shared_alphabet(export.repack_mxfp4(*_source())),
+             11: strip_shared_alphabet(export.encode_linear(weights, window_source="student_t5", **common).blob)}
+    assert {minor: container.parse_head(unit[0]).schema_minor for minor, unit in units.items()} == {
+        minor: minor for minor in units}
+    manifest, path = {"modules": {"w": {}}}, tmp_path / "part.safetensors"
+    tables = {key: table for _blob, key, table in units.values()}
+    data, manifest["shared_alphabets"] = checkpoint_sidecar(tables)
+    (tmp_path / SIDECAR_NAME).write_bytes(data)
+
+    def read(minor, *members):
+        wire = pack_fused([(str(i), 8, blob) for i, blob in enumerate(members)])
+        save_file({"w.wire_bytes": torch.frombuffer(bytearray(wire), dtype=torch.uint8)}, path)
+        return _part_tables(0, tmp_path, manifest, {"schema_minor": minor}, {"w.wire_bytes": path.name})
+
+    assert read(11, *(blob for blob, _key, _table in units.values())) == tables
+    for part, unit in ((9, 10), (9, 11), (10, 11)):
+        with pytest.raises(ValueError, match=f"schema_minor {part} cannot carry a minor-{unit} unit"):
+            read(part, units[unit][0])
+
+
+def test_minor_11_names_the_source_of_a_scale_grid_table():
+    """Refs #3178: a shaped E2M1x2 L14 table modelled on a Student-t source writes the minor-10
+    fields and the source at minor 11, and reads back from its bytes alone."""
+    pair = tuple_grid(E2M1_GRID, 2)
+    served = wire_recipes.served_recipe(pair, 896)
+    weights = torch.randn(16, 64, generator=torch.Generator().manual_seed(3178))
+    unit = export.encode_linear(weights, grid=pair, q256=896, scale_refit=0, scale_grid="po2", body=served.body,
+                                span=served.span, scale_plane=served.scale_plane, window_bits=served.window_bits,
+                                window_seed=served.window_seed, window_sigma=2.0, window_source="student_t5")
+    m = container.parse(unit.blob).manifest
+    assert (unit.blob[10], m.scale_grid, m.body_recipe, m.reach.window_source) == (11, "po2", "shaped-l14", "student_t5")
+    assert Manifest.decode(m.encode(), 11) == m
+    stripped, key, table = strip_shared_alphabet(unit.blob)
+    assert container.parse_head(stripped).schema_minor == 11
+    assert hydrate_shared_alphabet(stripped, {key: table}, window_table_bytes) == unit.blob
+    assert parse_unit_artifact(unit.blob).unit.window_source == "student_t5"
 
 
 def test_span_refusal_padding_and_false_claims():

@@ -176,7 +176,7 @@ from tessera.source_descriptor import (
 )
 from tessera.wire_recipes import identity_v1_recipe
 from tessera.bf16_route import BF16_FAMILY  # noqa: E402
-from tessera.container import SHARED_ALPHABET_SCHEMA_MINOR  # noqa: E402
+from tessera.container import SHARED_ALPHABET_SCHEMA_MINOR, WINDOW_SOURCE_SCHEMA_MINOR  # noqa: E402
 from tessera.e2m1_scales import static_global_ratio
 from tessera.slicing import tp_agnostic_at_minor  # noqa: E402
 from tessera.export import (  # noqa: E402
@@ -1170,8 +1170,13 @@ def module_of(tensor_name: str) -> str:
     return tensor_name[: -len(".weight")]
 
 
-def serving_quantization_config(config_groups, ignore, *, passthrough_quantization_config=None, embed_placement=None):
-    """Declare the highest serving wire minor in every part, including stock-only parts."""
+def serving_quantization_config(config_groups, ignore, *, passthrough_quantization_config=None, embed_placement=None,
+                                schema_minor=None):
+    """Declare the highest serving wire minor in every part, including stock-only parts.
+
+    ``schema_minor`` defaults to ``SHARED_ALPHABET_SCHEMA_MINOR``, read at call time.
+    """
+    minor = SHARED_ALPHABET_SCHEMA_MINOR if schema_minor is None else schema_minor
     config = {
         # The field that selects Tessera's own vLLM plugin (entry point
         # ``tessera = tessera.serving:register``).  No serve flag enables it.
@@ -1194,8 +1199,8 @@ def serving_quantization_config(config_groups, ignore, *, passthrough_quantizati
         # separate question with a separate answer (tessera#330: nothing about
         # the replication rule, deliberately); this is the artifact's own
         # statement about its own bytes.
-        "schema_minor": SHARED_ALPHABET_SCHEMA_MINOR,
-        "tp_agnostic": tp_agnostic_at_minor(SHARED_ALPHABET_SCHEMA_MINOR),
+        "schema_minor": minor,
+        "tp_agnostic": tp_agnostic_at_minor(minor),
         "config_groups": config_groups, "ignore": ignore,
     }
     if passthrough_quantization_config is not None:
@@ -5625,10 +5630,13 @@ def _main(resources):
                          "wrote none: TesseraConfig, which serves the placement, reads only config_groups checkpoints")
     if args.partition or config_groups:
         source_quantization_config = config.get("quantization_config")
+        # A non-Gaussian policy may write a minor-11 unit in any part (tessera#3178), so every
+        # part declares 11, a Gaussian-only part included, and the parts merge.
         config["quantization_config"] = serving_quantization_config(
             config_groups, ignore, passthrough_quantization_config=(
                 source_quantization_config if source_quantization_config != {} else None),
-            embed_placement=embed_placement)
+            embed_placement=embed_placement,
+            schema_minor=None if args.window_source == WINDOW_SOURCE_GAUSSIAN else WINDOW_SOURCE_SCHEMA_MINOR)
         if research_execution is not None:
             config["quantization_config"]["research_selected_moe"] = research_execution.config.as_checkpoint()
     elif config.get("quantization_config") is None:
