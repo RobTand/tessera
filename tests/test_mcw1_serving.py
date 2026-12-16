@@ -166,6 +166,21 @@ def test_mcw1_estimates_spread_carry_words_over_each_rank():
             mcw1_estimated_bytes(96, 256, **fields)
 
 
+def test_mcw1_pricing_refuses_a_unit_past_its_u32_headers_and_a_rate_that_is_not_finite():
+    """Codex R1 P1: each rank's carry fit its own bound, so two ranks could price 2**33 B each, a unit whose u32
+    tile headers cannot address the sum; and an infinite rate passed the range check and overflowed in
+    ``round``. Both are now ``ValueError`` by name."""
+    from tessera.resident_pricing import mcw1_estimated_bytes, mcw1_rank_resident_bytes
+
+    with pytest.raises(ValueError, match="u32"):
+        mcw1_rank_resident_bytes(2 ** 24, 2048, 2, kind=1, k=4, carry_blob_bytes_by_rank=[2 ** 33, 2 ** 33])
+    assert mcw1_rank_resident_bytes(2 ** 24, 2048, 2, kind=1, k=4, carry_blob_bytes_by_rank=[2 ** 33, 2 ** 32])
+    for field in ("target_bpw", "escape_per_row", "carry_frac"):
+        for value in (float("inf"), float("-inf"), float("nan")):
+            with pytest.raises(ValueError, match=field):
+                mcw1_estimated_bytes(96, 256, kind=1, k=7, **{field: value})
+
+
 # ------------------------------------------------------------------------------------------- the plan
 def test_mcw1_plan_entries_name_one_body_and_one_scale():
     from tessera.serving_plan import is_mcw1_entry, normalize_mcw1_entry, validate_serving_plan

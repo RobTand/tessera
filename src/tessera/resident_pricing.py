@@ -791,7 +791,8 @@ def _mcw1_tiles(cols: int):
 
 
 def _mcw1_rate(value, name: str, *, upper: float = math.inf) -> float:
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 <= value <= upper:
+    if (isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value)
+            or not 0 <= value <= upper):
         raise ValueError(f"MCW1 {name} is {value!r}; it must be a finite number in [0, {upper}]")
     return float(value)
 
@@ -857,6 +858,9 @@ def mcw1_rank_resident_bytes(rows: int, cols: int, tp_size: int, *, kind: int, k
             if c < 0 or c % 4 or c > min((stop - start) * most, MCW1_MAX_CARRY_BYTES):
                 raise ValueError(f"MCW1 rank {rank} carry payload is {c} B; its {stop - start} rows hold a multiple "
                                  f"of 4 in 0..{min((stop - start) * most, MCW1_MAX_CARRY_BYTES)}")
+        if sum(carry) > MCW1_MAX_CARRY_BYTES:  # the ranks cut one unit, whose u32 headers address it all
+            raise ValueError(f"MCW1 carry payload is {sum(carry)} B over the ranks; one unit holds at most "
+                             f"{MCW1_MAX_CARRY_BYTES} (u32 word offsets)")
     elif kind == 0:
         if carry_blob_bytes_by_rank is not None and list(carry_blob_bytes_by_rank) != [0] * len(ranks):
             raise ValueError(f"MCW1 kind 0 has no carry blob, got {carry_blob_bytes_by_rank!r}")
