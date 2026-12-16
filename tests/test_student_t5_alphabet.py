@@ -1,4 +1,4 @@
-"""The Student-t (nu = 5) window table and its per-unit selection.
+"""WINDOW source distributions and per-unit selection.
 
 https://github.com/RobTand/tessera/issues/3173.  The table is wire (the
 ALPHABET plane), so these tests hold four things:
@@ -19,6 +19,7 @@ import mpmath
 import pytest
 import torch
 
+import tessera.alphabet as alphabet
 import tessera.encode as encode_module
 from tessera.activation_source import ActivationSource
 from tessera.alphabet import (
@@ -137,6 +138,90 @@ def test_student_t5_source_scales_to_rms_sigma_and_refuses_what_it_cannot_build(
             student_t5_source(16, sigma)
 
 
+def _check_sample(values, sigma):
+    assert all(a < b for a, b in zip(values, values[1:]))
+    assert values == tuple(-x for x in reversed(values))
+    rms = math.sqrt(math.fsum(x * x for x in values) / len(values))
+    assert rms == pytest.approx(sigma, rel=4 * math.ulp(1.0))
+
+
+def test_window_source_quantiles():
+    for count in (1, 32, 33):
+        for sigma in (0.37, 1.0, 3):
+            assert alphabet.student_t_source(count, 5, sigma) == student_t5_source(count, sigma)
+    assert alphabet.student_t_source(1, 3) == alphabet.laplace_source(1) == (0.0,)
+    assert alphabet.LAPLACE_SOURCE is alphabet.laplace_source
+    for count in (32, 33):
+        laplace = alphabet.laplace_source(count, 0.37)
+        _check_sample(laplace, 0.37)
+        for i in range(count // 2):
+            assert laplace[i] / laplace[0] == pytest.approx(math.log(count / (2 * i + 1)) / math.log(count),
+                                                           rel=1e-14)
+        for nu in (2.001, 2.5, 3, 4, 1e6, 1e16, 1e30, 1e300):
+            sample = alphabet.student_t_source(count, nu, 0.37)
+            _check_sample(sample, 0.37)
+            if nu >= 1e6:
+                normal = alphabet.GAUSSIAN_SOURCE(count)
+                rms = math.sqrt(math.fsum(x * x for x in normal) / count)
+                assert sample == pytest.approx([x * 0.37 / rms for x in normal], abs=max(2 / nu, 1e-14))
+            if nu in (3, 4):
+                raw = alphabet._student_t_quantiles(count, nu)
+                for i, t in enumerate(raw):
+                    sine = t / math.sqrt(nu + t * t)
+                    cdf = (0.5 + (math.atan(t / math.sqrt(3)) + t * math.sqrt(3) / (3 + t * t)) / math.pi
+                           if nu == 3 else 0.5 + sine * (3 - sine * sine) / 4)
+                    assert abs(cdf - (i + 0.5) / count) < 2e-15
+                assert sample == pytest.approx([x * sample[0] / raw[0] for x in raw], rel=1e-14)
+    for p in (1e-100, 1e-10, 0.5 / 16384, 0.01, 0.1, 0.25, 0.49, 0.499):
+        assert abs(alphabet._t_tail_quantile(p, 5.0) / alphabet._t5_tail_quantile(p) - 1) < 1e-13
+    # The density can underflow while the upper tail still fits in float64.
+    with mpmath.workdps(50):
+        nu = mpmath.mpf(2.0001)
+        t = mpmath.mpf(alphabet._t_tail_quantile(1e-300, float(nu)))
+        p = mpmath.betainc(nu / 2, 0.5, 0, nu / (nu + t * t), regularized=True) / 2
+        assert abs(p / 1e-300 - 1) < 1e-12
+    assert alphabet._t_upper_tail(1e300, 2.0001) == 0.0
+    assert alphabet._t_upper_tail(1e300, 1e300) == 0.0
+
+
+def test_window_source_arguments():
+    with pytest.raises(GrammarError, match="window_source_kurtosis_threshold"):
+        encode_module._validate_window_source_kurtosis_threshold(10**309, "auto_student_t5")
+    for nu in (2, 1.5, math.nan, math.inf, -math.inf, True, "3", 10**309):
+        with pytest.raises(GrammarError, match="nu"):
+            alphabet.student_t_source(1, nu)
+    for sample in (alphabet.laplace_source, lambda n, sigma: alphabet.student_t_source(n, 3, sigma)):
+        for count in (-1, 0, True, 1.5, None):
+            with pytest.raises(GrammarError, match="count"):
+                sample(count, 1)
+        for sigma in (-1, 0, True, math.nan, math.inf, -math.inf, "1", 10**309):
+            with pytest.raises(GrammarError, match="sigma"):
+                sample(1, sigma)
+
+
+def test_window_source_grammar():
+    validate = encode_module.validate_window_source
+    for raw, expected in (
+        ("student_t:5", "student_t5"), ("student_t:5.0", "student_t5"), ("student_t:3.0", "student_t:3"),
+        ("student_t:2.50", "student_t:2.5"), ("student_t:1e16", "student_t:1e+16"),
+        ("auto:gaussian,student_t:5", "auto_student_t5"),
+        ("auto:gaussian,student_t:3,student_t:5,laplace", "auto:gaussian,student_t:3,student_t5,laplace"),
+    ):
+        assert validate(raw, allow_auto=True) == validate(expected, allow_auto=True) == expected
+        if raw.startswith("auto:"):
+            with pytest.raises(GrammarError, match="window_source"):
+                validate(raw)
+    eight = "auto:" + ",".join(f"student_t:{i}" for i in range(6, 14))
+    assert len(encode_module.window_source_candidates(eight)) == 8
+    for bad in (None, True, 5, " gaussian", "auto:", "auto:gaussian", "auto:gaussian,",
+                "auto:gaussian,auto_student_t5", "auto:gaussian,auto:laplace,student_t5", "auto:gaussian, gaussian",
+                "auto:gaussian,gaussian", "auto:student_t5,student_t:5", "auto:student_t:3,student_t:3.0",
+                eight + ",laplace", *("student_t:" + s for s in
+                ("", "2", "05", "+3", "3.", ".5", "inf", "nan", "3_0", "1e999", "3 ", " 3"))):
+        with pytest.raises(GrammarError, match="window_source"):
+            validate(bad, allow_auto=True)
+
+
 def test_row_excess_kurtosis_reads_row_shape_and_not_row_scale():
     gaussian, heavy = _weight(64, 512, seed=1), _weight(64, 512, df=5, seed=2)
     k_gaussian, k_heavy = row_excess_kurtosis(gaussian), row_excess_kurtosis(heavy)
@@ -163,19 +248,21 @@ def test_window_table_refuses_a_source_it_cannot_build_by_name():
             window_table_reach(E4M3_GRID, 8, sigma=flag)
     with pytest.raises(GrammarError, match="GROUP_SCALED_SOURCE"):
         window_table(E4M3_GRID, 8, sigma=None, window_source="student_t5")
-    for bad in ("auto_student_t5", "laplace", None):
+    for bad in ("auto_student_t5", "cauchy", None):
         with pytest.raises(GrammarError, match="window_source"):
             window_table(E4M3_GRID, 8, sigma=1.0, window_source=bad)
         with pytest.raises(GrammarError, match="window_source"):
             window_table_reach(E4M3_GRID, 8, sigma=1.0, window_source=bad)
 
 
-def test_student_t5_initial_row_scale_reads_the_dense_shoulder_not_the_peak():
+@pytest.mark.parametrize("model", ["student_t5", "student_t:3", "laplace"])
+def test_student_t5_initial_row_scale_reads_the_dense_shoulder_not_the_peak(model):
     sigma = 1.0
-    student = dict(sigma=sigma, window_source="student_t5")
+    student = dict(sigma=sigma, window_source=model)
     codes = window_table(BF16_GRID, 14, **student)
     reach = window_table_reach(BF16_GRID, 14, **student)
-    assert reach.requested == float(torch.tensor(student_t5_source(1 << 14, sigma)).abs().max())
+    if model == "student_t5":
+        assert reach.requested == float(torch.tensor(student_t5_source(1 << 14, sigma)).abs().max())
     shoulder = _student_t5_init_reach(BF16_GRID, codes)
     assert 0 < shoulder < reach.realised
     gaussian_peak = window_table_reach(BF16_GRID, 14, sigma=sigma).realised
@@ -185,18 +272,18 @@ def test_student_t5_initial_row_scale_reads_the_dense_shoulder_not_the_peak():
     rms0 = float(w[0].square().mean().sqrt())
     w[0, 5] = 7.0 * rms0
     rms0, amax0 = float(w[0].square().mean().sqrt()), float(w[0].abs().max())
-    # The fixture's outlier row is inside the Student-t peak at its RMS start,
+    # The fixture's outlier row is inside the table peak at its RMS start,
     # so only the shoulder raises it.
     assert amax0 / reach.realised < rms0 / sigma < amax0 / shoulder
     rates = (3,) * cols
     common = dict(body=WINDOW, window_bits=14, scale_plane=CHANNEL, channel_sigma=sigma, scale_refit=0,
                   completion=0)
     row_scale = {}
-    for source in ("gaussian", "student_t5"):
+    for source in ("gaussian", model):
         unit = encode_unit(w, BF16_GRID, rates, CODE, window_source=source, **common)
         row_scale[source] = channel_scale_field(unit.scale_rows, unit.scale_global, rows, cols)[:, 0]
-    assert float(row_scale["student_t5"][0]) * shoulder >= amax0
-    assert float(row_scale["student_t5"][0]) > rms0 / sigma
+    assert float(row_scale[model][0]) * shoulder >= amax0
+    assert float(row_scale[model][0]) > rms0 / sigma
     # The Gaussian table's row scale still starts from its realised peak.
     start = initial_channel_scale(w, sigma, gaussian_peak)
     assert torch.equal(row_scale["gaussian"], channel_scale_field(start[0], start[2], rows, cols)[:, 0])
@@ -237,14 +324,73 @@ def test_student_t5_refuses_a_unit_without_a_sigma_and_auto_encodes_it_gaussian(
     auto = _blob(encode_unit(heavy, K2, (5,) * 128, CODE, window_source="auto_student_t5", **lut), K2, 5)
     assert auto == gaussian
     for bad in (math.nan, math.inf, True, "0.5"):
-        with pytest.raises(GrammarError, match="student_t5_kurtosis_threshold"):
+        with pytest.raises(GrammarError, match="window_source_kurtosis_threshold"):
             encode_unit(heavy, E4M3_GRID, (3,) * 128, CODE, window_source="auto_student_t5",
-                        student_t5_kurtosis_threshold=bad, scale_refit=0, **E4M3_UNIT)
+                        window_source_kurtosis_threshold=bad, scale_refit=0, **E4M3_UNIT)
     with pytest.raises(GrammarError, match="window_source"):
-        encode_unit(heavy, E4M3_GRID, (3,) * 128, CODE, window_source="laplace", scale_refit=0, **E4M3_UNIT)
+        encode_unit(heavy, E4M3_GRID, (3,) * 128, CODE, window_source="cauchy", scale_refit=0, **E4M3_UNIT)
 
 
 # --------------------------------------------------------------- selection
+
+
+def test_window_source_aliases_and_sigma_requirement():
+    w = _weight(16, 128, df=3)
+    for raw, alias in (("student_t:5", "student_t5"), ("auto:gaussian,student_t:5", "auto_student_t5")):
+        blobs = [_blob(encode_unit(w, E4M3_GRID, (3,) * 128, CODE, window_source=s, scale_refit=0, **E4M3_UNIT),
+                       E4M3_GRID, 3) for s in (raw, alias)]
+        assert blobs[0] == blobs[1]
+    table = encode_module._window_table_and_reach_cached
+    window_table(E4M3_GRID, 8, sigma=1.0, window_source="student_t5")
+    misses = table.cache_info().misses
+    window_table(E4M3_GRID, 8, sigma=1.0, window_source="student_t:5")
+    assert table.cache_info().misses == misses
+    for rate, opts in ((7, dict(scale_plane=CHANNEL, span=2, completion=0)),
+                       (5, dict(body=WINDOW, window_bits=9, scale_plane=LUT))):
+        forest = {rate: alphabet.build_forest(rate, grid=K2)} if rate == 7 else K2
+
+        def blob(source, threshold=None):
+            return _blob(encode_unit(w, forest, (rate,) * 128, CODE, scale_refit=0, window_source=source,
+                                     window_source_kurtosis_threshold=threshold, **opts), forest, rate)
+
+        with pytest.raises(GrammarError, match="sigma"):
+            blob("auto:student_t:3,laplace")
+        assert blob("auto:gaussian,student_t:3,laplace", -2.5) == blob("gaussian")
+        with pytest.raises(GrammarError, match="window_source_kurtosis_threshold"):
+            blob("gaussian", 0.5)
+
+
+def test_window_source_selection_and_verification_scales():
+    weights = [_weight(32, 128, df=df, seed=7) for df in (3, None, 5)]
+    sources = ("gaussian", "student_t:3", "laplace")
+
+    def batch(ws, source, threshold=None, **options):
+        scales = []
+        units = encode_units(ws, E4M3_GRID, (3,) * 128, CODE, window_source=source, scale_refit=0, **options,
+                             window_source_kurtosis_threshold=threshold, _verification_scales=scales, **E4M3_UNIT)
+        assert len(units) == len(scales) == len(ws)
+        return [(_blob(u, E4M3_GRID, 3), scale, repeat) for u, (scale, repeat) in zip(units, scales)]
+
+    concrete = [batch(weights, source) for source in sources]
+    auto = batch(weights, "auto:" + ",".join(sources))
+    for i, w in enumerate(weights):
+        choices = [items[i] for items in concrete]
+        winner = min(choices, key=lambda item: _source_loss(w, item[0], None, torch.ones(32))) if (
+            row_excess_kurtosis(w) > 0.5) else choices[0]
+        assert auto[i][0] == winner[0] and auto[i][2] == winner[2]
+        assert torch.equal(auto[i][1], winner[1])
+
+    # At one E4M3 subnormal step of spread, all three tables have zero-cost paths.
+    def tied(source, threshold=None):
+        blob = batch([torch.zeros_like(weights[0])], source, threshold, window_sigma=E4M3_GRID.values[1])[0][0]
+        assert not read_unit_artifact(blob).count_nonzero()
+        return blob
+
+    first = tied("student_t:3")
+    assert first != tied("gaussian")
+    for policy, base in (("auto:student_t:3,gaussian", "gaussian"), ("auto:student_t:3,laplace", "student_t:3")):
+        assert tied(policy, 0) == tied(base)
+        assert tied(policy, -1) == first
 
 
 def test_auto_keeps_the_table_whose_decoded_bytes_score_lower():
@@ -263,7 +409,7 @@ def test_auto_keeps_the_table_whose_decoded_bytes_score_lower():
         losses = {source: _source_loss(w, blob, metric, row_weight) for source, blob in blobs.items()}
         winner = "student_t5" if losses["student_t5"] < losses["gaussian"] else "gaussian"
         auto = encode_unit(w, E4M3_GRID, (3,) * cols, CODE, window_source="auto_student_t5",
-                           student_t5_kurtosis_threshold=threshold, **common)
+                           window_source_kurtosis_threshold=threshold, **common)
         assert _blob(auto, E4M3_GRID, 3) == blobs[winner], (df, losses)
         outcomes.add(winner)
     assert outcomes == {"gaussian", "student_t5"}
@@ -303,7 +449,7 @@ def test_auto_screen_alone_keeps_the_second_encode_away(monkeypatch):
     # The positive control: the same unit past the screen reaches the patched source.
     with pytest.raises(AssertionError, match="screen"):
         encode_unit(w, E4M3_GRID, (3,) * 128, CODE, window_source="auto_student_t5",
-                    student_t5_kurtosis_threshold=-2.5, **common)
+                    window_source_kurtosis_threshold=-2.5, **common)
 
 
 def test_auto_batch_keeps_each_units_lower_scoring_table_and_verifies():

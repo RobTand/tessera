@@ -25,9 +25,11 @@ from __future__ import annotations
 import collections
 import math
 import os
+import re
 import threading
 from contextlib import contextmanager
 from dataclasses import dataclass
+from sys import float_info
 from typing import NamedTuple, Sequence
 
 import torch
@@ -57,6 +59,7 @@ from .alphabet import (
     E2M1_GRID,
     GAUSSIAN_SOURCE,
     GROUP_SCALED_SOURCE,
+    LAPLACE_SOURCE,
     STUDENT_T5_SOURCE,
     AnchorForest,
     GridCacheKey,
@@ -64,6 +67,7 @@ from .alphabet import (
     build_forest,
     grid_cache_key,
     require_mx_grid,
+    student_t_source,
 )
 from .diagonals import (
     Diagonals,
@@ -692,35 +696,80 @@ def viterbi_columns(
                         raise
 
 
-#: The window table's modelled source (``window_table``).  ``gaussian`` is the
-#: default and every artifact built before the choice existed.
-#: ``student_t5`` is the unit-RMS Student-t (nu = 5) sample
-#: (``alphabet.student_t5_source``).  It models an unbounded per-channel
-#: (CHANNEL) or per-block (MX) source at a given sigma.  ``sigma=None`` models
-#: the amax-bounded ``GROUP_SCALED_SOURCE``, and no Student-t model of that
-#: exists.  ``auto_student_t5`` is an encode policy, not a table: it picks one
-#: of the two per unit (``encode_units``).  The table is wire either way: a
-#: reader takes it off the ALPHABET plane and never rebuilds it.
+#: The ALPHABET plane carries the selected table. Only the encoder needs the policy.
 WINDOW_SOURCE_GAUSSIAN = "gaussian"
 WINDOW_SOURCE_STUDENT_T5 = "student_t5"
+WINDOW_SOURCE_LAPLACE = "laplace"
 WINDOW_SOURCE_AUTO_STUDENT_T5 = "auto_student_t5"
-_WINDOW_SOURCES = (WINDOW_SOURCE_GAUSSIAN, WINDOW_SOURCE_STUDENT_T5)
-#: ``auto_student_t5``'s cost screen (``row_excess_kurtosis``).  A unit at or
-#: below it is encoded with the Gaussian table only; a unit above it is
-#: encoded with both, and the encoder objective decides.  The screen never
-#: picks the Student-t table: it only saves the second encode.  0.5 sits in the
-#: measured gap between routed experts (0.08-0.32) and heavy-tailed dense and
-#: shared matrices (1.25-5.33) on 10 Qwen4 matrices
-#: (https://github.com/RobTand/tessera/issues/3173).
-DEFAULT_STUDENT_T5_KURTOSIS_THRESHOLD = 0.5
+MAX_AUTO_WINDOW_SOURCES = 8
+_WINDOW_SOURCES = (WINDOW_SOURCE_GAUSSIAN, WINDOW_SOURCE_STUDENT_T5, WINDOW_SOURCE_LAPLACE)
+_AUTO_STUDENT_T5 = (WINDOW_SOURCE_GAUSSIAN, WINDOW_SOURCE_STUDENT_T5)
+#: The screen separates routed experts (0.08-0.32) from heavy-tailed dense and
+#: shared matrices (1.25-5.33) on the original ten Qwen4 matrices.
+DEFAULT_WINDOW_SOURCE_KURTOSIS_THRESHOLD = 0.5
+DEFAULT_STUDENT_T5_KURTOSIS_THRESHOLD = DEFAULT_WINDOW_SOURCE_KURTOSIS_THRESHOLD
 
 
-def _validate_window_source(window_source, *, allow_auto: bool = False) -> str:
-    """Refuse a window source this call cannot build, by name."""
-    allowed = (*_WINDOW_SOURCES, *((WINDOW_SOURCE_AUTO_STUDENT_T5,) if allow_auto else ()))
-    if not isinstance(window_source, str) or window_source not in allowed:
-        raise GrammarError(f"window_source must be one of {allowed}, got {window_source!r}")
-    return window_source
+def validate_window_source(window_source, *, allow_auto: bool = False) -> str:
+    """Return the canonical table name or ordered policy before any cache lookup."""
+    if isinstance(window_source, str):
+        if window_source in _WINDOW_SOURCES or (allow_auto and window_source == WINDOW_SOURCE_AUTO_STUDENT_T5):
+            return window_source
+        kind, _, spec = window_source.partition(":")
+        if kind == "student_t" and re.fullmatch(r"(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?", spec):
+            nu = float(spec)
+            if 2 < nu < math.inf:
+                if nu == 5:
+                    return WINDOW_SOURCE_STUDENT_T5
+                value = int(nu) if nu.is_integer() and nu < 1e16 else nu
+                return f"student_t:{value!r}"
+        if allow_auto and kind == "auto":
+            parts = spec.split(",")
+            if not 2 <= len(parts) <= MAX_AUTO_WINDOW_SOURCES:
+                raise GrammarError(f"window_source={window_source!r} needs 2 to {MAX_AUTO_WINDOW_SOURCES} candidates")
+            candidates = tuple(map(validate_window_source, parts))
+            if len(set(candidates)) != len(parts):
+                raise GrammarError(f"window_source={window_source!r} has duplicate candidates")
+            return WINDOW_SOURCE_AUTO_STUDENT_T5 if candidates == _AUTO_STUDENT_T5 else "auto:" + ",".join(candidates)
+    raise GrammarError(f"invalid window_source={window_source!r}, expected a concrete source"
+                       + (" or an auto policy" if allow_auto else ""))
+
+
+_validate_window_source = validate_window_source
+
+
+def window_source_candidates(window_source: str) -> tuple[str, ...]:
+    source = validate_window_source(window_source, allow_auto=True)
+    if source == WINDOW_SOURCE_AUTO_STUDENT_T5:
+        return _AUTO_STUDENT_T5
+    return tuple(source[5:].split(",")) if source.startswith("auto:") else (source,)
+
+
+def is_auto_window_source(window_source: str) -> bool:
+    return len(window_source_candidates(window_source)) > 1
+
+
+def _validate_window_source_kurtosis_threshold(threshold, window_source: str | None = None) -> float | None:
+    if threshold is None:
+        return None
+    if (isinstance(threshold, bool) or not isinstance(threshold, (int, float))
+            or not abs(threshold) <= float_info.max):
+        raise GrammarError(f"window_source_kurtosis_threshold must be finite, got {threshold!r}")
+    if window_source is not None and not is_auto_window_source(window_source):
+        raise GrammarError("window_source_kurtosis_threshold applies only to an auto window_source policy, "
+                           f"got {window_source!r}")
+    return 0.0 if threshold == 0 else float(threshold)
+
+
+def _resolve_window_source_for_recipe(window_source: str, body, scale_plane, window_sigma) -> str:
+    if window_source == WINDOW_SOURCE_GAUSSIAN or (
+            BodyKind(body) is BodyKind.WINDOW and not _group_scaled_window(scale_plane, window_sigma)):
+        return window_source
+    if WINDOW_SOURCE_GAUSSIAN not in window_source_candidates(window_source):
+        raise GrammarError(f"window_source={window_source!r} needs a WINDOW table over a source with a sigma "
+                           f"(CHANNEL or window_sigma set), got {BodyKind(body).name} "
+                           f"on {ScalePlaneKind(scale_plane).name}")
+    return WINDOW_SOURCE_GAUSSIAN
 
 
 def _require_table_sigma(sigma):
@@ -743,7 +792,7 @@ def _group_scaled_window(scale_plane, window_sigma) -> bool:
 def row_excess_kurtosis(weight: torch.Tensor) -> float:
     """The excess kurtosis of ``weight`` with each row scaled to unit RMS.
 
-    ``auto_student_t5``'s screen: a near-Gaussian matrix reads near 0 and a
+    A near-Gaussian matrix reads near 0 and a
     heavy-tailed one well above it.  Zero rows carry no shape and are dropped;
     a matrix with no nonzero row, or no spread, reads 0.  Each row is divided
     by its own peak before anything is squared, so a power-of-two scale of
@@ -779,18 +828,10 @@ def _build_window_points_cpu(
     window_source: str = WINDOW_SOURCE_GAUSSIAN,
 ) -> torch.Tensor:
     size = 1 << window_bits
-    # Equal-mass quantiles of the modelled source, one set per coordinate.
-    # ``sigma=None`` models what the per-half scale plane actually delivers
-    # to the grid -- a Gaussian normalised by its own half's maximum, bounded
-    # at the peak (``GROUP_SCALED_SOURCE``); a number is a plain Gaussian (or
-    # Student-t, ``window_source``) in grid units for a plane that does not
-    # bound (a per-channel scale).
-    if _validate_window_source(window_source) != WINDOW_SOURCE_GAUSSIAN and sigma is None:
-        raise GrammarError(
-            f"window_source={window_source!r} models an unbounded CHANNEL or MX "
-            "source at a given sigma; sigma=None is the amax-bounded "
-            "GROUP_SCALED_SOURCE a block plane delivers, which has no Student-t model"
-        )
+    window_source = validate_window_source(window_source)
+    if window_source != WINDOW_SOURCE_GAUSSIAN and sigma is None:
+        raise GrammarError(f"window_source={window_source!r} needs a sigma, "
+                           "but sigma=None selects the bounded GROUP_SCALED_SOURCE")
     if sigma is None:
         # The group-scaled source is built in whole halves, so a table
         # narrower than a half takes order statistics of one half's worth.
@@ -810,12 +851,11 @@ def _build_window_points_cpu(
         ).long()
         quantiles = sample[picks]
     else:
-        quantiles = torch.tensor(
-            (STUDENT_T5_SOURCE if window_source == WINDOW_SOURCE_STUDENT_T5 else GAUSSIAN_SOURCE)(
-                size, float(sigma)),
-            device="cpu",
-            dtype=torch.float32,
-        )
+        sources = {WINDOW_SOURCE_GAUSSIAN: GAUSSIAN_SOURCE, WINDOW_SOURCE_STUDENT_T5: STUDENT_T5_SOURCE,
+                   WINDOW_SOURCE_LAPLACE: LAPLACE_SOURCE}
+        sample = (sources[window_source](size, float(sigma)) if window_source in sources else
+                  student_t_source(size, float(window_source.split(":", 1)[1]), float(sigma)))
+        quantiles = torch.tensor(sample, device="cpu", dtype=torch.float32)
     generator = torch.Generator().manual_seed(int(seed))
     return torch.stack(
         [
@@ -848,6 +888,7 @@ def _window_points_cpu(
     through ``GridCacheKey`` so repeated calls on wide grids like BF16 never
     hash ``grid.values``.
     """
+    window_source = validate_window_source(window_source)
     sigma_key = None if sigma is None else float(sigma)
     key = None if _torch_mode_active() else grid_cache_key(grid)
     if key is None:
@@ -929,6 +970,7 @@ def _window_table_cpu(
     grid: PayloadGrid, window_bits: int, sigma: "float | None", seed: int, half: int,
     window_source: str = WINDOW_SOURCE_GAUSSIAN,
 ) -> torch.Tensor:
+    window_source = validate_window_source(window_source)
     sigma_key = None if sigma is None else float(sigma)
     key = None if _torch_mode_active() else grid_cache_key(grid)
     if key is None:
@@ -960,7 +1002,7 @@ def _nearest_scalar_code(
     the search and the two candidates are compared as codes at an exact
     midpoint.  On BF16 that makes the snap round-half-toward-zero, next to
     bf16 hardware's round-half-to-even; they differ only on exact midpoints
-    of the table's Gaussian quantiles, which the receipt counts.
+    of the table's quantiles, which the receipt counts.
     """
     if values is None:
         values = grid_vector_table(grid, device=points.device, dtype=torch.float64).squeeze(1)
@@ -1008,8 +1050,8 @@ def window_table(
     the stored one at every width, so the table is stored, on the ALPHABET
     plane, and priced there.
 
-    ``window_source`` names the modelled source (``WINDOW_SOURCE_GAUSSIAN``,
-    the default, or ``WINDOW_SOURCE_STUDENT_T5``, which needs a ``sigma``).
+    ``window_source`` names a concrete distribution. Only the Gaussian
+    default can use the bounded group model when ``sigma`` is absent.
 
     Deterministic in ``(grid, window_bits, sigma, seed, half, window_source)`` and cached:
     every unit on one grid at one width shares the table, and a table that
@@ -3321,14 +3363,13 @@ def encode_unit(
     scale_grid: str | None = None,
     initial_lut_scales: InitialLutScales | None = None,
     window_source: str = WINDOW_SOURCE_GAUSSIAN,
-    student_t5_kurtosis_threshold: float = DEFAULT_STUDENT_T5_KURTOSIS_THRESHOLD,
+    window_source_kurtosis_threshold: float | None = None,
 ) -> EncodedUnit:
     """Encode one Linear.  ``weights`` is ``[rows, cols]`` in the source dtype.
 
     ``scale_plane=CHANNEL`` (schema minor 3) sets one scale per output row
     instead of a block plane: rows start at ``channel_sigma`` grid units of
-    RMS (``scale_channel.default_channel_sigma`` when ``None``), the window
-    table -- or the TCQ forest the caller built -- models that Gaussian, and
+    RMS (``scale_channel.default_channel_sigma`` when ``None``), and
     ``scale_refit`` least-squares refits every row to its codes.  Segment 2a
     cannot be fitted under it: the row field *is* the plane.
 
@@ -3339,16 +3380,9 @@ def encode_unit(
     1.  ``window_seed``/``window_sigma`` parameterise the table and are
     recorded by the exporter so a replay rebuilds the same one.
 
-    ``window_source`` is the table's modelled source: ``"gaussian"`` (the
-    default, byte for byte the table every earlier artifact carries),
-    ``"student_t5"`` (``alphabet.student_t5_source``), or ``"auto_student_t5"``,
-    which encodes the unit with the Gaussian table and, when its
-    ``row_excess_kurtosis`` exceeds ``student_t5_kurtosis_threshold``, also
-    with the Student-t table, and keeps the encode with the strictly lower
-    encoder objective (``encode_units``).  The Student-t table needs a sigma:
-    a CHANNEL plane, or ``window_sigma`` set.  ``"student_t5"`` refuses any
-    other unit; ``"auto_student_t5"`` encodes it with the Gaussian table.  The
-    table is wire (the ALPHABET plane), so the decoder is unchanged.
+    ``window_source`` names a concrete table or an ordered auto policy
+    (see ``encode_units``). Only Gaussian can serve a recipe without a
+    WINDOW table and sigma. The ALPHABET plane carries the chosen table.
 
     ``trellis_weighting`` is the branch-metric weight the Viterbi runs under:
     ``"none"`` minimises the per-half normalised error (the encoder as first
@@ -3482,7 +3516,7 @@ def encode_unit(
         refit_coupled_landing=refit_coupled_landing,
         row_weight=[row_weight],
         window_source=window_source,
-        student_t5_kurtosis_threshold=student_t5_kurtosis_threshold,
+        window_source_kurtosis_threshold=window_source_kurtosis_threshold,
     )[0]
 
 
@@ -3544,7 +3578,7 @@ def encode_units(
     scale_grid: str | None = None,
     initial_lut_scales: Sequence[InitialLutScales] | None = None,
     window_source: str = WINDOW_SOURCE_GAUSSIAN,
-    student_t5_kurtosis_threshold: float = DEFAULT_STUDENT_T5_KURTOSIS_THRESHOLD,
+    window_source_kurtosis_threshold: float | None = None,
     _objectives: "Sequence[list | None] | None" = None,
 ) -> "list[EncodedUnit]":
     """Encode ``len(weights)`` same-shape Linears through ONE trellis schedule.
@@ -3594,12 +3628,9 @@ def encode_units(
     buffers, and during batched LUT fits ``B * entries * n * 4`` bytes for
     the swap suffix scratch; the caller sizes ``B`` to the device.
 
-    ``window_source="auto_student_t5"`` keeps the batch's joined passes: the
-    whole batch is encoded once with the Gaussian table, exactly as
-    ``"gaussian"`` encodes it.  The units whose ``row_excess_kurtosis``
-    exceeds ``student_t5_kurtosis_threshold`` are encoded again, as one batch,
-    with the Student-t table.  Each of those units keeps the Student-t encode
-    only when its encoder objective (``_encoder_objective``) is strictly lower.
+    Auto policies encode the batch with Gaussian when available, otherwise
+    the first candidate. Each other candidate encodes the units above
+    ``window_source_kurtosis_threshold`` together. A tie keeps caller order.
 
     Returns the ``EncodedUnit`` per unit, in order.
     """
@@ -3607,19 +3638,9 @@ def encode_units(
     count = len(weights)
     if count == 0:
         raise GrammarError("encode_units needs at least one unit")
-    window_source = _validate_window_source(window_source, allow_auto=True)
-    if isinstance(student_t5_kurtosis_threshold, bool) or not isinstance(
-            student_t5_kurtosis_threshold, (int, float)) or not math.isfinite(student_t5_kurtosis_threshold):
-        raise GrammarError(
-            f"student_t5_kurtosis_threshold must be a finite number, got {student_t5_kurtosis_threshold!r}")
-    if window_source != WINDOW_SOURCE_GAUSSIAN and (
-            BodyKind(body) is not BodyKind.WINDOW or _group_scaled_window(scale_plane, window_sigma)):
-        if window_source == WINDOW_SOURCE_STUDENT_T5:
-            raise GrammarError(
-                f"window_source='student_t5' is a WINDOW table over a source with a sigma (a CHANNEL "
-                f"plane, or window_sigma set); this unit has a {BodyKind(body).name} body over the "
-                f"{ScalePlaneKind(scale_plane).name} plane with window_sigma={window_sigma!r}")
-        window_source = WINDOW_SOURCE_GAUSSIAN
+    window_source = validate_window_source(window_source, allow_auto=True)
+    threshold = _validate_window_source_kurtosis_threshold(window_source_kurtosis_threshold, window_source)
+    window_source = _resolve_window_source_for_recipe(window_source, body, scale_plane, window_sigma)
 
     def per_unit(name, values):
         if values is None:
@@ -3684,12 +3705,12 @@ def encode_units(
                 "units' trellis calls in step"
             )
 
-    if window_source == WINDOW_SOURCE_AUTO_STUDENT_T5:
+    if is_auto_window_source(window_source):
         return _encode_units_auto(dict(
             call, weights=weights, rates=rates_, diagonals=diagonals_, ldl=ldl_,
             refit_metric=refit_metric_, refit_metric_trailing=refit_metric_trailing_, row_weight=row_weight_,
-            initial_lut_scales=None if initial_lut_scales is None else starts,
-        ), student_t5_kurtosis_threshold)
+            initial_lut_scales=None if initial_lut_scales is None else starts, _objectives=objectives_,
+        ), window_source, DEFAULT_WINDOW_SOURCE_KURTOSIS_THRESHOLD if threshold is None else threshold)
 
     ldl_checked = False
     if count > 1 and ldl_[0] is not None and weights[0].ndim == 2:
@@ -3780,46 +3801,63 @@ def encode_units(
         raise
 
 
-#: ``encode_units``' per-unit arguments, which ``auto_student_t5`` subsets.
+#: ``encode_units``' per-unit arguments, which auto policies subset.
 _PER_UNIT_ARGS = ("weights", "rates", "diagonals", "ldl", "refit_metric", "refit_metric_trailing",
                   "row_weight", "initial_lut_scales")
 
 
-def _encode_units_auto(call: dict, threshold: float) -> "list[EncodedUnit]":
-    """``auto_student_t5`` over one batch: ``call`` is ``encode_units``' arguments, per-unit ones listed."""
+def _encode_units_auto(call: dict, window_source: str, threshold: float) -> list[EncodedUnit]:
+    """Run one joined pass per source and compare all objectives in one host read."""
+    candidates = window_source_candidates(window_source)
+    base = WINDOW_SOURCE_GAUSSIAN if WINDOW_SOURCE_GAUSSIAN in candidates else candidates[0]
     weights = call["weights"]
     kurtosis = torch.stack([_row_excess_kurtosis(w) for w in weights]).tolist()
     heavy = [i for i, k in enumerate(kurtosis) if k > threshold]
-    gaussian = dict(call, window_source=WINDOW_SOURCE_GAUSSIAN)
+    call.update(window_source=base, window_source_kurtosis_threshold=None)
     if not heavy:
-        return encode_units(**gaussian)
+        return encode_units(**call)
     if _LUT_LANDING_SINK is not None:
-        raise GrammarError("lut_landing's sink records one encode, and auto_student_t5 runs two")
-    scales = call["_verification_scales"]
-    sinks = [[] if i in heavy else None for i in range(len(weights))]
+        raise GrammarError("lut_landing's sink records one encode, and an auto window_source runs multiple")
+
+    scales, objectives = call["_verification_scales"], call["_objectives"]
     chosen_scales = None if scales is None else []
-    units = encode_units(**dict(gaussian, _objectives=sinks, _verification_scales=chosen_scales))
-    student_sinks = [[] for _ in heavy]
-    student_scales = None if scales is None else []
-    student = encode_units(**dict(
-        call, window_source=WINDOW_SOURCE_STUDENT_T5, _objectives=student_sinks,
-        _verification_scales=student_scales,
-        **{name: None if call[name] is None else [call[name][i] for i in heavy] for name in _PER_UNIT_ARGS},
-    ))
-    losses = torch.stack([sinks[i][0] for i in heavy] + [sink[0] for sink in student_sinks]).tolist()
+    sinks = objectives.copy()
+    for i in heavy:
+        sinks[i] = []
+    units = encode_units(**dict(call, _objectives=sinks, _verification_scales=chosen_scales))
+    losses = {base: [sinks[i][0] for i in heavy]}
+    alternatives = {}
+    subset = {name: None if call[name] is None else [call[name][i] for i in heavy] for name in _PER_UNIT_ARGS}
+    for source in candidates:
+        if source == base:
+            continue
+        sinks = [[] for _ in heavy]
+        other_scales = None if scales is None else []
+        other = encode_units(**dict(call, **subset, window_source=source, _objectives=sinks,
+                                    _verification_scales=other_scales))
+        alternatives[source] = other, other_scales
+        losses[source] = [sink[0] for sink in sinks]
+
+    flat = torch.stack([loss for source in candidates for loss in losses[source]])
+    scores = flat.view(len(candidates), -1).tolist()
     for j, i in enumerate(heavy):
-        gauss, student_loss = losses[j], losses[len(heavy) + j]
-        # Strictly lower and both finite: a tie keeps the Gaussian table.
-        if math.isfinite(gauss) and math.isfinite(student_loss) and student_loss < gauss:
-            units[i] = student[j]
+        best, lowest = candidates[0], scores[0][j]
+        for source, row in zip(candidates[1:], scores[1:]):
+            if math.isfinite(lowest) and math.isfinite(row[j]) and row[j] < lowest:
+                best, lowest = source, row[j]
+        if best != base:
+            other, other_scales = alternatives[best]
+            units[i] = other[j]
             if chosen_scales is not None:
-                chosen_scales[i] = student_scales[j]
+                chosen_scales[i] = other_scales[j]
+        if objectives[i] is not None:
+            objectives[i].append(losses[best][j])
     if scales is not None:
         scales.extend(chosen_scales)
     return units
 
 
-#: The quantile of a Student-t table's ``|values|`` that the CHANNEL plane's
+#: The quantile of a non-Gaussian table's ``|values|`` that the CHANNEL plane's
 #: initial row scale reads as the body's reach (``_student_t5_init_reach``).
 #: Chosen, not derived.  The one measured arm (self_attn.q_proj at R=3, Part
 #: 3B/3C report section 5.2) used a fixed reach of 4.0 sigma; this quantile is
@@ -3828,7 +3866,7 @@ STUDENT_T5_INIT_REACH_QUANTILE = 0.995
 
 
 def _student_t5_init_reach(grid, codes) -> float:
-    """The reach a Student-t table offers the initial row scale: the dense shoulder, not the peak.
+    """Use the dense shoulder of a non-Gaussian table for the initial row scale.
 
     The Student-t table's largest entry (about 9.6 sigma at L=14) is one of
     16384 states.  As ``initial_channel_scale``'s reach it raises no row, and
@@ -4107,7 +4145,7 @@ def _encode_unit_steps(
         else:
             _, reach = tcq_alphabet()
         body_reach = init_reach = reach
-        if window_source == WINDOW_SOURCE_STUDENT_T5:
+        if body is BodyKind.WINDOW and window_source != WINDOW_SOURCE_GAUSSIAN:
             init_reach = _student_t5_init_reach(grid, channel_window_codes) or reach
         if _batched:
             channel_rows, effective_rows, global_scale = yield _ChannelInit(work, channel_sigma, init_reach, row_weight)
@@ -4179,9 +4217,8 @@ def _encode_unit_steps(
     vectors_1d = vectors.squeeze(1) if arity == 1 else None
     window_codes = window_table_key = None
     if body is BodyKind.WINDOW:
-        # Under a CHANNEL plane the table models the Gaussian the rows were
-        # scaled to; under a block plane ``None`` models the amax-bounded
-        # source the half's scale delivers.
+        # CHANNEL supplies the row spread. On a block plane, None selects
+        # the bounded group source.
         table_sigma = window_sigma
         if table_sigma is None and scale_plane is ScalePlaneKind.CHANNEL:
             table_sigma = channel_sigma

@@ -812,11 +812,11 @@ def test_an_export_writes_shards_off_its_main_thread_and_publishes_nothing_after
 
 
 def test_a_dense_cache_takes_the_digest_mode_of_its_export(tmp_path, monkeypatch, dense_only):
-    """tessera#3157: a default dense cache binds sizes and meta identities, digests no tensor,
-    serves a default export and is refused by a release one; a release cache binds sha256."""
+    """Only a release cache hashes the checkpoint tensors (tessera#3157)."""
     from tessera import tensor_digest
 
     _, _, run = dense_only
+    cached_unit.encoder_fixture_id()  # Finish the fixture's Hessian digest before observing the checkpoint.
 
     def refuse(value):
         raise AssertionError("an internal export digested a tensor")
@@ -827,15 +827,13 @@ def test_a_dense_cache_takes_the_digest_mode_of_its_export(tmp_path, monkeypatch
         run(tmp_path / "fast-packed", "--dense-cache", tmp_path / "fast" / "manifest.json")
     fast = _read(tmp_path / "fast" / "manifest.json")
     assert fast["source"]["file_digest"] == "st_size"
-    assert {record["identity"]["source"]["algorithm"] for record in fast["units"].values()} == {
-        tensor_digest.FAST_ALGORITHM}
+    assert {r["identity"]["source"]["algorithm"] for r in fast["units"].values()} == {tensor_digest.FAST_ALGORITHM}
     with pytest.raises(SystemExit, match="--verify-digests.*binds its source by size"):
         run(tmp_path / "refused", "--dense-cache", tmp_path / "fast" / "manifest.json", "--verify-digests")
     run(tmp_path / "release", "--encode-dense-only", "--verify-digests")
     release = _read(tmp_path / "release" / "manifest.json")
     assert "file_digest" not in release["source"]
-    assert {record["identity"]["source"]["algorithm"] for record in release["units"].values()} == {
-        tensor_digest.ALGORITHM}
+    assert {r["identity"]["source"]["algorithm"] for r in release["units"].values()} == {tensor_digest.ALGORITHM}
     run(tmp_path / "release-packed", "--dense-cache", tmp_path / "release" / "manifest.json")
     assert ((tmp_path / "release-packed" / "model.safetensors").read_bytes()
             == (tmp_path / "fast-packed" / "model.safetensors").read_bytes())
@@ -1132,3 +1130,101 @@ def test_window_source_reaches_the_wire_the_dense_cache_and_the_part_identity(tm
     sse = {table: float((read_unit_artifact(unit(path, names[1])).double() - source).square().sum())
            for table, path in (("gaussian", parts[1, "gaussian"]), ("student_t5", whole))}
     assert sse["student_t5"] < sse["gaussian"] * (1 - torch.finfo(torch.float32).eps ** 0.5), sse
+
+
+def test_window_source_partition_options_and_cli(tmp_path, monkeypatch, capsys):
+    from tessera.serving_parts import merge_serving_parts
+
+    weights = {f"model.layers.{i}.feed_forward.w2.weight": torch.ones(128, 128) for i in range(2)}
+    src, _, run = _dense_source(tmp_path, monkeypatch, weights)
+    monkeypatch.setattr(export_serving, "output_partitions", lambda census, module: [128])
+    key = "window_source_kurtosis_threshold"
+    auto = "auto:gaussian,student_t:3,laplace"
+    for source, t in (("student_t:2", None), ("auto:laplace,laplace", None),
+                      ("auto:" + ",".join(f"student_t:{i}" for i in range(6, 15)), None),
+                      ("gaussian", 0.5), ("student_t5", 1), (auto, "nan"), (auto, "inf"), (auto, "-inf")):
+        with pytest.raises(SystemExit) as error:
+            run(tmp_path / "bad", "--window-source", source,
+                *([] if t is None else [f"--window-source-kurtosis-threshold={t}"]))
+        assert error.value.code == 2
+        assert ("window_source" if t is None else key) in capsys.readouterr().err
+
+    def part(i, source, t=None):
+        out = tmp_path / f"{i}-{source}-{t}"
+        run(out, "--partition", f"{i}/2", "--partition-runtime-image", "test/image@sha256:" + "a" * 64,
+            "--window-source", source, *([] if t is None else ["--window-source-kurtosis-threshold", t]))
+        manifest = _read(out / export_serving.WIRE_MANIFEST_NAME)
+        aliases = {"student_t:5": "student_t5", "auto:gaussian,student_t:3.0,laplace": auto}
+        for fields in (manifest, manifest["export_partition"]["identity"]["options"]):
+            assert fields["window_source"] == aliases.get(source, source)
+            if t is None or t == 0.5:
+                assert key not in fields
+            else:
+                assert json.dumps(fields[key]) == "0.0"
+        return out
+
+    part(0, "student_t:3")
+    part(0, "laplace")
+    merge_serving_parts([part(0, "student_t:5"), part(1, "student_t5")], tmp_path / "alias", src)
+    left = part(0, auto)
+    merge_serving_parts([left, part(1, "auto:gaussian,student_t:3.0,laplace", 0.5)], tmp_path / "same", src)
+    with pytest.raises(ValueError, match="serving partition identity mismatch"):
+        merge_serving_parts([left, part(1, auto, -0.0)], tmp_path / "mixed", src)
+
+
+def test_window_source_auto_sidecar_and_dense_cache(tmp_path, monkeypatch):
+    from tessera.export import encode_linear
+    from tessera.shared_alphabet import checkpoint_tables, strip_shared_alphabet
+    from tessera.unit_codec import read_unit_artifact
+
+    # Give each candidate a weight reconstructed from its own concrete wire.
+    sources = ("gaussian", "student_t:3", "laplace")
+    probe = torch.randn(16, 128, generator=torch.Generator().manual_seed(3195))
+    examples = [encode_linear(probe, name="probe.weight", grid=E4M3_GRID, q256=1024,
+                              scale_refit=0, window_source=s).blob for s in sources]
+    expected = {strip_shared_alphabet(blob)[1] for blob in examples}
+    weights = {f"model.layers.{i}.feed_forward.w2.weight": read_unit_artifact(blob).repeat(8, 1)
+               for i, blob in enumerate([*examples, examples[1]])}
+    _, _, run = _dense_source(tmp_path, monkeypatch, weights)
+    monkeypatch.setattr(export_serving, "output_partitions", lambda census, module: [128])
+    policy = ("--window-source", "auto:" + ",".join(sources))
+    options = (*policy, "--window-source-kurtosis-threshold", -2.5)
+    out, bundle, packed = tmp_path / "auto", tmp_path / "bundle", tmp_path / "packed"
+    run(out, *options)
+    run(bundle, "--encode-dense-only", *options)
+    run(packed, "--dense-cache", bundle / "manifest.json", *options)
+    with pytest.raises(ValueError, match="recipe identity mismatch"):
+        run(tmp_path / "wrong", "--dense-cache", bundle / "manifest.json", *policy)
+    for folder in (out, packed):
+        manifest = _read(folder / export_serving.WIRE_MANIFEST_NAME)
+        assert manifest["window_source_kurtosis_threshold"] == -2.5
+        assert set(checkpoint_tables(folder)) == expected
+        wires = load_file(folder / "model.safetensors")
+        used = {strip_shared_alphabet(inline_unit(folder, member))[1]
+                for k, v in wires.items() if k.endswith(".wire_bytes")
+                for member in parse_fused(v.numpy().tobytes())}
+        assert used == expected
+
+
+def test_window_source_threshold_leaves_cached_embedding_gaussian(tmp_path, monkeypatch):
+    from tessera.export import encode_linear
+
+    name = "model.embed_tokens.weight"
+    w = torch.randn(128, 128, generator=torch.Generator().manual_seed(3195)).bfloat16()
+    src, _, run = _dense_source(tmp_path, monkeypatch, {name: w})
+    (src / "config.json").write_text(json.dumps(dict(architectures=["Qwen3ForCausalLM"], vocab_size=128,
+                                                     hidden_size=128, tie_word_embeddings=False)))
+    save_file({name: w, "lm_head.weight": w.flip(0)}, src / "model.safetensors")
+    opts = dict(grid=E4M3_GRID, q256=1024)
+    blob = encode_linear(w.float(), name=name, scale_refit=0, **opts).blob
+    identity = cached_unit.encoding_input_identity(w, name, **opts)
+    (tmp_path / "embed.wire").write_bytes(blob)
+    record = cached_unit.make_unit_record(blob, identity, filename="embed.wire")
+    cache = tmp_path / "cache.json"
+    cache.write_text(json.dumps(dict(schema=cached_unit.CACHE_SCHEMA, source=source_identity(src),
+                                     units={identity["unit"]: record})))
+    out = tmp_path / "embedding"
+    run(out, "--layers", "0", "--cached-units", cache, "--window-source", "auto:student_t:3,laplace",
+        "--window-source-kurtosis-threshold", -2.5)
+    member, = parse_fused(load_file(out / "model.safetensors")["model.embed_tokens.wire_bytes"].numpy().tobytes())
+    assert inline_unit(out, member) == blob

@@ -1921,14 +1921,18 @@ def test_window_source_binds_the_identity_only_where_it_moves_a_byte():
             for default in (None, "gaussian"):
                 assert json.dumps(identity(window_source=default)) == json.dumps(base)
             with pytest.raises(ValueError, match="window_source"):
-                identity(window_source="laplace")
+                identity(window_source="cauchy")
             if (grid, q256, options) in eligible:
-                for source in ("student_t5", "auto_student_t5"):
+                for source in ("student_t5", "auto_student_t5", "laplace", "student_t:3"):
                     bound = identity(window_source=source)
                     assert bound["recipe"].pop("window_source") == source
                     assert bound == base
             else:
                 assert identity(window_source="auto_student_t5") == base
+                assert identity(window_source="auto:gaussian,student_t:3,laplace",
+                                window_source_kurtosis_threshold=1) == base
+                with pytest.raises(ValueError, match="sigma"):
+                    identity(window_source="auto:student_t:3,laplace")
                 with pytest.raises(ValueError, match="student_t5"):
                     identity(window_source="student_t5")
 
@@ -1984,15 +1988,15 @@ def test_a_cached_wire_inline_or_shared_carries_the_table_its_identity_names():
     api, exporter = _api(), _exporter()
     w = torch.randn(16, 32, generator=torch.Generator().manual_seed(3178))
     opts = dict(grid=E4M3_GRID, q256=1024, scale_refit=0)
-    identities = {source: api.encoding_input_identity(w, "dense", window_source=source, **opts)
-                  for source in ("gaussian", "student_t5", "auto_student_t5")}
+    accepts = {"gaussian": {"gaussian"}, "student_t5": {"student_t5"}, "auto_student_t5": {"gaussian", "student_t5"},
+               "auto:gaussian,student_t:3,laplace": {"gaussian", "student_t:3", "laplace"}}
+    identities = {source: api.encoding_input_identity(w, "dense", window_source=source, **opts) for source in accepts}
     wires = {source: encode_linear(w, name="dense.weight", window_source=source, **opts).blob
-             for source in ("gaussian", "student_t5")}
+             for source in set.union(*accepts.values(), {"student_t:7"})}
     tables = {}
     forms = [(source, blob) for source, blob in wires.items()]
     forms += [(source, exporter.stored_unit(blob, api.BodyKind.WINDOW, tables)) for source, blob in wires.items()]
-    assert len(tables) == 2
-    accepts = {"gaussian": {"gaussian"}, "student_t5": {"student_t5"}, "auto_student_t5": {"gaussian", "student_t5"}}
+    assert len(tables) == len(wires)
     for named, identity in identities.items():
         for table, blob in forms:
             if table in accepts[named]:
@@ -2012,3 +2016,51 @@ def test_a_cached_wire_inline_or_shared_carries_the_table_its_identity_names():
         record = api.make_unit_record(blob, identities[cached], filename="unit.tessera")
         with pytest.raises(ValueError, match="recipe identity mismatch"):
             api.verify_cached_unit(blob, record, identities[requested])
+
+
+def test_window_source_threshold_binds_dense_and_projected_identity():
+    api, derive = _api(), _exporter().cached_input_identity
+    w, key = torch.ones(DIM, DIM), "window_source_kurtosis_threshold"
+    for projection in (None, _projection()):
+        def identity(t, source="auto:gaussian,student_t:5"):
+            return derive(None, w, TENSOR, projection, E4M3_GRID, 1024, window_source=source,
+                          window_source_kurtosis_threshold=t)
+
+        default = identity(None)
+        assert default == identity(0.5, "auto_student_t5") and key not in default["recipe"]
+        for raw, canonical in ((-0.0, 0.0), (1, 1.0), (-2.5, -2.5)):
+            bound = identity(raw)
+            assert json.dumps(bound["recipe"].pop(key)) == json.dumps(canonical)
+            assert bound == default
+        for source in (None, "gaussian", "student_t:5", "laplace"):
+            with pytest.raises(ValueError, match=key):
+                identity(0.5, source)
+
+    def dense_identity(weight, name, grid, q256, *, activation, window_source):
+        return api.encoding_input_identity(weight, name, grid, q256, activation=activation, window_source=window_source)
+
+    historical = _legacy_inputs()
+    historical.dense_identity = dense_identity
+    args = historical, w, TENSOR, None, E4M3_GRID, 1024
+    for t in (None, 0.5):
+        receipt = derive(*args, window_source="auto_student_t5", window_source_kurtosis_threshold=t)
+        assert receipt["recipe"]["window_source"] == "auto_student_t5" and key not in receipt["recipe"]
+    with pytest.raises(ValueError, match=f"historical producer does not support {key}"):
+        derive(*args, window_source="auto_student_t5", window_source_kurtosis_threshold=1.0)
+
+
+def test_window_source_wire_requires_canonical_json():
+    api = _api()
+    w = torch.ones(16, 32)
+    opts = dict(grid=E4M3_GRID, q256=1024, scale_refit=0)
+    blob = encode_linear(w, name="dense.weight", **opts).blob
+    identity = api.encoding_input_identity(w, "dense", window_source="auto_student_t5",
+                                           window_source_kurtosis_threshold=1, **opts)
+    record = api.make_unit_record(blob, identity, filename="unit.tessera")
+    key = "window_source_kurtosis_threshold"
+    for change in ({key: 0.5}, {key: 1}, {key: -0.0}, {key: True}, {"window_source": "gaussian"},
+                   {"window_source": "student_t:5"}, {"window_source": "auto:gaussian,student_t:5"}):
+        forged = copy.deepcopy(record)
+        forged["identity"]["recipe"].update(change)
+        with pytest.raises(ValueError, match="recipe|kurtosis_threshold"):
+            api.verify_cached_unit(blob, forged, forged["identity"])
