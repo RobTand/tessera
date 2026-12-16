@@ -812,11 +812,11 @@ def test_an_export_writes_shards_off_its_main_thread_and_publishes_nothing_after
 
 
 def test_a_dense_cache_takes_the_digest_mode_of_its_export(tmp_path, monkeypatch, dense_only):
-    """tessera#3157: a default dense cache binds sizes and meta identities, digests no tensor,
-    serves a default export and is refused by a release one; a release cache binds sha256."""
+    """Only a release cache hashes the checkpoint tensors (tessera#3157)."""
     from tessera import tensor_digest
 
     _, _, run = dense_only
+    cached_unit.encoder_fixture_id()  # Finish the fixture's Hessian digest before observing the checkpoint.
 
     def refuse(value):
         raise AssertionError("an internal export digested a tensor")
@@ -827,15 +827,13 @@ def test_a_dense_cache_takes_the_digest_mode_of_its_export(tmp_path, monkeypatch
         run(tmp_path / "fast-packed", "--dense-cache", tmp_path / "fast" / "manifest.json")
     fast = _read(tmp_path / "fast" / "manifest.json")
     assert fast["source"]["file_digest"] == "st_size"
-    assert {record["identity"]["source"]["algorithm"] for record in fast["units"].values()} == {
-        tensor_digest.FAST_ALGORITHM}
+    assert {r["identity"]["source"]["algorithm"] for r in fast["units"].values()} == {tensor_digest.FAST_ALGORITHM}
     with pytest.raises(SystemExit, match="--verify-digests.*binds its source by size"):
         run(tmp_path / "refused", "--dense-cache", tmp_path / "fast" / "manifest.json", "--verify-digests")
     run(tmp_path / "release", "--encode-dense-only", "--verify-digests")
     release = _read(tmp_path / "release" / "manifest.json")
     assert "file_digest" not in release["source"]
-    assert {record["identity"]["source"]["algorithm"] for record in release["units"].values()} == {
-        tensor_digest.ALGORITHM}
+    assert {r["identity"]["source"]["algorithm"] for r in release["units"].values()} == {tensor_digest.ALGORITHM}
     run(tmp_path / "release-packed", "--dense-cache", tmp_path / "release" / "manifest.json")
     assert ((tmp_path / "release-packed" / "model.safetensors").read_bytes()
             == (tmp_path / "fast-packed" / "model.safetensors").read_bytes())
