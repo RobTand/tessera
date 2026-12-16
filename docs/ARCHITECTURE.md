@@ -10279,8 +10279,8 @@ the cutter, not in the exporter's comment. Both keys go into
 `quantization_config` (`tessera.export_serving`,
 `serving_parts.merge_serving_parts`), because those are two different configs
 and only the second is what vLLM hands the plugin. Part validation and assembly
-require a Boolean `tp_agnostic` and a non-negative integer `schema_minor` when
-the keys are present. Assembly requires all parts to agree on these declarations.
+require a Boolean `tp_agnostic` and an integer `schema_minor` in
+`container.SCHEMA_MINORS_READ` when the keys are present. Assembly requires all parts to agree on these declarations.
 
 `TesseraConfig._require_a_cutter` now asks two questions, not one:
 `sharding.require_a_cutter` (does this **build** carry `slicing.slice_unit`?) and
