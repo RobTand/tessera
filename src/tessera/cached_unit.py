@@ -334,6 +334,11 @@ def mcw1_input_identity(weight, unit_name: str, spec, *, source_identity: dict |
 
     An MCW1 unit has no calibration. ``source`` and ``encoder_source_sha256``
     follow ``encoding_input_identity``; the recipe is ``normalize_mcw1_entry``.
+    What ``source`` proves is the cache's own binding (tessera#3157): with
+    ``verify_digests`` (a cache bound by sha256) it is the table's SHA-256, so a
+    table of the same shape and dtype whose values changed is refused; without
+    it (an internal cache bound by size) it is the dtype, shape and size only,
+    and a release (``--verify-digests``) refuses such a cache.
     """
     if len(weight.shape) != 2 or min(weight.shape) <= 0:
         raise ValueError("encoding input identity requires a nonempty 2-D source weight")

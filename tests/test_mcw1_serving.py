@@ -425,6 +425,33 @@ def test_only_the_declared_mcw1_member_skips_the_container_head(tmp_path):
             scan(module, member)
 
 
+def test_cached_mcw1_adoption_holds_its_source_by_the_bundles_own_binding(cached_part, monkeypatch):
+    """Codex R1 P1 (tessera#3157): a cache bound by sha256 refuses a source table of the same shape and dtype
+    whose values changed; a cache bound by size adopts by shape and dtype, and a release
+    (``--verify-digests``) refuses a cache bound by size."""
+    src, raw, weight, tmp = cached_part.src, cached_part.raw, cached_part.weight, cached_part.tmp
+    changed = tmp / "changed-source"
+    changed.mkdir()
+    (changed / "config.json").write_text((src / "config.json").read_text())
+    edited = weight.clone()
+    edited[0, 0] += 1
+    save_file({KEY: edited, "lm_head.weight": weight.flip([0])}, changed / "model.safetensors")
+    manifest, _identity, _record = cache_mcw1(changed, changed, raw, weight)
+    plan = tmp / "plan.json"
+    for argv, needle in ((["--cached-units", manifest], "source identity mismatch"),
+                         (["--cached-units", cache_mcw1(changed, changed, raw, weight, verify_digests=False)[0],
+                           "--verify-digests"], "a release export needs caches bound by sha256")):
+        monkeypatch.setattr(sys, "argv", ["export", str(changed), str(tmp / f"refused-{len(argv)}"), "--plan-json",
+                                         str(plan), "--layers", "0", "--device", "cpu", "--fit-tp-size", "4",
+                                         *map(str, argv)])
+        with pytest.raises((ValueError, SystemExit), match=needle):
+            export_serving.main()
+    (tmp / "by-size").mkdir()
+    by_size = cache_mcw1(tmp / "by-size", src, raw, weight, verify_digests=False)[0]
+    adopted = export_mcw1(tmp, monkeypatch, TWO_BAND, "--cached-units", by_size, out="adopted-by-size")[1]
+    assert unit_of(adopted) == raw
+
+
 def test_mcw1_cached_identity_binds_its_recipe_and_its_wire_both_ways():
     from tessera import cached_unit
     from tessera.mcw1 import encode_mcw1
