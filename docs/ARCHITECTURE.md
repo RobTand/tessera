@@ -10952,7 +10952,7 @@ After the minor-6 fixture field, minor 11 writes a Boolean and an optional
 minor-11 header without a reach record, or with a refused source, is
 refused. `container.SCHEMA_MINORS_READ` is 0 to 11, and
 `container.SHARED_ALPHABET_SCHEMA_MINORS` is (9, 10, 11). A Gaussian unit
-writes no source and keeps minor 7, 9 or 10 and its bytes. So every
+writes no source and keeps minor 7, 8, 9 or 10 and its bytes. So every
 existing artifact and every Gaussian winner under an automatic policy is
 byte-identical to the earlier encoder. `strip_shared_alphabet` and
 `hydrate_shared_alphabet` stay exact inverses at minor 11.
