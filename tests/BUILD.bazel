@@ -6706,6 +6706,7 @@ ts_py_library(
         "//src/tessera:__init__",
         "//src/tessera:cached_unit",
         "//src/tessera:container",
+        "//src/tessera:embedding_export",
         "//src/tessera:errors",
         "//src/tessera:export_serving",
         "//src/tessera:fused",

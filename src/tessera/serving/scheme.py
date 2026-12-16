@@ -1419,7 +1419,11 @@ def _parse_container(blob: bytes, declared: Mapping, target: str, device="cpu",
 
     members = _declared_members(blob, declared, target, expect_bytes)
     source = declared.get("source_target")
-    expected = _dense_unit_ids(source, declared["roles"]) if source is not None else None
+    # A vocabulary's one embed_tokens role is the unit of its own weight, whatever its owner is named
+    # (a dotless ``embed`` has no fused leaf for the dense inverse to read).
+    vocab = declared.get("structure") in (STRUCTURE_EMBEDDING, STRUCTURE_TIED_VOCAB)
+    expected = (None if source is None else {"embed_tokens": source + ".weight"} if vocab
+                else _dense_unit_ids(source, declared["roles"]))
     parsed = []
     for index, (member, member_q256) in enumerate(zip(members, declared["role_q256"])):
         if compact:

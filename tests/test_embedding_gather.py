@@ -594,15 +594,26 @@ DOTLESS_MAPPERS = {
     ("prefix", None), ("weight_suffix", r"embed\.wire_bytes to \['model\.embed\.wire_bytes'\]"),
     ("drop", r"embed\.weight to \[\]"), ("malformed", r"embed_tokens\.w'"),
 ])
-def test_a_dotless_embedding_gather_target_is_mapped_by_its_weight_and_its_wire(resident_config, paired_wire, rule,
-                                                                               needle):
+def test_a_dotless_embedding_gather_target_is_mapped_by_its_weight_and_its_wire(tmp_path, resident_config,
+                                                                               paired_wire, rule, needle):
     """tessera#3175: ``embed`` is mapped as ``embed.weight``, and the loader must deliver ``embed.wire_bytes`` to
     the same module, so a prefix rule serves the gather end to end and a weight-only suffix rule (Codex R1
-    P1), a dropped or a malformed weight is refused before a parameter exists."""
-    wire, config = paired_wire
+    P1), a dropped or a malformed weight is refused before a parameter exists. The wire's unit is
+    ``embed.weight``, so its one ``embed_tokens`` role is read against the owner's own weight."""
+    from tessera import embedding_export
+
+    weight = torch.randn(96, 64, generator=torch.Generator().manual_seed(1337)).bfloat16()
+    (tmp_path / "source").mkdir()
+    save_file({KEY: weight, "lm_head.weight": weight.flip([0])}, tmp_path / "source" / "model.safetensors")
+    fields = dict(architectures=["Qwen3ForCausalLM"], hidden_size=64, vocab_size=96, tie_word_embeddings=False)
+    plan = embedding_export.plan_embedding(tmp_path / "source", {"model.safetensors": [KEY, "lm_head.weight"]},
+                                           fields, {"grid": "E4M3", "q256": 960}, 2)
+    wire, scheme, _record, _twin = embedding_export.encode_embedding(
+        weight, replace(plan, weight_name="embed.weight", owner="embed"), verify=False, fit_tp=2, stock_twin=False)
+    _, config = paired_wire
     config = json.loads(json.dumps(config))
     group, = config["config_groups"].values()
-    group["targets"] = ["embed"]
+    group.update(targets=["embed"], scheme=scheme)
     dispatch = resident_config.from_config(config)
 
     class Mapper:  # one name in, at most one out; None drops it
