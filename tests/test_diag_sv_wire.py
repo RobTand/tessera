@@ -30,7 +30,8 @@ ROWS, COLS = 8, 64
 SV = PlaneKind.DIAG_SV
 
 
-def _encode(kind, grid=E4M3_GRID, *, fitted=False, rotation=RotationState.NONE, alignment=1):
+def _encode(kind, grid=E4M3_GRID, *, fitted=False, rotation=RotationState.NONE, alignment=1,
+            window_source="gaussian"):
     weights = torch.randn(ROWS, COLS, generator=torch.Generator().manual_seed(14))
     rate = 2 if grid is E2M1_GRID else 4
     recipe = wire_recipe(grid, rate * 256)
@@ -39,7 +40,7 @@ def _encode(kind, grid=E4M3_GRID, *, fitted=False, rotation=RotationState.NONE, 
                        window_bits=recipe.window_bits if channel else 8,
                        channel_sigma=recipe.channel_sigma if channel else None,
                        scale_plane=kind, scale_refit=0, completion=0,
-                       with_diagonals=fitted, rotation=rotation)
+                       with_diagonals=fitted, rotation=rotation, window_source=window_source)
     return unit, build_unit_artifact(unit, "w", grid, rate * 256, None, fixture_id=None,
                                      alignment_bytes=alignment)[2]
 
@@ -87,6 +88,21 @@ def test_channel_inline_and_shared(grid):
     assert manifest.encoder_profile_id == parse(blob).manifest.encoder_profile_id
     inline = hydrate_shared_alphabet(changed, {key: table}, window_table_bytes)
     assert inline == out and torch.equal(_decode(inline), _decode(out))
+
+
+def test_channel_minor_11_inline_and_shared():
+    """https://github.com/RobTand/tessera/issues/3178: a Student-t unit names its source at
+    minor 11, and its row words read and rewrite in place there, inline and shared."""
+    unit, blob = _encode(ScalePlaneKind.CHANNEL, window_source="student_t5")
+    out, new = _check_scaling(blob, unit.scale_rows)
+    stripped, key, table = strip_shared_alphabet(blob)
+    for wire in (blob, out, stripped):
+        head = parse_head(wire)
+        assert (head.schema_minor, head.manifest.reach.window_source) == (11, "student_t5")
+    assert torch.equal(read_wire_diag_sv(stripped), unit.scale_rows)
+    changed = rewrite_wire_diag_sv(stripped, new)
+    assert len(changed) == len(stripped) and parse_head(changed).schema_minor == 11
+    assert hydrate_shared_alphabet(changed, {key: table}, window_table_bytes) == out
 
 
 def test_channel_release_allows_only_identical_row_words():

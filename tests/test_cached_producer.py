@@ -1973,7 +1973,7 @@ def test_every_served_window_recipe_is_held_to_its_identity_table(grid, q256, op
     if student:
         wire = encode_linear(w, name="dense.weight", window_source="student_t5", **wire_opts).blob
         # The pre-fix line: a Student-t wire was accepted under an identity that names no source.
-        with pytest.raises(ValueError, match="ALPHABET table differs"):
+        with pytest.raises(ValueError, match="from the recipe's window source"):
             api.make_unit_record(wire, plain, filename="unit.tessera")
         for source in ("student_t5", "auto_student_t5"):
             api.make_unit_record(wire, api.encoding_input_identity(w, "dense", window_source=source, **opts),
@@ -2007,7 +2007,7 @@ def test_a_cached_wire_inline_or_shared_carries_the_table_its_identity_names():
                       "blob_bytes": len(blob), "identity": identity}
             for check in (lambda: api.make_unit_record(blob, identity, filename="unit.tessera"),
                           lambda: api.verify_cached_unit(blob, forged, identity)):
-                with pytest.raises(ValueError, match="ALPHABET table differs"):
+                with pytest.raises(ValueError, match="from the recipe's window source"):
                     check()
     # A unit cached under one source is not reused under another.
     for cached, requested in (("gaussian", "student_t5"), ("gaussian", "auto_student_t5"),
@@ -2016,6 +2016,45 @@ def test_a_cached_wire_inline_or_shared_carries_the_table_its_identity_names():
         record = api.make_unit_record(blob, identities[cached], filename="unit.tessera")
         with pytest.raises(ValueError, match="recipe identity mismatch"):
             api.verify_cached_unit(blob, record, identities[requested])
+
+
+def test_a_cached_wire_table_is_held_to_the_source_its_own_tag_names():
+    """https://github.com/RobTand/tessera/issues/3178: the ALPHABET digest is pinned to the
+    concrete source the wire names, not to any candidate of the requested policy.  Each
+    forgery is self-consistent (its profile id is recomputed for its tag), so under
+    ``auto_student_t5`` only the table check can refuse it, inline or shared."""
+    from tessera.manifest import ReachParams
+    from tessera.unit_artifact import encoder_profile_id
+
+    api, exporter = _api(), _exporter()
+    w = torch.randn(16, 32, generator=torch.Generator().manual_seed(3178))
+    opts = dict(grid=E4M3_GRID, q256=1024, scale_refit=0)
+    wires = {s: encode_linear(w, name="dense.weight", window_source=s, **opts).blob for s in ("gaussian", "student_t5")}
+
+    def tagged(blob, source):
+        art = container.parse(blob)
+        m, tag = art.manifest, None if source == "gaussian" else source
+        reach = m.reach or ReachParams()
+        fields = (reach.window_seed, reach.window_sigma, reach.channel_sigma)
+        record = ReachParams(*fields, window_source=tag)
+        profile = encoder_profile_id(None, m.rates, E4M3_GRID, m.span, m.scale_plane.kind, m.body, m.window_bits,
+                                     *fields, window_source=tag)
+        return container.serialize(replace(m, reach=None if record == ReachParams() else record,
+                                           encoder_profile_id=profile), bytes(art.plane_region))
+
+    # Positive control: re-tagging an honest wire with its own source rebuilds its bytes.
+    assert all(tagged(blob, source) == blob for source, blob in wires.items())
+    forged = {"student_t5": tagged(wires["gaussian"], "student_t5"), "gaussian": tagged(wires["student_t5"], "gaussian")}
+    tables = {}
+    for tag, blob in forged.items():
+        for form in (blob, exporter.stored_unit(blob, api.BodyKind.WINDOW, tables)):
+            for source in ("gaussian", "student_t5", "auto_student_t5"):
+                identity = api.encoding_input_identity(w, "dense", window_source=source, **opts)
+                if tag == source:
+                    api.make_unit_record(wires[tag], identity, filename="unit.tessera")
+                which = "ALPHABET table" if source in (tag, "auto_student_t5") else "window_source"
+                with pytest.raises(ValueError, match=f"wire {which} differs from the recipe's window source"):
+                    api.make_unit_record(form, identity, filename="unit.tessera")
 
 
 def test_window_source_threshold_binds_dense_and_projected_identity():

@@ -1077,6 +1077,14 @@ def test_window_source_reaches_the_wire_the_dense_cache_and_the_part_identity(tm
     # The screen holds the Gaussian rows to the Gaussian table; the heavy rows' objective kept Student-t.
     assert kept == {0: "gaussian", 1: "student_t5"}
     assert set(checkpoint_tables(whole)) == set(sources)
+    # Refs #3178: only the Student-t unit names its source (minor 11), and the checkpoint
+    # declares the highest minor an auto policy can write.
+    from tessera.container import parse_head
+
+    heads = {layer: parse_head(unit(whole, name)) for layer, name in names.items()}
+    assert {layer: (head.schema_minor, getattr(head.manifest.reach, "window_source", None))
+            for layer, head in heads.items()} == {0: (7, None), 1: (11, "student_t5")}
+    assert _read(whole / "config.json")["quantization_config"]["schema_minor"] == 11
     assert all(tuple(read_unit_artifact(unit(whole, name)).shape) == (128, 128) for name in names.values())
 
     bundle = tmp_path / "dense"
@@ -1112,12 +1120,18 @@ def test_window_source_reaches_the_wire_the_dense_cache_and_the_part_identity(tm
         run(parts[index, source], "--partition", f"{index}/2", *image, "--window-source", source)
     options = {key: _read(path / export_serving.WIRE_MANIFEST_NAME)["export_partition"]["identity"]["options"]
                for key, path in parts.items()}
+    # Part 0 holds only the Gaussian layer and still declares 11, so the auto parts merge.
+    assert {key: _read(path / "tessera_part_config.json")["quantization_config"]["schema_minor"]
+            for key, path in parts.items()} == {(0, "gaussian"): 9, (1, "gaussian"): 9,
+                                                (0, "auto_student_t5"): 11, (1, "auto_student_t5"): 11}
     assert "window_source" not in options[0, "gaussian"]
     assert options[1, "auto_student_t5"].pop("window_source") == "auto_student_t5"
     assert options[1, "auto_student_t5"] == options[1, "gaussian"] == options[0, "gaussian"]
     merge_serving_parts([parts[0, "gaussian"], parts[1, "gaussian"]], tmp_path / "merged", src)
     merge_serving_parts([parts[0, "auto_student_t5"], parts[1, "auto_student_t5"]], tmp_path / "merged-auto", src)
     assert _read(tmp_path / "merged-auto" / export_serving.WIRE_MANIFEST_NAME)["window_source"] == "auto_student_t5"
+    assert [_read(tmp_path / merged / "config.json")["quantization_config"]["schema_minor"]
+            for merged in ("merged", "merged-auto")] == [9, 11]
     assert checkpoint_tables(tmp_path / "merged-auto") == checkpoint_tables(whole)
     assert same_tensors(tmp_path / "merged-auto", wires)
     with pytest.raises(ValueError, match="serving partition identity mismatch"):

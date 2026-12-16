@@ -53,7 +53,90 @@ def test_strip_then_hydrate_is_the_identity_and_moves_exactly_the_table():
     assert two.shared_alphabet_sha256.hex() == key and one.shared_alphabet_sha256 is None
     assert [t.exact_bytes for t in one.terminals] == [t.exact_bytes + len(table) for t in two.terminals]
     assert two.plane(PlaneKind.ALPHABET).element_count == 0
-    assert SCHEMA_MINORS_READ == tuple(range(SCALE_GRID_SCHEMA_MINOR + 1))
+    from tessera.container import WINDOW_SOURCE_SCHEMA_MINOR
+
+    assert SCHEMA_MINORS_READ == tuple(range(WINDOW_SOURCE_SCHEMA_MINOR + 1))
+
+
+def _sourced(layout=PlaneLayout.LADDER, source="student_t5") -> bytes:
+    """``_window`` whose reach record names a non-Gaussian table: a minor-11 unit."""
+    from tessera.manifest import ReachParams
+
+    manifest, region, _ = make_artifact(layout=layout)
+    return serialize(dataclasses.replace(manifest, body=BodyKind.WINDOW, window_bits=4,
+                                         reach=ReachParams(window_sigma=1.0, window_source=source)), region)
+
+
+def test_minor_11_names_the_table_source_inline_and_shared():
+    """https://github.com/RobTand/tessera/issues/3178: a non-Gaussian table's source rides the
+    reach record at minor 11, inline and shared, and strip and hydrate stay exact inverses."""
+    from tessera.container import SHARED_ALPHABET_SCHEMA_MINORS, WINDOW_SOURCE_SCHEMA_MINOR, parse_head
+
+    assert WINDOW_SOURCE_SCHEMA_MINOR == 11
+    assert SHARED_ALPHABET_SCHEMA_MINORS == (
+        SHARED_ALPHABET_SCHEMA_MINOR, SCALE_GRID_SCHEMA_MINOR, WINDOW_SOURCE_SCHEMA_MINOR)
+    v1 = _sourced()
+    v2, key, table = strip_shared_alphabet(v1)
+    for blob in (v1, v2):
+        head = parse_head(blob)
+        assert blob[10] == head.schema_minor == head.manifest.schema_minor == WINDOW_SOURCE_SCHEMA_MINOR
+        assert head.manifest.reach.window_source == "student_t5"
+    assert parse(v2).manifest.shared_alphabet_sha256.hex() == key
+    assert hydrate_shared_alphabet(v2, {key: table}, _one_byte_codes) == v1
+    assert len(v1) - len(v2) == len(table) - (_manifest_bytes(v2) - _manifest_bytes(v1))
+
+
+def test_minor_11_refuses_what_it_cannot_mean():
+    """Refs #3178: minor 11 is written only for a canonical non-Gaussian source, over a
+    WINDOW body with a sigma in the LADDER layout; every lower minor refuses it, minor 12
+    does not exist, and a minor-5 record still reads without a source."""
+    from tessera.canonical import Writer
+    from tessera.container import WINDOW_SOURCE_SCHEMA_MINOR
+    from tessera.manifest import ReachParams
+
+    manifest = parse(_sourced()).manifest
+    raw = manifest.encode()
+    assert Manifest.decode(raw, WINDOW_SOURCE_SCHEMA_MINOR) == manifest
+    for minor in range(WINDOW_SOURCE_SCHEMA_MINOR):
+        with pytest.raises(ManifestError):
+            manifest.encode(minor)
+    for call in (lambda: manifest.encode(12), lambda: Manifest.decode(raw, 12)):
+        with pytest.raises(ManifestError, match="unsupported schema minor 12"):
+            call()
+    sigma_only = dataclasses.replace(manifest, reach=ReachParams(window_sigma=1.0))
+    assert Manifest.decode(sigma_only.encode(), sigma_only.schema_minor).reach.window_source is None
+    for plain in (sigma_only, parse(_window()).manifest):
+        with pytest.raises(ManifestError, match="window_source"):
+            plain.encode(WINDOW_SOURCE_SCHEMA_MINOR)
+    tail = Writer().text("student_t5").bytes
+    assert raw.endswith(tail)
+    for text in ("gaussian", "student_t:5", "auto_student_t5"):
+        with pytest.raises(ManifestError, match="window_source"):
+            Manifest.decode(raw[:-len(tail)] + Writer().text(text).bytes, WINDOW_SOURCE_SCHEMA_MINOR)
+    untagged = parse(_window()).manifest.encode() + Writer().bool(False).bool(False).bytes + tail
+    with pytest.raises(ManifestError, match="reach"):
+        Manifest.decode(untagged, WINDOW_SOURCE_SCHEMA_MINOR)
+    for bad in (dict(reach=ReachParams(window_source="student_t5")), dict(body=BodyKind.TCQ, window_bits=0)):
+        with pytest.raises(ManifestError, match="window_source"):
+            dataclasses.replace(manifest, **bad)
+    with pytest.raises(ManifestError, match="window_source.*LADDER"):
+        _sourced(PlaneLayout.LEGACY)
+
+
+def test_a_window_source_record_is_canonical_and_non_gaussian():
+    """Refs #3178: ``ReachParams.window_source`` is one concrete non-Gaussian table in its
+    canonical spelling, or absent; the minor-5 record bytes never carry it."""
+    from tessera.canonical import Writer
+    from tessera.manifest import ReachParams
+
+    assert ReachParams(window_source="student_t:3").window_source == "student_t:3"
+    for bad in ("gaussian", "student_t:5", "auto_student_t5", "auto:gaussian,laplace", "cauchy", 5, b"laplace"):
+        with pytest.raises(ManifestError, match="window_source"):
+            ReachParams(window_source=bad)
+    plain, tagged = Writer(), Writer()
+    ReachParams(window_seed=3).encode(plain)
+    ReachParams(window_seed=3, window_source="laplace").encode(tagged)
+    assert plain.bytes == tagged.bytes
 
 
 def test_a_minor_9_blob_verifies_its_own_bytes_without_its_table():
