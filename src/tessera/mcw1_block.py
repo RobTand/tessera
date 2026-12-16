@@ -28,7 +28,7 @@ def mcw1_root(code: int) -> tuple[int, ...]:
     return tuple(-1 if s >> t & 1 else 1 for t in range(7)) + (-1 if s.bit_count() & 1 else 1,)
 
 
-MCW1_ROOTS2 = torch.tensor([mcw1_root(code) for code in range(MCW1_ROOT_COUNT)], dtype=torch.int32)
+MCW1_ROOTS2 = torch.tensor([mcw1_root(code) for code in range(MCW1_ROOT_COUNT)], dtype=torch.int32, device="cpu")
 
 
 def mcw1_synth(L: torch.Tensor, k: int) -> tuple[torch.Tensor, int]:

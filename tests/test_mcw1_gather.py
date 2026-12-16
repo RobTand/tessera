@@ -695,6 +695,48 @@ def test_mcw1_r1_safety_validation_overlap_neg_and_out_op():
     assert int(n_tot[0, 0].item()) == -2080
 
 
+def test_mcw1_import_under_meta_device_keeps_root_table_on_cpu():
+    """Fresh import inside ``torch.device('meta')`` leaves ``MCW1_ROOTS2`` on CPU for subsequent gathers."""
+    import os
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    gather_path = Path(mg.__file__).resolve()
+    src_dir = str(gather_path.parents[1])
+    code = (
+        "import sys\n"
+        "from pathlib import Path\n"
+        "import torch\n"
+        "with torch.device('meta'):\n"
+        "    import tessera.mcw1_gather as mg\n"
+        "    import tessera.mcw1_block as mb\n"
+        "assert Path(mg.__file__).resolve() == Path(sys.argv[1]), mg.__file__\n"
+        "scales = torch.tensor([1.0], dtype=torch.float16)\n"
+        "labels = torch.zeros(mg.mcw1_row_stride(8, 2) + mg.MCW1_GUARD_BYTES, dtype=torch.uint8)\n"
+        "hdr = torch.tensor([0, 2], dtype=torch.int32)\n"
+        "blob = torch.tensor([1, 0, 0, 0, 0, 0, 0, 0] + [0] * mg.MCW1_GUARD_BYTES, dtype=torch.uint8)\n"
+        "got = mg.mcw1_gather(\n"
+        "    torch.tensor([0], dtype=torch.int64), scales, labels, cols=8, k=2, kind=1, hdr=hdr, blob=blob,\n"
+        ")\n"
+        "want = torch.tensor([[2.0, 2.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]], dtype=torch.bfloat16)\n"
+        "assert torch.equal(got.view(torch.uint16), want.view(torch.uint16)), got\n"
+        "assert mg.mcw1_root_table() is mb.MCW1_ROOTS2\n"
+        "assert mb.MCW1_ROOTS2.device == torch.device('cpu'), mb.MCW1_ROOTS2.device\n"
+    )
+    py_path = os.pathsep.join([src_dir, *(p for p in sys.path if p)])
+    env = {**os.environ, "PYTHONPATH": py_path, "PYTHONDONTWRITEBYTECODE": "1"}
+    proc = subprocess.run(
+        [sys.executable, "-c", code, str(gather_path)],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert proc.returncode == 0, f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
+
+
 def test_mcw1_gpu_r1_native_safety_guards():
     dev = _cuda_supported_or_skip()
     ext = mg.mcw1_gather_extension(dev)
