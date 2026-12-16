@@ -1094,6 +1094,26 @@ ts_py_library(
 )
 
 ts_py_library(
+    name = "mcw1_gather",
+    srcs = [
+        "mcw1_gather.py",
+    ],
+    data = [
+        "serving/csrc/mcw1_block.cuh",
+        "serving/csrc/mcw1_gather.cu",
+        "serving/csrc/rdna_wmma.cuh",
+    ],
+    deps = [
+        ":__init__",
+        ":errors",
+        ":load_built",
+        ":serving/__init__",
+        ":serving/backend",
+        ":serving/ext",
+    ],
+)
+
+ts_py_library(
     name = "metadata",
     srcs = [
         "metadata.py",
