@@ -581,19 +581,21 @@ def test_mcw1_r1_safety_validation_overlap_neg_and_out_op():
             ids1, fx["scales"], fx["labels"], cols=64, k=7, kind=1,
             hdr=fx["hdr"], blob=fx["blob"], out=alias_out,
         )
-    # Lazy-negated views on scales, hdr, and out refused
+    # Lazy-negated views (torch._neg_view sets is_neg() without copying) on scales, hdr, and out refused
+    neg_scales = torch._neg_view(fx["scales"])
+    neg_hdr = torch._neg_view(fx["hdr"])
+    neg_out = torch._neg_view(torch.empty((1, 64), dtype=torch.bfloat16))
+    assert neg_scales.is_neg() and neg_hdr.is_neg() and neg_out.is_neg()
     with pytest.raises(mg.GrammarError, match="negative"):
         mg.mcw1_gather(
-            ids1, -fx["scales"], fx["labels"], cols=64, k=7, kind=1,
+            ids1, neg_scales, fx["labels"], cols=64, k=7, kind=1,
             hdr=fx["hdr"], blob=fx["blob"],
         )
     with pytest.raises(mg.GrammarError, match="negative"):
         mg.mcw1_gather(
             ids1, fx["scales"], fx["labels"], cols=64, k=7, kind=1,
-            hdr=-fx["hdr"], blob=fx["blob"],
+            hdr=neg_hdr, blob=fx["blob"],
         )
-    neg_out = -torch.empty((1, 64), dtype=torch.bfloat16)
-    assert neg_out.is_neg()
     with pytest.raises(mg.GrammarError, match="negative"):
         mg.mcw1_gather(
             ids1, fx["scales"], fx["labels"], cols=64, k=7, kind=1,
@@ -643,14 +645,19 @@ def test_mcw1_gpu_r1_native_safety_guards():
     alias_d = labels_d[: 64 * 2].view(torch.bfloat16).view(1, 64)
     with pytest.raises(RuntimeError, match="overlap"):
         ext.gather_bf16(ids_d[:1], scales_d, labels_d, hdr_d, blob_d, 4, 64, 7, 7, 0, 0, 1, alias_d)
+    neg_scales_d = torch._neg_view(scales_d)
+    neg_hdr_d = torch._neg_view(hdr_d)
+    neg_out_d = torch._neg_view(out_d)
+    neg_labs_d = torch._neg_view(torch.tensor([1, 2], dtype=torch.int64, device=dev))
+    assert neg_scales_d.is_neg() and neg_hdr_d.is_neg() and neg_out_d.is_neg() and neg_labs_d.is_neg()
     with pytest.raises(RuntimeError, match="neg"):
-        ext.gather_bf16(ids_d, -scales_d, labels_d, hdr_d, blob_d, 4, 64, 7, 7, 0, 0, 1, out_d)
+        ext.gather_bf16(ids_d, neg_scales_d, labels_d, hdr_d, blob_d, 4, 64, 7, 7, 0, 0, 1, out_d)
     with pytest.raises(RuntimeError, match="neg"):
-        ext.gather_bf16(ids_d, scales_d, labels_d, -hdr_d, blob_d, 4, 64, 7, 7, 0, 0, 1, out_d)
+        ext.gather_bf16(ids_d, scales_d, labels_d, neg_hdr_d, blob_d, 4, 64, 7, 7, 0, 0, 1, out_d)
     with pytest.raises(RuntimeError, match="neg"):
-        ext.gather_bf16(ids_d, scales_d, labels_d, hdr_d, blob_d, 4, 64, 7, 7, 0, 0, 1, -out_d)
+        ext.gather_bf16(ids_d, scales_d, labels_d, hdr_d, blob_d, 4, 64, 7, 7, 0, 0, 1, neg_out_d)
     with pytest.raises(RuntimeError, match="neg"):
-        ext.decode_labels_i32(-torch.tensor([1, 2], dtype=torch.int64, device=dev), 7, False)
+        ext.decode_labels_i32(neg_labs_d, 7, False)
 
     # P0 #3: native rejects signed int64 overflow on cold_label_offset = INT64_MAX - 3
     with pytest.raises(RuntimeError, match="overflow"):
