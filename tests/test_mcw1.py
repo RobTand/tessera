@@ -29,6 +29,13 @@ def mc(torch):
     return mcw1
 
 
+@pytest.fixture(scope="module")
+def block(torch):
+    from tessera import mcw1_block
+
+    return mcw1_block
+
+
 # ---------------------------------------------------------------------------------------------- oracle
 def ref_synth(L, k):
     m = k >> 1
@@ -237,11 +244,11 @@ def lattice_weight(torch, gen, N, D, spans, scale=0.25):
 
 # ---------------------------------------------------------------------------------------------- block codec
 @pytest.mark.parametrize("k", range(1, 9))
-def test_block_codec_matches_oracle_and_round_trips(mc, torch, k):
+def test_block_codec_matches_oracle_and_round_trips(mc, block, torch, k):
     gen = torch.Generator().manual_seed(1000 + k)
     labels = torch.arange(1 << 4 * k) if k <= 4 else torch.randint(0, 1 << 4 * k, (4096,), generator=gen)
-    S, B = mc.mcw1_synth(labels, k)
-    assert torch.equal(mc.mcw1_residual(S, B), mc.mcw1_residual_ref(S, B))
+    S, B = block.mcw1_synth(labels, k)
+    assert torch.equal(block.mcw1_residual(S, B), block.mcw1_residual_ref(S, B))
     n = mc.mcw1_decode_labels(labels, k)
     assert torch.equal(n, mc.mcw1_decode_labels(labels, k, normative=True))
     for L, row in zip(labels.tolist(), n.tolist()):
@@ -460,11 +467,26 @@ def test_slices_decode_like_the_full_unit_and_price_their_tensors(mc, torch):
     assert wire.mcw1_slice_resident_bytes(flat, 2, 5) == 2 * 3 + t.labels.numel() and t.hdr is None
 
 
+def test_gather_takes_the_wire_rules_and_the_block_codec(mc, torch):
+    """``mcw1_gather`` keeps no copy of a byte formula, a constant, the root table or the codec."""
+    from tessera import mcw1_gather as g
+
+    assert g.mcw1_root_table() is mc.MCW1_ROOTS2
+    assert (g.MCW1_GUARD_BYTES, g.MCW1_TILE_BLOCKS, g.MCW1_K_MIN, g.MCW1_K_MAX) == (
+        wire.MCW1_GUARD_BYTES, wire.MCW1_TILE_BLOCKS, wire.MCW1_K_MIN, wire.MCW1_K_MAX)
+    for cols in (8, 2048, 2056, 5120):
+        assert g.mcw1_ntiles(cols) == wire.mcw1_ntile(cols)
+        assert [g.mcw1_row_stride(cols, k) for k in range(1, 9)] == [wire.mcw1_row_stride(cols, k) for k in range(1, 9)]
+    labels = torch.arange(1 << 12)
+    for normative in (False, True):
+        assert torch.equal(g.mcw1_decode_labels_cpu(labels, 3, normative=normative),
+                           mc.mcw1_decode_labels(labels, 3, normative=normative))
+
+
 def test_tensors_feed_the_merged_gather_bit_exactly(mc, torch):
     """``mcw1_to_tensors`` planes go unchanged into ``mcw1_gather`` (CPU route) and ``validate_mcw1_planes``."""
     from tessera import mcw1_gather as g
 
-    assert torch.equal(mc.MCW1_ROOTS2, g.mcw1_root_table())
     gen = torch.Generator().manual_seed(31)
     weight = torch.randn(6, 5120, generator=gen) * torch.exp(0.5 * torch.randn(6, 5120, generator=gen))
     weight[3] = 0  # an all-zero row: scale +0.0 (A4)

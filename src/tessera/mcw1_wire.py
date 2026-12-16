@@ -1,8 +1,9 @@
 """MCW1 v1.4: the E8-ModCarry row-gather container (Council-Fable ``WIRE.md`` v1.4).
 
-Standard library only. This module owns the byte formulas, the 256-byte header,
-the fail-closed parser, the packer and the ``O(1)`` row slicer.
-``tessera.mcw1`` owns the E8 codec. Integers are little-endian. Each plane
+Standard library only. This module owns the 256-byte header, the plane layout,
+the fail-closed parser, the packer and the ``O(1)`` row slicer. The row byte
+formulas and the row rules are ``tessera.mcw1_rules``, which the row gather
+shares. ``tessera.mcw1`` owns the E8 codec. Integers are little-endian. Each plane
 starts on a 256-byte boundary, and the bytes between planes are zero::
 
     header        256 B             magic, version 1.4, flags, N, D, k, kind, had = 0,
@@ -25,39 +26,35 @@ import struct
 from dataclasses import dataclass, fields
 
 from .errors import SchemaError
+from .mcw1_rules import (  # the shared byte rules; the other modules read them here
+    MCW1_BLOCK_ELEMS,
+    MCW1_ESCAPE_CODE,
+    MCW1_GUARD_BYTES,
+    MCW1_K_MAX,
+    MCW1_K_MIN,
+    MCW1_ROOT_COUNT,
+    MCW1_TILE_BLOCKS,
+    check_rows,
+    mcw1_ntile,
+    mcw1_row_stride,
+)
 
 MCW1_MAGIC = b"MCW1"
 MCW1_VERSION_MAJOR = 1
 MCW1_VERSION_MINOR = 4
 MCW1_HEADER_BYTES = 256
 MCW1_PLANE_ALIGN = 256
-MCW1_GUARD_BYTES = 16
-MCW1_TILE_BLOCKS = 256
-MCW1_BLOCK_ELEMS = 8
-MCW1_K_MIN = 1
-MCW1_K_MAX = 8
 MCW1_N_ABS_MAX = 8191
-MCW1_ROOT_COUNT = 240
-MCW1_ESCAPE_CODE = 255
 MCW1_FLAG_OFFSET_U64 = 1 << 1  # reserved for u64 tile headers; v1.4 refuses it
 MCW1_FLAG_TWO_BAND = 1 << 2  # bit 0 is reserved (WIRE A2)
 MCW1_MAX_CARRY_WORDS = 0xFFFFFFFF
 
 # magic .. row_stride_hot (0..32), the 2-band block (32..48), nine u64 (48..120), row_stride_cold.
 _HEADER = struct.Struct("<4sHHIIIBBBBII" "IBBHQ" "9Q" "I")
-_LEGAL_CODES = bytes(range(MCW1_ROOT_COUNT)) + bytes([MCW1_ESCAPE_CODE])
 
 
 def mcw1_align256(n: int) -> int:
     return -(-n // MCW1_PLANE_ALIGN) * MCW1_PLANE_ALIGN
-
-
-def mcw1_ntile(D: int) -> int:
-    return -(-(D // MCW1_BLOCK_ELEMS) // MCW1_TILE_BLOCKS)
-
-
-def mcw1_row_stride(D: int, k: int) -> int:
-    return 4 * -(-(D * k) // 64)
 
 
 @dataclass(frozen=True)
@@ -252,30 +249,6 @@ def _word(tile_headers, index: int) -> int:
     return int.from_bytes(tile_headers[4 * index:4 * index + 4], "little")
 
 
-def _check_segment(seg, nbt: int, where: str) -> None:
-    """One carried tile: mask words, codes, 8-byte escape records, zero pad (``WIRE.md`` 3.2, A1)."""
-    words = -(-nbt // 32)
-    mask = int.from_bytes(seg[:4 * words], "little")
-    if len(seg) < 4 * words or mask >> nbt:
-        raise SchemaError(f"MCW1 {where}: the carry mask is short or sets a bit above block {nbt - 1}")
-    m = mask.bit_count()
-    if m == 0:
-        raise SchemaError(f"MCW1 {where}: a nonempty segment has no carry (an empty tile has 0 bytes)")
-    codes = bytes(seg[4 * words:4 * words + m])
-    if len(codes) < m or codes.translate(None, _LEGAL_CODES):
-        raise SchemaError(f"MCW1 {where}: the codes are short or use 240..254 (only 0..239 and 255 are legal)")
-    escapes = codes.count(MCW1_ESCAPE_CODE)
-    end = 4 * words + m + 8 * escapes
-    if len(seg) != 4 * -(-end // 4) or any(seg[end:]):
-        raise SchemaError(f"MCW1 {where}: the segment has {len(seg)} bytes; {m} carries with {escapes} escapes "
-                          f"need {4 * -(-end // 4)}, zero-padded")
-    for r in range(escapes):
-        c2 = struct.unpack_from("8b", seg, 4 * words + m + 8 * r)
-        if len({v & 1 for v in c2}) != 1 or sum(c2) % 4 or sum(v * v for v in c2) <= 8:
-            raise SchemaError(f"MCW1 {where}: escape {r} is {c2}; it must be 2C for an E8 point C "
-                              f"that is neither zero nor a root")
-
-
 def parse_mcw1(data, *, validate_carries: bool = True) -> Mcw1Planes:
     """Parse a whole unit and refuse each byte that the layout does not allow."""
     p = _planes(data)
@@ -288,35 +261,12 @@ def parse_mcw1(data, *, validate_carries: bool = True) -> Mcw1Planes:
     for name, plane in (("labels", p.labels), ("carry_blob", p.carry_blob)):
         if len(plane) and any(plane[-MCW1_GUARD_BYTES:]):
             raise SchemaError(f"MCW1 {name} guard ({MCW1_GUARD_BYTES} bytes) is not zero")
-    scale_bits = struct.unpack_from(f"<{h.N}H", p.scales)
-    for row, bits in enumerate(scale_bits):
-        if bits & 0x8000 or (bits & 0x7C00) == 0x7C00:
-            raise SchemaError(f"MCW1 scale of row {row} has FP16 bits {bits:#06x}; a scale is finite with a clear "
-                              f"sign bit, so a zero coordinate decodes to +0.0 (WIRE.md A4)")
-    # +0.0 times a negative n is -0.0, so a +0.0 row must decode to n = 0: label 0 and no carry (WIRE.md A4).
-    zero_rows = [row for row, bits in enumerate(scale_bits) if not bits]
-    for row in zero_rows:
-        if any(p.labels[h.label_offset(row):h.label_offset(row + 1)]):
-            raise SchemaError(f"MCW1 row {row} has scale +0.0 and a nonzero label byte; a +0.0 scale is only for "
-                              f"an all-zero row (WIRE.md A4)")
-    if not h.kind:
-        return p
-    words = struct.unpack_from(f"<{h.N * h.ntile + 1}I", p.tile_headers)
-    if words[0] != 0 or 4 * words[-1] != h.carry_payload_bytes:
+    words = struct.unpack_from(f"<{h.N * h.ntile + 1}I", p.tile_headers) if h.kind else ()
+    if words and (words[0] != 0 or 4 * words[-1] != h.carry_payload_bytes):
         raise SchemaError(f"MCW1 tile headers run {words[0]}..{words[-1]} words; they must run 0.."
                           f"{h.carry_payload_bytes // 4} (the carry payload)")
-    for row in zero_rows:
-        if words[row * h.ntile] != words[(row + 1) * h.ntile]:
-            raise SchemaError(f"MCW1 row {row} has scale +0.0 and a carry segment; a +0.0 scale is only for an "
-                              f"all-zero row (WIRE.md A4)")
-    nb = h.D // MCW1_BLOCK_ELEMS
-    for i, (a, b) in enumerate(zip(words, words[1:])):
-        if b < a:
-            raise SchemaError(f"MCW1 tile header {i + 1} is {b} words, below {a}; tile headers must not decrease")
-        if validate_carries and b > a:
-            t = i % h.ntile
-            _check_segment(p.carry_blob[4 * a:4 * b], min(MCW1_TILE_BLOCKS, nb - MCW1_TILE_BLOCKS * t),
-                           f"row {i // h.ntile} tile {t}")
+    check_rows(p.scales, p.labels, lambda row: (h.label_offset(row), h.label_offset(row + 1)), words,
+               p.carry_blob, h.D, validate_carries=validate_carries)
     return p
 
 
