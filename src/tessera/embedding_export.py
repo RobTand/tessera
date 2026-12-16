@@ -12,9 +12,11 @@ from .e2m1_scales import static_global_ratio
 from .arithmetic_models import validate_platform_token
 from .e4m3_operands import CUDA_PLUGIN_MIN_CAPABILITY, library_for
 from .embedding_layout import EmbeddingLayout
-from .metadata import module_activation_contract, requires_input_global_scale
-from .resident_pricing import (FUSED_RATE_MAX, is_rdna_pricing_backend, is_unified_memory_platform, pricing_backend,
-                               rdna_group_rates)
+from .metadata import TESSERA_MCW1, module_activation_contract, requires_input_global_scale
+from .mcw1_plan import mcw1_bands
+from .mcw1_wire import MCW1_BLOCK_ELEMS, mcw1_carry_payload_bytes, mcw1_slice_resident_bytes, parse_mcw1
+from .resident_pricing import (FUSED_RATE_MAX, is_rdna_pricing_backend, is_unified_memory_platform,
+                               mcw1_rank_resident_bytes, pricing_backend, rdna_group_rates)
 from .shared_alphabet import stored_unit
 from .structure import STRUCTURE_TIED_VOCAB, declared_tp_axis
 from .vocab_geometry import (VOCAB_OWNER as OWNER, embedding_owner, embedding_partition,
@@ -27,7 +29,7 @@ from .serving.dispatch_spec import e2m1_shape_reason, fused_dense_shape_reason
 from .serving.scheme import (STRUCTURE_EMBEDDING, _refuse_an_unreadable_rung, checked_activation_map,
                              dense_scale_groups, require_embedding_shape, validate_tessera_scheme)
 from .serving_parts import dense_resident_bytes_resident_mode, host_pinned_record
-from .serving_plan import family_for, is_passthrough_entry
+from .serving_plan import family_for, is_mcw1_entry, is_passthrough_entry, normalize_mcw1_entry
 from .unit_artifact import parse_unit_metadata, read_unit_artifact
 
 EMBEDDING_WEIGHT = "model.embed_tokens.weight"
@@ -60,6 +62,19 @@ class EmbeddingPlan:
     activation_operators: dict[str, str] | None = None
 
 
+@dataclass(frozen=True)
+class Mcw1EmbeddingPlan:
+    """An untied input vocabulary served as one MCW1 row-gather unit (``tessera.mcw1_plan``)."""
+
+    recipe: dict
+    rows: int
+    columns: int
+    weight_name: str = EMBEDDING_WEIGHT
+    owner: str = OWNER
+    structure: str = STRUCTURE_EMBEDDING
+    body = "MCW1"
+
+
 def _require_tied_serving(family, rows, columns, rates, backend):
     """Refuse a tied vocabulary that the selected platform's fused gather and projection cannot serve."""
     if is_rdna_pricing_backend(backend):
@@ -83,6 +98,9 @@ def plan_embedding(src, shards, config, spec, fit_tp, *, platform=None, weight_n
     text = config.get("text_config", config)
     ties = [scope["tie_word_embeddings"] for scope in (config, text) if "tie_word_embeddings" in scope]
     tied = any(v is True for v in ties)
+    if tied and is_mcw1_entry(spec):
+        raise ValueError(f"{weight_name}: an MCW1 body gathers input rows and cannot project a tied output head; "
+                         "it needs tie_word_embeddings explicitly false")
     if tied:
         if weight_name != EMBEDDING_WEIGHT:
             raise ValueError(f"{weight_name}: tied_vocab requires {EMBEDDING_WEIGHT}")
@@ -118,6 +136,13 @@ def plan_embedding(src, shards, config, spec, fit_tp, *, platform=None, weight_n
             if head_shape != shape:
                 raise ValueError(f"lm_head.weight shape {head_shape} must match vocabulary shape {shape}")
     rows, columns = shape
+    if is_mcw1_entry(spec):
+        recipe = normalize_mcw1_entry(spec, weight_name)
+        if columns % MCW1_BLOCK_ELEMS or recipe["split_row"] >= rows:
+            raise ValueError(f"{weight_name}: MCW1 needs whole {MCW1_BLOCK_ELEMS}-column blocks and split_row "
+                             f"below {rows} rows, got {columns} columns and split_row {recipe['split_row']}")
+        embedding_partition(rows, fit_tp, 0)
+        return Mcw1EmbeddingPlan(recipe, rows, columns, weight_name=weight_name, owner=owner)
     grid, q256 = grid_for_name(spec["grid"]), spec["q256"]
     recipe = served_recipe(grid, q256)
     require_embedding_shape(grid.name, rows, columns, weight_name)
@@ -189,6 +214,12 @@ def plan_embed_placements(src, shards, config, placements, fit_tp, *, platform=N
 
 
 def encode_embedding(weight, plan, *, verify, fit_tp, stock_twin, input_global_scale=None, shared_tables=None):
+    if isinstance(plan, Mcw1EmbeddingPlan):
+        from .mcw1 import encode_mcw1
+
+        scale = {key: plan.recipe[key] for key in ("target_bpw", "alpha") if key in plan.recipe}
+        raw = encode_mcw1(weight, kind=plan.recipe["kind"], **mcw1_bands(plan.recipe), **scale)
+        return pack_embedding(raw, plan, fit_tp=fit_tp, stock_twin=stock_twin)
     grid, q256, recipe = plan.grid, plan.q256, plan.recipe
     exported = encode_linear(weight.float(), grid=grid, q256=q256, name=plan.weight_name,
                              verify=verify, **_recipe_kwargs(recipe))
@@ -199,6 +230,9 @@ def encode_embedding(weight, plan, *, verify, fit_tp, stock_twin, input_global_s
 def pack_embedding(exported, plan, *, fit_tp, stock_twin, verify_decode=False, input_global_scale=None,
                    shared_tables=None):
     """Frame the original unit and price its packed rows for each rank."""
+    if isinstance(plan, Mcw1EmbeddingPlan):
+        return _pack_mcw1(exported if isinstance(exported, bytes) else exported.blob, plan, fit_tp=fit_tp,
+                          stock_twin=stock_twin, verify_decode=verify_decode)
     grid, q256, recipe = plan.grid, plan.q256, plan.recipe
     rows, columns = exported.rows, exported.columns
     role = "embed_tokens"
@@ -248,3 +282,47 @@ def pack_embedding(exported, plan, *, fit_tp, stock_twin, verify_decode=False, i
     decoded = read_unit_artifact(exported.blob) if stock_twin or verify_decode else None
     twin = decoded.to(torch.bfloat16) if stock_twin else None
     return torch.frombuffer(bytearray(blob), dtype=torch.uint8), scheme, record, twin
+
+
+def _pack_mcw1(raw, plan, *, fit_tp, stock_twin, verify_decode):
+    """Frame one MCW1 unit and price each rank's ``O(1)`` row slice from its own tile headers.
+
+    The price of each rank is read twice: from the written unit
+    (``mcw1_slice_resident_bytes``) and from the pricing leaf with the carry
+    payload the unit holds for those rows (``mcw1_rank_resident_bytes``). They
+    are one formula, so a disagreement is a defect and refuses the write.
+    """
+    recipe, rows, columns = plan.recipe, plan.rows, plan.columns
+    planes = parse_mcw1(raw, validate_carries=True)
+    header = planes.header
+    fields = dict(kind=header.kind, k_hot=header.k_hot, k_cold=header.k_cold, split_row=header.split_row)
+    if (header.N, header.D, *fields.values()) != (rows, columns, *(recipe[key] for key in fields)):
+        raise ValueError(f"{plan.weight_name}: the MCW1 unit is {header.N}x{header.D} {fields}; the plan needs "
+                         f"{rows}x{columns} {({key: recipe[key] for key in fields})}")
+    ranks = [embedding_partition(rows, fit_tp, rank)[1:] for rank in range(fit_tp)]
+    carry = [mcw1_carry_payload_bytes(planes, start, stop) for start, stop in ranks]
+    priced = mcw1_rank_resident_bytes(rows, columns, fit_tp, **fields,
+                                      carry_blob_bytes_by_rank=carry if header.kind else None)
+    written = [mcw1_slice_resident_bytes(planes, start, stop) for start, stop in ranks]
+    if priced != written:
+        raise ValueError(f"{plan.weight_name}: MCW1 priced {priced} B per rank and wrote {written} B")
+    role = "embed_tokens"
+    blob = pack_fused([(role, rows, raw)])
+    scale = {key: recipe[key] for key in ("target_bpw", "alpha") if key in recipe}
+    family = dict(family=TESSERA_MCW1, body=plan.body, **fields)
+    scheme = dict(structure=STRUCTURE_EMBEDDING, tp_axis="column", **family, rows=rows, columns=columns,
+                  roles=[[role, rows]], wire_bytes=len(blob))
+    validate_tessera_scheme(scheme, plan.owner)
+    unit = dict(tensor=plan.weight_name, role=role, **family, rows=rows, cols=columns, wire_bytes=len(raw),
+                blob_bytes=len(raw), wire_bpp=8.0 * len(blob) / (rows * columns), **scale)
+    record = dict(structure=STRUCTURE_EMBEDDING, tp_axis="column", **family, rows=rows, cols=columns,
+                  wire_bytes=len(raw), container_bytes=len(blob),
+                  resident_bytes_resident_mode=mcw1_slice_resident_bytes(planes, 0, rows),
+                  resident_bytes_by_rank=priced, **({"carry_blob_bytes_by_rank": carry} if header.kind else {}),
+                  **scale, roles=[unit])
+    twin = None
+    if stock_twin or verify_decode:
+        from .mcw1 import decode_mcw1
+
+        twin = decode_mcw1(planes)
+    return torch.frombuffer(bytearray(blob), dtype=torch.uint8), scheme, record, twin if stock_twin else None

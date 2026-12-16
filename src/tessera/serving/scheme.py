@@ -70,9 +70,10 @@ from ..grammar import require_column_groups, vocab_parallel_rows
 
 from ..metadata import (
     BF16_ACTIVATION_CONTRACT, FP8_ACTIVATION_CONTRACT, FP8_T1_UNFLOORED, FP8_T2, NVFP4_ACTIVATION_CONTRACT, NVFP4_T2,
-    DECODE_ONCE_MIN_M, FUSED, GLM_FUSED, QWEN4_FUSED, TESSERA_FAMILIES, decide_lane_requirements,
+    DECODE_ONCE_MIN_M, FUSED, GLM_FUSED, QWEN4_FUSED, TESSERA_FAMILIES, TESSERA_MCW1, decide_lane_requirements,
     dense_native_library, module_activation_contract, module_activation_operators, mx_tier, route_planes, routed_native_library,
 )
+from ..mcw1_wire import MCW1_BLOCK_ELEMS, MCW1_K_MAX, MCW1_K_MIN
 from ..rdna_regdirect_launch import RDNA_REGDIRECT_PLATFORMS
 from ..shared_alphabet import checkpoint_shared_tables
 from ..e2m1_scale_groups import scale_group_reason
@@ -200,8 +201,51 @@ def census_launch_pairs(route, *, activation_contract, execution_mode, m, regime
     return pairs
 
 
+def is_mcw1_scheme(scheme: Any) -> bool:
+    """An MCW1 row gather: family TESSERA_MCW1, body MCW1, served only as an input embedding_gather."""
+    return (isinstance(scheme, Mapping) and scheme.get(TESSERA_SCHEME_KEY) == TESSERA_MCW1
+            and scheme.get("structure") == STRUCTURE_EMBEDDING and scheme.get("body") == "MCW1")
+
+
 def is_tessera_scheme(scheme: Any) -> bool:
-    return isinstance(scheme, Mapping) and scheme.get(TESSERA_SCHEME_KEY) in TESSERA_FAMILIES
+    return isinstance(scheme, Mapping) and scheme.get(TESSERA_SCHEME_KEY) in TESSERA_FAMILIES or is_mcw1_scheme(scheme)
+
+
+#: The fields of an MCW1 embedding_gather scheme. It has no grid, rung, plane or activation operator.
+MCW1_SCHEME_FIELDS = ("family", "structure", "tp_axis", "body", "kind", "k_hot", "k_cold", "split_row",
+                      "rows", "columns", "roles", "wire_bytes")
+
+
+def validate_mcw1_scheme(scheme: Mapping, target: str, *, lm_head: bool = False) -> dict:
+    """Resolve an MCW1 scheme: one ``embed_tokens`` role cut on vocabulary rows, ``1 <= k <= 8``."""
+    if lm_head or not is_mcw1_scheme(scheme):
+        raise ValueError(f"tessera target {target!r}: {TESSERA_MCW1} is served only as an input "
+                         f"{STRUCTURE_EMBEDDING} with body MCW1, never on an output head, a dense Linear, a routed "
+                         f"stack or a tied vocabulary")
+    extra = sorted(set(scheme) - set(MCW1_SCHEME_FIELDS) - {"source_target"}
+                   - ({"activation_contract"} if scheme.get("activation_contract") == BF16_ACTIVATION_CONTRACT else set()))
+    missing = [field for field in MCW1_SCHEME_FIELDS if field not in scheme]
+    if extra or missing:
+        raise ValueError(f"tessera target {target!r}: an MCW1 scheme carries {list(MCW1_SCHEME_FIELDS)}; "
+                         f"missing {missing}, unknown {extra}")
+    kind, k_hot, k_cold, split_row = (scheme[f] for f in ("kind", "k_hot", "k_cold", "split_row"))
+    rows, columns = _as_int(scheme, "rows", target), _as_int(scheme, "columns", target)
+    rates = [k for k in (k_hot, k_cold) if type(k) is int and MCW1_K_MIN <= k <= MCW1_K_MAX]
+    if (type(kind) is not int or kind not in (0, 1) or len(rates) != 2 or type(split_row) is not int
+            or not 0 <= split_row < rows or (split_row == 0) != (k_hot == k_cold)):
+        raise ValueError(f"tessera target {target!r}: MCW1 kind {kind!r}, k_hot {k_hot!r}, k_cold {k_cold!r} and "
+                         f"split_row {split_row!r} are not a kind 0/1 unit of rates {MCW1_K_MIN}..{MCW1_K_MAX} "
+                         f"in one band (split_row 0, one rate) or two (0 < split_row < {rows}, two rates)")
+    if columns % MCW1_BLOCK_ELEMS:
+        raise ValueError(f"tessera target {target!r}: MCW1 needs whole {MCW1_BLOCK_ELEMS}-column blocks, "
+                         f"got {columns} columns")
+    if scheme["tp_axis"] != "column" or [list(r) for r in scheme["roles"]] != [["embed_tokens", rows]]:
+        raise ValueError(f"tessera target {target!r}: MCW1 cuts vocabulary rows (tp_axis 'column') of one "
+                         f"embed_tokens role of {rows} rows")
+    return {"family": TESSERA_MCW1, "structure": STRUCTURE_EMBEDDING, "body": "MCW1", "kind": kind,
+            "k_hot": k_hot, "k_cold": k_cold, "split_row": split_row, "rows": rows, "columns": columns,
+            "tp_axis": "column", "roles": [("embed_tokens", rows)],
+            "wire_bytes": _as_int(scheme, "wire_bytes", target), "activation_contract": BF16_ACTIVATION_CONTRACT}
 
 
 def _as_int(scheme: Mapping, field: str, target: str) -> int:
@@ -1077,6 +1121,8 @@ def validate_tessera_scheme(scheme: Mapping, target: str, *, lm_head: bool = Fal
     Returns the normalised scheme; raises ``ValueError`` on anything no route
     can serve, at sidecar-parse time -- before a parameter exists.
     """
+    if scheme.get("family") == TESSERA_MCW1:
+        return validate_mcw1_scheme(scheme, target, lm_head=lm_head)
     if lm_head:
         require_head_scheme(scheme, target)
     family = scheme.get("family")

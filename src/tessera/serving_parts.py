@@ -35,7 +35,8 @@ if __package__:
         ROUTED_FUSED_RUN_PAIR_INTS, _require_native_window_bits, dense_fused_role_refusal,
         dense_fused_role_resident_bytes, dense_fused_roles_eligible, dense_triton_role_resident_bytes,
         embed_host_resident_bytes, fused_table_element_bytes, is_rdna_pricing_backend,
-        lut_launch_bytes, rdna_dense_resident_bytes, rdna_group_rates, rdna_regdirect_stack_bytes,
+        lut_launch_bytes, mcw1_rank_resident_bytes, rdna_dense_resident_bytes, rdna_group_rates,
+        rdna_regdirect_stack_bytes,
         rdna_roles_eligible, rdna_routed_stack_resident_bytes, require_resident_pricing_backend,
         routed_fused_table_bytes, routed_window_unit_resident_bytes)
     from .metadata import (
@@ -864,8 +865,8 @@ def validate_explicit_plan(plan, modules: dict, config_groups: dict, *, source_t
     # sealed historical copy of this file stays importable: an absolute
     # ``tessera.*`` import reads as an escape into the current producer
     # (historical_producer._SealedLoader) and refuses the whole package.
-    from .serving_plan import (SCHEMA_KEY, is_passthrough_entry, passthrough_placement, planned_scale_group_k,
-                               validate_serving_plan)
+    from .serving_plan import (SCHEMA_KEY, is_mcw1_entry, is_passthrough_entry, normalize_mcw1_entry,
+                               passthrough_placement, planned_scale_group_k, validate_serving_plan)
     try:
         validate_serving_plan(plan or {})
     except ValueError as exc:
@@ -943,6 +944,9 @@ def validate_explicit_plan(plan, modules: dict, config_groups: dict, *, source_t
     from .serving.scheme import dense_scale_groups, expert_role_declarations
 
     for name, spec in requested.items():
+        if is_mcw1_entry(spec):
+            _require_mcw1_plan(name, normalize_mcw1_entry(spec, name), modules, schemes, all_roles, tensor_owners)
+            continue
         wanted_grid, wanted_rung = spec["grid"], spec["q256"]
         if wanted_grid == "E2M1x1":  # tuple_grid's arity-one spelling
             wanted_grid = "E2M1"
@@ -1067,6 +1071,22 @@ def validate_explicit_plan(plan, modules: dict, config_groups: dict, *, source_t
                     if overrides else wanted_rung)
             if role.get("grid") != wanted_grid or not _same_json(role.get("q256"), want):
                 raise ValueError(f"explicit plan {name}: emitted role grid/rung differs from plan")
+
+def _require_mcw1_plan(name, recipe, modules, schemes, all_roles, tensor_owners):
+    """An MCW1 plan entry is one embed_tokens role whose record, scheme and role carry its recipe."""
+    roles = [role for role in all_roles if role.get("tensor") == name]
+    target = tensor_owners.get(name)
+    if len(roles) != 1 or target not in schemes:
+        raise ValueError(f"explicit plan {name}: an MCW1 entry needs one emitted role and its config scheme, "
+                         f"got {len(roles)} role(s) and scheme {target in schemes}")
+    want = {"family": "TESSERA_MCW1", "body": "MCW1", **{key: value for key, value in recipe.items() if key != "body"}}
+    for scope, record, fields in (("manifest", modules[target], want), ("role", roles[0], want),
+                                  ("scheme", schemes[target], [f for f in want if f not in ("target_bpw", "alpha")])):
+        for field in fields:
+            if not _same_json(record.get(field), want[field]):
+                raise ValueError(f"explicit plan {name}: {scope} {field}={record.get(field)!r} differs from the "
+                                 f"MCW1 plan ({want[field]!r})")
+
 
 def canonical_required_lanes(lanes):
     if lanes is None:
@@ -1486,8 +1506,9 @@ def _prove_part_embedding(rank, path, manifest, local_map, schemes, tp, shared_t
     An embedding weight is served in a part only as ``embedding_gather`` (a
     ``tied_vocab`` export refuses ``--partition``), and an ``embedding_gather``
     module reads only an embedding weight. Its record, scheme and role are held
-    to the parsed container; its prices are the export's own (``EmbeddingLayout``
-    over ``embedding_partition``); and ``totals.per_rank`` claims exactly those
+    to the parsed container or MCW1 unit; its prices are the export's own
+    (``EmbeddingLayout``, or each rank's ``O(1)`` MCW1 slice, over
+    ``embedding_partition``); and ``totals.per_rank`` claims exactly those
     bytes on this part and 0 for every other embedding key (tessera#2766).
     """
     from .vocab_geometry import embedding_partition, is_embedding_weight
@@ -1512,6 +1533,7 @@ def _prove_part_embedding(rank, path, manifest, local_map, schemes, tp, shared_t
         from .embedding_layout import EmbeddingLayout
         from .errors import TesseraError
         from .fused_frame import parse_fused
+        from .mcw1_wire import MCW1_MAGIC, mcw1_carry_payload_bytes, mcw1_slice_resident_bytes, parse_mcw1
         from .unit_codec import parse_unit_metadata
 
         name, = embedded
@@ -1528,24 +1550,49 @@ def _prove_part_embedding(rank, path, manifest, local_map, schemes, tp, shared_t
             if len(members) != 1:
                 raise ValueError(f"{wire}: expected one embed_tokens member, got {len(members)}")
             member, = members
-            meta = parse_unit_metadata(member.blob, shared_tables=shared_tables)
+            mcw1 = bytes(member.blob[:len(MCW1_MAGIC)]) == MCW1_MAGIC
+            meta = (parse_mcw1(member.blob, validate_carries=True) if mcw1
+                    else parse_unit_metadata(member.blob, shared_tables=shared_tables))
         except (SafetensorError, TesseraError) as exc:
             raise ValueError(f"{wire}: {exc}") from exc
-        priced = [EmbeddingLayout(meta, *embedding_partition(meta.rows, tp, r)[1:]).resident_bytes()
-                  for r in range(tp)]
-        for scope, record, want in (
-            ("member", {"role": member.name, "rows": member.rows}, {"role": "embed_tokens", "rows": meta.rows}),
-            ("module", module, {"rows": meta.rows, "cols": meta.columns, "grid": meta.grid.name,
-                                "wire_bytes": meta.logical_wire_bytes, "container_bytes": len(blob),
-                                "resident_bytes_resident_mode": EmbeddingLayout(meta, 0, meta.rows).resident_bytes(),
-                                "resident_bytes_by_rank": priced}),
-            ("scheme", scheme, {"rows": meta.rows, "columns": meta.columns, "grid": meta.grid.name,
-                                "body": meta.body.name, "plane": meta.manifest.scale_plane.kind.name,
-                                "wire_bytes": len(blob), "roles": [["embed_tokens", meta.rows]]}),
-            ("role", module["roles"][0], {"role": "embed_tokens", "rows": meta.rows, "cols": meta.columns,
-                                          "grid": meta.grid.name, "wire_bytes": meta.logical_wire_bytes,
-                                          "blob_bytes": len(member.blob)}),
-        ):
+        if mcw1:
+            header = meta.header
+            ranks = [embedding_partition(header.N, tp, r)[1:] for r in range(tp)]
+            carry = [mcw1_carry_payload_bytes(meta, start, stop) for start, stop in ranks]
+            priced = [mcw1_slice_resident_bytes(meta, start, stop) for start, stop in ranks]
+            fields = {"family": "TESSERA_MCW1", "body": "MCW1", "kind": header.kind, "k_hot": header.k_hot,
+                      "k_cold": header.k_cold, "split_row": header.split_row}
+            if priced != mcw1_rank_resident_bytes(header.N, header.D, tp, **{f: fields[f] for f in list(fields)[2:]},
+                                                  carry_blob_bytes_by_rank=carry if header.kind else None):
+                raise ValueError(f"partition {rank}: {name}: the MCW1 slices hold {priced} B, not their price")
+            checks = (
+                ("member", {"role": member.name, "rows": member.rows}, {"role": "embed_tokens", "rows": header.N}),
+                ("module", module, {**fields, "rows": header.N, "cols": header.D, "wire_bytes": len(member.blob),
+                                    "container_bytes": len(blob), "resident_bytes_by_rank": priced,
+                                    "resident_bytes_resident_mode": mcw1_slice_resident_bytes(meta, 0, header.N),
+                                    "carry_blob_bytes_by_rank": carry if header.kind else None}),
+                ("scheme", scheme, {**fields, "rows": header.N, "columns": header.D, "wire_bytes": len(blob),
+                                    "roles": [["embed_tokens", header.N]]}),
+                ("role", module["roles"][0], {**fields, "role": "embed_tokens", "rows": header.N, "cols": header.D,
+                                              "wire_bytes": len(member.blob), "blob_bytes": len(member.blob)}),
+            )
+        else:
+            priced = [EmbeddingLayout(meta, *embedding_partition(meta.rows, tp, r)[1:]).resident_bytes()
+                      for r in range(tp)]
+            checks = (
+                ("member", {"role": member.name, "rows": member.rows}, {"role": "embed_tokens", "rows": meta.rows}),
+                ("module", module, {"rows": meta.rows, "cols": meta.columns, "grid": meta.grid.name,
+                                    "wire_bytes": meta.logical_wire_bytes, "container_bytes": len(blob),
+                                    "resident_bytes_resident_mode": EmbeddingLayout(meta, 0, meta.rows).resident_bytes(),
+                                    "resident_bytes_by_rank": priced}),
+                ("scheme", scheme, {"rows": meta.rows, "columns": meta.columns, "grid": meta.grid.name,
+                                    "body": meta.body.name, "plane": meta.manifest.scale_plane.kind.name,
+                                    "wire_bytes": len(blob), "roles": [["embed_tokens", meta.rows]]}),
+                ("role", module["roles"][0], {"role": "embed_tokens", "rows": meta.rows, "cols": meta.columns,
+                                              "grid": meta.grid.name, "wire_bytes": meta.logical_wire_bytes,
+                                              "blob_bytes": len(member.blob)}),
+            )
+        for scope, record, want in checks:
             for field, value in want.items():
                 if not _same_json(record.get(field), value):
                     raise ValueError(f"partition {rank}: {name}: manifest {scope} {field}={record.get(field)!r} "
@@ -1636,10 +1683,15 @@ def _wire_member_heads(handle, start: int, length: int) -> list:
         _check_member(name, name_len, member_rows, blob_len)
         rows.append((name, blob_len))
     _check_unique_names([name for name, _ in rows])
+    from .mcw1_wire import MCW1_MAGIC
+
     heads = []
     for name, blob_len in rows:
         if cursor + blob_len > length:
             raise GrammarError(f"fused member {name!r}: truncated blob")
+        if read(cursor, min(blob_len, len(MCW1_MAGIC)), "member") == MCW1_MAGIC:
+            cursor += blob_len  # an MCW1 row-gather unit has no container head and names no shared table
+            continue
         fixed = min(blob_len, HEADER_BYTES)
         manifest_bytes = ARTIFACT_HEADER.unpack(read(cursor, fixed, "member"))[4] if fixed == HEADER_BYTES else 0
         heads.append(parse_head(read(cursor, min(blob_len, HEADER_BYTES + manifest_bytes), "member")).manifest)

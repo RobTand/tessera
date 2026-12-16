@@ -1835,3 +1835,74 @@ def test_mx_dense_resident_plane_replaces_both_channel_scales():
         if not tied:
             with pytest.raises(ValueError, match="scale_group_k"):
                 price([mx, role])
+
+
+#: MCW1 rows of the matrix: uniform and 2-band units of both kinds. 130 rows pad to 192, so TP2
+#: holds 96 + 34 rows and TP4 48 + 48 + 34 + 0. The splits fall inside TP2 rank 0 (40), on the
+#: TP2 cut (96) and inside TP2 rank 1 (110), with k_hot below and above k_cold.
+MCW1_ENTRIES = {
+    "kind0_k5": {"body": "MCW1", "kind": 0, "k": 5, "alpha": 1.0},
+    "kind1_k3": {"body": "MCW1", "kind": 1, "k": 3, "alpha": 0.25},
+    "kind1_split40": {"body": "MCW1", "kind": 1, "k_hot": 2, "k_cold": 6, "split_row": 40, "target_bpw": 8.0},
+    "kind1_split96": {"body": "MCW1", "kind": 1, "k_hot": 7, "k_cold": 3, "split_row": 96, "alpha": 0.3},
+    "kind0_split110": {"body": "MCW1", "kind": 0, "k_hot": 6, "k_cold": 2, "split_row": 110, "alpha": 0.75},
+}
+
+
+@pytest.mark.parametrize("entry", MCW1_ENTRIES.values(), ids=MCW1_ENTRIES)
+def test_mcw1_vocab_rank_bytes_are_priced_written_and_served_at_tp_1_2_4(entry):
+    """tessera#3175: each vLLM vocabulary rank's MCW1 price is the bytes of its ``O(1)`` row slice and
+    the bytes its shard holds, and the shard gathers the unit's rows bit-exact, on CPU and on the GPU
+    (eager and graph replay) when there is one."""
+    from tessera.embedding_export import Mcw1EmbeddingPlan, pack_embedding
+    from tessera.fused import parse_fused
+    from tessera.mcw1 import decode_mcw1, encode_mcw1
+    from tessera.mcw1_plan import mcw1_bands, normalize_mcw1_entry
+    from tessera.mcw1_wire import mcw1_carry_payload_bytes, mcw1_slice_resident_bytes
+    from tessera.resident_pricing import mcw1_rank_resident_bytes
+    from tessera.serving.embedding import MCW1EmbeddingShard
+    from tessera.serving.storage import resident_storage_bytes
+    from tessera.vocab_geometry import embedding_partition
+
+    rows, cols = 130, 64
+    recipe = normalize_mcw1_entry(entry, "model.embed_tokens.weight")
+    weight = torch.randn(rows, cols, generator=torch.Generator().manual_seed(3175)).bfloat16()
+    scale = {key: recipe[key] for key in ("alpha", "target_bpw") if key in recipe}
+    raw = encode_mcw1(weight, kind=recipe["kind"], **mcw1_bands(recipe), **scale)
+    reference = decode_mcw1(raw)
+    assert (mcw1_carry_payload_bytes(raw, 0, rows) > 0) == (recipe["kind"] == 1)
+    bands = {key: recipe[key] for key in ("kind", "k_hot", "k_cold", "split_row")}
+    devices = ["cpu", "cuda"] if torch.cuda.is_available() else ["cpu"]
+    for tp in (1, 2, 4):
+        blob, scheme, record, twin = pack_embedding(raw, Mcw1EmbeddingPlan(recipe, rows, cols), fit_tp=tp,
+                                                    stock_twin=True)
+        member, = parse_fused(blob.numpy().tobytes())
+        assert member.blob == raw and scheme["wire_bytes"] == blob.numel() and torch.equal(twin, reference)
+        ranks = [embedding_partition(rows, tp, rank)[1:] for rank in range(tp)]
+        carry = [mcw1_carry_payload_bytes(raw, start, stop) for start, stop in ranks]
+        written = [mcw1_slice_resident_bytes(raw, start, stop) for start, stop in ranks]
+        priced = mcw1_rank_resident_bytes(rows, cols, tp, **bands,
+                                          carry_blob_bytes_by_rank=carry if recipe["kind"] else None)
+        assert record["resident_bytes_by_rank"] == priced == written
+        assert sum(carry) == mcw1_carry_payload_bytes(raw, 0, rows)
+        assert record["resident_bytes_resident_mode"] == mcw1_slice_resident_bytes(raw, 0, rows)
+        assert record.get("carry_blob_bytes_by_rank") == (carry if recipe["kind"] else None)
+        assert (0 in written) == (tp == 4)  # the fourth TP4 rank holds no rows and no bytes
+        for device in devices:
+            for (start, stop), price in zip(ranks, priced):
+                shard = MCW1EmbeddingShard(raw, start, stop, device, torch.bfloat16)
+                assert resident_storage_bytes(shard.named_buffers()) == price
+                ids = torch.tensor([[0, stop - start - 1], [(stop - start) // 2, 1]], device=device)
+                local = torch.arange(stop - start, device=device)
+                if stop == start:
+                    assert shard(ids).shape == (2, 2, cols) and not shard(ids).any()
+                    continue
+                assert torch.equal(shard(local).cpu(), reference[start:stop])
+                assert torch.equal(shard(ids).cpu(), reference[ids.cpu() + start])
+                if device == "cuda":
+                    graph = torch.cuda.CUDAGraph()
+                    with torch.cuda.graph(graph):
+                        captured = shard(ids)
+                    ids.copy_(ids.flip([0]))
+                    graph.replay()
+                    assert torch.equal(captured.cpu(), reference[ids.cpu() + start])

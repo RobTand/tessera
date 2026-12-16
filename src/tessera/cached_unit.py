@@ -41,8 +41,10 @@ from .hessian_capture import (
 from .linear_encoding import DEFAULT_CODE, DEFAULT_GROUP, DEFAULT_HALF, DEFAULT_SCALE_REFIT
 from .wire_recipes import E2M1X2_SERVED_RECIPE, WireRecipe, served_recipe
 from .grammar import bresenham_rate_schedule
-from .errors import GrammarError
+from .errors import GrammarError, SchemaError
 from .manifest import BodyKind, ContainerClass, RotationState, ScalePlaneKind, body_rate_cap, resolve_scale_settings
+from .mcw1_plan import MCW1_BODY, normalize_mcw1_entry
+from .mcw1_wire import MCW1_MAGIC, Mcw1Header, parse_mcw1
 from .checkpoint_identity import unique_json_pairs
 from .structure import EMBEDDING_OWNERS, STRUCTURE_DENSE, STRUCTURES
 from . import tensor_digest
@@ -327,6 +329,41 @@ def encoding_input_identity(weight, unit_name: str, grid, q256: int, *,
                        "encoder_fixture_id": encoder_fixture_id().hex()})
 
 
+def mcw1_input_identity(weight, unit_name: str, spec, *, source_identity: dict | None = None,
+                        verify_digests: bool = True) -> dict:
+    """The identity of one MCW1 input embedding unit: its source table and its canonical recipe.
+
+    An MCW1 unit has no calibration. ``source`` and ``encoder_source_sha256``
+    follow ``encoding_input_identity``; the recipe is ``normalize_mcw1_entry``.
+    """
+    if len(weight.shape) != 2 or min(weight.shape) <= 0:
+        raise ValueError("encoding input identity requires a nonempty 2-D source weight")
+    identify = tensor_digest.tensor_identity if verify_digests else tensor_digest.fast_tensor_identity
+    source = identify(weight) if source_identity is None else checked_source_identity(weight, source_identity)
+    return _json_copy({"schema": ENCODING_INPUT_SCHEMA, "unit": ActivationSource.unit_name(unit_name),
+                       "source": source, "calibration": None, "recipe": normalize_mcw1_entry(spec, unit_name),
+                       "encoder_source_sha256": encoder_source_sha256()})
+
+
+def _check_mcw1_wire(blob: bytes, identity: dict) -> Mcw1Header:
+    """An MCW1 receipt holds an MCW1 unit of its source shape and canonical recipe, and nothing else does."""
+    recipe = identity.get("recipe")
+    if not (isinstance(recipe, dict) and recipe.get("body") == MCW1_BODY) or bytes(blob[:4]) != MCW1_MAGIC:
+        raise ValueError("cached unit MCW1 recipe and MCW1 wire must come together")
+    if (identity.get("schema") != ENCODING_INPUT_SCHEMA or identity.get("calibration") is not None
+            or normalize_mcw1_entry(recipe, identity.get("unit")) != recipe):
+        raise ValueError("cached unit MCW1 identity needs the encoding schema, no calibration and a canonical recipe")
+    try:
+        header = parse_mcw1(blob, validate_carries=True).header
+    except SchemaError as exc:
+        raise ValueError(f"cached unit MCW1 wire: {exc}") from exc
+    fields = ("kind", "k_hot", "k_cold", "split_row")
+    if ([header.N, header.D], [getattr(header, f) for f in fields]) != (
+            identity["source"]["shape"], [recipe[f] for f in fields]):
+        raise ValueError("cached unit MCW1 wire geometry or bands differ from its source and recipe")
+    return header
+
+
 def _calibration(activation, name, settings, hessian, *, row_slice=None, parent_rows=None):
     # The unit's output Fisher weight (or row slice) binds beside its H, present or absent.
     hout = activation.hout_identity(name, row_slice=row_slice, parent_rows=parent_rows)
@@ -605,9 +642,11 @@ class AcceptedUnit:
     wire_bytes: int
 
 
-def _check_wire(blob: bytes, identity: dict, observed_wire: ObservedWire | None) -> ParsedArtifact:
+def _check_wire(blob: bytes, identity: dict, observed_wire: ObservedWire | None) -> ParsedArtifact | Mcw1Header:
     from .planes import PlaneKind
 
+    if bytes(blob[:4]) == MCW1_MAGIC or (identity.get("recipe") or {}).get("body") == MCW1_BODY:
+        return _check_mcw1_wire(blob, identity)
     schema = identity.get("schema")
     if schema not in (INPUT_SCHEMA, ENCODING_INPUT_SCHEMA):
         raise ValueError("cached unit input schema is unsupported")
@@ -761,6 +800,8 @@ def _accepted_wire_readers():
     def verify_cached_unit(blob: bytes, record: dict, expected_identity: dict, *,
                            observed_wire: ObservedWire | None = None) -> AcceptedUnit:
         artifact = _verify_cached_wire(blob, record, expected_identity, observed_wire)
+        if isinstance(artifact, Mcw1Header):  # an MCW1 unit is served from its bytes; no container to bind
+            return AcceptedUnit(blob, artifact, len(blob))
         accepted = AcceptedUnit(blob, _copy_checked_artifact(artifact).manifest,
                                 artifact.terminal.exact_bytes)
         if type(blob) is bytes:

@@ -1,4 +1,4 @@
-"""Gather vocabulary rows from a rank-local packed WINDOW stream."""
+"""Gather vocabulary rows from a rank-local packed WINDOW stream or MCW1 row slice."""
 from __future__ import annotations
 
 import torch
@@ -9,13 +9,8 @@ from ..vocab_geometry import embedding_partition, require_untied_embedding
 from .._encode_tables import grid_vector_table
 from ..planes import PlaneKind
 from ..wire import scales_from_lut, unpack_fp16
+from .row_gather import MCW1EmbeddingShard as MCW1EmbeddingShard, prepare_mcw1_embedding, require_token_ids
 from .scheme import STRUCTURE_EMBEDDING, checkpoint_shared_tables, parse_compact_blob_for_scheme
-
-
-def require_token_ids(ids, rows):
-    if ids.dtype not in (torch.int32, torch.int64):
-        raise ValueError(f"embedding token IDs require int32 or int64, got {ids.dtype}")
-    torch._assert_async(((ids >= 0) & (ids < rows)).all(), "embedding token ID outside vocabulary")
 
 
 def check_global_ids(module, args, kwargs):
@@ -120,6 +115,7 @@ def build_embedding_method(scheme, prefix, layer, mode):
             or (indices.org_vocab_start_index, indices.org_vocab_end_index) != (start, stop)):
         raise ValueError(f"{prefix}: padded vocabulary partition differs from the priced rank geometry")
     layer.prefix = prefix
+    mcw1 = scheme.get("body") == "MCW1"
 
     class TesseraEmbeddingMethod(QuantizeMethodBase):
         def create_weights(self, layer, input_size_per_partition, output_partition_sizes,
@@ -128,6 +124,8 @@ def build_embedding_method(scheme, prefix, layer, mode):
                     or output_partition_sizes != [layer.num_embeddings_per_partition]
                     or output_size != layer.num_embeddings_padded):
                 raise ValueError(f"{prefix}: incompatible vocabulary partition geometry")
+            if mcw1 and params_dtype != torch.bfloat16:
+                raise ValueError(f"{prefix}: MCW1 decodes to bfloat16 rows (WIRE.md A4); params_dtype is {params_dtype}")
             self.dtype = params_dtype
             wire = torch.nn.Parameter(torch.empty(scheme["wire_bytes"], dtype=torch.uint8),
                                       requires_grad=False)
@@ -138,9 +136,10 @@ def build_embedding_method(scheme, prefix, layer, mode):
 
         def process_weights_after_loading(self, layer):
             wire = layer.wire_bytes
-            layer.gather = prepare_embedding(wire.detach().cpu().numpy().tobytes(), scheme, prefix,
-                                             start, stop, wire.device, self.dtype,
-                                             shared_tables=checkpoint_shared_tables())
+            blob = wire.detach().cpu().numpy().tobytes()
+            layer.gather = (prepare_mcw1_embedding(blob, scheme, prefix, start, stop, wire.device, self.dtype)
+                            if mcw1 else prepare_embedding(blob, scheme, prefix, start, stop, wire.device,
+                                                           self.dtype, shared_tables=checkpoint_shared_tables()))
             del layer.wire_bytes
 
         def resident_tensors(self, layer):
@@ -151,7 +150,8 @@ def build_embedding_method(scheme, prefix, layer, mode):
                 return input_.new_zeros((*input_.shape, scheme["columns"]), dtype=self.dtype)
             output = layer.gather(input_)
             emit_route(layer, kind=STRUCTURE_EMBEDDING, policy=f"{scheme['family']}:{mode}",
-                       symbol="EmbeddingShard.forward", decoder="packed_window_gather")
+                       symbol="MCW1Embedding.forward" if mcw1 else "EmbeddingShard.forward",
+                       decoder=layer.gather.decoder if mcw1 else "packed_window_gather")
             return output
 
         def apply(self, layer, x, bias=None):

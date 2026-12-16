@@ -338,10 +338,11 @@ def pack_mcw1(*, N: int, D: int, kind: int, scales, labels_payload, k: int | Non
     return bytes(out)
 
 
-def _slice_bands(h: Mcw1Header, start: int, stop: int) -> dict:
-    if start < h.split_row < stop:
-        return dict(split_row=h.split_row - start, k_hot=h.k_hot, k_cold=h.k_cold)
-    return dict(k=h.k_hot if stop <= h.split_row else h.k_cold)
+def mcw1_slice_bands(split_row: int, k_hot: int, k_cold: int, start: int, stop: int) -> dict:
+    """The band fields of rows ``[start, stop)``: 2-band when the split falls inside, else one uniform ``k``."""
+    if start < split_row < stop:
+        return dict(split_row=split_row - start, k_hot=k_hot, k_cold=k_cold)
+    return dict(k=k_hot if stop <= split_row else k_cold)
 
 
 def _check_range(h: Mcw1Header, start: int, stop: int, *, empty: bool) -> None:
@@ -364,15 +365,23 @@ def slice_mcw1_rows(data_or_planes, start: int, stop: int) -> bytes:
         carry_payload = p.carry_blob[4 * words[0]:4 * words[-1]]
     return pack_mcw1(N=stop - start, D=h.D, kind=h.kind, scales=p.scales[2 * start:2 * stop],
                      labels_payload=p.labels[h.label_offset(start):h.label_offset(stop)], tile_headers=tile_headers,
-                     carry_payload=carry_payload, **_slice_bands(h, start, stop))
+                     carry_payload=carry_payload, **mcw1_slice_bands(h.split_row, h.k_hot, h.k_cold, start, stop))
+
+
+def mcw1_carry_payload_bytes(data_or_planes, start: int, stop: int) -> int:
+    """The carry payload bytes of rows ``[start, stop)``, read from two tile headers in O(1); 0 for kind 0."""
+    p = _planes(data_or_planes)
+    h = p.header
+    _check_range(h, start, stop, empty=True)
+    return 4 * (_word(p.tile_headers, stop * h.ntile) - _word(p.tile_headers, start * h.ntile)) if h.kind else 0
 
 
 def mcw1_slice_resident_bytes(data_or_planes, start: int, stop: int) -> int:
     """``mcw1_resident_bytes`` of rows ``[start, stop)``, read from two tile headers in O(1)."""
     p = _planes(data_or_planes)
     h = p.header
-    _check_range(h, start, stop, empty=True)
+    carry = mcw1_carry_payload_bytes(p, start, stop)
     if start == stop:
         return 0
-    carry = 4 * (_word(p.tile_headers, stop * h.ntile) - _word(p.tile_headers, start * h.ntile)) if h.kind else 0
-    return mcw1_resident_bytes(stop - start, h.D, h.kind, carry_payload_bytes=carry, **_slice_bands(h, start, stop))
+    return mcw1_resident_bytes(stop - start, h.D, h.kind, carry_payload_bytes=carry,
+                               **mcw1_slice_bands(h.split_row, h.k_hot, h.k_cold, start, stop))

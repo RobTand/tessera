@@ -1,12 +1,18 @@
-"""Per-platform resident byte prices for CUDA WINDOW and RDNA Wave32 projections.
+"""Per-platform resident byte prices for CUDA WINDOW and RDNA Wave32 projections and MCW1 row gathers.
 
 Pure-stdlib module (no torch or numpy imports) shared by ``serving_parts``,
-``residency_plan``, ``export_serving``, and ``fragment_geometry``.
+``residency_plan``, ``export_serving``, and ``fragment_geometry``. Its one
+first-party import is the standard-library leaf ``mcw1_wire``, which owns the
+MCW1 byte formulas this module prices per vocabulary rank.
 """
 from __future__ import annotations
 
+import math
 import re
 from operator import index as _index
+
+from . import mcw1_wire as _mcw1
+from .errors import SchemaError
 
 
 NATIVE_WINDOW_BITS = 14
@@ -739,3 +745,137 @@ def lut_stack_resident_bytes(family, experts, layouts, *, tile_rows, table_eleme
     tables = held_table_bytes(layouts, experts, element_bytes=table_element_bytes, table_plan=table_plan,
                               backend=backend, expert_classes=expert_classes)
     return units, tables + launch + 4 * experts
+
+
+# ---------------------------------------------------------------------------------------- MCW1 row gathers
+MCW1_BLOCK_WEIGHTS = _mcw1.MCW1_BLOCK_ELEMS
+MCW1_TILE_WEIGHTS = _mcw1.MCW1_TILE_BLOCKS * _mcw1.MCW1_BLOCK_ELEMS
+MCW1_GUARD_BYTES = _mcw1.MCW1_GUARD_BYTES
+MCW1_K_MIN = _mcw1.MCW1_K_MIN
+MCW1_K_MAX = _mcw1.MCW1_K_MAX
+
+
+def _mcw1_cols(cols) -> int:
+    cols = _exact_int(cols, "cols")
+    if cols < 1 or cols % MCW1_BLOCK_WEIGHTS:
+        raise ValueError(f"MCW1 columns {cols} are not whole {MCW1_BLOCK_WEIGHTS}-weight blocks")
+    return cols
+
+
+def mcw1_row_stride_bytes(cols: int, k: int) -> int:
+    """The label bytes of one MCW1 row, ``4 * ceil(cols * k / 64)`` (``WIRE.md`` A6)."""
+    k = _exact_int(k, "k")
+    if not MCW1_K_MIN <= k <= MCW1_K_MAX:
+        raise ValueError(f"MCW1 k is {k}; it must be in {MCW1_K_MIN}..{MCW1_K_MAX}")
+    return _mcw1.mcw1_row_stride(_mcw1_cols(cols), k)
+
+
+def mcw1_ntiles(cols: int) -> int:
+    """The carry tiles of one MCW1 row: one per 2048 weights, the last one partial."""
+    return _mcw1.mcw1_ntile(_mcw1_cols(cols))
+
+
+def _mcw1_segment_bytes(blocks: int, carries: int, escapes: int) -> int:
+    """One carried tile: mask words, one code per carry, 8 bytes per escape, padded to 4 bytes (``WIRE.md`` 3.2)."""
+    return 4 * -(-(4 * -(-blocks // 32) + carries + 8 * escapes) // 4) if carries else 0
+
+
+def _mcw1_tiles(cols: int):
+    blocks = cols // MCW1_BLOCK_WEIGHTS
+    return [min(_mcw1.MCW1_TILE_BLOCKS, blocks - t * _mcw1.MCW1_TILE_BLOCKS) for t in range(mcw1_ntiles(cols))]
+
+
+def _mcw1_rate(value, name: str, *, upper: float = math.inf) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 <= value <= upper:
+        raise ValueError(f"MCW1 {name} is {value!r}; it must be a finite number in [0, {upper}]")
+    return float(value)
+
+
+def mcw1_rank_resident_bytes(rows: int, cols: int, tp_size: int, *, kind: int, k: int | None = None,
+                             k_hot: int | None = None, k_cold: int | None = None, split_row: int = 0,
+                             carry_blob_bytes_by_rank=None) -> list[int]:
+    """Each vocabulary rank's MCW1 device bytes: FP16 scales, one guarded label plane and, for kind 1, the tile
+    headers and the guarded carry payload of the rank's rows. An empty rank holds 0 B.
+
+    ``carry_blob_bytes_by_rank`` is each rank's carry payload before its guard,
+    ``4 * (hdr[stop * ntile] - hdr[start * ntile])``; kind 0 has none. A uniform
+    unit names its rate as ``k`` or as ``k_hot == k_cold``. A rank takes the
+    bands of its own rows, so a rank wholly on one side of ``split_row`` is a
+    uniform unit at that side's rate.
+    """
+    ranks = vocab_rank_rows(rows, tp_size)
+    cols = _mcw1_cols(cols)
+    if kind == 1:
+        carry = carry_blob_bytes_by_rank
+        if carry is None or isinstance(carry, (str, bytes)) or len(carry) != len(ranks):
+            raise ValueError(f"MCW1 kind 1 needs one carry payload size for each of {len(ranks)} ranks, "
+                             f"got {carry!r}")
+        carry = [_exact_int(c, "carry_blob_bytes") for c in carry]
+        most = sum(_mcw1_segment_bytes(blocks, blocks, blocks) for blocks in _mcw1_tiles(cols))
+        for rank, ((start, stop), c) in enumerate(zip(ranks, carry)):
+            if c < 0 or c % 4 or c > (stop - start) * most:
+                raise ValueError(f"MCW1 rank {rank} carry payload is {c} B; its {stop - start} rows hold a multiple "
+                                 f"of 4 in 0..{(stop - start) * most}")
+    elif kind == 0:
+        if carry_blob_bytes_by_rank is not None and list(carry_blob_bytes_by_rank) != [0] * len(ranks):
+            raise ValueError(f"MCW1 kind 0 has no carry blob, got {carry_blob_bytes_by_rank!r}")
+        carry = [0] * len(ranks)
+    else:
+        raise ValueError(f"MCW1 kind is {kind!r}; it must be 0 (no carries) or 1 (mask carries)")
+    if not split_row and k is None and k_hot == k_cold:
+        k = k_hot
+    try:
+        whole = _mcw1.mcw1_header(rows, cols, kind, k=k, k_hot=k_hot, k_cold=k_cold, split_row=split_row)
+        return [_mcw1.mcw1_resident_bytes(stop - start, cols, kind, carry_payload_bytes=c, **_mcw1.mcw1_slice_bands(
+                    whole.split_row, whole.k_hot, whole.k_cold, start, stop)) if stop > start else 0
+                for (start, stop), c in zip(ranks, carry)]
+    except SchemaError as exc:
+        raise ValueError(str(exc)) from exc
+
+
+def mcw1_estimated_bytes(rows: int, cols: int, *, kind: int, k: int | None = None, k_hot: int | None = None,
+                         k_cold: int | None = None, split_row: int = 0, target_bpw: float | None = None,
+                         carry_frac: float = 0.0, escape_per_row: float = 0.0) -> int:
+    """The whole table's MCW1 device bytes before an encode (TP 1).
+
+    kind 0 is exact. kind 1 takes ``target_bpw``, the encoder's rate target, as
+    ``max(planes without carries, round(rows * cols * target_bpw / 8))``; or
+    else carries ``carry_frac`` of each tile's blocks and ``escape_per_row``
+    escapes per row, spread over the tiles by their blocks (``WIRE.md`` 6).
+    """
+    bands = dict(k=k, k_hot=k_hot, k_cold=k_cold, split_row=split_row)
+    carry_frac, escape_per_row = _mcw1_rate(carry_frac, "carry_frac", upper=1.0), _mcw1_rate(escape_per_row,
+                                                                                             "escape_per_row")
+    if kind == 0:
+        if target_bpw is not None or carry_frac or escape_per_row:
+            raise ValueError("MCW1 kind 0 has no carries: target_bpw, carry_frac and escape_per_row do not apply")
+        return mcw1_rank_resident_bytes(rows, cols, 1, kind=0, **bands)[0]
+    floor, = mcw1_rank_resident_bytes(rows, cols, 1, kind=kind, **bands, carry_blob_bytes_by_rank=[0])
+    if target_bpw is not None:
+        if carry_frac or escape_per_row:
+            raise ValueError("MCW1 estimates kind 1 from target_bpw or from carry_frac and escape_per_row, not both")
+        if _mcw1_rate(target_bpw, "target_bpw") == 0:
+            raise ValueError("MCW1 target_bpw must be positive")
+        return max(floor, round(rows * cols * target_bpw / 8))
+    tiles = _mcw1_tiles(_mcw1_cols(cols))
+    payload = 0
+    for blocks in tiles:
+        carries = round(carry_frac * blocks)
+        payload += _mcw1_segment_bytes(blocks, carries, min(carries, round(escape_per_row * blocks / sum(tiles))))
+    return mcw1_rank_resident_bytes(rows, cols, 1, kind=1, **bands, carry_blob_bytes_by_rank=[rows * payload])[0]
+
+
+def mcw1_estimated_rank_resident_bytes(rows: int, cols: int, tp_size: int, *, kind: int, k: int | None = None,
+                                       k_hot: int | None = None, k_cold: int | None = None, split_row: int = 0,
+                                       target_bpw: float | None = None, carry_frac: float = 0.0,
+                                       escape_per_row: float = 0.0) -> list[int]:
+    """Each rank's estimated MCW1 bytes. The carry words of ``mcw1_estimated_bytes`` follow each rank's rows."""
+    bands = dict(k=k, k_hot=k_hot, k_cold=k_cold, split_row=split_row)
+    whole = mcw1_estimated_bytes(rows, cols, kind=kind, **bands, target_bpw=target_bpw, carry_frac=carry_frac,
+                                 escape_per_row=escape_per_row)
+    if kind == 0:
+        return mcw1_rank_resident_bytes(rows, cols, tp_size, kind=0, **bands)
+    floor, = mcw1_rank_resident_bytes(rows, cols, 1, kind=1, **bands, carry_blob_bytes_by_rank=[0])
+    words = -(-(whole - floor) // 4)
+    carry = [4 * (words * stop // rows - words * start // rows) for start, stop in vocab_rank_rows(rows, tp_size)]
+    return mcw1_rank_resident_bytes(rows, cols, tp_size, kind=1, **bands, carry_blob_bytes_by_rank=carry)

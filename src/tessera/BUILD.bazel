@@ -192,6 +192,8 @@ ts_py_library(
         ":hessian_capture",
         ":linear_encoding",
         ":manifest",
+        ":mcw1_plan",
+        ":mcw1_wire",
         ":planes",
         ":scale_channel",
         ":source_profiles",
@@ -425,6 +427,9 @@ ts_py_library(
         ":embedding_layout",
         ":export",
         ":fused",
+        ":mcw1",
+        ":mcw1_plan",
+        ":mcw1_wire",
         ":metadata",
         ":resident_pricing",
         ":serving/__init__",
@@ -1129,6 +1134,17 @@ ts_py_library(
 )
 
 ts_py_library(
+    name = "mcw1_plan",
+    srcs = [
+        "mcw1_plan.py",
+    ],
+    deps = [
+        ":__init__",
+        ":mcw1_wire",
+    ],
+)
+
+ts_py_library(
     name = "mcw1_wire",
     srcs = [
         "mcw1_wire.py",
@@ -1709,6 +1725,11 @@ ts_py_library(
     srcs = [
         "resident_pricing.py",
     ],
+    deps = [
+        ":__init__",
+        ":errors",
+        ":mcw1_wire",
+    ],
 )
 
 ts_py_library(
@@ -2141,6 +2162,8 @@ ts_py_library(
         "//experiments:results/lfm25_gfx1201_fp8_t2_r1024_eager_census.json",
         "//experiments:results/lfm25_gfx1201_nvfp4_t1_r896_eager_census.json",
         "serving/csrc/dense_schedule.cuh",
+        "serving/csrc/mcw1_block.cuh",
+        "serving/csrc/mcw1_gather.cu",
         "serving/csrc/mhc_fused.cu",
         "serving/csrc/mla_prefill_mg.cu",
         "serving/csrc/multi_term_nvfp4.cu",
@@ -2167,6 +2190,7 @@ ts_py_library(
         "serving/nvfp4_moe_route.py",
         "serving/rdna_a4_dispatch.py",
         "serving/rdna_window_dispatch.py",
+        "serving/row_gather.py",
         "serving/runtime_contract.json",
         "serving/stock_nvfp4_t2.py",
     ],
@@ -2241,6 +2265,7 @@ ts_py_library(
         ":embedding_layout",
         ":planes",
         ":serving/__init__",
+        ":serving/row_gather",
         ":serving/scheme",
         ":serving/telemetry",
         ":vocab_geometry",
@@ -2282,6 +2307,8 @@ ts_py_library(
     data = [
         "//:docs/measurements/2026-12-02-stock-nvfp4-t2-promotion.md",
         "serving/csrc/dense_schedule.cuh",
+        "serving/csrc/mcw1_block.cuh",
+        "serving/csrc/mcw1_gather.cu",
         "serving/csrc/mhc_fused.cu",
         "serving/csrc/mla_prefill_mg.cu",
         "serving/csrc/multi_term_nvfp4.cu",
@@ -2853,6 +2880,20 @@ ts_py_library(
 )
 
 ts_py_library(
+    name = "serving/row_gather",
+    srcs = [
+        "serving/row_gather.py",
+    ],
+    deps = [
+        ":__init__",
+        ":fused_frame",
+        ":mcw1",
+        ":mcw1_gather",
+        ":mcw1_wire",
+    ],
+)
+
+ts_py_library(
     name = "serving/runtime_image",
     srcs = [
         "serving/runtime_image.py",
@@ -2880,6 +2921,7 @@ ts_py_library(
         ":fused",
         ":grammar",
         ":manifest",
+        ":mcw1_wire",
         ":metadata",
         ":rdna_regdirect_launch",
         ":serving/__init__",
@@ -3136,6 +3178,7 @@ ts_py_library(
         ":fused_frame",
         ":kernel_roster",
         ":manifest",
+        ":mcw1_wire",
         ":metadata",
         ":moe_execution",
         ":rdna_regdirect_launch",
@@ -3168,6 +3211,7 @@ ts_py_library(
         ":errors",
         ":export",
         ":manifest",
+        ":mcw1_plan",
         ":metadata",
         ":structure",
     ],

@@ -13,6 +13,9 @@ this repository parsing the producer's own records (#599).  The schema:
   ``EMBED_PLACEMENTS``: ``host_pinned`` (mapped pinned host memory on a
   discrete GPU, 0 B of VRAM) or ``device`` (stock VRAM, no automatic offload).
   A bare passthrough keeps the automatic topology rule;
+* per input EMBEDDING tensor: an MCW1 entry ``{"body": "MCW1", "kind", ...}``,
+  the E8 row gather; ``tessera.mcw1_plan`` states its fields and refusals. It
+  shares no field with a passthrough or a ``{"grid", "q256"}`` entry;
 * per ``<moe>.experts`` STACK: ``{"grid", "q256", "source_layout"}``
   with optional ``unit_q256`` overrides keyed by canonical projected unit
   name (without ``.weight``). The executed module remains the stack; the
@@ -57,6 +60,7 @@ import re
 from .e2m1_scale_groups import E2M1_SCALE_GROUPS
 from .metadata import TESSERA_BF16, TESSERA_FP8, TESSERA_NVFP4, module_activation_contract, module_activation_selection
 from .manifest import MX_SCALE_GROUP_KS
+from .mcw1_plan import is_mcw1_entry as is_mcw1_entry, normalize_mcw1_entry as normalize_mcw1_entry
 from .structure import (EMBED_PLACEMENTS as EMBED_PLACEMENTS, MOE_SHARD_PROJECTIONS,
                         ROUTED_UNIT_ASSIGNMENT as ROUTED_UNIT_ASSIGNMENT, STRUCTURE_DENSE,
                         TP_AXES as TP_AXES, declared_tp_axis)
@@ -162,6 +166,12 @@ def validate_serving_plan(entries) -> None:
             raise ValueError(
                 f"has an invalid entry {name!r}: {PRODUCER_ANNOTATIONS!r} "
                 f"must be an object, got {annotations!r}")
+        if "body" in spec:
+            try:
+                normalize_mcw1_entry(spec, name)
+            except ValueError as exc:
+                raise ValueError(f"has an invalid entry {name!r}: {exc}") from exc
+            continue
         if "passthrough" in spec:
             unknown = sorted(set(spec) - {"passthrough", "placement", PRODUCER_ANNOTATIONS})
             if unknown:
