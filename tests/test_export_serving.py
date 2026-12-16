@@ -723,6 +723,17 @@ def test_manifest_digest_mismatch_precedes_bundle(cached_slice, monkeypatch, sch
     assert all(field in str(error.value) for field in (str(path), expected, actual))
 
 
+def test_a_routed_ldlq_sigma_keeps_producer_dense_slices_on_the_dense_sigma(cached_slice, tmp_path):
+    """tessera#3184: producer identities of dense slices keep --ldlq-sigma; routed units get their own."""
+    root, adopt, fresh = cached_slice
+    assert adopt("rooted", "--input-scales", root / "scales.safetensors", "--routed-ldlq-sigma", "1.0") == fresh
+    manifest = _part_manifest(tmp_path / "cached")
+    receipt = manifest["cached_units"]
+    assert receipt["hessian_identity"]["schema"] == receipt["routed_hessian_identity"]["schema"] == \
+        "tessera.cached_unit_hessian_identity.by_producer.v1"
+    assert (manifest["activation_aware"]["ldlq_sigma"], manifest["activation_aware"]["routed_ldlq_sigma"]) == (None, 1.0)
+
+
 def test_explicit_manifest_producer_opt_in(cached_slice, tmp_path):
     root, adopt, fresh = cached_slice
     assert adopt("composed", "--input-scales", root / "scales.safetensors",
