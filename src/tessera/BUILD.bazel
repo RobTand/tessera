@@ -1101,6 +1101,7 @@ ts_py_library(
     data = [
         "serving/csrc/mcw1_block.cuh",
         "serving/csrc/mcw1_gather.cu",
+        "serving/csrc/rdna_wmma.cuh",
     ],
     deps = [
         ":__init__",

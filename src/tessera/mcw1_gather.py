@@ -2,7 +2,7 @@
 
 Implements WIRE.md §3–§4 (normative integer-only decode, zero LUT, zero shared memory/LDS,
 zero register spills, ``1 <= k <= 8`` so every block label fits in ``uint32_t`` and
-``|n| <= 2076 << 8191`` is guaranteed exact in FP32) plus v1.3/v1.4 upgrades:
+``|n| <= 2080 << 8191`` is guaranteed exact in FP32) plus v1.3/v1.4 upgrades:
 
 * ``u32`` 4-byte word offsets in tile headers (``byte_off = uint64(hdr[idx]) << 2``), lifting
   carry-blob capacity to 16 GiB at 0 B cost.
@@ -16,6 +16,7 @@ from functools import cache
 from hashlib import sha256
 from pathlib import Path
 import re
+import struct
 
 import torch
 
@@ -73,6 +74,8 @@ MCW1_SUPPORTED_ROCM_ARCHS = frozenset({"gfx1151", "gfx1201"})
 MCW1_GATHER_MODULE_PREFIX = "tessera_mcw1_gather_"
 MCW1_GATHER_SOURCE = "csrc/mcw1_gather.cu"
 _MCW1_SOURCES = ("mcw1_gather.cu", "mcw1_block.cuh")
+_MCW1_SOURCES_HIP = ("mcw1_gather.cu", "mcw1_block.cuh", "rdna_wmma.cuh")
+_ILLEGAL_CARRY_CODES = frozenset(range(240, 255))
 _SM_TOKEN_RE = re.compile(r"^sm_([0-9]+)$")
 
 
@@ -219,6 +222,29 @@ def _normalize_band_params(
     return k_hot, k_cold_eff, split_row, cold_off, stride_hot, stride_cold
 
 
+def _tensor_byte_span(t: torch.Tensor) -> tuple[int, int]:
+    if t.numel() == 0:
+        return 0, 0
+    base = int(t.data_ptr())
+    es = int(t.element_size())
+    if t.is_contiguous():
+        return base, base + int(t.numel()) * es
+    max_off = sum((int(s) - 1) * int(st) for s, st in zip(t.shape, t.stride()) if s > 0 and st > 0)
+    return base, base + (max_off + 1) * es
+
+
+def _check_out_disjoint(out: torch.Tensor, live_inputs: tuple[torch.Tensor, ...]) -> None:
+    if out.numel() == 0:
+        return
+    o0, o1 = _tensor_byte_span(out)
+    for inp in live_inputs:
+        if inp.numel() == 0 or inp.device != out.device:
+            continue
+        i0, i1 = _tensor_byte_span(inp)
+        if o0 < i1 and i0 < o1:
+            raise GrammarError("mcw1_gather: out storage must not overlap live input tensors")
+
+
 def _check_plane_metadata(
     scales: torch.Tensor,
     labels: torch.Tensor,
@@ -237,6 +263,8 @@ def _check_plane_metadata(
     kind = _require_int(kind, "kind")
     if kind not in (0, 1):
         raise GrammarError(f"mcw1: kind must be 0 or 1, got {kind}")
+    if scales.is_neg():
+        raise GrammarError("mcw1: scales must not be a lazy-negative view")
     if scales.ndim != 1 or scales.dtype != torch.float16 or not scales.is_contiguous():
         raise GrammarError("mcw1: scales must be contiguous 1-D float16 [rows]")
     rows = int(scales.shape[0])
@@ -246,6 +274,8 @@ def _check_plane_metadata(
     ntile = mcw1_ntiles(cols)
     cold_rows = rows - split_eff
     min_labels = (cold_off + cold_rows * stride_cold if cold_rows > 0 else split_eff * stride_hot) + MCW1_GUARD_BYTES
+    if labels.is_neg():
+        raise GrammarError("mcw1: labels must not be a lazy-negative view")
     if labels.ndim != 1 or labels.dtype != torch.uint8 or not labels.is_contiguous():
         raise GrammarError("mcw1: labels must be contiguous 1-D uint8")
     if labels.device != scales.device:
@@ -258,12 +288,16 @@ def _check_plane_metadata(
     if kind == 1:
         if hdr is None or blob is None:
             raise GrammarError("mcw1: kind=1 requires hdr and blob tensors")
+        if hdr.is_neg():
+            raise GrammarError("mcw1: hdr must not be a lazy-negative view")
         if (hdr.ndim != 1 or hdr.dtype not in (torch.int32, torch.uint32) or not hdr.is_contiguous()
                 or hdr.device != scales.device):
             raise GrammarError("mcw1: hdr must be contiguous 1-D int32/uint32 on scales.device")
         expected_hdr = rows * ntile + 1
         if int(hdr.numel()) != expected_hdr:
             raise GrammarError(f"mcw1: hdr needs {expected_hdr} entries, got {int(hdr.numel())}")
+        if blob.is_neg():
+            raise GrammarError("mcw1: blob must not be a lazy-negative view")
         if (blob.ndim != 1 or blob.dtype != torch.uint8 or not blob.is_contiguous()
                 or blob.device != scales.device or int(blob.numel()) < MCW1_GUARD_BYTES):
             raise GrammarError(
@@ -289,9 +323,8 @@ def validate_mcw1_planes(
     split_row: int = 0,
     k_cold: int | None = None,
     cold_label_offset: int | None = None,
-    check_carry_codes: bool = False,
 ) -> None:
-    """Load-time validator for MCW1 v1.4 planes (not called on the graph-captured forward path)."""
+    """Complete load-time validator for MCW1 v1.4 planes (scales, headers, and every carry segment)."""
     rows, ntile, _, _, _, _, _, _ = _check_plane_metadata(
         scales, labels, cols=cols, k=k, kind=kind, hdr=hdr, blob=blob,
         split_row=split_row, k_cold=k_cold, cold_label_offset=cold_label_offset,
@@ -312,42 +345,41 @@ def validate_mcw1_planes(
         raise GrammarError(
             f"mcw1: blob has {int(blob.numel())} bytes, need at least {total_blob + MCW1_GUARD_BYTES}"
         )
-    if not check_carry_codes:
-        return
     blob_bytes = blob.detach().cpu().numpy().tobytes()
     nb = cols // 8
     offsets = hdr_bytes.tolist()
+    tile_specs = []
+    for t in range(ntile):
+        nbt = min(MCW1_TILE_BLOCKS, nb - t * MCW1_TILE_BLOCKS)
+        words = (nbt + 31) // 32
+        pad_mask = ~((1 << (nbt & 31)) - 1) & 0xFFFFFFFF if (nbt & 31) else 0
+        tile_specs.append((words, 4 * words, struct.Struct(f"<{words}I").unpack_from, pad_mask))
+    illegal = _ILLEGAL_CARRY_CODES
     for r in range(rows):
-        for t in range(ntile):
-            idx = r * ntile + t
+        base_idx = r * ntile
+        for t, (words, mask_bytes, unpack_mask, pad_mask) in enumerate(tile_specs):
+            idx = base_idx + t
             a, e = offsets[idx], offsets[idx + 1]
             if e == a:
                 continue
-            nbt = min(MCW1_TILE_BLOCKS, nb - t * MCW1_TILE_BLOCKS)
-            words = (nbt + 31) // 32
-            if e - a < 4 * words:
+            if e - a < mask_bytes:
                 raise GrammarError(f"mcw1: truncated carry mask at row={r} tile={t}")
-            m = 0
-            for w in range(words):
-                word = int.from_bytes(blob_bytes[a + 4 * w : a + 4 * w + 4], "little")
-                if w == words - 1 and (nbt & 31):
-                    valid_mask = (1 << (nbt & 31)) - 1
-                    if word & ~valid_mask:
-                        raise GrammarError(f"mcw1: mask padding bits non-zero at row={r} tile={t}")
-                m += word.bit_count()
+            mask_words = unpack_mask(blob_bytes, a)
+            if pad_mask and (mask_words[-1] & pad_mask):
+                raise GrammarError(f"mcw1: mask padding bits non-zero at row={r} tile={t}")
+            m = sum(w.bit_count() for w in mask_words)
             if m == 0:
                 raise GrammarError(f"mcw1: non-empty carry segment with 0 mask bits at row={r} tile={t}")
-            codes_off = a + 4 * words
+            codes_off = a + mask_bytes
             if codes_off + m > e:
                 raise GrammarError(f"mcw1: truncated carry codes at row={r} tile={t}")
-            esc = 0
-            for j in range(m):
-                code = blob_bytes[codes_off + j]
-                if 240 <= code <= 254:
-                    raise GrammarError(f"mcw1: illegal carry code {code} at row={r} tile={t} rank={j}")
-                if code == 255:
-                    esc += 1
-            need = 4 * ((4 * words + m + 8 * esc + 3) // 4)
+            codes = blob_bytes[codes_off : codes_off + m]
+            if not illegal.isdisjoint(codes):
+                for j, code in enumerate(codes):
+                    if 240 <= code <= 254:
+                        raise GrammarError(f"mcw1: illegal carry code {code} at row={r} tile={t} rank={j}")
+            esc = codes.count(255)
+            need = 4 * ((mask_bytes + m + 8 * esc + 3) // 4)
             if e - a != need:
                 raise GrammarError(
                     f"mcw1: carry segment length {e - a} != expected {need} at row={r} tile={t}"
@@ -523,8 +555,12 @@ def mcw1_gather_cpu(
     if out is None:
         result = torch.empty(out_shape, dtype=torch.bfloat16, device="cpu")
     else:
+        if out.is_neg():
+            raise GrammarError("mcw1_gather: out must not be a lazy-negative view")
         if out.device.type != "cpu" or out.dtype != torch.bfloat16 or not out.is_contiguous() or tuple(out.shape) != out_shape:
             raise GrammarError(f"mcw1_gather: out must be contiguous CPU bfloat16 {out_shape}")
+        live = (ids, scales, labels, hdr, blob) if (kind == 1 and hdr is not None and blob is not None) else (ids, scales, labels)
+        _check_out_disjoint(out, live)
         result = out
     flat_ids = ids.resolve_neg().reshape(-1).to(torch.int64).tolist()
     if not flat_ids:
@@ -558,9 +594,13 @@ def mcw1_gather_cpu(
                     continue
                 nbt = min(MCW1_TILE_BLOCKS, nb - t * MCW1_TILE_BLOCKS)
                 words = (nbt + 31) // 32
+                if e > len(blob_bytes) or e - a < 4 * words:
+                    raise GrammarError(f"mcw1: truncated carry segment at row={row} tile={t}")
                 masks = [int.from_bytes(blob_bytes[a + 4 * w : a + 4 * w + 4], "little") for w in range(words)]
                 m = sum(w.bit_count() for w in masks)
                 codes_off = a + 4 * words
+                if codes_off + m > e:
+                    raise GrammarError(f"mcw1: truncated carry codes at row={row} tile={t}")
                 rank = 0
                 esc = 0
                 for b in range(nbt):
@@ -572,6 +612,8 @@ def mcw1_gather_cpu(
                         elif code == 255:
                             rec_off = codes_off + m + 8 * esc
                             esc += 1
+                            if rec_off + 8 > e:
+                                raise GrammarError(f"mcw1: truncated carry escape at row={row} tile={t}")
                             rec = blob_bytes[rec_off : rec_off + 8]
                             c2 = torch.tensor(
                                 [v - 256 if v >= 128 else v for v in rec], dtype=torch.int32
@@ -603,7 +645,8 @@ def _load_gpu_extension(token: str, probed: str):
     if not ok:
         raise ValueError(reason)
     src_root = Path(csrc_dir())
-    files = [src_root / name for name in _MCW1_SOURCES]
+    src_names = _MCW1_SOURCES if token.startswith("sm_") else _MCW1_SOURCES_HIP
+    files = [src_root / name for name in src_names]
     contents = [path.read_bytes() for path in files]
     flags = mcw1_build_flags(token)
     digest = sha256(
@@ -691,6 +734,10 @@ def _run_gather_into(
         return
     if ids.device.type != "cuda":
         raise ValueError(f"mcw1_gather does not support device {ids.device!r}")
+    if out.is_neg():
+        raise GrammarError("mcw1_gather: out must not be a lazy-negative view")
+    live = (ids, scales, labels, hdr, blob) if kind == 1 else (ids, scales, labels)
+    _check_out_disjoint(out, live)
     # Fail closed on GPU: NEVER silently fall back to CPU!
     ext = mcw1_gather_extension(ids.device)
     ids_c = ids.resolve_neg().contiguous()
@@ -739,6 +786,45 @@ def _mcw1_gather_fake(
     return torch.empty((*ids.shape, cols), dtype=torch.bfloat16, device=ids.device)
 
 
+@torch.library.custom_op("tessera::mcw1_gather_out", mutates_args=("out",))
+def _mcw1_gather_out_op(
+    ids: torch.Tensor,
+    scales: torch.Tensor,
+    labels: torch.Tensor,
+    hdr: torch.Tensor,
+    blob: torch.Tensor,
+    cols: int,
+    k_hot: int,
+    k_cold: int,
+    split_row: int,
+    cold_label_offset: int,
+    kind: int,
+    out: torch.Tensor,
+) -> None:
+    _run_gather_into(
+        ids, scales, labels, hdr, blob,
+        cols, k_hot, k_cold, split_row, cold_label_offset, kind, out,
+    )
+
+
+@_mcw1_gather_out_op.register_fake
+def _mcw1_gather_out_fake(
+    ids: torch.Tensor,
+    scales: torch.Tensor,
+    labels: torch.Tensor,
+    hdr: torch.Tensor,
+    blob: torch.Tensor,
+    cols: int,
+    k_hot: int,
+    k_cold: int,
+    split_row: int,
+    cold_label_offset: int,
+    kind: int,
+    out: torch.Tensor,
+) -> None:
+    return None
+
+
 def mcw1_gather(
     ids: torch.Tensor,
     scales: torch.Tensor,
@@ -771,10 +857,14 @@ def mcw1_gather(
     blob_t = blob if blob is not None else torch.empty(0, dtype=torch.uint8, device=ids.device)
     if out is not None:
         want_shape = (*ids.shape, cols)
+        if out.is_neg():
+            raise GrammarError("mcw1_gather: out must not be a lazy-negative view")
         if (out.device != ids.device or out.dtype != torch.bfloat16
                 or not out.is_contiguous() or tuple(out.shape) != want_shape):
             raise GrammarError(f"mcw1_gather: out must be contiguous bfloat16 {want_shape} on {ids.device}")
-        _run_gather_into(
+        live = (ids, scales, labels, hdr_t, blob_t) if kind == 1 else (ids, scales, labels)
+        _check_out_disjoint(out, live)
+        torch.ops.tessera.mcw1_gather_out(
             ids, scales, labels, hdr_t, blob_t,
             cols, k_hot, k_cold_eff, split_eff, cold_off, kind, out,
         )

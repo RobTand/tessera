@@ -190,7 +190,7 @@ def _build_fixture(
                                     # Valid escape in [-16, 16] (even sum for E8 doubled coords)
                                     ev = [2 * int(torch.randint(-6, 7, (1,), generator=gen).item()) for _ in range(8)]
                                     if (r + b) % 5 == 0:
-                                        # Extreme int8 escape boundary (|n| <= 2076 << 8191 for k <= 8)
+                                        # Extreme int8 escape boundary (|n| <= 2080 << 8191 for k <= 8)
                                         ev = [-128, 126, -126, 124, -100, 100, -4, 8]
                                     carries[b] = (255, ev)
                                 else:
@@ -347,7 +347,6 @@ def test_mcw1_gather_cpu_all_k_kind0_and_kind1(k):
         fx = _build_fixture(rows=6, cols=cols, k_hot=k, kind=kind, seed=31720 + k * 10 + kind)
         mg.validate_mcw1_planes(
             fx["scales"], fx["labels"], cols=cols, k=k, kind=kind, hdr=fx["hdr"], blob=fx["blob"],
-            check_carry_codes=True,
         )
         ids = torch.tensor([5, 0, 3, 2, 1, 4, 0], dtype=torch.int64)
         got = mg.mcw1_gather(ids, fx["scales"], fx["labels"], cols=cols, k=k, kind=kind,
@@ -362,7 +361,6 @@ def test_mcw1_gather_cpu_all_240_roots_escapes_and_multitile_tail():
     fx = _build_fixture(rows=5, cols=2056, k_hot=7, kind=1, seed=317299, force_all_roots=True)
     mg.validate_mcw1_planes(
         fx["scales"], fx["labels"], cols=2056, k=7, kind=1, hdr=fx["hdr"], blob=fx["blob"],
-        check_carry_codes=True,
     )
     ids = torch.tensor([[0, 1, 2], [4, 3, 0]], dtype=torch.int32)
     got = mg.mcw1_gather(ids, fx["scales"], fx["labels"], cols=2056, k=7, kind=1,
@@ -381,7 +379,7 @@ def test_mcw1_gather_cpu_two_band_mixed_k_and_o1_vocab_parallel_slice(pad_cold_2
     )
     mg.validate_mcw1_planes(
         fx["scales"], fx["labels"], cols=256, k=8, kind=1, hdr=fx["hdr"], blob=fx["blob"],
-        split_row=5, k_cold=5, cold_label_offset=fx["cold_label_offset"], check_carry_codes=True,
+        split_row=5, k_cold=5, cold_label_offset=fx["cold_label_offset"],
     )
     ids = torch.tensor([0, 4, 5, 11, 2, 7, 5, 0], dtype=torch.int64)
     got = mg.mcw1_gather(
@@ -509,7 +507,7 @@ def test_mcw1_validate_planes_and_fail_closed_refusals(monkeypatch):
         bad_blob[seg0_start + 4] = 242  # 64 cols -> 8 blocks -> 1 mask word (4 bytes) -> first code byte
         with pytest.raises(mg.GrammarError, match="illegal carry code"):
             mg.validate_mcw1_planes(fx["scales"], fx["labels"], cols=64, k=7, kind=1,
-                                    hdr=fx["hdr"], blob=bad_blob, check_carry_codes=True)
+                                    hdr=fx["hdr"], blob=bad_blob)
 
     # Missing guard bytes on labels refused
     with pytest.raises(mg.GrammarError, match="labels"):
@@ -544,6 +542,168 @@ def test_mcw1_validate_planes_and_fail_closed_refusals(monkeypatch):
     monkeypatch.setenv(ext.LOAD_BUILT_ENV, "/nonexistent/retained")
     with pytest.raises(RuntimeError):
         mg.mcw1_gather_extension(torch.device("cpu"))
+
+
+def test_mcw1_r1_safety_validation_overlap_neg_and_out_op():
+    # P0 #1: validate_mcw1_planes must validate carry segments by default (no opt-in flag needed)
+    fx_wide = _build_fixture(rows=1, cols=2048, k_hot=7, kind=1, seed=317291)
+    trunc_hdr = torch.tensor([0, 1], dtype=torch.int32)
+    trunc_blob = torch.zeros(20, dtype=torch.uint8)
+    with pytest.raises(mg.GrammarError, match="truncated carry mask"):
+        mg.validate_mcw1_planes(
+            fx_wide["scales"], fx_wide["labels"], cols=2048, k=7, kind=1,
+            hdr=trunc_hdr, blob=trunc_blob,
+        )
+    # Illegal carry code 242 refused by default without extra flags
+    fx = _build_fixture(rows=4, cols=64, k_hot=7, kind=1, seed=317292)
+    seg0_start = int(fx["hdr"][0].item()) << 2
+    seg0_end = int(fx["hdr"][1].item()) << 2
+    assert seg0_end > seg0_start
+    bad_blob = fx["blob"].clone()
+    bad_blob[seg0_start + 4] = 242
+    with pytest.raises(mg.GrammarError, match="illegal carry code"):
+        mg.validate_mcw1_planes(
+            fx["scales"], fx["labels"], cols=64, k=7, kind=1,
+            hdr=fx["hdr"], blob=bad_blob,
+        )
+    # CPU gather also refuses truncated carry blob instead of silently misreading
+    with pytest.raises(mg.GrammarError, match="carry"):
+        mg.mcw1_gather(
+            torch.tensor([0], dtype=torch.int64), fx_wide["scales"], fx_wide["labels"],
+            cols=2048, k=7, kind=1, hdr=trunc_hdr, blob=trunc_blob,
+        )
+
+    # P0 #2: out overlapping live input storage refused (e.g. BF16 view into labels)
+    ids1 = torch.tensor([0], dtype=torch.int64)
+    alias_out = fx["labels"][: 64 * 2].view(torch.bfloat16).view(1, 64)
+    with pytest.raises(mg.GrammarError, match="overlap"):
+        mg.mcw1_gather(
+            ids1, fx["scales"], fx["labels"], cols=64, k=7, kind=1,
+            hdr=fx["hdr"], blob=fx["blob"], out=alias_out,
+        )
+    # Lazy-negated views on scales, hdr, and out refused
+    with pytest.raises(mg.GrammarError, match="negative"):
+        mg.mcw1_gather(
+            ids1, -fx["scales"], fx["labels"], cols=64, k=7, kind=1,
+            hdr=fx["hdr"], blob=fx["blob"],
+        )
+    with pytest.raises(mg.GrammarError, match="negative"):
+        mg.mcw1_gather(
+            ids1, fx["scales"], fx["labels"], cols=64, k=7, kind=1,
+            hdr=-fx["hdr"], blob=fx["blob"],
+        )
+    neg_out = -torch.empty((1, 64), dtype=torch.bfloat16)
+    assert neg_out.is_neg()
+    with pytest.raises(mg.GrammarError, match="negative"):
+        mg.mcw1_gather(
+            ids1, fx["scales"], fx["labels"], cols=64, k=7, kind=1,
+            hdr=fx["hdr"], blob=fx["blob"], out=neg_out,
+        )
+
+    # P1 #5: registered mutating custom op tessera::mcw1_gather_out + FakeTensorMode + full shape
+    out_buf = torch.empty((2, 64), dtype=torch.bfloat16)
+    torch.ops.tessera.mcw1_gather_out(
+        torch.tensor([3, 1], dtype=torch.int64), fx["scales"], fx["labels"],
+        fx["hdr"], fx["blob"], 64, 7, 7, 0, 0, 1, out_buf,
+    )
+    assert torch.equal(out_buf.view(torch.uint16), fx["ref_bf16"][[3, 1]].view(torch.uint16))
+
+    from torch._subclasses.fake_tensor import FakeTensorMode
+    with FakeTensorMode():
+        f_ids = torch.empty((2, 3), dtype=torch.int64)
+        f_sc = torch.empty((4,), dtype=torch.float16)
+        f_lab = torch.empty((256,), dtype=torch.uint8)
+        f_hdr = torch.empty((5,), dtype=torch.int32)
+        f_blob = torch.empty((32,), dtype=torch.uint8)
+        f_y = torch.ops.tessera.mcw1_gather(f_ids, f_sc, f_lab, f_hdr, f_blob, 64, 7, 7, 0, 0, 1)
+        assert f_y.shape == (2, 3, 64) and f_y.dtype == torch.bfloat16
+        f_out = torch.empty((2, 3, 64), dtype=torch.bfloat16)
+        res = torch.ops.tessera.mcw1_gather_out(f_ids, f_sc, f_lab, f_hdr, f_blob, 64, 7, 7, 0, 0, 1, f_out)
+        assert res is None
+
+    # P2 exact worst-case bound: k=8, label=0x80000000, escape=(-128, 0^7) -> n[0] == -2080
+    n_k8 = mg.mcw1_decode_labels_cpu(torch.tensor([0x8000_0000], dtype=torch.int64), 8, normative=False)
+    c2_ext = torch.tensor([[-128, 0, 0, 0, 0, 0, 0, 0]], dtype=torch.int32)
+    n_tot = mg._add_carry_cpu(n_k8, c2_ext, 8)
+    assert int(n_tot[0, 0].item()) == -2080
+
+
+def test_mcw1_gpu_r1_native_safety_guards():
+    dev = _cuda_supported_or_skip()
+    ext = mg.mcw1_gather_extension(dev)
+    fx = _build_fixture(rows=4, cols=64, k_hot=7, kind=1, seed=417291)
+    scales_d = fx["scales"].to(dev)
+    labels_d = fx["labels"].to(dev)
+    hdr_d = fx["hdr"].to(dev)
+    blob_d = fx["blob"].to(dev)
+    ids_d = torch.tensor([0, 2], dtype=torch.int64, device=dev)
+    out_d = torch.empty((2, 64), dtype=torch.bfloat16, device=dev)
+
+    # P0 #2: native rejects overlapping out and lazy-negated scales/hdr/out/labels
+    alias_d = labels_d[: 64 * 2].view(torch.bfloat16).view(1, 64)
+    with pytest.raises(RuntimeError, match="overlap"):
+        ext.gather_bf16(ids_d[:1], scales_d, labels_d, hdr_d, blob_d, 4, 64, 7, 7, 0, 0, 1, alias_d)
+    with pytest.raises(RuntimeError, match="neg"):
+        ext.gather_bf16(ids_d, -scales_d, labels_d, hdr_d, blob_d, 4, 64, 7, 7, 0, 0, 1, out_d)
+    with pytest.raises(RuntimeError, match="neg"):
+        ext.gather_bf16(ids_d, scales_d, labels_d, -hdr_d, blob_d, 4, 64, 7, 7, 0, 0, 1, out_d)
+    with pytest.raises(RuntimeError, match="neg"):
+        ext.gather_bf16(ids_d, scales_d, labels_d, hdr_d, blob_d, 4, 64, 7, 7, 0, 0, 1, -out_d)
+    with pytest.raises(RuntimeError, match="neg"):
+        ext.decode_labels_i32(-torch.tensor([1, 2], dtype=torch.int64, device=dev), 7, False)
+
+    # P0 #3: native rejects signed int64 overflow on cold_label_offset = INT64_MAX - 3
+    with pytest.raises(RuntimeError, match="overflow"):
+        ext.gather_bf16(
+            ids_d[:1], scales_d[:1], labels_d, hdr_d[:2], blob_d,
+            1, 64, 7, 7, 0, (1 << 63) - 4, 1, out_d[:1],
+        )
+
+    # P1 #5: native enforces full out shape (*ids.shape, cols), not just matching numel
+    ids_2d = torch.tensor([[0, 1, 2], [3, 0, 1]], dtype=torch.int64, device=dev)
+    flat_out = torch.empty((6, 64), dtype=torch.bfloat16, device=dev)
+    with pytest.raises(RuntimeError, match="shape|rank"):
+        ext.gather_bf16(ids_2d, scales_d, labels_d, hdr_d, blob_d, 4, 64, 7, 7, 0, 0, 1, flat_out)
+    empty_ids = torch.empty((2, 0), dtype=torch.int64, device=dev)
+    wrong_empty_out = torch.empty((0, 2, 64), dtype=torch.bfloat16, device=dev)
+    with pytest.raises(RuntimeError, match="shape"):
+        ext.gather_bf16(empty_ids, scales_d, labels_d, hdr_d, blob_d, 4, 64, 7, 7, 0, 0, 1, wrong_empty_out)
+
+    # P0 #1: device-side carry bounds prevent OOB reads on truncated blob & skip illegal codes 240..254
+    fx_w = _build_fixture(rows=1, cols=2048, k_hot=7, kind=0, seed=417292)
+    out_w = torch.empty((1, 2048), dtype=torch.bfloat16, device=dev)
+    trunc_hdr = torch.tensor([0, 1], dtype=torch.int32, device=dev)
+    trunc_blob = torch.zeros(20, dtype=torch.uint8, device=dev)
+    ext.gather_bf16(
+        torch.tensor([0], dtype=torch.int64, device=dev),
+        fx_w["scales"].to(dev), fx_w["labels"].to(dev),
+        trunc_hdr, trunc_blob, 1, 2048, 7, 7, 0, 0, 1, out_w,
+    )
+    torch.cuda.synchronize()
+    assert torch.equal(out_w.cpu().view(torch.uint16), fx_w["ref_bf16"].view(torch.uint16))
+
+    # Illegal code 242 does NOT enter escape path (leaves block un-carried without OOB read)
+    seg_242 = bytearray(8)
+    seg_242[0] = 1      # bit 0 set
+    seg_242[4] = 242    # illegal carry code in 240..254
+    blob_242 = torch.frombuffer(seg_242 + bytearray(mg.MCW1_GUARD_BYTES), dtype=torch.uint8).to(dev)
+    hdr_242 = torch.tensor([0, 2], dtype=torch.int32, device=dev)
+    fx_s = _build_fixture(rows=1, cols=64, k_hot=7, kind=0, seed=417293)
+    out_242 = torch.empty((1, 64), dtype=torch.bfloat16, device=dev)
+    ext.gather_bf16(
+        torch.tensor([0], dtype=torch.int64, device=dev),
+        fx_s["scales"].to(dev), fx_s["labels"].to(dev),
+        hdr_242, blob_242, 1, 64, 7, 7, 0, 0, 1, out_242,
+    )
+    torch.cuda.synchronize()
+    assert torch.equal(out_242.cpu().view(torch.uint16), fx_s["ref_bf16"].view(torch.uint16))
+
+    # Registered mutating op tessera::mcw1_gather_out executes on GPU cleanly
+    out_mut = torch.empty((2, 64), dtype=torch.bfloat16, device=dev)
+    torch.ops.tessera.mcw1_gather_out(
+        ids_d, scales_d, labels_d, hdr_d, blob_d, 64, 7, 7, 0, 0, 1, out_mut,
+    )
+    assert torch.equal(out_mut.cpu().view(torch.uint16), fx["ref_bf16"][[0, 2]].view(torch.uint16))
 
 
 def test_mcw1_gpu_exhaustive_k1_to_k5_and_roots():

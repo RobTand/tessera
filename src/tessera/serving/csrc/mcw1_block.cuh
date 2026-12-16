@@ -1,7 +1,7 @@
 // MCW1 v1.4 register-only integer E8-ModCarry block codec (WIRE.md §4, Lean-proved).
 // Single header for CPU (C++), CUDA (sm_80+), HIP (gfx1151/gfx1201), and Metal.
 // Zero LUT memory reads, zero dynamic local-array indexing, zero FMA contraction.
-// Valid for k in [1, 8] (every 4k-bit label fits in uint32_t; |n| <= 2076 << 8191 exact in FP32).
+// Valid for k in [1, 8] (every 4k-bit label fits in uint32_t; |n| <= 2080 << 8191 exact in FP32).
 #ifndef TESSERA_MCW1_BLOCK_CUH
 #define TESSERA_MCW1_BLOCK_CUH
 
