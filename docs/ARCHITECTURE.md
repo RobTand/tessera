@@ -10763,7 +10763,12 @@ Student-t checkpoint is measured. The reach record and `encoder_profile_id`
 name the seed and the sigma but not the source
 ([issue 3178](https://github.com/RobTand/tessera/issues/3178)).
 `student_t5_source` is not an alphabet-engine method. Evidence:
-`tests/test_student_t5_alphabet.py`.
+`tests/test_student_t5_alphabet.py`, and the byte-proof matrix
+(`experiments/audit_byte_baseline.py`). That matrix has value rows for each
+non-default window source and rate schedule, and a joined auto batch that
+keeps one Gaussian and one Student-t unit. `tests/test_audit_byte_baseline.py`
+derives those sets from the encoder and requires each row to move or match
+its twin's bytes.
 
 ### 3.9b Schema minor 10 for E2M1 pairs
 

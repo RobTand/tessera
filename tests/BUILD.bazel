@@ -2105,6 +2105,7 @@ ts_py_library(
         "//src/tessera:fused",
         "//src/tessera:kernel_window_gemv",
         "//src/tessera:kernel_wire",
+        "//src/tessera:linear_encoding",
         "//src/tessera:manifest",
         "//src/tessera:native_window_moe",
         "//src/tessera:planes",
