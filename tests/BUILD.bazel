@@ -2156,6 +2156,7 @@ ts_py_library(
         "//src/tessera:serving/scheme",
         "//src/tessera:serving/sharding",
         "//src/tessera:serving/storage",
+        "//src/tessera:serving/telemetry",
         "//src/tessera:serving/tied_vocab",
         "//src/tessera:serving_parts",
         "//src/tessera:serving_plan",
