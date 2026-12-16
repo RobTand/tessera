@@ -566,6 +566,40 @@ def test_projection_routes_selectively_injects_vocab_parallel_embedding(monkeypa
     assert build_vpe(VocabParallelEmbedding, 96, 64, prefix="").arguments[5] is None
 
 
+@pytest.mark.parametrize(("drop", "suffix", "needle"), [
+    (False, ".embed_tokens.weight", None), (True, None, r"embed\.weight to \[\]"),
+    (False, ".embed_tokens.w", r"embed_tokens\.w'"),
+])
+def test_a_dotless_embedding_gather_target_is_mapped_by_its_weight(resident_config, paired_wire, drop, suffix,
+                                                                     needle):
+    """tessera#3175: ``embed`` is mapped as ``embed.weight``, as vLLM's loader maps it, so the declared
+    gather reaches ``model.embed_tokens``; a mapper that drops or malforms that weight is refused."""
+    _, config = paired_wire
+    config = json.loads(json.dumps(config))
+    group, = config["config_groups"].values()
+    group["targets"] = ["embed"]
+    dispatch = resident_config.from_config(config)
+
+    class Mapper:  # vLLM WeightsMapper order: the prefix rule, then the suffix rule; None drops the name
+        def apply_list(self, names):
+            out = []
+            for name in names:
+                if drop and name == "embed.weight":
+                    continue
+                name = "model." + name
+                out.append(name.removesuffix(".embed.weight") + suffix if name.endswith(".embed.weight") else name)
+            return out
+
+    if needle is not None:
+        with pytest.raises(ValueError, match=needle):
+            dispatch.apply_vllm_mapper(Mapper())
+        return
+    dispatch.apply_vllm_mapper(Mapper())
+    assert set(dispatch.target_scheme) == {TARGET}
+    rank = make_rank(0, 0, 64)
+    assert dispatch.get_quant_method(rank, TARGET) is not None
+
+
 @pytest.mark.parametrize("dedup_cache", [None, "--cached-expert-units", "--cached-units"])
 def test_qwen4_embedding_gather_merges_with_cached_experts(tmp_path, monkeypatch, dedup_cache):
     from tessera import cached_unit, serving_parts
