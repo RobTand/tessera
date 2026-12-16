@@ -1254,6 +1254,21 @@ def test_a_routed_ldlq_sigma_without_a_hessian_is_refused(tmp_path, monkeypatch,
     assert "--routed-ldlq-sigma requires --hessian" in capsys.readouterr().err
 
 
+@pytest.mark.parametrize("identity_mode", ["digested", "committed"])
+def test_cached_units_refuse_a_boolean_sigma_for_a_float_one(tmp_path, calibrated_wires, monkeypatch, identity_mode):
+    """Python equates true with 1.0; the receipt's JSON does not (tessera#3184 R1)."""
+    case = _calibrated_packed_export(tmp_path, calibrated_wires, monkeypatch, "out_first_chunked")
+    for record in case["manifest"]["units"].values():
+        settings = record["identity"]["calibration"]["settings"]
+        assert type(settings["ldlq_sigma"]) is float and settings["ldlq_sigma"] == 1.0
+        settings["ldlq_sigma"] = True
+    case["manifest_path"].write_text(json.dumps(case["manifest"]))
+    case["argv"].extend(["--cached-hessian-identity", identity_mode])
+    with pytest.raises(ValueError, match="cached unit calibration identity mismatch"):
+        case["exporter"].main()
+    assert not (case["out"] / "tessera_serving_manifest.json").exists()
+
+
 def test_the_intake_workers_take_each_table_digest(tmp_path, calibrated_wires, monkeypatch):
     """The shard loop parses no accepted expert wire; only the primed unit runs on the caller's thread."""
     import threading
