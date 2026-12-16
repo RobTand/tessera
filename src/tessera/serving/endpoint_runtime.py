@@ -111,6 +111,9 @@ def storage_observation(model, worker_allocations=None, *, exclude=()):
         or aliases.get("model.language_model.embed_tokens")
     )
     head = aliases.get("lm_head") or aliases.get("language_model.lm_head")
+    # A pinned host table is found by what it holds, under any prefix (one owner, however many aliases).
+    pinned = {id(module): module for module in aliases.values() if getattr(module, "pinned_gather", None) is not None}
+    ew.require(len(pinned) <= 1, f"{len(pinned)} pinned host embedding owners; the observation records one")
     if hasattr(embed, "tied_storage_id"):
         ew.require(head is embed, "tied_vocab lm_head has a different owner")
         storage = storage_identity(embed.prepared.named_tensors())
@@ -127,11 +130,12 @@ def storage_observation(model, worker_allocations=None, *, exclude=()):
         result["tied_vocab"] = {"owner_ids": [id(embed), id(head)], "storage_id": storage,
                                 "unique_resident_bytes": resident_storage_bytes(chain(planes(embed), planes(head))),
                                 "retained_bf16_table_bytes": retained}
-    elif getattr(embed, "pinned_gather", None) is not None:
-        pg = embed.pinned_gather
+    elif pinned:
+        (owner,) = pinned.values()
+        pg = owner.pinned_gather
         host_tables = (("weight", pg.host_weight),) if pg.host_weight is not None else ()
         result["pinned_host_embedding"] = {
-            "owner_id": id(embed),
+            "owner_id": id(owner),
             "storage_id": storage_identity(host_tables),
             "vram_bytes": 0,
             "pinned_host_bytes": resident_storage_bytes(host_tables),

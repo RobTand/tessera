@@ -48,6 +48,8 @@ STRUCTURE_TIED_VOCAB = "tied_vocab"
 EMBEDDING_WEIGHTS = DEFAULT_LAYOUT.embedding_weights
 EMBEDDING_OWNERS = tuple(name.removesuffix(".weight") for name in EMBEDDING_WEIGHTS)
 VOCAB_OWNER = EMBEDDING_OWNERS[0]
+#: Where a passthrough input embedding table is served: mapped pinned host memory, or device memory.
+EMBED_PLACEMENTS = ("host_pinned", "device")
 
 
 # Column-parallel layers cut output rows. Row-parallel layers cut input columns.

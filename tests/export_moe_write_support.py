@@ -85,3 +85,30 @@ def _export(tmp_path, monkeypatch, tensors, plan, *extra, config=None):
     monkeypatch.setattr("sys.argv", argv)
     export.main()
     return out
+
+
+EMBED = "model.embed_tokens.weight"
+
+
+def host_pinned_export(tmp_path, monkeypatch, *extra, placement="host_pinned", out="out"):
+    """Export one routed stack beside an untied 130-row BF16 vocabulary whose input table the plan places.
+
+    130 rows pad to 192, so a TP2 cut holds 96 and 34 rows: no table is a whole number of pages.
+    Returns ``(source, output, tensors, plan)``.
+    """
+    generator = torch.Generator().manual_seed(3169)
+    tensors = {f"{STACK}.0.{p}.weight": torch.randn((HIDDEN, MOE_INTER) if p == "down_proj" else (MOE_INTER, HIDDEN),
+                                                    generator=generator) * 0.02
+               for p in ("gate_proj", "up_proj", "down_proj")}
+    tensors |= {name: torch.randn(130, HIDDEN, generator=generator).bfloat16() for name in (EMBED, "lm_head.weight")}
+    config = _config()
+    config["text_config"].update(n_routed_experts=1, vocab_size=130, tie_word_embeddings=False)
+    plan = {STACK: {"grid": "E4M3", "q256": 1024}, EMBED: {"passthrough": "BF16", "placement": placement}}
+    _declare_fixture_geometry(monkeypatch, hidden=HIDDEN, mlp_inter=2 * HIDDEN, shared_inter=MOE_INTER)
+    src = _write(tmp_path, tensors, config)
+    (tmp_path / "plan.json").write_text(json.dumps(plan))
+    monkeypatch.setattr("sys.argv", ["export", str(src), str(tmp_path / out), "--grid", "E4M3", "--q256", "1024",
+                                     "--passthrough-unrouted", "--device", "cpu", "--fit-tp-size", "2",
+                                     "--plan-json", str(tmp_path / "plan.json"), *extra])
+    export.main()
+    return src, tmp_path / out, tensors, plan

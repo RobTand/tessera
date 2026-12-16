@@ -492,3 +492,34 @@ def test_mx_serving_plan():
     for choice in (dict(bare, unit_scale_group_k={unit: 128}), dict(entry, grid="BF16")):
         with pytest.raises(ValueError, match="scale_group_k"):
             validate_serving_plan({stack: choice})
+
+
+def test_an_embedding_placement_entry_is_a_passthrough_that_states_where_it_is_served():
+    """tessera#3169: ``{"passthrough", "placement"}`` beside the bare spellings, refused by name otherwise."""
+    from tessera.serving_plan import EMBED_PLACEMENTS, is_passthrough_entry, passthrough_placement
+
+    embed = "custom_backbone.tok_embeddings.weight"
+    for passthrough in ("BF16", "PASSTHROUGH"):
+        for placement in EMBED_PLACEMENTS:
+            for extra in ({}, {"producer_annotations": {"freed_vram_bytes": 1}}):
+                entry = {"passthrough": passthrough, "placement": placement, **extra}
+                _validate({**_plan(), embed: entry})
+                assert is_passthrough_entry(entry) and passthrough_placement(entry) == placement
+    for entry, placement in (("BF16", None), ("PASSTHROUGH", None), (_plan()[TENSOR], None)):
+        assert passthrough_placement(entry) is placement
+        assert is_passthrough_entry(entry) == (entry in ("BF16", "PASSTHROUGH"))
+    good = {"passthrough": "BF16", "placement": "host_pinned"}
+    for name, entry, needle in (
+        (embed, dict(good, grid="E4M3"), "['grid']"),
+        (embed, dict(good, q256=1024), "['q256']"),
+        (embed, dict(good, tp_axis="column"), "['tp_axis']"),
+        (embed, {"passthrough": "BF16"}, "placement"),
+        (embed, dict(good, placement="vram"), "'vram'"),
+        (embed, dict(good, passthrough="FP8"), "'FP8'"),
+        (embed, dict(good, producer_annotations=[]), "producer_annotations"),
+        (TENSOR, {"grid": "E4M3", "q256": 1024, "placement": "host_pinned"}, "['placement']"),
+        (STACK, good, ".experts stack"),
+    ):
+        with pytest.raises(ValueError, match=re.escape(needle)) as caught:
+            _validate({**_plan(), name: entry})
+        assert name in str(caught.value)

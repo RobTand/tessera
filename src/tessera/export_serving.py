@@ -190,7 +190,8 @@ from tessera.serving.contract import (  # noqa: E402
     format_entry, load_serving_contract, mapped_head_owner, offered_head_owners, output_partitions,
     require_head_source_names, require_stock_target_names)
 from tessera.errors import GrammarError
-from tessera.embedding_export import encode_embedding, is_embedding_weight, pack_embedding, plan_embedding
+from tessera.embedding_export import (encode_embedding, is_embedding_weight, pack_embedding, plan_embed_placements,
+                                     plan_embedding)
 from tessera.metadata import (FP8_T2, MOE_OWNER, MOE_ROUTER, SUPPORTED_QUANT_METHODS, activation_quant_method,
                               attested_wire, fused_module, module_activation_contract, module_activation_selection,
                               passthrough_quant_method, requires_input_global_scale, routed_native_library)
@@ -216,7 +217,7 @@ from tessera.checkpoint_identity import (  # noqa: E402
 from tessera.resident_pricing import dense_fused_roles_eligible, mx_scale_bytes, pricing_backend  # noqa: E402
 from tessera.manifest import ScalePlaneKind  # noqa: E402
 from tessera.serving_parts import (  # noqa: E402
-    _leaf, BODY_LAYER, RDNA_TILE_ROWS, SCHEMA as PART_SCHEMA, dense_resident_bytes_resident_mode,
+    _leaf, BODY_LAYER, RDNA_TILE_ROWS, SCHEMA as PART_SCHEMA, dense_resident_bytes_resident_mode, host_bytes_by_rank,
     canonical_required_lanes, export_identity, checkpoint_quant_method, dense_static_scale_bytes, exporter_code_root, git_hash,
     is_rdna_pricing_backend, mtp_draft_duplicates_vocabulary, mtp_draft_embed_head_duplicate_bytes,
     mtp_draft_layers, parse_partition,
@@ -229,8 +230,8 @@ from tessera.serving_parts import (  # noqa: E402
 from tessera.e2m1_scale_groups import scale_group_reason
 from tessera.structure import MOE_TP_AXES, declared_tp_axis
 from tessera.serving_plan import (  # noqa: E402
-    SERVING_PLAN_SCHEMA, TP_AXES, dense_rank_shape, dense_tp_axis, family_for, module_scheme_key, split_serving_plan,
-    planned_scale_group_k, validate_serving_plan)
+    SERVING_PLAN_SCHEMA, TP_AXES, dense_rank_shape, dense_tp_axis, family_for, is_passthrough_entry,
+    module_scheme_key, passthrough_placement, split_serving_plan, planned_scale_group_k, validate_serving_plan)
 
 WIRE_MANIFEST_NAME = "tessera_serving_manifest.json"
 STOCK_TWIN_MANIFEST_NAME = "tessera_stock_twin_manifest.json"
@@ -1167,7 +1168,7 @@ def module_of(tensor_name: str) -> str:
     return tensor_name[: -len(".weight")]
 
 
-def serving_quantization_config(config_groups, ignore, *, passthrough_quantization_config=None):
+def serving_quantization_config(config_groups, ignore, *, passthrough_quantization_config=None, embed_placement=None):
     """Declare the highest serving wire minor in every part, including stock-only parts."""
     config = {
         # The field that selects Tessera's own vLLM plugin (entry point
@@ -1198,6 +1199,9 @@ def serving_quantization_config(config_groups, ignore, *, passthrough_quantizati
     if passthrough_quantization_config is not None:
         passthrough_quant_method(passthrough_quantization_config)
         config["passthrough_quantization_config"] = copy.deepcopy(passthrough_quantization_config)
+    if embed_placement:
+        # Where each passthrough input embedding is served (``TesseraConfig.embed_placement``).
+        config["embed_placement"] = dict(embed_placement)
     return config
 
 
@@ -3832,7 +3836,9 @@ def _main(resources):
     architecture = (list(src_config.get("architectures") or ()) or [None])[0]
     entries = plan_snapshot.entries if plan_snapshot is not None else {}
     selected_names = set(entries)
-    source_precision = {name for name, spec in entries.items() if spec in ("PASSTHROUGH", "BF16")}
+    source_precision = {name for name, spec in entries.items() if is_passthrough_entry(spec)}
+    placements = {name: placement for name, spec in entries.items() if (placement := passthrough_placement(spec))}
+    embed_placement = {name.removesuffix(".weight"): placement for name, placement in placements.items()}
     selected_heads = _selected_head_owners(src_config, selected_names, passthrough=source_precision)
     stock_heads = {name for name in source_precision if name in selected_heads or is_lm_head_weight(name)}
     for name in stock_heads:
@@ -3857,7 +3863,7 @@ def _main(resources):
     embedding_weight = selected_embeddings[0] if selected_embeddings else None
     if embedding_weight is not None:
         choice = plan_snapshot.entries[embedding_weight]
-        if isinstance(choice, dict):
+        if not is_passthrough_entry(choice):
             if dense_phase:
                 raise SystemExit(f"{embedding_weight}: embedding_gather does not support the dense handoff")
             try:
@@ -3875,6 +3881,11 @@ def _main(resources):
                                  "--cached-units, --cached-expert-units or --require-lane")
             if embedding.structure != "tied_vocab" and required_lanes:
                 raise SystemExit(f"{embedding_weight}: embedding_gather does not support --require-lane")
+    try:
+        host_pinned = plan_embed_placements(args.src, shards, src_config, placements, args.fit_tp_size,
+                                            platform=args.target_platform, embedding=embedding)
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from exc
     if not (shapes or expert_shapes or routed_shapes or selected_names):
         raise SystemExit(
             f"no body weight tensors found under {args.src}. BODY_LAYER matches "
@@ -3899,7 +3910,7 @@ def _main(resources):
     source_layout_overrides: dict[str, str] = {}
     if plan_snapshot is not None:
         for name, spec in plan_snapshot.entries.items():
-            if name in stock_heads and name in source_tensor_names:
+            if name in stock_heads and name in source_tensor_names or name in placements:
                 continue
             if embedding_weight is not None and name == embedding_weight and name in source_tensor_names:
                 continue
@@ -4874,6 +4885,7 @@ def _main(resources):
     # not have and said nothing about the one it does (#139).
     ignore: list[str] = []
     passthrough_bytes = 0
+    host_pinned_modules: dict[str, dict] = {}
     vocab_tensors: dict[str, tuple[int, int, int]] = {}
     weights_cache: dict[str, torch.Tensor] = {}
     done = 0
@@ -5182,7 +5194,13 @@ def _main(resources):
                 else:
                     shard_payload[name] = tensor
                     twin_payload[name] = tensor
-                    passthrough_bytes += tensor.numel() * tensor.element_size()
+                    if name not in host_pinned:
+                        passthrough_bytes += tensor.numel() * tensor.element_size()
+                    elif ((record := host_pinned[name])["dtype"], [record["rows"], record["cols"]]) != (
+                            str(tensor.dtype).removeprefix("torch."), list(tensor.shape)):
+                        raise SystemExit(f"{name}: wrote {tensor.dtype} {list(tensor.shape)}, not the priced table")
+                    else:
+                        host_pinned_modules[module_of(name)] = record
                     # EVERY tensor written at source precision is named here,
                     # body or not.  ``ignore`` used to be assembled from three
                     # BODY_LAYER-gated sources, so a Linear outside the decoder
@@ -5508,7 +5526,8 @@ def _main(resources):
             validate_explicit_plan(
                 plan_snapshot.entries if plan_snapshot is not None else None,
                 module_records, config_groups,
-                source_tensors={name for names in shards.values() for name in names})
+                source_tensors={name for names in shards.values() for name in names},
+                embed_placement=embed_placement, host_pinned_modules=host_pinned_modules)
         except ValueError as exc:
             raise SystemExit(
                 f"explicit plan verification failed before publication: {exc}. The emitted "
@@ -5520,11 +5539,15 @@ def _main(resources):
                                                         tensor_names=source_tensor_names)
                                if m not in stack_plan}
     config = src_config.copy()
+    if placements and not (args.partition or config_groups):
+        raise SystemExit(f"{sorted(placements)}: embed_placement needs a Tessera config group, and this export "
+                         "wrote none: TesseraConfig, which serves the placement, reads only config_groups checkpoints")
     if args.partition or config_groups:
         source_quantization_config = config.get("quantization_config")
         config["quantization_config"] = serving_quantization_config(
             config_groups, ignore, passthrough_quantization_config=(
-                source_quantization_config if source_quantization_config != {} else None))
+                source_quantization_config if source_quantization_config != {} else None),
+            embed_placement=embed_placement)
         if research_execution is not None:
             config["quantization_config"]["research_selected_moe"] = research_execution.config.as_checkpoint()
     elif config.get("quantization_config") is None:
@@ -5565,7 +5588,9 @@ def _main(resources):
     # The sidecar is a checkpoint file the weight index does not name: its
     # bytes are charged to checkpoint_bytes and once to on_disk_bytes, and
     # the index's total_size stays the weight shards it names.
-    totals = summarize_modules(module_records, passthrough_bytes, size + len(sidecar), len(sidecar))
+    host_by_rank = host_bytes_by_rank(host_pinned_modules, args.fit_tp_size)
+    totals = summarize_modules(module_records, passthrough_bytes, size + len(sidecar), len(sidecar),
+                               host_resident_bytes=sum(host_by_rank))
     # THE PER-RANK FIT BLOCK (tessera#624, #645): what one rank retains of
     # the routed stacks at ``--fit-tp-size`` -- each unit's rank-local cut,
     # so the per-expert tables and bookkeeping a cut does not shrink are
@@ -5592,7 +5617,8 @@ def _main(resources):
         dense_static_scale_bytes=dense_static_scale_bytes(module_records, backend=pricing_backend),
         embedding_structure=embedding.structure if embedding else "embedding_gather",
         embedding_bytes_by_rank=(module_records[embedding.owner]["resident_bytes_by_rank"]
-                                 if embedding is not None else ()))
+                                 if embedding is not None else ()),
+        host_resident_bytes_by_rank=host_by_rank)
     params = totals["quantized_params"]
     families = sorted({m["family"] for m in module_records.values()})
     manifest = {
@@ -5734,6 +5760,8 @@ def _main(resources):
         "vllm_fp4_predicate": tessera_fp4_predicate,
         "totals": totals, "modules": module_records,
         **({"shared_alphabets": shared_record} if shared_record is not None else {}),
+        # Passthrough tables served from mapped pinned host memory: 0 B of VRAM, priced on the host.
+        **({"host_pinned_modules": host_pinned_modules} if host_pinned_modules else {}),
     }
     if args.target_platform is not None:
         manifest["target_platform"] = args.target_platform

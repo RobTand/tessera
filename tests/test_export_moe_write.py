@@ -1622,3 +1622,94 @@ def test_mx_stack_fit():
     spec["unit_scale_group_k"][f"{STACK}.0.gate_proj"] = 32
     with pytest.raises(SystemExit, match="scale_group_k"):
         export.project_expert_plan(shapes, config, {STACK: spec})
+
+
+def test_export_places_only_an_untied_input_table_and_host_pins_only_off_unified_memory(tmp_path, monkeypatch):
+    """tessera#3169: a placement names an untied input table, and host_pinned is refused on unified memory."""
+    safetensors = pytest.importorskip("safetensors.torch")
+    from types import SimpleNamespace
+    from tessera import serving_parts as parts
+    from tessera.embedding_export import plan_embed_placements
+
+    embed, head, dense, ints = ("custom_backbone.tok_embeddings.weight", "lm_head.weight",
+                                "model.layers.0.mlp.down_proj.weight", "x.tok_embeddings.weight")
+    tensors = {name: torch.zeros(shape, dtype=torch.int8 if name == ints else torch.bfloat16)
+               for name, shape in ((embed, (130, 8)), (head, (130, 8)), (dense, (8, 16)), (ints, (130, 8)))}
+    safetensors.save_file(tensors, str(tmp_path / "model.safetensors"))
+    shards = {"model.safetensors": list(tensors)}
+    untied = {"text_config": {"vocab_size": 130, "hidden_size": 8, "tie_word_embeddings": False}}
+
+    def plan(placements, platform=None, config=untied, **kwargs):
+        return plan_embed_placements(tmp_path, shards, config, placements, 2, platform=platform, **kwargs)
+
+    for platform in (None, "sm_80", "sm_89", "sm_120", "gfx1201"):
+        assert plan({embed: "host_pinned"}, platform) == {
+            embed: parts.host_pinned_record(embed, {"dtype": "BF16", "shape": [130, 8]}, 2)}
+    assert plan({embed: "device"}, "sm_121") == {}
+    tied = {"vocab_size": 130, "hidden_size": 8, "tie_word_embeddings": True}
+    gather = SimpleNamespace(structure="embedding_gather", weight_name="model.embed_tokens.weight")
+    for placements, platform, config, kwargs, needle in (
+        ({embed: "host_pinned"}, "sm_121", untied, {}, "unified-memory platform 'sm_121'"),
+        ({embed: "host_pinned"}, "gfx1151", untied, {}, "unified-memory platform 'gfx1151'"),
+        ({embed: "host_pinned"}, "M5", untied, {}, "unified-memory platform 'M5'"),
+        ({embed: "host_pinned"}, "metal", untied, {}, "unified-memory platform 'metal'"),
+        ({embed: "host_pinned"}, None, tied, {}, "tie_word_embeddings explicitly false"),
+        ({embed: "host_pinned"}, None, {"vocab_size": 130, "hidden_size": 8}, {}, "tie_word_embeddings"),
+        ({head: "host_pinned"}, None, untied, {}, "not an output head"),
+        ({head: "device"}, None, untied, {}, "not an output head"),
+        ({dense: "device"}, None, untied, {}, "not the input embedding table"),
+        ({ints: "host_pinned"}, None, untied, {}, "host_pinned table is 2-D"),
+        ({"missing.weight": "device"}, None, untied, {}, "found 0"),
+        ({embed: "device"}, None, untied, {"embedding": gather}, "quantized embedding_gather"),
+    ):
+        with pytest.raises(ValueError, match=needle):
+            plan(placements, platform, config, **kwargs)
+    # The exporter refuses at write, by the platform's name, before any encode.
+    from export_moe_write_support import host_pinned_export
+
+    (tmp_path / "uma").mkdir()
+    with pytest.raises(SystemExit, match="unified-memory platform 'sm_121'"):
+        host_pinned_export(tmp_path / "uma", monkeypatch, "--target-platform", "sm_121")
+
+
+def test_partitioned_host_pinned_export_merges_to_the_one_process_export(tmp_path, monkeypatch):
+    """tessera#3169: parts carry the placement map and the owning part's record; the merge sums them."""
+    from export_moe_write_support import EMBED, host_pinned_export
+    from tessera import serving_parts as parts
+
+    monkeypatch.setattr(*_cpu_trellis_memo())
+    monkeypatch.setattr(export, "encode_linear_planes", partial(export.encode_linear_planes, scale_refit=0))
+    image = ("--partition-runtime-image", "test/image@sha256:" + "b" * 64)
+    paths = [host_pinned_export(tmp_path, monkeypatch, "--partition", f"{rank}/2", *image, out=f"part{rank}")[1]
+             for rank in range(2)]
+    source, whole, _tensors, _plan = host_pinned_export(tmp_path, monkeypatch, out="whole")
+    merged = parts.merge_serving_parts(paths, tmp_path / "merged", source)
+    expected = json.loads((whole / "tessera_serving_manifest.json").read_text())
+    owner = EMBED.removesuffix(".weight")
+    assert merged["host_pinned_modules"] == expected["host_pinned_modules"] == {
+        owner: parts.host_pinned_record(EMBED, {"dtype": "BF16", "shape": [130, 128]}, 2)}
+    for field in ("passthrough_bytes", "host_resident_bytes"):
+        assert merged["totals"][field] == expected["totals"][field]
+    assert [row.get("host_resident_bytes") for row in merged["totals"]["per_rank"]["ranks"]] == \
+        [row.get("host_resident_bytes") for row in expected["totals"]["per_rank"]["ranks"]] == [96 * 256, 34 * 256]
+    config = json.loads((tmp_path / "merged" / "config.json").read_text())
+    assert config == json.loads((whole / "config.json").read_text())
+    assert config["quantization_config"]["embed_placement"] == {owner: "host_pinned"}
+    pinned = paths[parts.partition_owner(EMBED, 2)]
+    for mutate, needle in ((lambda m: m["totals"].update(host_resident_bytes=1), "host_resident_bytes"),
+                           (lambda m: m["host_pinned_modules"][owner].update(resident_bytes=1), "0 B of VRAM"),
+                           (lambda m: m.pop("host_pinned_modules"), "host_pinned owners")):
+        original = (pinned / "tessera_serving_manifest.json").read_text()
+        manifest = json.loads(original)
+        mutate(manifest)
+        (pinned / "tessera_serving_manifest.json").write_text(json.dumps(manifest))
+        with pytest.raises(ValueError, match=needle):
+            parts.merge_serving_parts(paths, tmp_path / "tampered", source)
+        (pinned / "tessera_serving_manifest.json").write_text(original)
+    other = paths[1 - parts.partition_owner(EMBED, 2)] / "tessera_part_config.json"
+    written = json.loads(other.read_text())
+    written["quantization_config"]["embed_placement"] = {owner: "device"}
+    other.write_text(json.dumps(written))
+    with pytest.raises(ValueError, match="embed_placement"):
+        parts.merge_serving_parts(paths, tmp_path / "tampered", source)
+    assert not (tmp_path / "tampered").exists()

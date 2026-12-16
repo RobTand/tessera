@@ -4,6 +4,7 @@ from __future__ import annotations
 import gc
 import hashlib
 import mmap
+import pickle
 import re
 import sys
 import types
@@ -194,9 +195,11 @@ def test_dlpack_surviving_tensor_exits_cleanly_without_atexit_segfault():
 
 def _make_vpe_layer(rank: int, start: int, stop: int, *, tp: int = 1,
                     vocab: int = 96, hidden: int = 64, padded: int = 128):
-    class _VPE(torch.nn.Module):
+    base = sys.modules["vllm.model_executor.layers.vocab_parallel_embedding"].VocabParallelEmbedding
+
+    class _VPE(base):
         def __init__(self):
-            super().__init__()
+            torch.nn.Module.__init__(self)
             self.org_vocab_size = vocab
             self.num_embeddings = vocab
             self.embedding_dim = hidden
@@ -427,12 +430,17 @@ def test_auto_topology_dispatch_and_constructor_hook_precedence(monkeypatch, cal
     monkeypatch.setattr(pe, "detect_host_topology", lambda *a, **kw: current_topo[0])
 
     class Config:
+        embed_placement = {}
+
         def __init__(self, schemes=None, *, tied_scheme=None):
             self.target_scheme = dict(schemes or {})
             self._tied_scheme = tied_scheme
 
         def _module_lookup(self, prefix):
             return prefix, self.target_scheme, ()
+
+        def embed_placement_for(self, prefix):
+            return None
 
     pe.install(Config)
     wrapped = VocabParallelEmbedding.__init__
@@ -865,10 +873,14 @@ def test_pinned_embedding_refuses_added_or_lora_vocab(monkeypatch):
 
     class Config:
         target_scheme = {}
+        embed_placement = {}
         _tied_scheme = None
 
         def _module_lookup(self, prefix):
             return prefix, self.target_scheme, ()
+
+        def embed_placement_for(self, prefix):
+            return None
 
     active.quant_config = Config()
     assert pe._selected_pinned_target(
@@ -1093,3 +1105,198 @@ def test_cuda_live_partitioned_host_gather_tp_1_2_4_bit_exact_and_graph_replay()
         expected = torch.zeros_like(reference)
         expected[owned] = full.to("cuda")[static_ids[owned]]
         assert torch.equal(static_out, expected), shift
+
+
+_DISCRETE_FIELDS = dict(device="cuda:0", backend="cuda", is_integrated=False, can_map_host_memory=True,
+                 discrete_mapped_host=True, reason="verified discrete GPU")
+_UMA_FIELDS = dict(device="cuda:0", backend="cuda", is_integrated=True, can_map_host_memory=None,
+            discrete_mapped_host=False, reason="unified memory GPU (is_integrated=1)")
+
+
+@pytest.mark.parametrize("rows", [96, 130, 1000, 151936])
+def test_embed_host_resident_bytes_is_each_vllm_vocab_shard(rows):
+    """tessera#3169: the pure-stdlib price is the rank cut both the export and the runtime use."""
+    from tessera.resident_pricing import embed_host_resident_bytes
+    from tessera.serving.pinned_embedding import vocab_shard
+    from tessera.vocab_geometry import embedding_partition
+
+    for tp in (1, 2, 4, 8):
+        for element_bytes in (2, 4):
+            priced = embed_host_resident_bytes(rows, 64, tp, elem_bytes=element_bytes)
+            assert priced == [(stop - start) * 64 * element_bytes
+                              for start, stop in (vocab_shard(rows, rank, tp) for rank in range(tp))]
+            assert priced == [(stop - start) * 64 * element_bytes
+                              for _width, start, stop in (embedding_partition(rows, tp, rank) for rank in range(tp))]
+            assert sum(priced) == rows * 64 * element_bytes
+
+
+def test_unified_memory_platforms_and_host_prices_refuse_what_they_cannot_name():
+    from tessera.resident_pricing import embed_host_resident_bytes, is_unified_memory_platform
+
+    for token in ("sm_121", "GB10", "gfx1151", "Strix_Halo", "M5", "m1", "apple-silicon", "apple_silicon",
+                  "Metal", "mps"):
+        assert is_unified_memory_platform(token), token
+    for token in (None, "sm_80", "sm_86", "sm_89", "sm_90", "sm_100", "sm_103", "sm_120", "gfx1201", "gfx942"):
+        assert not is_unified_memory_platform(token), token
+    for bad in (121, b"sm_121", ["sm_121"], True):
+        with pytest.raises(ValueError, match="platform"):
+            is_unified_memory_platform(bad)
+    for args, kwargs in (((0, 64, 1), {}), ((130, 0, 1), {}), ((130, 64, 0), {}), ((True, 64, 1), {}),
+                         ((130.0, 64, 1), {}), ((130, 64, 5), {}), ((130, 64, 1), {"elem_bytes": 0})):
+        with pytest.raises(ValueError):
+            embed_host_resident_bytes(*args, **kwargs)
+
+
+def _placement_config(monkeypatch, placement, *, arch="Qwen4MoeForConditionalGeneration"):
+    """A real TesseraConfig over the fake vLLM, with ``placement`` as its embed_placement."""
+    from tessera.serving import lane
+
+    fake = _install_fake_vllm(monkeypatch, device="cuda:0", target_arch=arch)
+    lane.reset_for_tests()
+    monkeypatch.setenv("TESSERA_SERVE_MODE", "resident")
+    sys.modules.pop("tessera.serving.config", None)
+    from tessera.serving.config import TesseraConfig
+
+    owners = tuple(placement)
+    config = TesseraConfig({}, owners, {"quant_method": "tessera", "config_groups": {}, "ignore": list(owners),
+                                        "embed_placement": placement})
+    fake[0].quant_config, fake[0].additional_config = config, {}
+    return config, fake
+
+
+def _vocab_layer(cls, prefix, *, rows=96, org=96):
+    layer = cls(rows, 64, prefix=prefix)
+    layer.org_vocab_size, layer.num_embeddings, layer.embedding_dim = org, rows, 64
+    layer.num_embeddings_padded = layer.num_embeddings_per_partition = 128
+    layer.shard_indices = SimpleNamespace(org_vocab_start_index=0, org_vocab_end_index=org)
+    return layer
+
+
+def test_declared_host_pinned_serves_any_prefix_and_refuses_loudly_where_it_cannot(monkeypatch):
+    """tessera#3169: a declared host_pinned module is served pinned, or refused by name; never VRAM."""
+    from tessera.serving import lane, pinned_embedding as pe
+    from tessera.serving.host_topology import HostMemoryTopology
+
+    prefix = "custom_backbone.tok_embeddings"
+    topology = [HostMemoryTopology(**_DISCRETE_FIELDS)]
+    try:
+        config, (active, target, draft, Vocab, Head) = _placement_config(monkeypatch, {prefix: "host_pinned"})
+        monkeypatch.setattr(pe, "detect_host_topology", lambda *a, **kw: topology[0])
+        assert config.embed_placement_for(prefix) == "host_pinned"
+        assert config.embed_placement_for("language_model.model.embed_tokens") is None
+        method = config.get_quant_method(_vocab_layer(Vocab, prefix), prefix)
+        assert type(method).__name__ == "PinnedHostEmbeddingMethod"
+        for needle, change in (
+            ("requires a verified discrete GPU", lambda: topology.__setitem__(0, HostMemoryTopology(**_UMA_FIELDS))),
+            ("untied", lambda: setattr(target.hf_text_config, "tie_word_embeddings", True)),
+            ("MTP draft", lambda: setattr(active, "model_config", draft)),
+        ):
+            change()
+            with pytest.raises(ValueError, match=needle):
+                config.get_quant_method(_vocab_layer(Vocab, prefix), prefix)
+        active.model_config = target
+        target.hf_text_config.tie_word_embeddings = False
+        topology[0] = HostMemoryTopology(**_DISCRETE_FIELDS)
+        with pytest.raises(ValueError, match="only an input VocabParallelEmbedding"):
+            config.get_quant_method(_vocab_layer(Head, prefix), prefix)
+        with pytest.raises(ValueError, match="added or LoRA"):
+            config.get_quant_method(_vocab_layer(Vocab, prefix, rows=104), prefix)
+
+        # The constructor hook binds the declared prefix on UMA and tied too, so the builder refuses.
+        topology[0] = HostMemoryTopology(**_UMA_FIELDS)
+        target.hf_text_config.tie_word_embeddings = True
+        pe.install(type(config))
+        # An unnamed text vocabulary takes the one declared placement, once.
+        assert Vocab(96, 64, prefix="").arguments[5:] == (config, prefix)
+        assert Vocab(96, 64, prefix="").arguments[5:] == (None, "")
+        assert Vocab(96, 64, prefix=prefix).arguments[5:] == (config, prefix)
+        active.model_config = draft
+        assert Vocab(96, 64, prefix=prefix).arguments[5:] == (None, prefix)
+    finally:
+        sys.modules.pop("tessera.serving.config", None)
+        lane.reset_for_tests()
+
+
+def test_declared_device_placement_keeps_the_stock_embedding_on_a_discrete_gpu(monkeypatch):
+    from tessera.serving import lane, pinned_embedding as pe
+    from tessera.serving.host_topology import HostMemoryTopology
+
+    prefix = "language_model.model.embed_tokens"
+    try:
+        for placement, served in (({}, "PinnedHostEmbeddingMethod"), ({prefix: "device"}, "NoneType")):
+            config, (_active, _target, _draft, Vocab, _Head) = _placement_config(monkeypatch, placement)
+            monkeypatch.setattr(pe, "detect_host_topology", lambda *a, **kw: HostMemoryTopology(**_DISCRETE_FIELDS))
+            assert type(config.get_quant_method(_vocab_layer(Vocab, prefix), prefix)).__name__ == served
+            pe.install(type(config))
+            assert Vocab(96, 64, prefix=prefix).arguments[5] is (None if placement else config)
+    finally:
+        sys.modules.pop("tessera.serving.config", None)
+        lane.reset_for_tests()
+
+
+@pytest.mark.parametrize("placement", [["host_pinned"], {"x.embed": "vram"}, {"x.embed": None}, {"": "device"},
+                                       {1: "device"}])
+def test_tessera_config_refuses_an_invalid_embed_placement(monkeypatch, placement):
+    from tessera.serving import lane
+
+    _install_fake_vllm(monkeypatch)
+    lane.reset_for_tests()
+    monkeypatch.setenv("TESSERA_SERVE_MODE", "resident")
+    sys.modules.pop("tessera.serving.config", None)
+    try:
+        from tessera.serving.config import TesseraConfig
+
+        with pytest.raises(ValueError, match="embed_placement"):
+            TesseraConfig({}, (), {"embed_placement": placement})
+    finally:
+        sys.modules.pop("tessera.serving.config", None)
+        lane.reset_for_tests()
+
+
+def test_embed_placement_follows_the_body_mapper(monkeypatch):
+    from tessera.serving import lane
+    from tessera.serving.weights_mapper import PrefixRename
+
+    try:
+        config, _fake = _placement_config(monkeypatch, {"custom_backbone.tok_embeddings": "host_pinned"},
+                                          arch="Glm5NextForConditionalGeneration")
+        config.apply_vllm_mapper(PrefixRename("custom_backbone.", "model.language_model."))
+        assert config.embed_placement == {"model.language_model.tok_embeddings": "host_pinned"}
+        assert config.embed_placement_for("model.language_model.tok_embeddings") == "host_pinned"
+        assert config.embed_placement_for("custom_backbone.tok_embeddings") is None
+        # vLLM pickles the quant config to its workers; the placement must survive the trip.
+        assert pickle.loads(pickle.dumps(config)).embed_placement == config.embed_placement
+    finally:
+        sys.modules.pop("tessera.serving.config", None)
+        lane.reset_for_tests()
+
+
+def test_storage_observation_finds_a_pinned_embedding_under_any_prefix(monkeypatch):
+    from tessera.serving import pinned_embedding as pe
+    from tessera.serving.endpoint_runtime import storage_observation
+    from tessera.serving.host_topology import HostMemoryTopology
+
+    _install_fake_vllm(monkeypatch, vocab_size=130, hidden_size=64, device="cpu")
+    monkeypatch.setattr(pe, "detect_host_topology", lambda *a, **kw: HostMemoryTopology(**_DISCRETE_FIELDS))
+    table = torch.randn(130, 64, generator=torch.Generator().manual_seed(3169)).bfloat16()
+
+    def pinned(start, stop):
+        layer = _make_vpe_layer(0, start, stop, vocab=130, hidden=64, padded=192, tp=2)
+        method = layer.quant_method = pe.build_pinned_embedding_method(
+            "custom_backbone.tok_embeddings", layer, target_device=torch.device("cpu"))
+        method.create_weights(layer, 64, [96], 64, 192, torch.bfloat16, layer.weight_loader)
+        layer.weight.weight_loader(layer.weight, table)
+        method.process_weights_after_loading(layer)
+        return layer
+
+    model, backbone = torch.nn.Module(), torch.nn.Module()
+    model.custom_backbone, backbone.tok_embeddings = backbone, pinned(96, 130)
+    model.draft_alias = backbone.tok_embeddings
+    observed = storage_observation(model)
+    assert observed["unique_resident_bytes"] == 0
+    record = observed["pinned_host_embedding"]
+    assert record["owner_id"] == id(backbone.tok_embeddings) and record["vram_bytes"] == 0
+    assert record["pinned_host_bytes"] == 34 * 64 * 2 and record["shape"] == [34, 64]
+    model.second = pinned(0, 96)
+    with pytest.raises(ValueError, match="2 pinned host embedding owners"):
+        storage_observation(model)

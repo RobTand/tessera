@@ -70,7 +70,7 @@ from vllm.model_executor.layers.quantization.base_config import (
     QuantizeMethodBase,
 )
 
-from ..structure import STRUCTURE_TIED_VOCAB
+from ..structure import EMBED_PLACEMENTS, STRUCTURE_TIED_VOCAB
 from ..vocab_geometry import VOCAB_OWNER
 from ..activation_operators import activation_quant_method_for_operators, require_rank_operator_agreement
 from ..metadata import SUPPORTED_QUANT_METHODS, passthrough_quant_method, requires_input_global_scale
@@ -328,6 +328,17 @@ class TesseraConfig(QuantizationConfig):
         if (self._portable or required != QUANT_METHOD) and full_config.get("quant_method", QUANT_METHOD) != required:
             raise ValueError(f"activation_contract selections {sorted(operators)} require quant_method {required!r}")
         self._check_overlap()
+        # Where each passthrough input embedding is served, by checkpoint module name.
+        placement = full_config.get("embed_placement", {})
+        if not isinstance(placement, Mapping) or any(
+                type(owner) is not str or not owner or value not in EMBED_PLACEMENTS
+                for owner, value in placement.items()):
+            raise ValueError(f"embed_placement must map module names to one of {EMBED_PLACEMENTS}, got {placement!r}")
+        if overlap := sorted(set(placement) & set(self.target_scheme)):
+            raise ValueError(f"embed_placement names {overlap}, which config_groups declares quantized")
+        # A plain dict: vLLM pickles the quant config to its workers.
+        self._source_embed_placement = dict(placement)
+        self.embed_placement: dict[str, str] = dict(placement)
         self._tied_scheme = self.target_scheme.get(VOCAB_OWNER, {})
         if self._tied_scheme.get("structure") != STRUCTURE_TIED_VOCAB:
             self._tied_scheme = None
@@ -448,6 +459,7 @@ class TesseraConfig(QuantizationConfig):
             self.target_scheme, self.ignore = view
             self._target_origins = origin
             self._body_mapper = hf_to_vllm_mapper
+            self.embed_placement = {mapped(owner): value for owner, value in self._source_embed_placement.items()}
 
     # -- vLLM's QuantizationConfig contract -------------------------------
     @classmethod
@@ -703,6 +715,10 @@ class TesseraConfig(QuantizationConfig):
                 f"mapped declaration {candidate!r}; one module cannot have two owners")
         return candidate, *views[0]
 
+    def embed_placement_for(self, prefix: str) -> str | None:
+        """The declared placement of the input embedding at ``prefix``, or None (the automatic rule)."""
+        return self.embed_placement.get(self._module_lookup(prefix)[0])
+
     def _source_target_for(self, target_scheme: dict[str, dict], lookup_prefix: str) -> str:
         """Original checkpoint target name for ``lookup_prefix`` before any vLLM rename."""
         for (declared, _ignored), origin in zip(self._mapped_views, self._mapped_origins):
@@ -729,6 +745,13 @@ class TesseraConfig(QuantizationConfig):
         if self._portable:
             self._declare_once()
         lookup_prefix, target_scheme, ignored = self._module_lookup(prefix)
+        from .pinned_embedding import build_pinned_embedding_method, should_use_pinned_embedding
+
+        if self.embed_placement.get(lookup_prefix) == "host_pinned":
+            # Declared, so it is served pinned or refused by name here, whatever the layer.
+            self._declare_once()
+            note_traced_dispatch(prefix, "PinnedHostEmbedding.forward")
+            return build_pinned_embedding_method(prefix, layer)
 
         if self._tied_scheme:
             from .tied_vocab import build_tied_method, gather_pair, require_tied_runtime
@@ -854,9 +877,8 @@ class TesseraConfig(QuantizationConfig):
                 return _track_dispatch(build_tessera_head_method(scheme, prefix, self._mode, layer))
         # Auto-topology discrete-GPU pinned-host gather for untied passthrough
         # input embeddings (fails closed to stock VRAM on UMA/MPS/unknown;
-        # declared STRUCTURE_EMBEDDING always takes precedence above).
-        from .pinned_embedding import build_pinned_embedding_method, should_use_pinned_embedding
-
+        # declared STRUCTURE_EMBEDDING always takes precedence above; a declared
+        # ``device`` placement keeps the stock embedding).
         from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead, VocabParallelEmbedding
 
         if isinstance(layer, VocabParallelEmbedding) and not isinstance(layer, ParallelLMHead):
