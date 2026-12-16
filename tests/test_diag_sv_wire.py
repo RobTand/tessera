@@ -89,6 +89,20 @@ def test_channel_inline_and_shared(grid):
     assert inline == out and torch.equal(_decode(inline), _decode(out))
 
 
+def test_channel_release_allows_only_identical_row_words():
+    weights = torch.randn(ROWS, COLS, generator=torch.Generator().manual_seed(14))
+    unit = encode_unit(weights, E2M1_GRID, (2,) * COLS, None, body=BodyKind.WINDOW, window_bits=8,
+                       scale_plane=ScalePlaneKind.CHANNEL, released_positions=1, scale_refit=0, completion=0)
+    _, _, blob = build_unit_artifact(unit, "w", E2M1_GRID, 512, None, fixture_id=None)
+    sv = read_wire_diag_sv(blob)
+    assert torch.equal(sv, unit.scale_rows)
+    assert rewrite_wire_diag_sv(blob, sv) is blob
+    row = parse_unit_artifact(blob).unit.release_index.item() // COLS
+    sv[row] = torch.finfo(sv.dtype).tiny
+    with pytest.raises(ValueError, match="RELEASE"):
+        rewrite_wire_diag_sv(blob, sv)
+
+
 @pytest.mark.parametrize("kind", [ScalePlaneKind.S6B, ScalePlaneKind.LUT])
 @pytest.mark.parametrize("rotation", [RotationState.NONE, RotationState.R_IN_ONLY])
 def test_fitted_pair(kind, rotation):

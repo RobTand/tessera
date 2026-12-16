@@ -25,8 +25,8 @@ def _inspect_single_unit(data):
     if raw.startswith(MCW1_MAGIC):
         raise ValueError("MCW1 blobs do not carry a Tessera DIAG_SV plane; skip MCW1 units")
     if raw.startswith(FUSED_MAGIC):
-        raise ValueError("fused TSRFUSE1 containers hold multiple members; unpack with "
-                         "tessera.fused_frame.parse_fused and pass each member.blob")
+        raise ValueError("fused TSRFUSE1 containers hold multiple members; use "
+                         "tessera.fused_frame.parse_fused and pack_fused. Pass each member.blob separately")
 
     head = parse_head(raw)
     art = parse(raw)
@@ -113,6 +113,10 @@ def rewrite_wire_diag_sv(data: bytes | bytearray | memoryview, new_sv: torch.Ten
     words = _fp16_to_bytes(new_sv, manifest.geometry.rows, su)
     if words == art.plane_region[span]:
         return raw
+    if (manifest.scale_plane.kind is ScalePlaneKind.CHANNEL
+            and art.terminal.plane_elements[manifest.plane_order.index(PlaneKind.RELEASE)] > 0):
+        raise ValueError("RELEASE ranks values scaled by CHANNEL DIAG_SV. "
+                         "Changing DIAG_SV can move the override indices.")
     if minor != manifest.schema_minor:
         raise SchemaError(f"cannot rewrite DIAG_SV in place on non-canonical schema minor {minor} "
                           f"(expected {manifest.schema_minor})")
