@@ -72,7 +72,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from functools import lru_cache
-from math import erf, sqrt
+from math import atan, erf, fsum, inf, pi, sqrt
 
 from .e2m1_values import E2M1_VALUES
 from .errors import GrammarError
@@ -856,6 +856,103 @@ def _gaussian_unit_source(count: int) -> tuple[float, ...]:
         return (lo + hi) / 2
 
     return tuple(ppf((index + 0.5) / count) for index in range(count))
+
+
+_T5_ROOT = sqrt(5.0)
+_T5_PEAK = 8.0 / (3.0 * pi * _T5_ROOT)
+
+
+def _t5_density(t: float) -> float:
+    """``f5(t) = 8 / (3 pi sqrt 5) * (1 + t^2/5)^-3``, the Student-t density at nu = 5."""
+    return _T5_PEAK / (1.0 + t * t / 5.0) ** 3
+
+
+def _t5_upper_tail(t: float) -> float:
+    """``1 - F5(t)`` for ``t >= 0``, at full relative precision.
+
+    ``F5(t) = 1/2 + (atan(t/sqrt5) + t sqrt5 / (5 + t^2) + 10 sqrt5 t / (3 (5 + t^2)^2)) / pi``.
+    Up to ``t = sqrt5`` the three terms are non-negative and the tail is at
+    least 0.038, so the closed form is summed as written.  Past it, the tail
+    is ``g(phi) / pi`` with ``phi = atan(sqrt5 / t)`` and ``g(phi) = (8/3)
+    int_0^phi sin^4 = phi - (2/3) sin 2phi + (1/12) sin 4phi``.  Those terms
+    cancel to ``O(phi^5)``, so ``g`` is summed as its Taylor series in ``x =
+    2 phi``.  The ``x`` and ``x^3`` terms cancel exactly, and every later
+    term is smaller than the one before.  The sum stops at its fixed point:
+    the first term that no longer changes it.
+    """
+    if t <= _T5_ROOT:
+        u = 5.0 + t * t
+        return 0.5 - (atan(t / _T5_ROOT) + _T5_ROOT * t / u * (1.0 + 10.0 / (3.0 * u))) / pi
+    x = 2.0 * atan(_T5_ROOT / t)
+    term, power, total, n = x ** 5 / 120.0, 32.0, 0.0, 2
+    while (step := total + (power - 8.0) / 12.0 * term) != total:
+        total, n, power = step, n + 1, power * 4.0
+        term *= -x * x / ((2 * n) * (2 * n + 1))
+    return total / pi
+
+
+def _t5_tail_quantile(p: float) -> float:
+    """The ``t >= 0`` with ``1 - F5(t) = p``, for ``0 < p < 1/2``: bracketed Newton.
+
+    The bracket's top is closed form: ``g(phi) <= 8 phi^5 / 15`` and ``phi <=
+    sqrt5 / t``, so at this ``t`` the tail is at most ``p``.  A Newton step
+    that leaves the bracket bisects it.  The search stops at its own fixed
+    point: a step that does not move ``t``, or a bracket one ulp wide.
+    """
+    lo, hi = 0.0, _T5_ROOT * (8.0 / (15.0 * pi * p)) ** 0.2
+    t = hi
+    while (excess := _t5_upper_tail(t) - p) != 0.0:
+        if excess > 0.0:
+            lo = t
+        else:
+            hi = t
+        step = t + excess / _t5_density(t)
+        if step == t:
+            break
+        if not lo < step < hi:
+            step = 0.5 * (lo + hi)
+            if not lo < step < hi:
+                break
+        t = step
+    return t
+
+
+@lru_cache(maxsize=64)
+def _student_t5_quantiles(count: int) -> "tuple[float, ...]":
+    """Student-t (nu = 5) quantiles at the equal-mass midpoints ``(i + 0.5) / count``, ascending.
+
+    Each tail mass is solved once and the quantile mirrored by index, so the
+    sample is exactly odd-symmetric and a middle point, when ``count`` is odd,
+    is exactly ``0.0``.
+    """
+    upper = [_t5_tail_quantile((index + 0.5) / count) for index in range(count // 2)]
+    return (*(-t for t in upper), *((0.0,) * (count % 2)), *reversed(upper))
+
+
+def student_t5_source(count: int, sigma: float = 1.0) -> "tuple[float, ...]":
+    """A deterministic Student-t (nu = 5) sample by inverse CDF, scaled to RMS ``sigma``.
+
+    ``GAUSSIAN_SOURCE``'s heavy-tailed counterpart, for a window table that
+    models rows with heavier tails than a Gaussian
+    (``encode.WINDOW_SOURCE_STUDENT_T5``).  Equal-mass midpoints, inverted from
+    the closed-form CDF in float64 with no scipy, then scaled so the sample's
+    RMS is ``sigma``.  The sample is scaled to its RMS, not its
+    distribution's: the table then spends the same spread the CHANNEL plane
+    scales a row to.  Deterministic, for the reason ``GAUSSIAN_SOURCE`` is.
+    Pure Python, and not an engine method: no engine answers it.
+    """
+    if isinstance(count, bool) or not isinstance(count, int) or count < 1:
+        raise GrammarError(f"the Student-t source needs an integer count of at least 1, got {count!r}")
+    if isinstance(sigma, bool) or not isinstance(sigma, (int, float)) or not 0 < sigma < inf:
+        raise GrammarError(f"the Student-t source sigma must be finite and positive, got {sigma!r}")
+    if count == 1:
+        return (0.0,)
+    quantiles = _student_t5_quantiles(count)
+    scale = sigma / sqrt(fsum(t * t for t in quantiles) / count)
+    return tuple(t * scale for t in quantiles)
+
+
+STUDENT_T5_SOURCE = student_t5_source
 
 
 #: The grids a Tessera artifact may be serialised over.  **Closed by

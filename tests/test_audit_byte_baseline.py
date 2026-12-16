@@ -228,6 +228,44 @@ def test_the_shape_matrix_alone_is_blind_to_that_mutation(monkeypatch):
     )
 
 
+def test_the_value_matrix_encodes_every_window_source_and_rate_schedule():
+    """Each non-default window source and rate schedule has a value case that ships different bytes.
+
+    The sets come from the encoder (issue 3173), so a new source or schedule is
+    a missing row here, not a silent one.  ``encode_linear`` verifies each blob
+    against the encoder's reconstruction.  A Student-t case must move the bytes
+    of its Gaussian twin, the Bresenham case those of its importance twin, and
+    the auto case must equal one of its two twins.
+    """
+    from types import MappingProxyType
+
+    from tessera.linear_encoding import RATE_SCHEDULES
+
+    module = _load()
+    payload = module.load_value_slice()
+    default = tessera.encode.WINDOW_SOURCE_GAUSSIAN
+    sources = {*tessera.encode._WINDOW_SOURCES, tessera.encode.WINDOW_SOURCE_AUTO_STUDENT_T5} - {default}
+    schedules = set(RATE_SCHEDULES) - {RATE_SCHEDULES[0]}
+    cases = [c for c in module._value_cases()
+             if c.encode.get("window_source", default) != default or "rate_schedule" in c.encode]
+    assert sources <= {c.encode.get("window_source") for c in cases}, "a window source has no value case"
+    assert schedules <= {c.encode.get("rate_schedule") for c in cases}, "a rate schedule has no value case"
+    for case in cases:
+        twin = module.encode_value_case(case._replace(encode=MappingProxyType({})), payload)
+        digest = module.encode_value_case(case, payload)
+        source = case.encode.get("window_source")
+        if source == tessera.encode.WINDOW_SOURCE_AUTO_STUDENT_T5:
+            student = case._replace(encode=MappingProxyType({"window_source": tessera.encode.WINDOW_SOURCE_STUDENT_T5}))
+            assert digest in (twin, module.encode_value_case(student, payload)), case.label
+        else:
+            assert digest != twin, case.label
+        if source is not None:
+            assert wire_recipe(case.grid, case.q256).scale_plane is ScalePlaneKind.CHANNEL, case.label
+        else:
+            assert (case.q256 * case.grid.arity) % 256 and case.source.get(
+                "ldlq_sigma", DEFAULT_LDLQ_SIGMA) is not None, case.label
+
+
 def test_the_value_matrix_reaches_every_condition_the_shape_matrix_cannot():
     """The cheap leg: the arms are still in the list, without encoding anything.
 
@@ -711,7 +749,7 @@ def test_the_batch_matrix_joins_the_exporter_shape():
 
     module = _load()
     real = export_module.encode_linears_planes
-    calls, returned = [], []
+    calls, returned, tables = [], [], []
 
     def spy(weights, **kwargs):
         if encoder_identity.building():
@@ -724,6 +762,8 @@ def test_the_batch_matrix_joins_the_exporter_shape():
         refits = kwargs.get("scale_refit", export_module.DEFAULT_SCALE_REFIT)
         calls.append((kwargs.get("grid"), kwargs.get("q256"), size, mapped, has_ldl, refits))
         encoded = real(weights, **kwargs)
+        if kwargs.get("window_source") == tessera.encode.WINDOW_SOURCE_AUTO_STUDENT_T5:
+            tables.append({tuple(unit.window_codes.tolist()) for _, unit, _ in encoded})
         returned.append(sha256(b"".join(unit.blob for unit, _, _ in encoded)).hexdigest())
         return encoded
 
@@ -754,6 +794,9 @@ def test_the_batch_matrix_joins_the_exporter_shape():
         for (_, grid, q256), (_, _, _, _, has_ldl, refits) in zip(cases, calls, strict=True)
     ), "batch matrix must include a joined LUT+TCQ case with LDLQ and multiple refits"
     assert list(digests.values()) == returned, "batch rows must hash the returned blobs in order"
+    # issue 3173: one joined auto_student_t5 call keeps a Gaussian and a Student-t unit.
+    assert tables and all(len(kept) == 2 for kept in tables), (
+        "batch matrix must include an auto_student_t5 row that keeps both tables")
 
 
 @pytest.fixture(scope="module")

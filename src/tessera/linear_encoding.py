@@ -19,7 +19,10 @@ from .alphabet import (
     GAUSSIAN_SOURCE, SERIALISABLE_GRIDS, PayloadGrid, build_forest,
 )
 from .decode import _weights_from_codes
-from .encode import EncodedUnit, InitialLutScales, _refit_checks, _tensor_binding, encode_units
+from .encode import (
+    DEFAULT_STUDENT_T5_KURTOSIS_THRESHOLD, WINDOW_SOURCE_GAUSSIAN, EncodedUnit, InitialLutScales, _refit_checks,
+    _tensor_binding, encode_units,
+)
 from .errors import GrammarError
 from .grammar import Q256_UNIT, bresenham_rate_schedule, importance_rate_schedule
 from .activation_source import (
@@ -56,6 +59,8 @@ DEFAULT_SCALE_REFIT = 4
 #: (``experiments/results/tessera_trellis_weighting_check.json``).  An encoder
 #: setting, not wire; recorded in the config for the merge guard.
 DEFAULT_TRELLIS_WEIGHTING = "scale"
+#: ``encode_linears_planes``' column rate placements; the first is the default.
+RATE_SCHEDULES = ("importance", "bresenham")
 
 
 # Equal exports can come from different verification modes. Key by identity.
@@ -549,6 +554,9 @@ def encode_linears_planes(
     refit_lut_exact: bool = False,
     refit_coupled_landing: bool | str = False,
     row_weight: "Sequence[torch.Tensor | None] | None" = None,
+    window_source: str = WINDOW_SOURCE_GAUSSIAN,
+    student_t5_kurtosis_threshold: float = DEFAULT_STUDENT_T5_KURTOSIS_THRESHOLD,
+    rate_schedule: str = RATE_SCHEDULES[0],
 ) -> "list[tuple[ExportedUnit, EncodedUnit, object]]":
     """``encode_linear_planes`` over a batch of same-shape weights at one rung.
 
@@ -575,9 +583,22 @@ def encode_linears_planes(
       refused by key: a batch whose units want different block schedules is
       two batches, not one.
 
+    ``rate_schedule`` spreads a fractional rung's rates over the columns.
+    ``"importance"`` (the default) gives the higher rates to the columns the
+    LDL or column-importance scores rank first, when the batch has them, and
+    ``"bresenham"`` always uses the even ``bresenham_rate_schedule``.
+    ``"bresenham"`` refuses ``column_importance``, which it would not read.
+    ``window_source`` and ``student_t5_kurtosis_threshold`` choose the window
+    table (``encode.encode_units``).
+
     ``names`` labels each artifact (``"unit"`` for all when omitted).  Returns
     ``(exported, unit, forests)`` per weight, in order.
     """
+    if rate_schedule not in RATE_SCHEDULES:
+        raise GrammarError(f"rate_schedule must be one of {RATE_SCHEDULES}, got {rate_schedule!r}")
+    if rate_schedule == "bresenham" and column_importance is not None:
+        raise GrammarError("column_importance ranks columns for the importance schedule; "
+                           "rate_schedule='bresenham' would not read it")
     scale_plane, group, half, scale_grid = resolve_scale_settings(
         grid, scale_plane, scale_grid, scale_group_k, group, half)
     if scale_grid is not None:
@@ -636,7 +657,8 @@ def encode_linears_planes(
         raise GrammarError(f"{names[0]}: a window body has no completion axis")
     rates_arg: "tuple[int, ...] | list[tuple[int, ...]]" = rates
     if (
-        len(set(rates)) > 1
+        rate_schedule == "importance"
+        and len(set(rates)) > 1
         and all(w.shape == (rows, columns) for w in weights)
         and len({str(w.device) for w in weights}) == 1
         and all(l is not None for l in inputs["ldl"])
@@ -666,6 +688,8 @@ def encode_linears_planes(
         refit_lut_exact=refit_lut_exact,
         refit_coupled_landing=refit_coupled_landing,
         row_weight=inputs["row_weight"],
+        window_source=window_source,
+        student_t5_kurtosis_threshold=student_t5_kurtosis_threshold,
     )
     # The manifest declares bits per code. The rung prices each of its arity positions.
     device = weights[0].device
@@ -786,6 +810,9 @@ def encode_linear_planes(
     refit_lut_exact: bool = False,
     refit_coupled_landing: bool | str = False,
     row_weight: "torch.Tensor | None" = None,
+    window_source: str = WINDOW_SOURCE_GAUSSIAN,
+    student_t5_kurtosis_threshold: float = DEFAULT_STUDENT_T5_KURTOSIS_THRESHOLD,
+    rate_schedule: str = RATE_SCHEDULES[0],
 ) -> "tuple[ExportedUnit, EncodedUnit, object]":
     """Encode one ``[out_features, in_features]`` weight to artifact bytes.
 
@@ -870,4 +897,7 @@ def encode_linear_planes(
         refit_lut_exact=refit_lut_exact,
         refit_coupled_landing=refit_coupled_landing,
         row_weight=[row_weight],
+        window_source=window_source,
+        student_t5_kurtosis_threshold=student_t5_kurtosis_threshold,
+        rate_schedule=rate_schedule,
     )[0]

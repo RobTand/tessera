@@ -223,6 +223,18 @@ def _value_cases():
                   dict(ldlq_sigma=None, refit_objective="plain"), hout=True),
         ValueCase("e2m1-256-128c/completion+hout", E2M1_GRID, 256,
                   dict(ldlq_sigma=None), dict(completion=2), hout=True),
+        # The Student-t WINDOW table (issue 3173) on both grids that ship the
+        # CHANNEL plane: its ALPHABET values and its dense-shoulder initial
+        # reach.  Then the per-unit choice between the two tables, and the
+        # opt-in Bresenham placement on the calibrated fractional rung.
+        ValueCase("e4m3-1024-128c/hessian+ldlq+student_t5", E4M3_GRID, 1024, dict(),
+                  dict(window_source="student_t5")),
+        ValueCase("bf16-1024-128c/hessian+student_t5", BF16_GRID, 1024, dict(ldlq_sigma=None),
+                  dict(window_source="student_t5")),
+        ValueCase("e4m3-1024-128c/hessian+ldlq+auto_student_t5", E4M3_GRID, 1024, dict(),
+                  dict(window_source="auto_student_t5")),
+        ValueCase("e4m3-640-128c/hessian+ldlq+bresenham", E4M3_GRID, 640, dict(),
+                  dict(rate_schedule="bresenham")),
     ]
 
 
@@ -733,6 +745,9 @@ def _batch_cases():
         ("batch-e4m3-896-128c-b4", E4M3_GRID, 896),
         ("batch-bf16-1024-128c-b4", BF16_GRID, 1024),
         ("batch-e2m1x2-896-64c-b2-ldlq", tuple_grid(E2M1_GRID, 2), 896),
+        # One Gaussian and one heavy-tailed unit in one auto_student_t5 call
+        # (issue 3173): each keeps its own table, and verify reads both back.
+        ("batch-e4m3-768-128c-b2-auto", E4M3_GRID, 768),
     ]
 
 
@@ -751,7 +766,15 @@ def batch_hashes() -> dict:
     for label, grid, q256 in _batch_cases():
         try:
             torch.manual_seed(zlib.crc32(label.encode()) & 0xFFFF)
-            if label.endswith("-ldlq"):
+            extra = {}
+            if label.endswith("-auto"):
+                gaussian = torch.randn(64, 128)
+                # Student-t rows with 3 degrees of freedom.
+                heavy = torch.randn(64, 128) / torch.randn(3, 64, 128).square().mean(0).sqrt()
+                weights = [0.02 * gaussian, 0.02 * heavy]
+                per_unit = [{} for _ in weights]
+                extra = {"window_source": "auto_student_t5"}
+            elif label.endswith("-ldlq"):
                 weights = [torch.randn(16, 64) * 0.02 for _ in range(2)]
                 a = torch.randn(64, 64)
                 h = (a.T @ a) / 64.0 + 0.1 * torch.eye(64)
@@ -763,7 +786,7 @@ def batch_hashes() -> dict:
             encoded = encode_linears_planes(
                 weights, grid=grid, q256=q256,
                 names=[f"{label}/{i}" for i in range(len(weights))],
-                per_unit=per_unit)
+                per_unit=per_unit, **extra)
             out[label] = hashlib.sha256(
                 b"".join(exported.blob for exported, _unit, _forests in encoded)).hexdigest()
         except Exception as exc:            # a refusal is part of the baseline

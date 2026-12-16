@@ -2105,6 +2105,7 @@ ts_py_library(
         "//src/tessera:fused",
         "//src/tessera:kernel_window_gemv",
         "//src/tessera:kernel_wire",
+        "//src/tessera:linear_encoding",
         "//src/tessera:manifest",
         "//src/tessera:native_window_moe",
         "//src/tessera:planes",
@@ -3746,6 +3747,7 @@ ts_py_library(
         "test_stock_interface.py",
         "test_stock_nvfp4_t2.py",
         "test_stock_shard_scheduling.py",
+        "test_student_t5_alphabet.py",
         "test_suite_container_native.py",
         "test_suite_deadline.py",
         "test_suite_flux.py",
@@ -12311,6 +12313,7 @@ ts_py_library(
         "test_stock_interface.py",
         "test_stock_nvfp4_t2.py",
         "test_stock_shard_scheduling.py",
+        "test_student_t5_alphabet.py",
         "test_suite_container_native.py",
         "test_suite_deadline.py",
         "test_suite_flux.py",
@@ -28408,6 +28411,50 @@ ts_py_library(
         "//src/tessera:errors",
         "//src/tessera:export",
         "//src/tessera:fused",
+    ],
+)
+
+ts_py_test(
+    name = "test_student_t5_alphabet",
+    path = "tests/test_student_t5_alphabet.py",
+    library = ":test_student_t5_alphabet_lib",
+    lane = "torch",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_test(
+    name = "test_student_t5_alphabet.bytes",
+    path = "tests/test_student_t5_alphabet.py",
+    library = ":test_student_t5_alphabet_lib",
+    lane = "bytes",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_library(
+    name = "test_student_t5_alphabet_lib",
+    srcs = [
+        "test_student_t5_alphabet.py",
+    ],
+    deps = [
+        "//src/tessera:__init__",
+        "//src/tessera:activation_source",
+        "//src/tessera:alphabet",
+        "//src/tessera:diagonals",
+        "//src/tessera:encode",
+        "//src/tessera:errors",
+        "//src/tessera:grammar",
+        "//src/tessera:linear_encoding",
+        "//src/tessera:manifest",
+        "//src/tessera:planes",
+        "//src/tessera:scale_channel",
+        "//src/tessera:trellis",
+        "//src/tessera:unit_artifact",
     ],
 )
 
