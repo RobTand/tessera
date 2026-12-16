@@ -1903,3 +1903,112 @@ def test_verified_framing_hands_off_one_parse_and_digest(tmp_path, monkeypatch):
             exporter.stored_unit(other, body, {}, observed_wire=obs)
     assert api.verify_cached_unit(disk, record, identity) == accepted
     assert parsed == hashed == [id(blob), id(disk)]
+
+
+def test_window_source_binds_the_identity_only_where_it_moves_a_byte():
+    """The table source is in the recipe block of a unit with a sigma, and only there (tessera#3178)."""
+    api, derive = _api(), _exporter().cached_input_identity
+    weight = torch.ones(DIM, DIM)
+    e2m1x2 = api.grid_for_name("E2M1x2")
+    eligible = ((E4M3_GRID, 1024, {}), (api.grid_for_name("BF16"), 1792, {}))
+    ineligible = ((e2m1x2, 896, {}), (E4M3_GRID, 1024, {"scale_group_k": 32}))
+    for projection in (None, _projection()):
+        for grid, q256, options in eligible + ineligible:
+            def identity(**kw):
+                return derive(None, weight, TENSOR, projection, grid, q256, **options, **kw)
+
+            base = identity()
+            for default in (None, "gaussian"):
+                assert json.dumps(identity(window_source=default)) == json.dumps(base)
+            with pytest.raises(ValueError, match="window_source"):
+                identity(window_source="laplace")
+            if (grid, q256, options) in eligible:
+                for source in ("student_t5", "auto_student_t5"):
+                    bound = identity(window_source=source)
+                    assert bound["recipe"].pop("window_source") == source
+                    assert bound == base
+            else:
+                assert identity(window_source="auto_student_t5") == base
+                with pytest.raises(ValueError, match="student_t5"):
+                    identity(window_source="student_t5")
+
+    class Swallowing:
+        grid_for_name = staticmethod(api.grid_for_name)
+        input_identity = staticmethod(api.unit_input_identity)
+
+        @staticmethod
+        def dense_identity(weight, name, grid, q256, *, activation, **ignored):
+            return api.encoding_input_identity(weight, name, grid, q256, activation=activation)
+
+    legacy, swallowing = _legacy_inputs(), Swallowing()
+    for grid, q256, source in ((E4M3_GRID, 1024, "gaussian"), (e2m1x2, 896, "gaussian"),
+                               (e2m1x2, 896, "auto_student_t5")):
+        base = api.encoding_input_identity(weight, TENSOR, grid, q256)
+        for producer in (legacy, swallowing):
+            assert derive(producer, weight, TENSOR, None, grid, q256, window_source=source) == base
+    for source in ("student_t5", "auto_student_t5"):
+        with pytest.raises(ValueError, match="historical producer does not support window_source"):
+            derive(legacy, weight, TENSOR, None, E4M3_GRID, 1024, window_source=source)
+        with pytest.raises(ValueError, match="historical producer did not bind window_source"):
+            derive(swallowing, weight, TENSOR, None, E4M3_GRID, 1024, window_source=source)
+
+
+@pytest.mark.parametrize("grid, q256, options, student", [
+    ("E4M3", 1024, {}, True), ("BF16", 1792, {}, True), ("E4M3", 1024, {"scale_group_k": 32}, False),
+    ("E2M1x2", 896, {}, False), ("E2M1x2", 896, {"scale_grid": "po2"}, False)])
+def test_every_served_window_recipe_is_held_to_its_identity_table(grid, q256, options, student):
+    """The served WINDOW recipes' tables, restated in the verifier, are the encoder's (tessera#3178)."""
+    api = _api()
+    w = torch.randn(16, 64, generator=torch.Generator().manual_seed(3178))
+    opts = dict(grid=api.grid_for_name(grid), q256=q256, scale_refit=0, **options)
+    plain = api.encoding_input_identity(w, "dense", **opts)
+    served = api.served_recipe(opts["grid"], q256, scale_group_k=options.get("scale_group_k"))
+    wire_opts = dict(opts, body=served.body, span=served.span, scale_plane=served.scale_plane,
+                     window_bits=served.window_bits, window_seed=served.window_seed,
+                     window_sigma=served.window_sigma, channel_sigma=served.channel_sigma)
+    if student:
+        wire = encode_linear(w, name="dense.weight", window_source="student_t5", **wire_opts).blob
+        # The pre-fix line: a Student-t wire was accepted under an identity that names no source.
+        with pytest.raises(ValueError, match="ALPHABET table differs"):
+            api.make_unit_record(wire, plain, filename="unit.tessera")
+        for source in ("student_t5", "auto_student_t5"):
+            api.make_unit_record(wire, api.encoding_input_identity(w, "dense", window_source=source, **opts),
+                                 filename="unit.tessera")
+    else:
+        assert api.encoding_input_identity(w, "dense", window_source="auto_student_t5", **opts) == plain
+    api.make_unit_record(encode_linear(w, name="dense.weight", **wire_opts).blob, plain, filename="unit.tessera")
+
+
+def test_a_cached_wire_inline_or_shared_carries_the_table_its_identity_names():
+    """Each window source accepts exactly its tables, inline or in a sidecar (tessera#3178)."""
+    api, exporter = _api(), _exporter()
+    w = torch.randn(16, 32, generator=torch.Generator().manual_seed(3178))
+    opts = dict(grid=E4M3_GRID, q256=1024, scale_refit=0)
+    identities = {source: api.encoding_input_identity(w, "dense", window_source=source, **opts)
+                  for source in ("gaussian", "student_t5", "auto_student_t5")}
+    wires = {source: encode_linear(w, name="dense.weight", window_source=source, **opts).blob
+             for source in ("gaussian", "student_t5")}
+    tables = {}
+    forms = [(source, blob) for source, blob in wires.items()]
+    forms += [(source, exporter.stored_unit(blob, api.BodyKind.WINDOW, tables)) for source, blob in wires.items()]
+    assert len(tables) == 2
+    accepts = {"gaussian": {"gaussian"}, "student_t5": {"student_t5"}, "auto_student_t5": {"gaussian", "student_t5"}}
+    for named, identity in identities.items():
+        for table, blob in forms:
+            if table in accepts[named]:
+                record = api.make_unit_record(blob, identity, filename="unit.tessera")
+                assert api.verify_cached_unit(blob, record, identity).blob == blob
+                continue
+            forged = {"file": "unit.tessera", "blob_sha256": hashlib.sha256(blob).hexdigest(),
+                      "blob_bytes": len(blob), "identity": identity}
+            for check in (lambda: api.make_unit_record(blob, identity, filename="unit.tessera"),
+                          lambda: api.verify_cached_unit(blob, forged, identity)):
+                with pytest.raises(ValueError, match="ALPHABET table differs"):
+                    check()
+    # A unit cached under one source is not reused under another.
+    for cached, requested in (("gaussian", "student_t5"), ("gaussian", "auto_student_t5"),
+                              ("student_t5", "gaussian"), ("auto_student_t5", "student_t5")):
+        blob = wires[cached if cached != "auto_student_t5" else "gaussian"]
+        record = api.make_unit_record(blob, identities[cached], filename="unit.tessera")
+        with pytest.raises(ValueError, match="recipe identity mismatch"):
+            api.verify_cached_unit(blob, record, identities[requested])

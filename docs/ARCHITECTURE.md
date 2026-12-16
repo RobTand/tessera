@@ -8962,6 +8962,38 @@ Record creation and intake check the manifest grid, group geometry and
 `shaped-l14` profile against the recipe. Intake also compares the complete
 receipt with the requested inputs. A historical producer must support
 and record all requested overrides.
+
+**Window table source in cached receipts
+([issue 3178](https://github.com/RobTand/tessera/issues/3178), option 2).**
+`encoder_profile_id` and the reach record do not name the table's source
+(§3.9a), and this change does not touch the wire. The cached-unit identity
+names the source instead. `cached_unit.window_source_identity` is the one
+rule. It adds `window_source` to the `recipe` block only where the source can
+change a byte: a WINDOW recipe whose table has a sigma
+(`encode._group_scaled_window` is false), which is every served E4M3 CHANNEL
+and BF16 recipe. `gaussian` or no source adds nothing, so a receipt written
+before the field keeps its bytes. A recipe without a sigma (E2M1x2 LUT, E4M3
+MX) refuses `student_t5` and adds nothing for `auto_student_t5`, because the
+encoder encodes that unit with the Gaussian table. Record creation and intake
+hold every WINDOW wire's table digest (`shared_alphabet_sha256`, or the
+ALPHABET plane's `content_digest`) to the named source: no source accepts the
+Gaussian table only, `student_t5` the Student-t table only, and
+`auto_student_t5` either. A unit cached under one source is refused under
+another by the recipe comparison. The verifier restates the encoder's table
+arguments (`encode._encode_unit_steps`) and plane bytes
+(`unit_codec.prepare_unit`), because the cached-unit verifier cannot change
+those owners. `tests/test_cached_producer.py` holds each served WINDOW recipe
+to a fresh encode. A historical producer is asked for the source as for a
+scale setting, and one that cannot take it or does not record it is refused.
+`export_serving --window-source` (default `gaussian`) sets the source of every
+dense and routed expert encode and of every expected cached identity. The
+embedding keeps the Gaussian table, because `embedding_export` takes no
+source. A non-Gaussian source is recorded as `window_source` in the serving
+manifest and in a part identity's `options`, so parts of two sources do not
+merge. The default records nothing, so a legacy manifest or part identity
+does not change. `config.json` does not record the source: the merge builds
+the config from named keys.
+
 For immutable bytes, the verifier keeps the parsed container while its
 `AcceptedUnit` handle lives. The accepted-wire reader checks the handle and
 the bytes object against private verifier state. It isolates the checked
@@ -10758,10 +10790,12 @@ reads the 0.995 quantile of the table's magnitudes
 (`encode.STUDENT_T5_INIT_REACH_QUANTILE`), not its peak. The peak is one state
 in 16384, and as a reach it raised no row. `body_reach` keeps the peak. The
 0.995 is chosen, not derived. The one measured arm (`self_attn.q_proj` at R=3)
-used a fixed reach of 4.0 sigma, and the 0.995 quantile is 3.69 sigma at L=14. No export path sets `window_source`, so no served KL of a
-Student-t checkpoint is measured. The reach record and `encoder_profile_id`
-name the seed and the sigma but not the source
-([issue 3178](https://github.com/RobTand/tessera/issues/3178)).
+used a fixed reach of 4.0 sigma, and the 0.995 quantile is 3.69 sigma at L=14.
+`export_serving --window-source` sets the source of the dense and routed
+expert encodes. No served KL of a Student-t checkpoint is measured. The reach
+record and `encoder_profile_id` name the seed and the sigma but not the source
+([issue 3178](https://github.com/RobTand/tessera/issues/3178)). The cached-unit
+identity, the serving manifest and a part identity name it instead (§3.2).
 `student_t5_source` is not an alphabet-engine method. Evidence:
 `tests/test_student_t5_alphabet.py`, and the byte-proof matrix
 (`experiments/audit_byte_baseline.py`). That matrix has value rows for each

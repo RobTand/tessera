@@ -320,19 +320,19 @@ def test_dense_handoff_across_processes(tmp_path, monkeypatch):
     assert _read(packed / "config.json") == _read(baseline / "config.json")
 
 
-def _dense_source(root, patch):
+def _dense_source(root, patch, weights=None):
     src = root / "source"
     src.mkdir()
-    dense = "model.layers.0.feed_forward.w2.weight"
-    rng = torch.Generator().manual_seed(1467)
-    tensors = {dense: torch.randn(128, 128, generator=rng).bfloat16(),
+    weights = weights or {"model.layers.0.feed_forward.w2.weight":
+                          torch.randn(128, 128, generator=torch.Generator().manual_seed(1467))}
+    tensors = {**{name: weight.bfloat16() for name, weight in weights.items()},
                "model.layers.0.input_layernorm.weight": torch.ones(128, dtype=torch.bfloat16)}
     save_file(tensors, src / "model.safetensors")
     (src / "config.json").write_text(json.dumps({"architectures": ["Lfm2MoeForCausalLM"],
                                                  "hidden_size": 128}))
     (src / "tokenizer.json").write_text('{"version": "1"}')
     plan = root / "plan.json"
-    plan.write_text(json.dumps({dense: {"grid": "E4M3", "q256": 1024}}))
+    plan.write_text(json.dumps({name: {"grid": "E4M3", "q256": 1024} for name in weights}))
     patch.setattr(export_serving, "output_partitions", lambda census, module: [64, 64])
     patch.setattr(export_serving, "encode_linear_planes",
                   partial(export_serving.encode_linear_planes, scale_refit=0))
@@ -1030,3 +1030,105 @@ def test_cached_stock_twin_requires_a_distinct_fresh_output(
     assert not main.exists()
     if collision == "existing":
         assert all((twin / name).read_bytes() == data for name, data in original.items())
+
+
+def test_window_source_reaches_the_wire_the_dense_cache_and_the_part_identity(tmp_path, monkeypatch):
+    """``--window-source`` binds every dense role it encodes (tessera#3178). Under
+    ``auto_student_t5`` the sidecar holds both tables and each wire reads back; a dense
+    cache serves only the source it was written under; parts of two sources do not merge."""
+    from tessera.encode import DEFAULT_STUDENT_T5_KURTOSIS_THRESHOLD, row_excess_kurtosis
+    from tessera.export import encode_linear
+    from tessera.serving_parts import merge_serving_parts
+    from tessera.shared_alphabet import checkpoint_tables, strip_shared_alphabet
+    from tessera.unit_codec import read_unit_artifact
+
+    rng = torch.Generator().manual_seed(3178)
+    gaussian = torch.randn(128, 128, generator=rng)
+    heavy = torch.randn(128, 128, generator=rng) / torch.randn(3, 128, 128, generator=rng).square().mean(0).sqrt()
+    names = {0: "model.layers.0.feed_forward.w2.weight", 1: "model.layers.1.feed_forward.w2.weight"}
+    src, tensors, run = _dense_source(tmp_path, monkeypatch, {names[0]: gaussian, names[1]: heavy})
+    monkeypatch.setattr(export_serving, "output_partitions", lambda census, module: [128])
+    kurtosis = [row_excess_kurtosis(tensors[name].float()) for name in names.values()]
+    assert kurtosis[0] <= DEFAULT_STUDENT_T5_KURTOSIS_THRESHOLD < kurtosis[1]
+    # The recipe, not the weight, fixes a table: name each by the encoder's own wire of a probe.
+    probe = torch.randn(16, 32, generator=rng)
+    sources = {strip_shared_alphabet(encode_linear(
+        probe, grid=E4M3_GRID, q256=1024, scale_refit=0, name="probe.weight", window_source=source).blob)[1]: source
+        for source in ("gaussian", "student_t5")}
+
+
+    def written(folder):
+        loaded = {}
+        for shard in sorted(set(_read(folder / "model.safetensors.index.json")["weight_map"].values())):
+            loaded.update(load_file(folder / shard))
+        return loaded
+
+    def same_tensors(folder, expected):
+        actual = written(folder)
+        return actual.keys() == expected.keys() and all(torch.equal(actual[key], expected[key]) for key in expected)
+
+    def unit(folder, name):
+        member, = parse_fused(written(folder)[name.removesuffix(".weight") + ".wire_bytes"].numpy().tobytes())
+        return inline_unit(folder, member)
+
+    whole = tmp_path / "auto"
+    run(whole, "--window-source", "auto_student_t5")
+    assert _read(whole / export_serving.WIRE_MANIFEST_NAME)["window_source"] == "auto_student_t5"
+    wires = written(whole)
+    kept = {layer: sources[strip_shared_alphabet(unit(whole, name))[1]] for layer, name in names.items()}
+    # The screen holds the Gaussian rows to the Gaussian table; the heavy rows' objective kept Student-t.
+    assert kept == {0: "gaussian", 1: "student_t5"}
+    assert set(checkpoint_tables(whole)) == set(sources)
+    assert all(tuple(read_unit_artifact(unit(whole, name)).shape) == (128, 128) for name in names.values())
+
+    bundle = tmp_path / "dense"
+    run(bundle, "--encode-dense-only", "--window-source", "auto_student_t5")
+    run(tmp_path / "packed", "--dense-cache", bundle / "manifest.json", "--window-source", "auto_student_t5")
+    assert same_tensors(tmp_path / "packed", wires)
+    with pytest.raises(ValueError, match="recipe identity mismatch"):
+        run(tmp_path / "refused", "--dense-cache", bundle / "manifest.json")
+
+    # A producer's --cached-units bundle of the same wires, under the source that wrote them.
+    units = tmp_path / "units"
+    units.mkdir()
+    records = {}
+    for layer, name in names.items():
+        identity = cached_unit.encoding_input_identity(tensors[name], name, E4M3_GRID, 1024,
+                                                       window_source="auto_student_t5")
+        (units / f"unit-{layer}.wire").write_bytes(unit(whole, name))
+        records[identity["unit"]] = cached_unit.make_unit_record(
+            (units / f"unit-{layer}.wire").read_bytes(), identity, filename=f"unit-{layer}.wire")
+    (units / "manifest.json").write_text(json.dumps(dict(schema=cached_unit.CACHE_SCHEMA, units=records,
+                                                         source=source_identity(src))))
+    with monkeypatch.context() as patch:
+        patch.setattr(export_serving, "encode_dense_role", lambda *a, **kw: pytest.fail("cache encoded a role"))
+        run(tmp_path / "cached", "--cached-units", units / "manifest.json", "--window-source", "auto_student_t5")
+        assert same_tensors(tmp_path / "cached", wires)
+        with pytest.raises(ValueError, match="recipe identity mismatch"):
+            run(tmp_path / "cached-refused", "--cached-units", units / "manifest.json")
+
+    image = ("--partition-runtime-image", "test/image@sha256:" + "a" * 64)
+    parts = {}
+    for index, source in ((0, "gaussian"), (1, "gaussian"), (0, "auto_student_t5"), (1, "auto_student_t5")):
+        parts[index, source] = tmp_path / f"part-{index}-{source}"
+        run(parts[index, source], "--partition", f"{index}/2", *image, "--window-source", source)
+    options = {key: _read(path / export_serving.WIRE_MANIFEST_NAME)["export_partition"]["identity"]["options"]
+               for key, path in parts.items()}
+    assert "window_source" not in options[0, "gaussian"]
+    assert options[1, "auto_student_t5"].pop("window_source") == "auto_student_t5"
+    assert options[1, "auto_student_t5"] == options[1, "gaussian"] == options[0, "gaussian"]
+    merge_serving_parts([parts[0, "gaussian"], parts[1, "gaussian"]], tmp_path / "merged", src)
+    merge_serving_parts([parts[0, "auto_student_t5"], parts[1, "auto_student_t5"]], tmp_path / "merged-auto", src)
+    assert _read(tmp_path / "merged-auto" / export_serving.WIRE_MANIFEST_NAME)["window_source"] == "auto_student_t5"
+    assert checkpoint_tables(tmp_path / "merged-auto") == checkpoint_tables(whole)
+    assert same_tensors(tmp_path / "merged-auto", wires)
+    with pytest.raises(ValueError, match="serving partition identity mismatch"):
+        merge_serving_parts([parts[0, "gaussian"], parts[1, "auto_student_t5"]], tmp_path / "mixed", src)
+
+    # No metric and no refit: the objective is the decoded squared error. The heavy unit's
+    # Student-t encode beats its Gaussian encode by more than float32 decode noise, so the
+    # choice above is not a near tie that another executor could flip.
+    source = tensors[names[1]].double()
+    sse = {table: float((read_unit_artifact(unit(path, names[1])).double() - source).square().sum())
+           for table, path in (("gaussian", parts[1, "gaussian"]), ("student_t5", whole))}
+    assert sse["student_t5"] < sse["gaussian"] * (1 - torch.finfo(torch.float32).eps ** 0.5), sse
