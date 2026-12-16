@@ -20,7 +20,7 @@ from .alphabet import (
 )
 from .decode import _weights_from_codes
 from .encode import (
-    DEFAULT_STUDENT_T5_KURTOSIS_THRESHOLD, WINDOW_SOURCE_GAUSSIAN, EncodedUnit, InitialLutScales, _refit_checks,
+    WINDOW_SOURCE_GAUSSIAN, EncodedUnit, InitialLutScales, _refit_checks,
     _tensor_binding, encode_units,
 )
 from .errors import GrammarError
@@ -555,7 +555,7 @@ def encode_linears_planes(
     refit_coupled_landing: bool | str = False,
     row_weight: "Sequence[torch.Tensor | None] | None" = None,
     window_source: str = WINDOW_SOURCE_GAUSSIAN,
-    student_t5_kurtosis_threshold: float = DEFAULT_STUDENT_T5_KURTOSIS_THRESHOLD,
+    window_source_kurtosis_threshold: float | None = None,
     rate_schedule: str = RATE_SCHEDULES[0],
 ) -> "list[tuple[ExportedUnit, EncodedUnit, object]]":
     """``encode_linear_planes`` over a batch of same-shape weights at one rung.
@@ -588,7 +588,7 @@ def encode_linears_planes(
     LDL or column-importance scores rank first, when the batch has them, and
     ``"bresenham"`` always uses the even ``bresenham_rate_schedule``.
     ``"bresenham"`` refuses ``column_importance``, which it would not read.
-    ``window_source`` and ``student_t5_kurtosis_threshold`` choose the window
+    ``window_source`` and ``window_source_kurtosis_threshold`` choose the window
     table (``encode.encode_units``).
 
     ``names`` labels each artifact (``"unit"`` for all when omitted).  Returns
@@ -689,7 +689,7 @@ def encode_linears_planes(
         refit_coupled_landing=refit_coupled_landing,
         row_weight=inputs["row_weight"],
         window_source=window_source,
-        student_t5_kurtosis_threshold=student_t5_kurtosis_threshold,
+        window_source_kurtosis_threshold=window_source_kurtosis_threshold,
     )
     # The manifest declares bits per code. The rung prices each of its arity positions.
     device = weights[0].device
@@ -811,7 +811,7 @@ def encode_linear_planes(
     refit_coupled_landing: bool | str = False,
     row_weight: "torch.Tensor | None" = None,
     window_source: str = WINDOW_SOURCE_GAUSSIAN,
-    student_t5_kurtosis_threshold: float = DEFAULT_STUDENT_T5_KURTOSIS_THRESHOLD,
+    window_source_kurtosis_threshold: float | None = None,
     rate_schedule: str = RATE_SCHEDULES[0],
 ) -> "tuple[ExportedUnit, EncodedUnit, object]":
     """Encode one ``[out_features, in_features]`` weight to artifact bytes.
@@ -898,6 +898,6 @@ def encode_linear_planes(
         refit_coupled_landing=refit_coupled_landing,
         row_weight=[row_weight],
         window_source=window_source,
-        student_t5_kurtosis_threshold=student_t5_kurtosis_threshold,
+        window_source_kurtosis_threshold=window_source_kurtosis_threshold,
         rate_schedule=rate_schedule,
     )[0]

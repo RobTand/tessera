@@ -235,6 +235,9 @@ def _value_cases():
                   dict(window_source="auto_student_t5")),
         ValueCase("e4m3-640-128c/hessian+ldlq+bresenham", E4M3_GRID, 640, dict(),
                   dict(rate_schedule="bresenham")),
+        *(ValueCase(f"e4m3-1024-128c/hessian+ldlq+{source}", E4M3_GRID, 1024, dict(),
+                    dict(window_source=source))
+          for source in ("laplace", "student_t:3", "auto:gaussian,student_t:3,laplace")),
     ]
 
 

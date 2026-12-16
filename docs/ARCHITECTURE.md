@@ -8963,36 +8963,29 @@ Record creation and intake check the manifest grid, group geometry and
 receipt with the requested inputs. A historical producer must support
 and record all requested overrides.
 
-**Window table source in cached receipts
-([issue 3178](https://github.com/RobTand/tessera/issues/3178), option 2).**
-`encoder_profile_id` and the reach record do not name the table's source
-(§3.9a), and this change does not touch the wire. The cached-unit identity
-names the source instead. `cached_unit.window_source_identity` is the one
-rule. It adds `window_source` to the `recipe` block only where the source can
-change a byte: a WINDOW recipe whose table has a sigma
-(`encode._group_scaled_window` is false), which is every served E4M3 CHANNEL
-and BF16 recipe. `gaussian` or no source adds nothing, so a receipt written
-before the field keeps its bytes. A recipe without a sigma (E2M1x2 LUT, E4M3
-MX) refuses `student_t5` and adds nothing for `auto_student_t5`, because the
-encoder encodes that unit with the Gaussian table. Record creation and intake
-hold every WINDOW wire's table digest (`shared_alphabet_sha256`, or the
-ALPHABET plane's `content_digest`) to the named source: no source accepts the
-Gaussian table only, `student_t5` the Student-t table only, and
-`auto_student_t5` either. A unit cached under one source is refused under
-another by the recipe comparison. The verifier restates the encoder's table
-arguments (`encode._encode_unit_steps`) and plane bytes
-(`unit_codec.prepare_unit`), because the cached-unit verifier cannot change
-those owners. `tests/test_cached_producer.py` holds each served WINDOW recipe
-to a fresh encode. A historical producer is asked for the source as for a
-scale setting, and one that cannot take it or does not record it is refused.
-`export_serving --window-source` (default `gaussian`) sets the source of every
-dense and routed expert encode and of every expected cached identity. The
-embedding keeps the Gaussian table, because `embedding_export` takes no
-source. A non-Gaussian source is recorded as `window_source` in the serving
-manifest and in a part identity's `options`, so parts of two sources do not
-merge. The default records nothing, so a legacy manifest or part identity
-does not change. `config.json` does not record the source: the merge builds
-the config from named keys.
+**Window sources in cached receipts**
+([source](https://github.com/RobTand/tessera/issues/3178),
+[threshold](https://github.com/RobTand/tessera/issues/3188)).
+The reach record and `encoder_profile_id` omit the source.
+`cached_unit.window_source_identity` records the canonical `window_source`
+in the recipe when the encoder can use a different table (§3.9a).
+The Gaussian default adds no fields. Recipes without a sigma, including
+E2M1x2 LUT and E4M3 MX, require a Gaussian candidate and omit both fields.
+
+Only an automatic policy accepts `window_source_kurtosis_threshold`.
+The receipt omits the default 0.5. It stores any other finite threshold as
+a JSON float and writes zero as `0.0`. Record creation and intake reject
+noncanonical recipes. They check the inline ALPHABET digest or the shared
+table digest against the set of candidate tables. Intake also requires
+the same policy, order and threshold as the caller. A historical producer
+must accept and record each field that affects the identity.
+
+`export_serving --window-source` and `--window-source-kurtosis-threshold`
+apply to dense and routed expert encodes. Embeddings always use Gaussian.
+The serving manifest and partition options record the canonical policy
+and threshold with the same default omissions. Parts with different
+settings cannot merge. The reader takes the table from the wire, so
+`config.json` needs neither field.
 
 For immutable bytes, the verifier keeps the parsed container while its
 `AcceptedUnit` handle lives. The accepted-wire reader checks the handle and
@@ -10768,49 +10761,41 @@ by that less the sidecar file, and `checkpoint_bytes` is the sum of the
 `.safetensors` files, the sidecar included. Not measured here: a served
 GPU load of a minor-9 checkpoint, and the download and load time on Qwen4-35B.
 
-**The table's source ([issue 3173](https://github.com/RobTand/tessera/issues/3173)).**
-`encode.window_table` builds the table from equal-mass quantiles of a
-modelled source. `window_source="gaussian"` is the default, and its bytes do
-not change. `window_source="student_t5"` uses `alphabet.student_t5_source`:
-Student-t (nu = 5) quantiles, inverted from the closed-form CDF in float64 and
-scaled to RMS sigma. The source needs a sigma, so it applies to a CHANNEL plane
-or to a set `window_sigma`. A block plane with `window_sigma=None` models
-`GROUP_SCALED_SOURCE`, and the encoder refuses a Student-t table there by
-name. The table goes on the ALPHABET plane as before. No wire field, reader or
-kernel changes, and the sidecar holds a Student-t table as one more distinct
-table. `window_source="auto_student_t5"` selects the table for each unit.
-`encode_units` encodes the whole batch with the Gaussian table. A unit whose
-row-normalised excess kurtosis (`encode.row_excess_kurtosis`) is above
-`student_t5_kurtosis_threshold` (default 0.5) is also encoded with the
-Student-t table. The unit keeps the Student-t encode only when its encoder
-objective is strictly lower. That objective is the trailing refit's quadratic
-in source units: `sum_r row_weight_r sv_r^2 E_r H' E_r^T` over the
-working-basis error, or the plain squared error that `sse` reports when there
-is no metric (`encode._encoder_objective`). Under `ActivationSource`'s defaults
-the CHANNEL metric is the regularised full Hessian, which is near the measured
-`fit` loss. The LUT plane's `h^1.0` is a diagonal and S6b has no metric, and
-neither ranking has a measurement. The screen never selects the
-Student-t table. It only removes the second encode. Its 0.5 is in the gap that
-10 Qwen4 matrices showed between routed experts (0.08 to 0.32) and dense and
-shared matrices (1.25 to 5.33). That screen used the uncentred statistic, and
-the code centres it. Under CHANNEL, the Student-t table's initial row scale
-reads the 0.995 quantile of the table's magnitudes
-(`encode.STUDENT_T5_INIT_REACH_QUANTILE`), not its peak. The peak is one state
-in 16384, and as a reach it raised no row. `body_reach` keeps the peak. The
-0.995 is chosen, not derived. The one measured arm (`self_attn.q_proj` at R=3)
-used a fixed reach of 4.0 sigma, and the 0.995 quantile is 3.69 sigma at L=14.
-`export_serving --window-source` sets the source of the dense and routed
-expert encodes. No served KL of a Student-t checkpoint is measured. The reach
-record and `encoder_profile_id` name the seed and the sigma but not the source
-([issue 3178](https://github.com/RobTand/tessera/issues/3178)). The cached-unit
-identity, the serving manifest and a part identity name it instead (§3.2).
-`student_t5_source` is not an alphabet-engine method. Evidence:
-`tests/test_student_t5_alphabet.py`, and the byte-proof matrix
-(`experiments/audit_byte_baseline.py`). That matrix has value rows for each
-non-default window source and rate schedule, and a joined auto batch that
-keeps one Gaussian and one Student-t unit. `tests/test_audit_byte_baseline.py`
-derives those sets from the encoder and requires each row to move or match
-its twin's bytes.
+**WINDOW sources** ([selection](https://github.com/RobTand/tessera/issues/3173),
+[distributions](https://github.com/RobTand/tessera/issues/3195)).
+`encode.window_table` uses equal-mass midpoints. The default `gaussian`
+and the closed-form `student_t5` keep their original bytes.
+`student_t:<nu>` accepts a finite decimal value above 2. The encoder
+uses the shortest round-trip spelling and maps 5 to `student_t5`.
+For other values it inverts the regularized incomplete beta function in
+float64. `laplace` uses the inverse CDF in closed form. Both sources
+mirror the quantiles and scale the sample to RMS sigma in Python.
+They need a CHANNEL plane or an explicit `window_sigma`.
+
+`auto:<source>,<source>,...` takes two to eight distinct concrete sources.
+`auto:gaussian,student_t5` and `auto_student_t5` name the same policy.
+The encoder runs the whole batch with Gaussian if present, otherwise
+with the first candidate. Only units whose row-normalized excess kurtosis
+exceeds `window_source_kurtosis_threshold` enter each other candidate batch.
+The default 0.5 lies between the routed and dense ranges of the original
+ten-matrix Qwen4 screen. That screen used uncentered moments. The encoder
+centers them.
+
+The encoder compares objectives in caller order. It replaces a result
+only when both losses are finite and the next loss is strictly lower.
+The objective is the trailing refit quadratic in source units,
+`sum_r row_weight_r sv_r^2 E_r H' E_r^T`, or squared error without a metric.
+Each winner keeps its own verification scales. On CHANNEL, Student-t and
+Laplace use the 0.995 quantile of absolute table values for the initial
+row scale. This is the existing Student-t choice. Gaussian and
+`body_reach` retain the peak.
+
+Each unit still carries one ALPHABET table or its shared digest. The
+sidecar stores each distinct table once. The wire, kernels and alphabet
+engine interface stay unchanged. See §3.2 for cache and export settings.
+`tests/test_student_t5_alphabet.py` checks the quantiles and selection.
+The byte audit compares automatic choices with their concrete encodes.
+These checks do not measure served KL.
 
 ### 3.9b Schema minor 10 for E2M1 pairs
 

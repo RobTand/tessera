@@ -235,7 +235,7 @@ def test_the_value_matrix_encodes_every_window_source_and_rate_schedule():
     a missing row here, not a silent one.  ``encode_linear`` verifies each blob
     against the encoder's reconstruction.  A Student-t case must move the bytes
     of its Gaussian twin, the Bresenham case those of its importance twin, and
-    the auto case must equal one of its two twins.
+    an auto case must equal one of its candidates.
     """
     from types import MappingProxyType
 
@@ -248,15 +248,20 @@ def test_the_value_matrix_encodes_every_window_source_and_rate_schedule():
     schedules = set(RATE_SCHEDULES) - {RATE_SCHEDULES[0]}
     cases = [c for c in module._value_cases()
              if c.encode.get("window_source", default) != default or "rate_schedule" in c.encode]
-    assert sources <= {c.encode.get("window_source") for c in cases}, "a window source has no value case"
+    covered = {c.encode.get("window_source", default) for c in cases}
+    assert sources <= covered, "a window source has no value case"
+    assert any(s.startswith("student_t:") and float(s[10:]) != 5 for s in covered)
+    assert any(s.startswith("auto:") and len(tessera.encode.window_source_candidates(s)) > 2 for s in covered)
     assert schedules <= {c.encode.get("rate_schedule") for c in cases}, "a rate schedule has no value case"
     for case in cases:
         twin = module.encode_value_case(case._replace(encode=MappingProxyType({})), payload)
         digest = module.encode_value_case(case, payload)
         source = case.encode.get("window_source")
-        if source == tessera.encode.WINDOW_SOURCE_AUTO_STUDENT_T5:
-            student = case._replace(encode=MappingProxyType({"window_source": tessera.encode.WINDOW_SOURCE_STUDENT_T5}))
-            assert digest in (twin, module.encode_value_case(student, payload)), case.label
+        if source and tessera.encode.is_auto_window_source(source):
+            assert digest in {
+                module.encode_value_case(case._replace(encode=MappingProxyType({"window_source": choice})), payload)
+                for choice in tessera.encode.window_source_candidates(source)
+            }, case.label
         else:
             assert digest != twin, case.label
         if source is not None:

@@ -182,7 +182,8 @@ from tessera.slicing import tp_agnostic_at_minor  # noqa: E402
 from tessera.export import (  # noqa: E402
     DEFAULT_CODE, DEFAULT_LDLQ_BLOCK, DEFAULT_LDLQ_SIGMA,
     ActivationSource, ShardDigests, encode_linear_planes, encode_linears_planes, served_recipe)
-from tessera.encode import WINDOW_SOURCE_AUTO_STUDENT_T5, WINDOW_SOURCE_GAUSSIAN, WINDOW_SOURCE_STUDENT_T5
+from tessera.encode import (DEFAULT_WINDOW_SOURCE_KURTOSIS_THRESHOLD, MAX_AUTO_WINDOW_SOURCES,
+                            WINDOW_SOURCE_GAUSSIAN, _validate_window_source_kurtosis_threshold, validate_window_source)
 from tessera.fused import pack_fused, shared_input_global_scale  # noqa: E402
 from tessera.serving.backend import validate_platform_token
 from tessera.serving.contract import (  # noqa: E402
@@ -2647,7 +2648,8 @@ def cached_input_identity(producer, weight, unit_name, unit, grid, q256, *,
                           activation=None, row_slice=None, parent_rows=None, source_plane_sha256=None,
                           source_identity: dict | None = None, scale_refit: int | None = None,
                           scale_grid: str | None = None, scale_group_k: int | None = None,
-                          verify_digests: bool = True, window_source: str | None = None):
+                          verify_digests: bool = True, window_source: str | None = None,
+                          window_source_kurtosis_threshold: float | None = None):
     """Derive original inputs under the exact producer that wrote the receipt.
 
     The structure is the one this exporter serves the unit AS: a projected
@@ -2688,11 +2690,13 @@ def cached_input_identity(producer, weight, unit_name, unit, grid, q256, *,
         grid.name == "E4M3" and scale_group_k is not None) else None
     if producer is None:
         kwargs.update(source_identity=source_identity, scale_refit=scale_refit, scale_plane=plane,
-                      scale_grid=scale_grid, scale_group_k=scale_group_k, window_source=window_source)
+                      scale_grid=scale_grid, scale_group_k=scale_group_k, window_source=window_source,
+                      window_source_kurtosis_threshold=window_source_kurtosis_threshold)
     else:
         scales = cached_unit.scale_identity(grid, weight.shape, scale_refit, scale_grid, scale_group_k, scale_plane=plane)
         scales.update(cached_unit.window_source_identity(
-            window_source, served_recipe(grid, q256, structure, scale_group_k=scale_group_k)))
+            window_source, served_recipe(grid, q256, structure, scale_group_k=scale_group_k),
+            window_source_kurtosis_threshold=window_source_kurtosis_threshold))
         variadic = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
         for key, value in scales.items():
             if key not in params and not variadic:
@@ -2886,7 +2890,8 @@ def _frame_expert(unit, exported, shared_tables, observed_wire=None):
 
 
 def fresh_joined_encode(members, *, stack_plan, activation, device, no_verify,
-                        batch_observed, shared_tables=None, window_source=WINDOW_SOURCE_GAUSSIAN) -> list:
+                        batch_observed, shared_tables=None, window_source=WINDOW_SOURCE_GAUSSIAN,
+                        window_source_kurtosis_threshold: float | None = None) -> list:
     """One join key's fresh routed-expert encodes, the exporter's own finish.
 
     ``members`` is ``[(unit, source tensor)]`` of ONE join key; the return is
@@ -2935,7 +2940,8 @@ def fresh_joined_encode(members, *, stack_plan, activation, device, no_verify,
             body=unit_recipe.body, span=unit_recipe.span, scale_plane=unit_recipe.scale_plane,
             window_bits=unit_recipe.window_bits, window_seed=unit_recipe.window_seed,
             window_sigma=unit_recipe.window_sigma, channel_sigma=unit_recipe.channel_sigma,
-            verify=not no_verify, window_source=window_source)
+            verify=not no_verify, window_source=window_source,
+            window_source_kurtosis_threshold=window_source_kurtosis_threshold)
         for (unit, _, _), (exported, _, _) in zip(subset, encoded):
             by_unit[unit["tensor"]] = _frame_expert(unit, exported, shared_tables)
     # Commit in the members' own order, whatever the schedule splits did.
@@ -3223,7 +3229,8 @@ def _stock_size(parsed, unit, exported, family):
 
 
 def encode_dense_role(weight, tensor, name, grid, q256, *, activation, device, verify,
-                      row_slice=None, parent_rows=None, scale_group_k=None, window_source=WINDOW_SOURCE_GAUSSIAN):
+                      row_slice=None, parent_rows=None, scale_group_k=None, window_source=WINDOW_SOURCE_GAUSSIAN,
+                      window_source_kurtosis_threshold: float | None = None):
     # A row slice must name its explicit ``(row_offset, source_rows)`` span when
     # ``hout_diags`` is active so the parent's vector is sliced and validated
     # against ``parent_rows`` rather than silently misapplied (tessera#2909).
@@ -3258,7 +3265,8 @@ def encode_dense_role(weight, tensor, name, grid, q256, *, activation, device, v
         body=recipe.body, span=recipe.span,
         scale_plane=recipe.scale_plane, window_bits=recipe.window_bits,
         window_seed=recipe.window_seed, window_sigma=recipe.window_sigma,
-        channel_sigma=recipe.channel_sigma, verify=verify, window_source=window_source, **extra)
+        channel_sigma=recipe.channel_sigma, verify=verify, window_source=window_source,
+        window_source_kurtosis_threshold=window_source_kurtosis_threshold, **extra)
 
 
 def _encode_mx_vocab(weight, plan, k, *, fit_tp, verify, shared_tables):
@@ -3496,7 +3504,8 @@ def write_dense_cache(resources, args, shards, roles_by_tensor, plan, source, sn
                             role_weight, tensor, identity["dense_role"]["wire_unit_id"], grid, q256,
                             activation=activation, device=args.device, verify=not args.no_verify,
                             row_slice=rslice, parent_rows=total_rows,
-                            scale_group_k=identity["recipe"].get("scale_group_k"), window_source=args.window_source)[0]
+                            scale_group_k=identity["recipe"].get("scale_group_k"), window_source=args.window_source,
+                            window_source_kurtosis_threshold=args.window_source_kurtosis_threshold)[0]
                         filename = f"unit-{len(records)}.tessera"
                         record = make_unit_record(exported.blob, identity, filename=filename)
                         with (args.out / filename).open("xb") as wire:
@@ -3606,10 +3615,13 @@ def _main(resources):
                          "differently refuse to merge. Default 1: one unit per call.")
     ap.add_argument("--layers", type=int, default=None, help="encode only the first N layers (smoke)")
     ap.add_argument("--window-source", default=WINDOW_SOURCE_GAUSSIAN,
-                    choices=(WINDOW_SOURCE_GAUSSIAN, WINDOW_SOURCE_STUDENT_T5, WINDOW_SOURCE_AUTO_STUDENT_T5),
-                    help="WINDOW table source of every dense and routed expert encode (encode.window_table); "
-                         "the embedding keeps the Gaussian table. Bound in each cached-unit identity and, when "
-                         "not gaussian, recorded in the manifest and sealed in a part identity's options.")
+                    help="Dense and routed WINDOW tables use gaussian (default), student_t5, student_t:<nu> "
+                         "with nu > 2, laplace, auto_student_t5 or auto: followed by "
+                         f"2 to {MAX_AUTO_WINDOW_SOURCES} comma-separated sources. "
+                         "Embeddings keep the Gaussian table.")
+    ap.add_argument("--window-source-kurtosis-threshold", type=float, default=None,
+                    help="Auto policies compare candidates above this finite row excess kurtosis "
+                         f"(default {DEFAULT_WINDOW_SOURCE_KURTOSIS_THRESHOLD}).")
     ap.add_argument("--partition", type=parse_partition, metavar="INDEX/COUNT",
                     help="write only whole layers owned by layer %% COUNT == INDEX; "
                          "non-body tensors belong to index 0. Merge every part before serving.")
@@ -3699,6 +3711,13 @@ def _main(resources):
                     help="write research checkpoints with an unsupported wire or activation operator. "
                          "The manifest records each refusal in serving_gate.unserveable_overrides.")
     args = ap.parse_args()
+    try:
+        args.window_source = validate_window_source(args.window_source, allow_auto=True)
+        args.window_source_kurtosis_threshold = _validate_window_source_kurtosis_threshold(
+            args.window_source_kurtosis_threshold, args.window_source)
+    except GrammarError as exc:
+        ap.error(str(exc))
+    default_threshold = args.window_source_kurtosis_threshold in (None, DEFAULT_WINDOW_SOURCE_KURTOSIS_THRESHOLD)
     if args.shared_candidate_pricing:
         # No encoder emits replay groups since the dense trellis producer was removed (a5e48082b),
         # and pricing requires them for every NVFP4 module: refuse before any output exists.
@@ -4651,7 +4670,9 @@ def _main(resources):
             options[cache_scope + "_sha256"] = cached_manifest_sha256
             options[cache_scope + "_trust"] = manifest_trust
         if args.window_source == WINDOW_SOURCE_GAUSSIAN:
-            del options["window_source"]  # the default: every part written before the flag
+            del options["window_source"]
+        if default_threshold:
+            del options["window_source_kurtosis_threshold"]
         # The manifest write at the end of the run serializes these; check
         # them now, before the source shards hash or one unit encodes.
         try:
@@ -4777,9 +4798,12 @@ def _main(resources):
         # An internal identity binds no source plane digest either (tessera#3157).
         digest = plane_digests[key] if key in source_weights and verify_digests else None
         # The embedding keeps the Gaussian table: embedding_export takes no source.
-        source = None if embedding is not None and name == embedding.weight_name else args.window_source
+        is_embed = embedding is not None and name == embedding.weight_name
+        source = None if is_embed else args.window_source
+        threshold = None if is_embed else args.window_source_kurtosis_threshold
         return cached_input_identity(producer, weight, name, unit, grid, q256, source_plane_sha256=digest,
-                                     verify_digests=verify_digests, window_source=source, **kwargs)
+                                     verify_digests=verify_digests, window_source=source,
+                                     window_source_kurtosis_threshold=threshold, **kwargs)
 
     def cache_source(document):
         """The run's source identity in the mode ``document`` records (tessera#3157)."""
@@ -5051,7 +5075,8 @@ def _main(resources):
         return fresh_joined_encode(
             members, stack_plan=stack_plan, activation=routed_activation,
             device=args.device, no_verify=args.no_verify,
-            batch_observed=encode_batch_observed, shared_tables=shared_tables, window_source=args.window_source)
+            batch_observed=encode_batch_observed, shared_tables=shared_tables, window_source=args.window_source,
+            window_source_kurtosis_threshold=args.window_source_kurtosis_threshold)
 
     if args.encode_batch > 1:
         print(f"joined expert encode: {args.encode_batch} units per trellis call", flush=True)
@@ -5170,6 +5195,7 @@ def _main(resources):
                                 scale_plane=unit_recipe.scale_plane, window_bits=unit_recipe.window_bits,
                                 window_seed=unit_recipe.window_seed, window_sigma=unit_recipe.window_sigma,
                                 channel_sigma=unit_recipe.channel_sigma, window_source=args.window_source,
+                                window_source_kurtosis_threshold=args.window_source_kurtosis_threshold,
                                 name=unit["tensor"], verify=not args.no_verify, **extra)
                             extra.clear()
                             (exported, blob, payload, own_global,
@@ -5289,7 +5315,8 @@ def _main(resources):
                         weight, member, unit_name, member_grid, q256, activation=activation,
                         device=args.device, verify=not args.no_verify,
                         row_slice=rslice, parent_rows=source_rows, scale_group_k=dense_widths.get(member),
-                        window_source=args.window_source)
+                        window_source=args.window_source,
+                        window_source_kurtosis_threshold=args.window_source_kurtosis_threshold)
                     parsed = (parse_unit_metadata(exported.blob) if twin is None else
                               parse_unit_artifact(exported.blob, device=args.device))
                     stock_code = DEFAULT_CODE
@@ -5858,6 +5885,8 @@ def _main(resources):
     manifest["encode_batch"] = args.encode_batch
     if args.window_source != WINDOW_SOURCE_GAUSSIAN:
         manifest["window_source"] = args.window_source
+    if not default_threshold:
+        manifest["window_source_kurtosis_threshold"] = args.window_source_kurtosis_threshold
     if args.encode_batch > 1:
         widths: dict = {}
         for width in encode_batch_observed:

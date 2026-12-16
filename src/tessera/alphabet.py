@@ -72,7 +72,8 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from functools import lru_cache
-from math import atan, erf, fsum, inf, pi, sqrt
+from math import atan, erf, erfc, exp, fsum, inf, lgamma, log, log1p, pi, sqrt
+from sys import float_info
 
 from .e2m1_values import E2M1_VALUES
 from .errors import GrammarError
@@ -160,6 +161,11 @@ __all__ = [
     "AnchorForest",
     "build_forest",
     "GAUSSIAN_SOURCE",
+    "STUDENT_T5_SOURCE",
+    "student_t5_source",
+    "student_t_source",
+    "LAPLACE_SOURCE",
+    "laplace_source",
     "tuple_grid",
     "GRID_NAMES",
     "grid_for_name",
@@ -953,6 +959,141 @@ def student_t5_source(count: int, sigma: float = 1.0) -> "tuple[float, ...]":
 
 
 STUDENT_T5_SOURCE = student_t5_source
+
+
+def _log_gamma_ratio(a: float) -> float:
+    """log(Gamma(a + 1/2) / Gamma(a)). Avoid subtraction of large log-gammas."""
+    if a < 128:
+        return lgamma(a + 0.5) - lgamma(a)
+    # The next Stirling term, 17/(14336 a^7), is below one ulp here.
+    r = 1 / a
+    return 0.5 * log(a) - r / 8 + r**3 / 192 - r**5 / 640
+
+
+def _beta_fraction(a, b, x, complement):
+    """Denominator of the incomplete beta fraction, by modified Lentz.
+
+    Combine adjacent terms so the small difference 1 - k*x uses the
+    independently computed complement even when x rounds to one.
+    """
+    tiny = float_info.min / float_info.epsilon
+
+    def nonzero(value):
+        return value if abs(value) >= tiny else tiny
+
+    odd = -(a + b) / (a + 1) * x
+    f = c = nonzero(complement + (1 - b) / (a + 1) * x)
+    d = 0.0
+    for m in range(1, 10001):
+        n = a + 2 * m
+        even = m / n * ((b - m) / (n - 1)) * x
+        numerator = -odd * even
+        odd = -(a + m) / n * ((a + b + m) / (n + 1)) * x
+        denominator = complement + (m / n + (a + m) / n * ((m + 1 - b) / (n + 1))) * x + even
+        c = nonzero(denominator + numerator / c)
+        d = 1 / nonzero(denominator + numerator * d)
+        delta = c * d
+        f *= delta
+        if abs(delta - 1) <= float_info.epsilon:
+            return f
+    raise RuntimeError("Student-t incomplete beta fraction did not converge")
+
+
+def _t_tail_density(t: float, nu: float) -> tuple[float, float]:
+    """Return half the regularized beta I_x(nu/2, 1/2) and the Student-t density."""
+    a = nu / 2
+    if t <= sqrt(nu):
+        r = t * t / nu
+        if (t * t + 1) * r + 1 / nu <= float_info.epsilon:
+            return 0.5 * erfc(t / sqrt(2)), exp(-0.5 * t * t) / sqrt(2 * pi)
+        x, y, log_x = 1 / (1 + r), r / (1 + r), -log1p(r)
+    else:
+        r = nu / t / t
+        x, y, log_x = r / (1 + r), 1 / (1 + r), log(nu) - 2 * log(t) - log1p(r)
+    log_density = _log_gamma_ratio(a) - 0.5 * (log(nu) + log(pi)) + (a + 0.5) * log_x
+    density = exp(log_density)
+    # x^a * sqrt(1-x) / B(a, 1/2) = t times the density. Keep the tail
+    # even when the density alone underflows.
+    front = t * density if density >= float_info.min else exp(log(t) + log_density)
+    if y < 1.5 / (a + 2.5):
+        return 0.5 - front / _beta_fraction(0.5, a, y, x), density
+    return 0.5 * front / (a * _beta_fraction(a, 0.5, x, y)), density
+
+
+def _t_upper_tail(t: float, nu: float) -> float:
+    return _t_tail_density(t, nu)[0]
+
+
+def _t_tail_quantile(p: float, nu: float) -> float:
+    """Invert the upper tail with bracketed Newton steps."""
+    offset = (_log_gamma_ratio(nu / 2) - 0.5 * log(pi) - log(nu) - log(p)) / nu
+    lo, hi = 0.0, exp(0.5 * log(nu) + offset)
+    # Above sqrt(nu) use the power-law bound. Below it try a normal
+    # bracket first so the search stays short as nu grows.
+    if offset <= 0:
+        hi = min(hi, max(1.0, sqrt(-2 * log(2 * p))))
+    while _t_upper_tail(hi, nu) > p:
+        hi *= 2
+    t = hi
+    while True:
+        tail, density = _t_tail_density(t, nu)
+        if tail > p:
+            lo = t
+        else:
+            hi = t
+        step = t + (tail - p) / density if density else (lo + hi) / 2
+        if step == t or tail == p:
+            return t
+        if not lo < step < hi:
+            step = (lo + hi) / 2
+            if not lo < step < hi:
+                return t
+        t = step
+
+
+@lru_cache(maxsize=64)
+def _student_t_quantiles(count: int, nu: float) -> tuple[float, ...]:
+    upper = [_t_tail_quantile((i + 0.5) / count, nu) for i in range(count // 2)]
+    return (*(-t for t in upper), *((0.0,) * (count % 2)), *reversed(upper))
+
+
+@lru_cache(maxsize=64)
+def _laplace_quantiles(count: int) -> tuple[float, ...]:
+    upper = [-log(2 * ((i + 0.5) / count)) for i in range(count // 2)]
+    return (*(-t for t in upper), *((0.0,) * (count % 2)), *reversed(upper))
+
+
+def _check_source(count, sigma):
+    if isinstance(count, bool) or not isinstance(count, int) or count < 1:
+        raise GrammarError(f"source count must be a positive integer, got {count!r}")
+    if isinstance(sigma, bool) or not isinstance(sigma, (int, float)) or not 0 < sigma <= float_info.max:
+        raise GrammarError(f"source sigma must be finite and positive, got {sigma!r}")
+
+
+def _rms_source(values, sigma):
+    if len(values) == 1:
+        return (0.0,)
+    scale = sigma / sqrt(fsum(t * t for t in values) / len(values))
+    return tuple(t * scale for t in values)
+
+
+def student_t_source(count: int, nu: float, sigma: float = 1.0) -> tuple[float, ...]:
+    """Student-t midpoint quantiles with sample RMS sigma."""
+    _check_source(count, sigma)
+    if isinstance(nu, bool) or not isinstance(nu, (int, float)) or not 2 < nu <= float_info.max:
+        raise GrammarError(f"Student-t nu must be finite and greater than 2, got {nu!r}")
+    if float(nu) == 5:
+        return student_t5_source(count, sigma)
+    return _rms_source(_student_t_quantiles(count, float(nu)), sigma)
+
+
+def laplace_source(count: int, sigma: float = 1.0) -> tuple[float, ...]:
+    """Laplace midpoint quantiles with sample RMS sigma."""
+    _check_source(count, sigma)
+    return _rms_source(_laplace_quantiles(count), sigma)
+
+
+LAPLACE_SOURCE = laplace_source
 
 
 #: The grids a Tessera artifact may be serialised over.  **Closed by

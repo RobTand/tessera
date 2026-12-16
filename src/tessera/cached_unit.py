@@ -31,8 +31,10 @@ from .alphabet import grid_for_name
 from .container import (ObservedWire, ParsedArtifact, _copy_checked_artifact, _observed_artifact,
                         _observed_digest, parse)
 from .encoder_identity import encoder_fixture_id, resumable
-from .encode import (WINDOW_SOURCE_AUTO_STUDENT_T5, WINDOW_SOURCE_GAUSSIAN, WINDOW_SOURCE_STUDENT_T5,
-                     _group_scaled_window, _validate_window_source, window_table)
+from .encode import (DEFAULT_WINDOW_SOURCE_KURTOSIS_THRESHOLD, WINDOW_SOURCE_GAUSSIAN,
+                     _resolve_window_source_for_recipe, _validate_window_source,
+                     _validate_window_source_kurtosis_threshold, is_auto_window_source,
+                     window_source_candidates, window_table)
 from .scale_channel import default_channel_sigma
 from .activation_source import ActivationSource
 from .hessian_capture import (
@@ -203,38 +205,32 @@ def scale_identity(grid, shape, scale_refit, scale_grid, scale_group_k, *, scale
     return settings
 
 
-def window_source_identity(window_source, recipe: WireRecipe) -> dict:
-    """Bind the window table's source where it can move a byte of ``recipe``'s wire.
-
-    The Gaussian default (or ``None``) binds nothing, so every identity written
-    before the source existed keeps its bytes.  A recipe with no Student-t table
-    (``encode._group_scaled_window``: a block plane with no sigma) refuses
-    ``student_t5``, and ``auto_student_t5`` encodes it Gaussian, so that binds
-    nothing either.
-    """
-    if window_source is None or window_source == WINDOW_SOURCE_GAUSSIAN:
-        return {}
+def window_source_identity(window_source, recipe: WireRecipe, window_source_kurtosis_threshold=None) -> dict:
+    """Bind only the source and threshold that can affect this recipe."""
+    source = WINDOW_SOURCE_GAUSSIAN if window_source is None else window_source
     try:
-        _validate_window_source(window_source, allow_auto=True)
+        canonical = _validate_window_source(source, allow_auto=True)
+        threshold = _validate_window_source_kurtosis_threshold(window_source_kurtosis_threshold, canonical)
+        effective = _resolve_window_source_for_recipe(canonical, recipe.body, recipe.scale_plane, recipe.window_sigma)
     except GrammarError as error:
         raise ValueError(str(error)) from error
-    if recipe.body is BodyKind.WINDOW and not _group_scaled_window(recipe.scale_plane, recipe.window_sigma):
-        return {"window_source": window_source}
-    if window_source == WINDOW_SOURCE_STUDENT_T5:
-        raise ValueError(f"window_source='student_t5' needs a WINDOW table with a sigma; the served "
-                         f"{recipe.body.name} recipe over the {recipe.scale_plane.name} plane has none")
-    return {}
+    if effective == WINDOW_SOURCE_GAUSSIAN:
+        return {}
+    out = {"window_source": effective}
+    if is_auto_window_source(effective) and threshold not in (None, DEFAULT_WINDOW_SOURCE_KURTOSIS_THRESHOLD):
+        out["window_source_kurtosis_threshold"] = threshold
+    return out
 
 
-def _recipe(grid, q256, structure, settings, window_source=None):
+def _recipe(grid, q256, structure, settings, window_source=None, window_source_kurtosis_threshold: float | None = None):
     recipe = served_recipe(grid, q256, structure, scale_group_k=settings.get("scale_group_k"))
     if "scale_grid" in settings and recipe != E2M1X2_SERVED_RECIPE:
         raise ValueError("scale_grid requires WINDOW L14 and LUT scales")
     return {"grid": grid.name, "q256": q256, **recipe.to_config(), **settings,
-            **window_source_identity(window_source, recipe)}
+            **window_source_identity(window_source, recipe, window_source_kurtosis_threshold)}
 
 
-@lru_cache(maxsize=None)
+@lru_cache(maxsize=256)
 def _window_table_sha256s(grid_name, recipe: WireRecipe, group, half, window_source) -> frozenset:
     """The ALPHABET digests a WINDOW wire of ``recipe`` may carry under ``window_source``.
 
@@ -247,8 +243,7 @@ def _window_table_sha256s(grid_name, recipe: WireRecipe, group, half, window_sou
     sigma = recipe.window_sigma
     if sigma is None and plane is ScalePlaneKind.CHANNEL:
         sigma = default_channel_sigma(grid) if recipe.channel_sigma is None else recipe.channel_sigma
-    sources = ((WINDOW_SOURCE_GAUSSIAN, WINDOW_SOURCE_STUDENT_T5) if window_source == WINDOW_SOURCE_AUTO_STUDENT_T5
-               else (window_source or WINDOW_SOURCE_GAUSSIAN,))
+    sources = window_source_candidates(window_source or WINDOW_SOURCE_GAUSSIAN)
     return frozenset(hashlib.sha256(window_table(
         grid, recipe.window_bits, sigma=sigma, seed=recipe.window_seed,
         half=group if plane is ScalePlaneKind.MX else half, window_source=source,
@@ -264,7 +259,8 @@ def encoding_input_identity(weight, unit_name: str, grid, q256: int, *,
                             scale_plane: ScalePlaneKind | None = None,
                             row_slice: "tuple[int, int] | None" = None,
                             parent_rows: "int | None" = None, verify_digests: bool = True,
-                            window_source: str | None = None) -> dict:
+                            window_source: str | None = None,
+                            window_source_kurtosis_threshold: float | None = None) -> dict:
     """Source/H/settings identity shared by dense and projected campaign units.
 
     This function imposes no source-layout or runtime topology. A caller using
@@ -319,7 +315,7 @@ def encoding_input_identity(weight, unit_name: str, grid, q256: int, *,
         settings["hessian"] = {key: activation.provenance[key] for key in HESSIAN_IDENTITY}
         calibration = _calibration(activation, name, settings, hessian,
                                    row_slice=row_slice, parent_rows=parent_rows)
-    recipe = _recipe(grid, q256, structure, scales, window_source)
+    recipe = _recipe(grid, q256, structure, scales, window_source, window_source_kurtosis_threshold)
     source = identify(weight) if source_identity is None else checked_source_identity(weight, source_identity)
     return _json_copy({"schema": ENCODING_INPUT_SCHEMA, "unit": name,
                        "source": source, "calibration": calibration,
@@ -424,7 +420,8 @@ def unit_input_identity(weight, projection: dict, grid, q256: int, *,
                         source_identity: dict | None = None,
                         scale_refit: int | None = None, scale_grid: str | None = None,
                         scale_group_k: int | None = None, scale_plane: ScalePlaneKind | None = None,
-                        verify_digests: bool = True, window_source: str | None = None) -> dict:
+                        verify_digests: bool = True, window_source: str | None = None,
+                        window_source_kurtosis_threshold: float | None = None) -> dict:
     """Add an explicit producer projection to the common encoding inputs.
 
     ``projection.tensor`` is the logical producer tensor name WITH ``.weight``;
@@ -446,7 +443,8 @@ def unit_input_identity(weight, projection: dict, grid, q256: int, *,
                                        activation=activation, structure=structure,
                                        source_identity=source_identity, scale_refit=scale_refit,
                                        scale_grid=scale_grid, scale_group_k=scale_group_k, scale_plane=scale_plane,
-                                       verify_digests=verify_digests, window_source=window_source)
+                                       verify_digests=verify_digests, window_source=window_source,
+                                       window_source_kurtosis_threshold=window_source_kurtosis_threshold)
     return _json_copy({**identity, "schema": INPUT_SCHEMA,
                        "projection": {key: projection[key] for key in sorted(required)}})
 
@@ -687,7 +685,12 @@ def _check_wire(blob: bytes, identity: dict, observed_wire: ObservedWire | None)
     admissible = STRUCTURES if projected else (STRUCTURE_DENSE,)
     settings = scale_identity(grid, shape, recipe_spec.get("scale_refit"),
                               recipe_spec.get("scale_grid"), recipe_spec.get("scale_group_k"))
-    if not any(recipe_spec == _recipe(grid, q256, s, settings, recipe_spec.get("window_source"))
+    threshold = recipe_spec.get("window_source_kurtosis_threshold")
+    # Python equality alone accepts integers, booleans and negative zero as floats.
+    if "window_source_kurtosis_threshold" in recipe_spec and (
+            type(threshold) is not float or (threshold == 0 and math.copysign(1, threshold) < 0)):
+        raise ValueError("cached unit recipe differs from the producer recipe")
+    if not any(recipe_spec == _recipe(grid, q256, s, settings, recipe_spec.get("window_source"), threshold)
                for s in admissible):
         raise ValueError("cached unit recipe differs from the producer recipe")
     recipe = WireRecipe.from_config(recipe_spec)
