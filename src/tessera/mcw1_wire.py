@@ -352,6 +352,24 @@ def _check_range(h: Mcw1Header, start: int, stop: int, *, empty: bool) -> None:
                           f"range of the {h.N} rows")
 
 
+def _carry_words(p: Mcw1Planes, first: int, last: int) -> tuple[int, ...]:
+    """Tile-header words ``first..last`` of a kind 1 unit, held to the unit's ends first.
+
+    The slicer rebases a window on its first word, so a header that does not
+    start at 0 or end at the carry payload would drop or invent carry bytes and
+    still give a valid slice. The ends are two reads; the window is the slice's.
+    """
+    h = p.header
+    end = h.carry_payload_bytes // 4
+    if _word(p.tile_headers, 0) != 0 or _word(p.tile_headers, h.N * h.ntile) != end:
+        raise SchemaError(f"MCW1 tile headers run {_word(p.tile_headers, 0)}.."
+                          f"{_word(p.tile_headers, h.N * h.ntile)} words; they must run 0..{end} (the carry payload)")
+    words = struct.unpack_from(f"<{last - first + 1}I", p.tile_headers, 4 * first)
+    if any(b < a for a, b in zip(words, words[1:])) or words[-1] > end:
+        raise SchemaError(f"MCW1 tile headers {first}..{last} decrease or pass the {end}-word carry payload")
+    return words
+
+
 def slice_mcw1_rows(data_or_planes, start: int, stop: int) -> bytes:
     """Rows ``[start, stop)`` as a standalone unit. The cost is O(1) plus the copy of the slice."""
     p = _planes(data_or_planes)
@@ -359,8 +377,7 @@ def slice_mcw1_rows(data_or_planes, start: int, stop: int) -> bytes:
     _check_range(h, start, stop, empty=False)
     tile_headers = carry_payload = b""
     if h.kind:
-        first, last = start * h.ntile, stop * h.ntile
-        words = struct.unpack_from(f"<{last - first + 1}I", p.tile_headers, 4 * first)
+        words = _carry_words(p, start * h.ntile, stop * h.ntile)
         tile_headers = struct.pack(f"<{len(words)}I", *(w - words[0] for w in words))
         carry_payload = p.carry_blob[4 * words[0]:4 * words[-1]]
     return pack_mcw1(N=stop - start, D=h.D, kind=h.kind, scales=p.scales[2 * start:2 * stop],
@@ -373,7 +390,12 @@ def mcw1_carry_payload_bytes(data_or_planes, start: int, stop: int) -> int:
     p = _planes(data_or_planes)
     h = p.header
     _check_range(h, start, stop, empty=True)
-    return 4 * (_word(p.tile_headers, stop * h.ntile) - _word(p.tile_headers, start * h.ntile)) if h.kind else 0
+    if not h.kind:
+        return 0
+    first, last = (_carry_words(p, row * h.ntile, row * h.ntile)[0] for row in (start, stop))
+    if last < first:
+        raise SchemaError(f"MCW1 tile headers of rows {start} and {stop} decrease ({first} > {last} words)")
+    return 4 * (last - first)
 
 
 def mcw1_slice_resident_bytes(data_or_planes, start: int, stop: int) -> int:

@@ -428,3 +428,36 @@ def test_an_empty_mcw1_rank_holds_nothing_and_gathers_zeros():
     assert [name for name, _ in kind0.named_buffers()] == ["scales", "labels"]
     with pytest.raises(RuntimeError, match="embedding token ID"):
         kind0(torch.tensor([64]))
+
+
+def test_a_tile_header_that_leaves_the_unit_ends_is_refused_before_a_slice_or_a_shard():
+    """Codex R1 P0: the slicer rebases each window on its first word, so a unit whose headers run [w, w, w, w]
+    instead of [0, w, w, w] gave row 0 an empty carry and a valid slice. The headers are now held to the
+    unit's ends (0 and the carry payload) and to their order before any slice, price or shard."""
+    import struct
+
+    from tessera.errors import SchemaError
+    from tessera.mcw1 import encode_mcw1
+    from tessera.mcw1_wire import mcw1_carry_payload_bytes, parse_mcw1, parse_mcw1_header, slice_mcw1_rows
+    from tessera.serving.embedding import MCW1EmbeddingShard
+
+    weight = torch.zeros(3, COLS)
+    weight[0, 0] = 100.0  # one spike: row 0 carries, the two all-zero rows hold +0.0 scales and no carry
+    raw = encode_mcw1(weight, k=1, kind=1, alpha=0.25)
+    header = parse_mcw1_header(raw)
+    words = struct.unpack_from("<4I", raw, header.hdr_offset)
+    assert words[0] == 0 < words[1] == words[2] == words[3] == header.carry_payload_bytes // 4
+    for index, value in ((0, words[1]), (1, words[1] + 1)):  # a start past 0; a header past the payload
+        bad = bytearray(raw)
+        struct.pack_into("<I", bad, header.hdr_offset + 4 * index, value)
+        bad = bytes(bad)
+        with pytest.raises(SchemaError):
+            parse_mcw1(bad)
+        for start, stop in ((0, 3), (0, 1), (1, 3)):
+            with pytest.raises(SchemaError, match="tile headers"):
+                slice_mcw1_rows(bad, start, stop)
+        with pytest.raises(SchemaError, match="tile headers"):
+            mcw1_carry_payload_bytes(bad, 0, 1)
+        with pytest.raises(SchemaError, match="tile headers"):
+            MCW1EmbeddingShard(bad, 0, 3, "cpu", torch.bfloat16)
+    assert mcw1_carry_payload_bytes(raw, 0, 1) == 4 * words[1] and slice_mcw1_rows(raw, 0, 3) == raw
