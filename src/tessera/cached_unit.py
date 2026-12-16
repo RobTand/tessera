@@ -31,6 +31,9 @@ from .alphabet import grid_for_name
 from .container import (ObservedWire, ParsedArtifact, _copy_checked_artifact, _observed_artifact,
                         _observed_digest, parse)
 from .encoder_identity import encoder_fixture_id, resumable
+from .encode import (WINDOW_SOURCE_AUTO_STUDENT_T5, WINDOW_SOURCE_GAUSSIAN, WINDOW_SOURCE_STUDENT_T5,
+                     _group_scaled_window, _validate_window_source, window_table)
+from .scale_channel import default_channel_sigma
 from .activation_source import ActivationSource
 from .hessian_capture import (
     HESSIAN_IDENTITY, REFERENCE_OWNER_TYPES, ReferenceHessianCollection,
@@ -199,11 +202,56 @@ def scale_identity(grid, shape, scale_refit, scale_grid, scale_group_k, *, scale
     return settings
 
 
-def _recipe(grid, q256, structure, settings):
+def window_source_identity(window_source, recipe: WireRecipe) -> dict:
+    """Bind the window table's source where it can move a byte of ``recipe``'s wire.
+
+    The Gaussian default (or ``None``) binds nothing, so every identity written
+    before the source existed keeps its bytes.  A recipe with no Student-t table
+    (``encode._group_scaled_window``: a block plane with no sigma) refuses
+    ``student_t5``, and ``auto_student_t5`` encodes it Gaussian, so that binds
+    nothing either.
+    """
+    if window_source is None or window_source == WINDOW_SOURCE_GAUSSIAN:
+        return {}
+    try:
+        _validate_window_source(window_source, allow_auto=True)
+    except GrammarError as error:
+        raise ValueError(str(error)) from error
+    if recipe.body is BodyKind.WINDOW and not _group_scaled_window(recipe.scale_plane, recipe.window_sigma):
+        return {"window_source": window_source}
+    if window_source == WINDOW_SOURCE_STUDENT_T5:
+        raise ValueError(f"window_source='student_t5' needs a WINDOW table with a sigma; the served "
+                         f"{recipe.body.name} recipe over the {recipe.scale_plane.name} plane has none")
+    return {}
+
+
+def _recipe(grid, q256, structure, settings, window_source=None):
     recipe = served_recipe(grid, q256, structure, scale_group_k=settings.get("scale_group_k"))
     if "scale_grid" in settings and recipe != E2M1X2_SERVED_RECIPE:
         raise ValueError("scale_grid requires WINDOW L14 and LUT scales")
-    return {"grid": grid.name, "q256": q256, **recipe.to_config(), **settings}
+    return {"grid": grid.name, "q256": q256, **recipe.to_config(), **settings,
+            **window_source_identity(window_source, recipe)}
+
+
+@lru_cache(maxsize=None)
+def _window_table_sha256s(grid_name, recipe: WireRecipe, group, half, window_source) -> frozenset:
+    """The ALPHABET digests a WINDOW wire of ``recipe`` may carry under ``window_source``.
+
+    The table arguments restate ``encode._encode_unit_steps`` (a CHANNEL table takes
+    the channel sigma, an MX table the block), and the plane bytes restate
+    ``unit_codec.prepare_unit``: one little-endian ``code_bytes`` code per state.
+    """
+    grid = grid_for_name(grid_name)
+    plane = recipe.scale_plane
+    sigma = recipe.window_sigma
+    if sigma is None and plane is ScalePlaneKind.CHANNEL:
+        sigma = default_channel_sigma(grid) if recipe.channel_sigma is None else recipe.channel_sigma
+    sources = ((WINDOW_SOURCE_GAUSSIAN, WINDOW_SOURCE_STUDENT_T5) if window_source == WINDOW_SOURCE_AUTO_STUDENT_T5
+               else (window_source or WINDOW_SOURCE_GAUSSIAN,))
+    return frozenset(hashlib.sha256(window_table(
+        grid, recipe.window_bits, sigma=sigma, seed=recipe.window_seed,
+        half=group if plane is ScalePlaneKind.MX else half, window_source=source,
+    ).numpy().astype(f"<u{grid.code_bytes}").tobytes()).digest() for source in sources)
 
 
 def encoding_input_identity(weight, unit_name: str, grid, q256: int, *,
@@ -214,7 +262,8 @@ def encoding_input_identity(weight, unit_name: str, grid, q256: int, *,
                             scale_group_k: int | None = None,
                             scale_plane: ScalePlaneKind | None = None,
                             row_slice: "tuple[int, int] | None" = None,
-                            parent_rows: "int | None" = None, verify_digests: bool = True) -> dict:
+                            parent_rows: "int | None" = None, verify_digests: bool = True,
+                            window_source: str | None = None) -> dict:
     """Source/H/settings identity shared by dense and projected campaign units.
 
     This function imposes no source-layout or runtime topology. A caller using
@@ -233,6 +282,8 @@ def encoding_input_identity(weight, unit_name: str, grid, q256: int, *,
     ``tensor_digest.fast_tensor_identity`` -- dtype, shape and size, no
     value read -- under an algorithm a sha256 identity never equals; a
     reference owner's H by its sealed commitment; and no capture is sealed.
+
+    ``window_source`` is the encode's table source (``window_source_identity``).
     """
     if not isinstance(unit_name, str) or not unit_name:
         raise ValueError("encoding input identity requires a unit name")
@@ -267,7 +318,7 @@ def encoding_input_identity(weight, unit_name: str, grid, q256: int, *,
         settings["hessian"] = {key: activation.provenance[key] for key in HESSIAN_IDENTITY}
         calibration = _calibration(activation, name, settings, hessian,
                                    row_slice=row_slice, parent_rows=parent_rows)
-    recipe = _recipe(grid, q256, structure, scales)
+    recipe = _recipe(grid, q256, structure, scales, window_source)
     source = identify(weight) if source_identity is None else checked_source_identity(weight, source_identity)
     return _json_copy({"schema": ENCODING_INPUT_SCHEMA, "unit": name,
                        "source": source, "calibration": calibration,
@@ -335,7 +386,7 @@ def unit_input_identity(weight, projection: dict, grid, q256: int, *,
                         source_identity: dict | None = None,
                         scale_refit: int | None = None, scale_grid: str | None = None,
                         scale_group_k: int | None = None, scale_plane: ScalePlaneKind | None = None,
-                        verify_digests: bool = True) -> dict:
+                        verify_digests: bool = True, window_source: str | None = None) -> dict:
     """Add an explicit producer projection to the common encoding inputs.
 
     ``projection.tensor`` is the logical producer tensor name WITH ``.weight``;
@@ -357,7 +408,7 @@ def unit_input_identity(weight, projection: dict, grid, q256: int, *,
                                        activation=activation, structure=structure,
                                        source_identity=source_identity, scale_refit=scale_refit,
                                        scale_grid=scale_grid, scale_group_k=scale_group_k, scale_plane=scale_plane,
-                                       verify_digests=verify_digests)
+                                       verify_digests=verify_digests, window_source=window_source)
     return _json_copy({**identity, "schema": INPUT_SCHEMA,
                        "projection": {key: projection[key] for key in sorted(required)}})
 
@@ -596,7 +647,8 @@ def _check_wire(blob: bytes, identity: dict, observed_wire: ObservedWire | None)
     admissible = STRUCTURES if projected else (STRUCTURE_DENSE,)
     settings = scale_identity(grid, shape, recipe_spec.get("scale_refit"),
                               recipe_spec.get("scale_grid"), recipe_spec.get("scale_group_k"))
-    if not any(recipe_spec == _recipe(grid, q256, s, settings) for s in admissible):
+    if not any(recipe_spec == _recipe(grid, q256, s, settings, recipe_spec.get("window_source"))
+               for s in admissible):
         raise ValueError("cached unit recipe differs from the producer recipe")
     recipe = WireRecipe.from_config(recipe_spec)
     geometry = manifest.geometry
@@ -650,6 +702,13 @@ def _check_wire(blob: bytes, identity: dict, observed_wire: ObservedWire | None)
     if (manifest.body, manifest.span, manifest.scale_plane.kind, manifest.window_bits) != (
             recipe.body, recipe.span, recipe.scale_plane, recipe.window_bits):
         raise ValueError("cached unit wire recipe fields differ from requested recipe")
+    # The profile id does not name the table's source; the table digest does,
+    # whether the table is inline or shared (``shared_alphabet``).
+    if recipe.body is BodyKind.WINDOW:
+        alphabet, = (plane for plane in manifest.planes if plane.kind is PlaneKind.ALPHABET)
+        if (manifest.shared_alphabet_sha256 or alphabet.content_digest) not in _window_table_sha256s(
+                grid.name, recipe, group, half, recipe_spec.get("window_source")):
+            raise ValueError("cached unit wire ALPHABET table differs from the recipe's window source")
     # The ordinary campaign/export seam spends no completion or release bits.
     for kind in (PlaneKind.RELEASE, PlaneKind.COMPLETION):
         index = manifest.plane_order.index(kind)
