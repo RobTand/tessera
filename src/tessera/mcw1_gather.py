@@ -16,12 +16,14 @@ from functools import cache
 from hashlib import sha256
 from pathlib import Path
 import re
-import struct
 
 import torch
 
-from .errors import GrammarError
+from .errors import GrammarError, SchemaError
 from .load_built import load_built
+from .mcw1_block import MCW1_ROOTS2, mcw1_add_carry, mcw1_decode_labels
+from .mcw1_rules import MCW1_GUARD_BYTES, MCW1_K_MAX, MCW1_K_MIN, MCW1_TILE_BLOCKS, check_rows, mcw1_ntile
+from .mcw1_rules import mcw1_row_stride as _row_stride
 from .serving.backend import (
     PLATFORM_TOKEN_ENV,
     PlatformMismatchError,
@@ -64,10 +66,6 @@ __all__ = [
     "validate_mcw1_planes",
 ]
 
-MCW1_TILE_BLOCKS = 256
-MCW1_GUARD_BYTES = 16
-MCW1_K_MIN = 1
-MCW1_K_MAX = 8
 MCW1_CUDA_MIN_SM = 80
 MCW1_SUPPORTED_ROCM_ARCHS = frozenset({"gfx1151", "gfx1201"})
 
@@ -75,7 +73,6 @@ MCW1_GATHER_MODULE_PREFIX = "tessera_mcw1_gather_"
 MCW1_GATHER_SOURCE = "csrc/mcw1_gather.cu"
 _MCW1_SOURCES = ("mcw1_gather.cu", "mcw1_block.cuh")
 _MCW1_SOURCES_HIP = ("mcw1_gather.cu", "mcw1_block.cuh", "rdna_wmma.cuh")
-_ILLEGAL_CARRY_CODES = frozenset(range(240, 255))
 _SM_TOKEN_RE = re.compile(r"^sm_([0-9]+)$")
 
 
@@ -101,16 +98,12 @@ def _require_k(k: int, name: str = "k") -> int:
 
 def mcw1_row_stride(cols: int, k: int) -> int:
     """Row label stride in bytes (WIRE.md amendment A6: 4 * ceil(D * k / 64))."""
-    cols = _require_cols(cols)
-    k = _require_k(k)
-    return 4 * ((cols * k + 63) // 64)
+    return _row_stride(_require_cols(cols), _require_k(k))
 
 
 def mcw1_ntiles(cols: int) -> int:
     """Carry tiles per row (256 E8 blocks = 2048 weights per tile)."""
-    cols = _require_cols(cols)
-    nb = cols // 8
-    return (nb + MCW1_TILE_BLOCKS - 1) // MCW1_TILE_BLOCKS
+    return mcw1_ntile(_require_cols(cols))
 
 
 def mcw1_platform_supported(token: str) -> tuple[bool, str | None]:
@@ -324,66 +317,37 @@ def validate_mcw1_planes(
     k_cold: int | None = None,
     cold_label_offset: int | None = None,
 ) -> None:
-    """Complete load-time validator for MCW1 v1.4 planes (scales, headers, and every carry segment)."""
-    rows, ntile, _, _, _, _, _, _ = _check_plane_metadata(
+    """Complete load-time validator for MCW1 v1.4 planes.
+
+    Besides the plane metadata, it holds the planes to the row rules of ``mcw1_wire.parse_mcw1``
+    (``mcw1_rules.check_rows``): finite scales with a clear sign bit, a +0.0 row with label 0 and no
+    carry (``WIRE.md`` A4), nondecreasing tile headers and every carry segment, escapes included.
+    """
+    _, _, _, _, split, cold_off, stride_hot, stride_cold = _check_plane_metadata(
         scales, labels, cols=cols, k=k, kind=kind, hdr=hdr, blob=blob,
         split_row=split_row, k_cold=k_cold, cold_label_offset=cold_label_offset,
     )
-    scales_cpu = scales.detach().cpu()
-    if not bool(torch.isfinite(scales_cpu).all()):
-        raise GrammarError("mcw1: scales must be finite FP16 values")
-    if kind == 0:
-        return
-    assert hdr is not None and blob is not None
-    hdr_bytes = _word_offsets_to_bytes_u64(hdr.detach().cpu())
-    if int(hdr_bytes[0].item()) != 0:
-        raise GrammarError(f"mcw1: hdr[0] must be 0 on a rank-local unit, got {int(hdr_bytes[0].item()) >> 2}")
-    if hdr_bytes.numel() > 1 and bool((hdr_bytes[1:] < hdr_bytes[:-1]).any()):
-        raise GrammarError("mcw1: hdr word offsets must be non-decreasing")
-    total_blob = int(hdr_bytes[-1].item())
-    if total_blob + MCW1_GUARD_BYTES > int(blob.numel()):
-        raise GrammarError(
-            f"mcw1: blob has {int(blob.numel())} bytes, need at least {total_blob + MCW1_GUARD_BYTES}"
-        )
-    blob_bytes = blob.detach().cpu().numpy().tobytes()
-    nb = cols // 8
-    offsets = hdr_bytes.tolist()
-    tile_specs = []
-    for t in range(ntile):
-        nbt = min(MCW1_TILE_BLOCKS, nb - t * MCW1_TILE_BLOCKS)
-        words = (nbt + 31) // 32
-        pad_mask = ~((1 << (nbt & 31)) - 1) & 0xFFFFFFFF if (nbt & 31) else 0
-        tile_specs.append((words, 4 * words, struct.Struct(f"<{words}I").unpack_from, pad_mask))
-    illegal = _ILLEGAL_CARRY_CODES
-    for r in range(rows):
-        base_idx = r * ntile
-        for t, (words, mask_bytes, unpack_mask, pad_mask) in enumerate(tile_specs):
-            idx = base_idx + t
-            a, e = offsets[idx], offsets[idx + 1]
-            if e == a:
-                continue
-            if e - a < mask_bytes:
-                raise GrammarError(f"mcw1: truncated carry mask at row={r} tile={t}")
-            mask_words = unpack_mask(blob_bytes, a)
-            if pad_mask and (mask_words[-1] & pad_mask):
-                raise GrammarError(f"mcw1: mask padding bits non-zero at row={r} tile={t}")
-            m = sum(w.bit_count() for w in mask_words)
-            if m == 0:
-                raise GrammarError(f"mcw1: non-empty carry segment with 0 mask bits at row={r} tile={t}")
-            codes_off = a + mask_bytes
-            if codes_off + m > e:
-                raise GrammarError(f"mcw1: truncated carry codes at row={r} tile={t}")
-            codes = blob_bytes[codes_off : codes_off + m]
-            if not illegal.isdisjoint(codes):
-                for j, code in enumerate(codes):
-                    if 240 <= code <= 254:
-                        raise GrammarError(f"mcw1: illegal carry code {code} at row={r} tile={t} rank={j}")
-            esc = codes.count(255)
-            need = 4 * ((mask_bytes + m + 8 * esc + 3) // 4)
-            if e - a != need:
-                raise GrammarError(
-                    f"mcw1: carry segment length {e - a} != expected {need} at row={r} tile={t}"
-                )
+    words = ()
+    if kind == 1:
+        words = (hdr.detach().cpu().to(torch.int64) & 0xFFFFFFFF).tolist()
+        if words[0] != 0:
+            raise GrammarError(f"mcw1: hdr[0] must be 0 on a rank-local unit, got {words[0]}")
+        if 4 * words[-1] + MCW1_GUARD_BYTES > int(blob.numel()):
+            raise GrammarError(
+                f"mcw1: blob has {int(blob.numel())} bytes, need at least {4 * words[-1] + MCW1_GUARD_BYTES}"
+            )
+
+    def label_span(row: int) -> tuple[int, int]:
+        start = row * stride_hot if row < split else cold_off + (row - split) * stride_cold
+        return start, start + (stride_hot if row < split else stride_cold)
+
+    def plane(t):
+        return memoryview(t.detach().cpu().numpy())
+
+    try:
+        check_rows(plane(scales), plane(labels), label_span, words, plane(blob) if kind == 1 else b"", cols)
+    except SchemaError as exc:
+        raise GrammarError(f"mcw1: {exc}") from exc
 
 
 # ---------------------------------------------------------------------------
@@ -391,22 +355,9 @@ def validate_mcw1_planes(
 # ---------------------------------------------------------------------------
 
 
-@cache
 def mcw1_root_table() -> torch.Tensor:
     """All 240 E8 roots in doubled coordinates ``2C`` (``[240, 8]`` int32, ``e8wire._roots`` order)."""
-    rows: list[list[int]] = []
-    for i in range(8):
-        for j in range(i + 1, 8):
-            for s in range(4):
-                v = [0] * 8
-                v[i] = -2 if (s & 1) else 2
-                v[j] = -2 if (s & 2) else 2
-                rows.append(v)
-    for s in range(128):
-        v = [-1 if ((s >> t) & 1) else 1 for t in range(7)]
-        v.append(-1 if (s.bit_count() & 1) else 1)
-        rows.append(v)
-    return torch.tensor(rows, dtype=torch.int32)
+    return MCW1_ROOTS2
 
 
 def mcw1_decode_labels_cpu(labels: torch.Tensor, k: int, *, normative: bool = False) -> torch.Tensor:
@@ -414,90 +365,7 @@ def mcw1_decode_labels_cpu(labels: torch.Tensor, k: int, *, normative: bool = Fa
     k = _require_k(k)
     if labels.device.type != "cpu" or labels.dtype != torch.int64 or labels.ndim != 1:
         raise GrammarError("mcw1_decode_labels_cpu: labels must be 1-D CPU int64")
-    if labels.numel() == 0:
-        return torch.empty((0, 8), dtype=torch.int32)
-
-    m = k >> 1
-    mask = (1 << m) - 1
-    shifts = torch.arange(8, dtype=torch.int64) * m
-    u = (labels[:, None] >> shifts[None, :]) & mask
-    if k & 1:
-        h = labels >> (8 * m)
-        u = u.clone()
-        u[:, 0] += (h & 1) << m
-        u[:, 1] += ((h >> 1) & 1) << m
-        u[:, 3] += ((h >> 2) & 1) << m
-        u[:, 6] += ((h >> 3) & 1) << m
-
-    R = torch.empty_like(u)
-    u0 = u[:, 0]
-    R[:, 0] = u0
-    R[:, 1:7] = u0[:, None] + 2 * u[:, 1:7]
-    R[:, 7] = u0 - 2 * u[:, 1:7].sum(dim=1) + 4 * u[:, 7]
-
-    if not (k & 1):
-        S = R
-        B = m + 1
-    else:
-        S = torch.empty_like(R)
-        even = R[:, 0::2]
-        odd = R[:, 1::2]
-        S[:, 0::2] = even + odd
-        S[:, 1::2] = even - odd
-        B = m + 2
-
-    half = 1 << (B - 1)
-    full = 1 << B
-    if normative:
-        # Two-candidate normative form (WIRE.md §4 step 4)
-        f0 = (S + half) >> B
-        e0 = S - (f0 << B)
-        par0 = (f0.sum(dim=1) & 1) != 0
-        j0 = torch.argmax(e0.abs(), dim=1)
-        idx = torch.arange(labels.shape[0], dtype=torch.int64)
-        e0_j = e0[idx, j0]
-        e0[idx, j0] = torch.where(par0, e0_j + torch.where(e0_j >= 0, -full, full), e0_j)
-        d0 = (e0 * e0).sum(dim=1)
-
-        f1 = S >> B
-        e1 = S - (f1 << B) - half
-        par1 = (f1.sum(dim=1) & 1) != 0
-        j1 = torch.argmax(e1.abs(), dim=1)
-        e1_j = e1[idx, j1]
-        e1[idx, j1] = torch.where(par1, e1_j + torch.where(e1_j >= 0, -full, full), e1_j)
-        d1 = (e1 * e1).sum(dim=1)
-
-        use1 = (d1 < d0) | ((d1 == d0) & (e1[:, 0] > e0[:, 0]))
-        r = torch.where(use1[:, None], e1, e0)
-    else:
-        # Zero-multiply kernel form (mcw1_block.cuh::mcw1_residual)
-        e = ((S + half) & (full - 1)) - half
-        a = e.abs()
-        asum = a.sum(dim=1)
-        jmax = torch.argmax(a, dim=1)
-        jmin = torch.argmin(a, dim=1)
-        idx = torch.arange(labels.shape[0], dtype=torch.int64)
-        amax = a[idx, jmax]
-        amin = a[idx, jmin]
-        par1 = (S >> B).sum(dim=1) & 1
-        neg = (e < 0).to(torch.int64).sum(dim=1) & 1
-        par0 = par1 ^ neg
-        delta = 2 * full - asum + par1 * (2 * amin) - par0 * (2 * (half - amax))
-        sgn = torch.where(e >= 0, 1, -1)
-        cols_idx = torch.arange(8, dtype=torch.int64)[None, :]
-        v0 = torch.where((par0[:, None] != 0) & (cols_idx == jmax[:, None]), e - full * sgn, e)
-        v1 = torch.where((par1[:, None] != 0) & (cols_idx == jmin[:, None]), e + half * sgn, e - half * sgn)
-        sel = (delta < 0) | ((delta == 0) & (v1[:, 0] > v0[:, 0]))
-        r = torch.where(sel[:, None], v1, v0)
-
-    if not (k & 1):
-        return r.to(torch.int32)
-    n = torch.empty_like(r)
-    re_ = r[:, 0::2]
-    ro_ = r[:, 1::2]
-    n[:, 0::2] = (re_ + ro_) >> 1
-    n[:, 1::2] = (re_ - ro_) >> 1
-    return n.to(torch.int32)
+    return mcw1_decode_labels(labels, k, normative=normative)
 
 
 def _extract_row_labels_cpu(labels_bytes: bytes, row_off: int, nb: int, k: int) -> torch.Tensor:
@@ -513,18 +381,6 @@ def _extract_row_labels_cpu(labels_bytes: bytes, row_off: int, nb: int, k: int) 
         val = int.from_bytes(labels_bytes[byte_pos : byte_pos + 8], "little")
         out[blk] = (val >> sh) & lmask
     return torch.tensor(out, dtype=torch.int64)
-
-
-def _add_carry_cpu(n: torch.Tensor, c2: torch.Tensor, k: int) -> torch.Tensor:
-    s = 1 << (k >> 1)
-    if not (k & 1):
-        return n + c2 * s
-    out = n.clone()
-    c_even = c2[:, 0::2]
-    c_odd = c2[:, 1::2]
-    out[:, 0::2] += (c_even + c_odd) * s
-    out[:, 1::2] += (c_even - c_odd) * s
-    return out
 
 
 def mcw1_gather_cpu(
@@ -571,7 +427,6 @@ def mcw1_gather_cpu(
     scales_f32 = scales.to(torch.float32)
     hdr_bytes = _word_offsets_to_bytes_u64(hdr).tolist() if (kind == 1 and hdr is not None) else None
     blob_bytes = blob.numpy().tobytes() if (kind == 1 and blob is not None) else None
-    roots = mcw1_root_table()
     nb = cols // 8
 
     for tok, row in enumerate(flat_ids):
@@ -582,7 +437,7 @@ def mcw1_gather_cpu(
         rk = k_hot if is_hot else k_cold_eff
         row_off = row * stride_hot if is_hot else cold_off + (row - split_eff) * stride_cold
         row_labs = _extract_row_labels_cpu(labels_bytes, row_off, nb, rk)
-        n = mcw1_decode_labels_cpu(row_labs, rk, normative=False)  # [nb, 8] int32
+        n = mcw1_decode_labels(row_labs, rk)  # [nb, 8] int32
 
         if kind == 1 and hdr_bytes is not None and blob_bytes is not None:
             carry_blks: list[int] = []
@@ -608,7 +463,7 @@ def mcw1_gather_cpu(
                         code = blob_bytes[codes_off + rank]
                         rank += 1
                         if code < 240:
-                            c2 = roots[code]
+                            c2 = MCW1_ROOTS2[code]
                         elif code == 255:
                             rec_off = codes_off + m + 8 * esc
                             esc += 1
@@ -625,7 +480,7 @@ def mcw1_gather_cpu(
             if carry_blks:
                 blk_idx = torch.tensor(carry_blks, dtype=torch.int64)
                 c2_stack = torch.stack(carry_c2, dim=0)
-                n[blk_idx] = _add_carry_cpu(n[blk_idx], c2_stack, rk)
+                n[blk_idx] = mcw1_add_carry(n[blk_idx], c2_stack, rk).to(n.dtype)
 
         scale_val = scales_f32[row]
         flat_out[tok] = ((scale_val * n.reshape(cols).to(torch.float32)) * 0.5).to(torch.bfloat16)

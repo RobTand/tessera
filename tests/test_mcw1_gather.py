@@ -135,13 +135,12 @@ def _build_fixture(
     ntile = mg.mcw1_ntiles(cols)
     roots = mg.mcw1_root_table().tolist()
 
-    # Finite positive/negative/subnormal-adjacent FP16 scales
-    raw_scales = (torch.randn(rows, generator=gen) * 0.05).to(torch.float16)
+    # Finite FP16 scales with a clear sign bit (WIRE.md A4): +0.0, the smallest normal and a subnormal
+    raw_scales = (torch.randn(rows, generator=gen) * 0.05).abs().to(torch.float16)
     if rows >= 4:
-        raw_scales[0] = torch.tensor(0.0, dtype=torch.float16)
-        raw_scales[1] = torch.tensor(-0.0, dtype=torch.float16)
-        raw_scales[2] = torch.tensor(2.0 ** -14, dtype=torch.float16)
-        raw_scales[3] = torch.tensor(-(2.0 ** -18), dtype=torch.float16)  # subnormal fp16
+        raw_scales[1] = 0.0
+        raw_scales[2] = 2.0 ** -14
+        raw_scales[3] = 2.0 ** -18  # subnormal fp16
 
     stride_hot = mg.mcw1_row_stride(cols, k_hot)
     stride_cold = mg.mcw1_row_stride(cols, k_cold_eff)
@@ -163,6 +162,9 @@ def _build_fixture(
         if r == 0 and nb >= 2:
             labs[0] = 0
             labs[1] = lmask
+        zero_row = not raw_scales[r]  # a +0.0 row has label 0 and no carry (WIRE.md A4)
+        if zero_row:
+            labs = [0] * nb
         packed_row = _pack_row_labels(labs, cols, rk)
         if is_hot:
             hot_buf.extend(packed_row)
@@ -177,7 +179,7 @@ def _build_fixture(
             carries: dict[int, tuple[int, list[int] | None]] = {}
             if kind == 1:
                 # Leave some tiles carry-free to test zero-carry fast path
-                empty_tile = (not force_all_roots) and ((r + t) % 4 == 3)
+                empty_tile = zero_row or ((not force_all_roots) and ((r + t) % 4 == 3))
                 if not empty_tile:
                     for b in range(nbt):
                         if force_all_roots and root_cursor < 240:
@@ -187,8 +189,11 @@ def _build_fixture(
                             h = int(torch.randint(0, 100, (1,), generator=gen).item())
                             if h < 34:
                                 if h < 4:
-                                    # Valid escape in [-16, 16] (even sum for E8 doubled coords)
+                                    # Escape 2C for an E8 point C that is neither zero nor a root (WIRE.md A1)
                                     ev = [2 * int(torch.randint(-6, 7, (1,), generator=gen).item()) for _ in range(8)]
+                                    ev[7] -= 2 * (sum(ev) % 4 != 0)  # the coordinates of C sum to an even number
+                                    if sum(v * v for v in ev) <= 8:  # 2C is zero or a root
+                                        ev = [4, 0, 0, 0, 0, 0, 0, 0]
                                     if (r + b) % 5 == 0:
                                         # Extreme int8 escape boundary (|n| <= 2080 << 8191 for k <= 8)
                                         ev = [-128, 126, -126, 124, -100, 100, -4, 8]
@@ -495,7 +500,7 @@ def test_mcw1_validate_planes_and_fail_closed_refusals(monkeypatch):
     bad_hdr2 = fx["hdr"].clone()
     bad_hdr2[-1] = 0
     if int(bad_hdr2[-2].item()) > 0:
-        with pytest.raises(mg.GrammarError, match="non-decreasing"):
+        with pytest.raises(mg.GrammarError, match="must not decrease"):
             mg.validate_mcw1_planes(fx["scales"], fx["labels"], cols=64, k=7, kind=1,
                                     hdr=bad_hdr2, blob=fx["blob"])
 
@@ -505,7 +510,7 @@ def test_mcw1_validate_planes_and_fail_closed_refusals(monkeypatch):
     seg0_end = int(fx["hdr"][1].item()) << 2
     if seg0_end > seg0_start:
         bad_blob[seg0_start + 4] = 242  # 64 cols -> 8 blocks -> 1 mask word (4 bytes) -> first code byte
-        with pytest.raises(mg.GrammarError, match="illegal carry code"):
+        with pytest.raises(mg.GrammarError, match="240..254"):
             mg.validate_mcw1_planes(fx["scales"], fx["labels"], cols=64, k=7, kind=1,
                                     hdr=fx["hdr"], blob=bad_blob)
 
@@ -544,12 +549,70 @@ def test_mcw1_validate_planes_and_fail_closed_refusals(monkeypatch):
         mg.mcw1_gather_extension(torch.device("cpu"))
 
 
+def _one_row(scale: float, *, label: int = 0, escape=None):
+    """One row, D = 64, k = 7, kind 1: FP16 ``scale``, label byte 0 ``label`` and, with ``escape``, one escape
+    carry on block 0."""
+    labels = torch.zeros(mg.mcw1_row_stride(64, 7) + mg.MCW1_GUARD_BYTES, dtype=torch.uint8)
+    labels[0] = label
+    seg = _pack_tile_carry(8, {} if escape is None else {0: (255, list(escape))})
+    return dict(scales=torch.tensor([scale], dtype=torch.float16), labels=labels, cols=64, k=7, kind=1,
+                hdr=torch.tensor([0, len(seg) // 4], dtype=torch.int32),
+                blob=torch.frombuffer(bytearray(seg) + bytearray(mg.MCW1_GUARD_BYTES), dtype=torch.uint8))
+
+
+@pytest.mark.parametrize("scale", [0.0, 1.0, 2.0 ** -14, 2.0 ** -18, 65504.0])
+def test_mcw1_validate_planes_accepts_finite_scales_with_a_clear_sign_bit(scale):
+    mg.validate_mcw1_planes(**_one_row(scale))
+
+
+@pytest.mark.parametrize("scale", [-0.0, -1.0, -(2.0 ** -18), float("nan"), float("inf"), float("-inf")])
+def test_mcw1_validate_planes_refuses_signed_and_nonfinite_scales(scale):
+    # WIRE.md A4: a zero coordinate decodes to +0.0, so the scale sign bit is clear (-0.0 is bits 0x8000)
+    mg.validate_mcw1_planes(**_one_row(1.0))  # the positive control
+    with pytest.raises(mg.GrammarError, match="clear sign bit"):
+        mg.validate_mcw1_planes(**_one_row(scale))
+
+
+def test_mcw1_validate_planes_refuses_a_zero_scale_row_with_a_label_or_a_carry():
+    # +0.0 times a negative n is -0.0, so a +0.0 row holds label 0 and no carry (WIRE.md A4)
+    mg.validate_mcw1_planes(**_one_row(0.0))  # the positive control
+    for unit in (_one_row(0.0, label=1), _one_row(0.0, escape=(4, 0, 0, 0, 0, 0, 0, 0))):
+        with pytest.raises(mg.GrammarError, match="row 0 has scale \\+0.0"):
+            mg.validate_mcw1_planes(**unit)
+    # 2-band with a padded cold band: the zero-scale check reads exactly the cold row's own label bytes
+    fx = _build_fixture(rows=12, cols=256, k_hot=8, k_cold=5, split_row=5, kind=0, pad_cold_256=True, seed=317256)
+    args = dict(cols=256, k=8, kind=0, split_row=5, k_cold=5, cold_label_offset=fx["cold_label_offset"])
+    scales, labels = fx["scales"].clone(), fx["labels"].clone()
+    start, stride = fx["cold_label_offset"] + 2 * fx["stride_cold"], fx["stride_cold"]
+    scales[7] = 0.0
+    labels[start:start + stride] = 0
+    mg.validate_mcw1_planes(scales, labels, **args)
+    labels[start + stride - 1] = 1  # the last label byte of row 7
+    with pytest.raises(mg.GrammarError, match="row 7 has scale \\+0.0"):
+        mg.validate_mcw1_planes(scales, labels, **args)
+
+
+@pytest.mark.parametrize("escape", [(4, 0, 0, 0, 0, 0, 0, 0), (-128, 126, -126, 124, -100, 100, -4, 8),
+                                    (3, 1, 1, 1, 1, 1, 1, -1)])
+def test_mcw1_validate_planes_accepts_canonical_escapes(escape):
+    mg.validate_mcw1_planes(**_one_row(1.0, escape=escape))
+
+
+@pytest.mark.parametrize("escape", [(0,) * 8, (2, 2, 0, 0, 0, 0, 0, 0), (1,) * 8, (1, 2, 0, 0, 0, 0, 0, 0),
+                                    (2, 0, 0, 0, 0, 0, 0, 0), (-1, 1, 1, 1, 1, 1, 1, 1)])
+def test_mcw1_validate_planes_refuses_non_canonical_escapes(escape):
+    # Zero, a type-1 root, a type-2 root, mixed parity, and an even and an odd sum that 4 does not divide
+    mg.validate_mcw1_planes(**_one_row(1.0, escape=(4, 0, 0, 0, 0, 0, 0, 0)))  # the positive control
+    with pytest.raises(mg.GrammarError, match="2C for an E8 point"):
+        mg.validate_mcw1_planes(**_one_row(1.0, escape=escape))
+
+
 def test_mcw1_r1_safety_validation_overlap_neg_and_out_op():
     # P0 #1: validate_mcw1_planes must validate carry segments by default (no opt-in flag needed)
     fx_wide = _build_fixture(rows=1, cols=2048, k_hot=7, kind=1, seed=317291)
     trunc_hdr = torch.tensor([0, 1], dtype=torch.int32)
     trunc_blob = torch.zeros(20, dtype=torch.uint8)
-    with pytest.raises(mg.GrammarError, match="truncated carry mask"):
+    with pytest.raises(mg.GrammarError, match="carry mask is short"):
         mg.validate_mcw1_planes(
             fx_wide["scales"], fx_wide["labels"], cols=2048, k=7, kind=1,
             hdr=trunc_hdr, blob=trunc_blob,
@@ -561,7 +624,7 @@ def test_mcw1_r1_safety_validation_overlap_neg_and_out_op():
     assert seg0_end > seg0_start
     bad_blob = fx["blob"].clone()
     bad_blob[seg0_start + 4] = 242
-    with pytest.raises(mg.GrammarError, match="illegal carry code"):
+    with pytest.raises(mg.GrammarError, match="240..254"):
         mg.validate_mcw1_planes(
             fx["scales"], fx["labels"], cols=64, k=7, kind=1,
             hdr=fx["hdr"], blob=bad_blob,
@@ -624,9 +687,11 @@ def test_mcw1_r1_safety_validation_overlap_neg_and_out_op():
         assert res is None
 
     # P2 exact worst-case bound: k=8, label=0x80000000, escape=(-128, 0^7) -> n[0] == -2080
+    from tessera.mcw1_block import mcw1_add_carry
+
     n_k8 = mg.mcw1_decode_labels_cpu(torch.tensor([0x8000_0000], dtype=torch.int64), 8, normative=False)
     c2_ext = torch.tensor([[-128, 0, 0, 0, 0, 0, 0, 0]], dtype=torch.int32)
-    n_tot = mg._add_carry_cpu(n_k8, c2_ext, 8)
+    n_tot = mcw1_add_carry(n_k8, c2_ext, 8)
     assert int(n_tot[0, 0].item()) == -2080
 
 
