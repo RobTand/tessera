@@ -748,6 +748,8 @@ class ActivationSource:
     hout_diags: "Mapping[str, torch.Tensor] | None" = None
 
     def __post_init__(self) -> None:
+        # One seal and one prefetch helper per family, however many threads read first.
+        object.__setattr__(self, "_seal_lock", threading.Lock())
         if isinstance(self.hessians, REFERENCE_OWNER_TYPES):
             object.__setattr__(self, "_metrics", _MetricCache())
         if not isinstance(self.provenance, dict):
@@ -1276,6 +1278,11 @@ class ActivationSource:
                 if hasattr(root, name):
                     object.__setattr__(self, name, getattr(root, name))
             return sealed
+        with self._seal_lock:
+            return getattr(self, "_capture_seal", None) or self._take_seal()
+
+    def _take_seal(self) -> _CaptureSeal:
+        """Seal under ``_seal_lock``. Publish the seal after its memo and helper."""
         import copy
 
         from .tensor_digest import tensor_identity
@@ -1312,9 +1319,9 @@ class ActivationSource:
         sealed = _CaptureSeal(digest.hexdigest(),
                               MappingProxyType(copy.deepcopy(identity)),
                               MappingProxyType(units), frozenset(units))
-        object.__setattr__(self, "_capture_seal", sealed)
         if prefetch:
             self._start_seal_prefetch(memo, sorted(units))
+        object.__setattr__(self, "_capture_seal", sealed)
         return sealed
 
     def _start_seal_prefetch(self, memo: dict, roster: list) -> None:

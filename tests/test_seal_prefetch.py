@@ -203,6 +203,69 @@ def test_an_unbound_reference_prefetches_nothing(reference):  # noqa: F811
     source.hessians.close()
 
 
+def test_concurrent_first_reads_at_two_sigmas_take_one_seal_and_one_helper(resident, monkeypatch):
+    """Dense and routed siblings read first on two threads at once (tessera#3184 R1).
+
+    The first thread to read the sealed identity waits until the other
+    thread has arrived too: in that read itself, or at the seal lock. A
+    family that seals once makes one seal and starts one helper either way.
+    """
+    monkeypatch.delenv(_SEAL_PREFETCH_ENV, raising=False)
+    handoff, _, H = resident
+    arrived, condition = set(), threading.Condition()
+
+    def arrive():
+        with condition:
+            arrived.add(threading.get_ident())
+            condition.notify_all()
+
+    class WitnessLock:
+        def __init__(self):
+            self.inner = threading.Lock()
+
+        def __enter__(self):
+            arrive()
+            return self.inner.__enter__()
+
+        def __exit__(self, *exc):
+            return self.inner.__exit__(*exc)
+
+    sealed_identity = ActivationSource._sealed_identity
+
+    def held_identity(source):
+        arrive()
+        with condition:
+            assert condition.wait_for(lambda: len(arrived) == 2, timeout=60)
+        return sealed_identity(source)
+
+    helpers, start = [], ActivationSource._start_seal_prefetch
+    monkeypatch.setattr(ActivationSource, "_sealed_identity", held_identity)
+    monkeypatch.setattr(ActivationSource, "_start_seal_prefetch",
+                        lambda self, *args: helpers.append(self) or start(self, *args))
+    dense = bound_source(handoff, H, ldlq_sigma=0.05)
+    object.__setattr__(dense, "_seal_lock", WitnessLock())
+    routed = dense.with_ldlq_sigma(1.0)
+    together, seals = threading.Barrier(2), {}
+
+    def first_read(source):
+        together.wait(timeout=60)
+        seals[source.ldlq_sigma] = source._seal()
+
+    threads = [threading.Thread(target=first_read, args=(source,)) for source in (dense, routed)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=60)
+    assert not any(thread.is_alive() for thread in threads)
+    assert len(arrived) == 2 and len(helpers) == 1
+    assert seals[0.05] is seals[1.0] is dense._capture_seal is routed._capture_seal
+    helper = dense._seal_prefetch_thread
+    assert helper is not None and routed._seal_prefetch_thread is helper
+    routed.stop_seal_prefetch()
+    assert not helper.is_alive()
+    dense.hessians.close()
+
+
 # --- CUDA: staging through pinned memory, beside the encoder's captures -----
 
 @cuda
