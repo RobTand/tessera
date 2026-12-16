@@ -460,12 +460,18 @@ def test_tensors_feed_the_merged_gather_bit_exactly(mc, torch):
     """``mcw1_to_tensors`` planes go unchanged into ``mcw1_gather`` (CPU route) and ``validate_mcw1_planes``."""
     from tessera import mcw1_gather as g
 
+    assert torch.equal(mc.MCW1_ROOTS2, g.mcw1_root_table())
     gen = torch.Generator().manual_seed(31)
     weight = torch.randn(6, 5120, generator=gen) * torch.exp(0.5 * torch.randn(6, 5120, generator=gen))
+    weight[3] = 0  # an all-zero row: scale +0.0 (A4)
     two = mc.encode_mcw1(weight, split_row=2, k_hot=3, k_cold=6, alpha=0.4)
+    lattice, scales, _ = lattice_weight(torch, gen, 4, 2560, [0, 1, 3, 12])  # roots and escapes
+    lattice[1], scales[1] = 0, 0
     units = [mc.encode_mcw1(weight, k=7, alpha=0.4), mc.encode_mcw1(weight, k=4, kind=0, alpha=0.4), two,
              mc.encode_mcw1(weight, split_row=4, k_hot=8, k_cold=1, kind=0, alpha=0.4),
-             wire.slice_mcw1_rows(two, 1, 5)]
+             wire.slice_mcw1_rows(two, 1, 5), mc.encode_mcw1(lattice, k=2, scales=scales)]
+    assert [mc.mcw1_to_tensors(u).scales.view(torch.int16)[r].item() for u, r in zip(units, (3, 3, 3, 3, 2, 1))] \
+        == [0] * 6
     for unit in units:
         t = mc.mcw1_to_tensors(unit)
         h = t.header
