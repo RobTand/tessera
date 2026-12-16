@@ -1070,3 +1070,31 @@ def test_export_does_not_inherit_source_role_manifest(tmp_path, monkeypatch, rol
     except SystemExit as error:
         retry_error = str(error)
     assert (copied, retry_error) == (False, None)
+
+
+def test_a_stock_twin_keeps_a_host_pinned_table_as_a_plain_passthrough(tmp_path, monkeypatch):
+    """tessera#3169: only the wire export carries the placement; its stock twin stays a stock checkpoint."""
+    tensor, embed = "model.language_model.layers.0.mlp.down_proj.weight", "model.embed_tokens.weight"
+    table = torch.randn(130, HIDDEN, generator=torch.Generator().manual_seed(3169)).bfloat16()
+    config = _config()
+    config["text_config"].update(vocab_size=130, tie_word_embeddings=False)
+    src = _write(tmp_path, {tensor: _checkpoint(experts=0)[tensor][:32, :32], embed: table,
+                            "lm_head.weight": table.flip([0])}, config)
+    _declare_fixture_geometry(monkeypatch, hidden=32)
+    monkeypatch.setattr(export, "encode_linear_planes", partial(export.encode_linear_planes, scale_refit=0))
+    plan = tmp_path / "plan.json"
+    plan.write_text(json.dumps({embed: {"passthrough": "BF16", "placement": "host_pinned"}}))
+    out, twin = tmp_path / "wire", tmp_path / "twin"
+    monkeypatch.setattr(sys, "argv", ["export", str(src), str(out), "--grid", "E4M3", "--q256", "256",
+                                      "--device", "cpu", "--passthrough-unrouted", "--plan-json", str(plan),
+                                      "--stock-twin", str(twin)])
+    export.main()
+    owner = embed.removesuffix(".weight")
+    assert json.loads((out / "config.json").read_text())["quantization_config"]["embed_placement"] == {
+        owner: "host_pinned"}
+    record = json.loads((out / "tessera_serving_manifest.json").read_text())["host_pinned_modules"][owner]
+    assert record["host_resident_bytes_by_rank"] == [table.nbytes]
+    stock = json.loads((twin / "config.json").read_text()).get("quantization_config", {})
+    assert "embed_placement" not in stock and owner in stock["ignore"]
+    assert "host_pinned_modules" not in json.loads((twin / "tessera_stock_twin_manifest.json").read_text())
+    assert torch.equal(safetensors_torch.load_file(str(twin / "model.safetensors"))[embed], table)

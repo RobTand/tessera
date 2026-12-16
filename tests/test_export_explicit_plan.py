@@ -292,7 +292,7 @@ def test_the_emitted_roles_are_validated_against_the_plan_before_publication(tmp
     injection: a validator that refuses must stop publication."""
     name = BODY + "0.mlp.down_proj.weight"
 
-    def refuse(plan, modules, config_groups, *, source_tensors=None):
+    def refuse(plan, modules, config_groups, **_obligations):
         raise ValueError("plan-verification-marker")
 
     monkeypatch.setattr(exporter, "validate_explicit_plan", refuse)

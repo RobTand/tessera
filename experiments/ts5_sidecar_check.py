@@ -154,7 +154,9 @@ def main(path, plan_json=None):
         if plan is not None:
             try:
                 validate_explicit_plan(plan, m.get("modules", {}), groups,
-                                      source_tensors=identity.get("source", {}).get("tensors"))
+                                      source_tensors=identity.get("source", {}).get("tensors"),
+                                      embed_placement=qc.get("embed_placement"),
+                                      host_pinned_modules=m.get("host_pinned_modules"), ignore=ignore)
                 recorded = m.get("routed_moe", {}).get("quantized_stacks")
                 actual = {name for name, record in m.get("modules", {}).items()
                           if record.get("structure") == "routed_moe"}

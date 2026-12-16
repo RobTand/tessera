@@ -2030,3 +2030,57 @@ def test_the_part_table_check_reads_no_wire_plane_region(tmp_path, monkeypatch):
     assert reads
     assert not [(read, plane) for read in reads for plane in planes
                 if read[0] < plane[1] and plane[0] < read[1]], (reads, planes)
+
+
+def test_host_pinned_bytes_are_priced_beside_device_bytes_and_omitted_at_zero():
+    """tessera#3169: totals and per-rank fit keep device memory; host-pinned bytes ride beside it."""
+    assert "host_resident_bytes" not in parts.summarize_modules({}, 10, 20)
+    assert parts.summarize_modules({}, 10, 20, host_resident_bytes=7)["host_resident_bytes"] == 7
+    block = parts.per_rank_fit_items(tp_size=2, routed_bytes_by_rank=[1, 2], mtp_duplicate_bytes=0, mtp_layers=0,
+                                     host_resident_bytes_by_rank=[5, 0])
+    assert [row.get("host_resident_bytes") for row in block["ranks"]] == [5, None]
+    assert [row["total_bytes"] for row in block["ranks"]] == [1, 2]
+    assert parts.host_pinned_record("m.embed.weight", {"dtype": "BF16", "shape": [130, 8]}, 2) == {
+        "tensor": "m.embed.weight", "placement": "host_pinned", "dtype": "bfloat16", "rows": 130, "cols": 8,
+        "resident_bytes": 0, "resident_bytes_by_rank": [0, 0], "host_resident_bytes": 130 * 8 * 2,
+        "host_resident_bytes_by_rank": [96 * 8 * 2, 34 * 8 * 2]}
+    # The runtime stages BF16 only, so another stored dtype would price bytes it never holds.
+    for header in ({"dtype": "F32", "shape": [130, 8]}, {"dtype": "F16", "shape": [130, 8]},
+                   {"dtype": "I8", "shape": [130, 8]}, {"dtype": "BF16", "shape": [130]}):
+        with pytest.raises(ValueError, match="2-D BF16 table"):
+            parts.host_pinned_record("m.embed.weight", header, 2)
+
+
+def test_validate_explicit_plan_holds_every_placement_to_what_was_written():
+    embed = "custom_backbone.tok_embeddings"
+    plan = {embed + ".weight": {"passthrough": "BF16", "placement": "host_pinned"},
+            "x.embed.weight": {"passthrough": "PASSTHROUGH", "placement": "device"}}
+    record = parts.host_pinned_record(embed + ".weight", {"dtype": "BF16", "shape": [130, 8]}, 2)
+    written = {embed: "host_pinned", "x.embed": "device"}
+    ignore = list(written)
+    parts.validate_explicit_plan(plan, {}, {}, embed_placement=written, host_pinned_modules={embed: record},
+                                 ignore=ignore)
+    f32 = dict(record, dtype="float32", host_resident_bytes=130 * 8 * 4,
+               host_resident_bytes_by_rank=[96 * 8 * 4, 34 * 8 * 4])
+    for placement, pinned, needle in (
+        (written, {embed: f32}, "2-D BF16 table"),
+        (None, {embed: record}, "embed_placement"),
+        ({**written, "x.embed": "host_pinned"}, {embed: record}, "embed_placement"),
+        (written, {}, "host_pinned owners"),
+        (written, {embed: record, "x.embed": record}, "host_pinned owners"),
+        (written, {embed: dict(record, resident_bytes=1)}, "0 B of VRAM"),
+        (written, {embed: dict(record, host_resident_bytes_by_rank=[0, 0])}, "0 B of VRAM"),
+    ):
+        with pytest.raises(ValueError, match=needle):
+            parts.validate_explicit_plan(plan, {}, {}, embed_placement=placement, host_pinned_modules=pinned,
+                                         ignore=ignore)
+    # Each placed owner is a passthrough the config names in ignore.
+    with pytest.raises(ValueError, match=r"\['x.embed'\] are not in quantization_config.ignore"):
+        parts.validate_explicit_plan(plan, {}, {}, embed_placement=written, host_pinned_modules={embed: record},
+                                     ignore=[embed])
+    # A part holds only the host_pinned tables and ignore entries it owns; its embed_placement stays plan-wide.
+    owner = parts.partition_owner(embed + ".weight", 2)
+    other = [name for name in written if parts.partition_owner(name + ".weight", 2) != owner]
+    parts.validate_explicit_plan(plan, {}, {}, partition=(1 - owner, 2), embed_placement=written, ignore=other)
+    with pytest.raises(ValueError, match="embed_placement"):
+        parts.validate_explicit_plan(None, {}, {}, embed_placement=written)

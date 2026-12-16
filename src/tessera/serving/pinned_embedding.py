@@ -1,4 +1,4 @@
-"""Auto-topology discrete-GPU UVA mapped pinned-host input embedding gather.
+"""Discrete-GPU UVA mapped pinned-host input embedding gather, declared or automatic.
 
 On verified discrete GPUs (``is_integrated == 0`` and mapped pinned-host
 registration verified on CUDA or ROCm), an untied passthrough BF16 input
@@ -9,9 +9,16 @@ zero VRAM for the embedding table, zero host synchronizations, and full
 CUDA-graph capture/replay safety.
 
 On unified-memory devices (DGX Spark GB10, AMD Strix Halo, Apple Silicon MPS)
-or any unverified topology, this fails closed and leaves the stock VRAM-resident
+or any unverified topology, the automatic rule leaves the stock VRAM-resident
 embedding untouched. Checkpoints declaring Tessera ``embedding_gather``
 (``EmbeddingShard``) always take precedence on every hardware topology.
+
+A checkpoint can declare the placement instead (``quantization_config.embed_placement``,
+read through ``TesseraConfig.embed_placement_for``) under any module prefix.
+``host_pinned`` binds the module on every topology, so a UMA device, a tied or
+added vocabulary, an output head or an MTP draft refuses at load and never falls
+back to VRAM. ``device`` keeps the stock embedding. An unnamed constructor
+whose geometry is the text vocabulary takes the one declared placement.
 """
 from __future__ import annotations
 
@@ -347,6 +354,9 @@ def should_use_pinned_embedding(quant: Any, layer: Any, prefix: str) -> bool:
         VocabParallelEmbedding,
     )
 
+    placement = quant.embed_placement_for(prefix)
+    if placement is not None:
+        return placement == "host_pinned"
     if not isinstance(layer, VocabParallelEmbedding) or isinstance(layer, ParallelLMHead):
         return False
     if getattr(layer, "org_vocab_size", None) != getattr(layer, "num_embeddings", None):
@@ -371,14 +381,25 @@ def build_pinned_embedding_method(
     layer: Any,
     *,
     target_device: Any = None,
+    declared: bool = False,
 ):
-    """Build a ``QuantizeMethodBase`` serving ``layer`` from mapped pinned host memory."""
+    """Build a ``QuantizeMethodBase`` serving ``layer`` from mapped pinned host memory.
+
+    A ``declared`` table was priced as BF16 at export, so it stages and loads BF16 only:
+    any other ``params_dtype`` or checkpoint dtype would change the bytes it holds.
+    """
     from vllm.config import get_current_vllm_config_or_none
     from vllm.model_executor.layers.quantization.base_config import QuantizeMethodBase
+    from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead, VocabParallelEmbedding
 
     from .telemetry import emit_route
 
     current = get_current_vllm_config_or_none()
+    if not isinstance(layer, VocabParallelEmbedding) or isinstance(layer, ParallelLMHead):
+        raise ValueError(f"{prefix}: pinned_host_embedding serves only an input VocabParallelEmbedding, "
+                         f"not {type(layer).__name__}")
+    if _is_mtp_draft_model_config(current):
+        raise ValueError(f"{prefix}: pinned_host_embedding does not serve an MTP draft's own vocabulary")
     if not _explicitly_untied(current):
         raise ValueError(f"{prefix}: pinned_host_embedding requires an explicitly untied vocabulary")
     if int(layer.org_vocab_size) != int(layer.num_embeddings):
@@ -422,8 +443,9 @@ def build_pinned_embedding_method(
                 or output_size != layer.num_embeddings_padded
             ):
                 raise ValueError(f"{prefix}: incompatible vocabulary partition geometry")
-            if params_dtype not in _DLPACK_DTYPES:
-                raise ValueError(f"{prefix}: unsupported pinned-host embedding dtype {params_dtype}")
+            if params_dtype not in ((torch.bfloat16,) if declared else _DLPACK_DTYPES):
+                raise ValueError(f"{prefix}: unsupported pinned-host embedding dtype {params_dtype}"
+                                 + (" (a declared host_pinned table is BF16)" if declared else ""))
             self.dtype = params_dtype
             # Stage on CPU during weight loading so load-time peak VRAM stays 0 B.
             weight = torch.nn.Parameter(
@@ -431,7 +453,12 @@ def build_pinned_embedding_method(
                             dtype=params_dtype, device="cpu"),
                 requires_grad=False,
             )
-            weight.weight_loader = weight_loader
+            def load_bf16(param, loaded_weight, *args, **kwargs):
+                if loaded_weight.dtype != torch.bfloat16:
+                    raise ValueError(f"{prefix}: a declared host_pinned table loads BF16, got {loaded_weight.dtype}")
+                return weight_loader(param, loaded_weight, *args, **kwargs)
+
+            weight.weight_loader = load_bf16 if declared else weight_loader
             weight.output_dim = 0
             weight.input_dim = 1
             for attr_name, attr_val in (kwargs.get("extra_weight_attrs") or {}).items():
@@ -479,28 +506,48 @@ def _selected_pinned_target(
     embedding_dim: Any,
     org_num_embeddings: Any,
     config_type: type,
+    given: Any = None,
 ):
+    """The ``(quant_config, prefix)`` a constructor takes, or ``(None, None)`` to leave it as called.
+
+    ``given`` is a Tessera config the constructor already passes with no prefix: it takes
+    only the one declared owner, so its own ``get_quant_method`` serves the placement.
+    """
     from vllm.config import get_current_vllm_config_or_none
 
     current = get_current_vllm_config_or_none()
-    quant = getattr(current, "quant_config", None)
-    if not isinstance(quant, config_type):
+    quant = getattr(current, "quant_config", None) if given is None else given
+    if (not isinstance(quant, config_type) or _is_mtp_draft_model_config(current)
+            or given is not None and current is not None and getattr(current, "quant_config", None) is not given):
+        return None, None
+    claimed = getattr(quant, "_tessera_claimed_pinned_embeddings", None)
+    if claimed is None:
+        claimed = set()
+        setattr(quant, "_tessera_claimed_pinned_embeddings", claimed)
+    rows = num_embeddings if org_num_embeddings is None else org_num_embeddings
+    declared = list(quant.embed_placement)
+    geometry = _expected_vocab_geometry(current)
+    if (not prefix and len(declared) == 1 and declared[0] not in claimed
+            and ((rows, embedding_dim) == geometry or geometry is None and given is not None)):
+        prefix = declared[0]
+    placement = quant.embed_placement_for(prefix) if prefix else None
+    if placement is not None:
+        # A declared host_pinned module binds on every topology, so its builder refuses
+        # what it cannot serve; a declared device module keeps the stock embedding.
+        claimed.add(prefix)
+        return (quant, prefix) if placement == "host_pinned" or given is not None else (None, None)
+    if given is not None:
         return None, None
     if getattr(quant, "_tied_scheme", None):
         return None, None
     if _has_declared_embedding_shard(quant):
         return None, None
-    if _is_mtp_draft_model_config(current) or not _explicitly_untied(current):
+    if not _explicitly_untied(current):
         return None, None
     if org_num_embeddings is not None and org_num_embeddings != num_embeddings:
         return None, None
     if not detect_host_topology(_configured_device(current)).discrete_mapped_host:
         return None, None
-
-    claimed = getattr(quant, "_tessera_claimed_pinned_embeddings", None)
-    if claimed is None:
-        claimed = set()
-        setattr(quant, "_tessera_claimed_pinned_embeddings", claimed)
 
     if prefix:
         if prefix not in _EMBEDDING_OWNERS:
@@ -511,11 +558,7 @@ def _selected_pinned_target(
         claimed.add(prefix)
         return quant, prefix
 
-    geom = _expected_vocab_geometry(current)
-    if geom is None:
-        return None, None
-    rows = num_embeddings if org_num_embeddings is None else org_num_embeddings
-    if (rows, embedding_dim) != geom:
+    if geometry is None or (rows, embedding_dim) != geometry:
         return None, None
     if ANONYMOUS_EMBEDDING_PREFIX in claimed:
         return None, None
@@ -524,7 +567,7 @@ def _selected_pinned_target(
 
 
 def install(config_type: type) -> None:
-    """Auto-wire untied passthrough VocabParallelEmbedding on verified discrete GPUs."""
+    """Wire a declared host_pinned or automatic untied passthrough VocabParallelEmbedding."""
     try:
         from vllm.model_executor.layers.vocab_parallel_embedding import (
             ParallelLMHead,
@@ -543,13 +586,15 @@ def install(config_type: type) -> None:
     def construct(self, *args, **kwargs):
         if not isinstance(self, ParallelLMHead):
             bound = signature.bind(self, *args, **kwargs)
-            if bound.arguments.get("quant_config") is None:
+            given = bound.arguments.get("quant_config")
+            if given is None or isinstance(given, config_type) and not bound.arguments.get("prefix", ""):
                 quant, resolved_prefix = _selected_pinned_target(
                     bound.arguments.get("prefix", ""),
                     bound.arguments.get("num_embeddings"),
                     bound.arguments.get("embedding_dim"),
                     bound.arguments.get("org_num_embeddings"),
                     config_type,
+                    given,
                 )
                 if quant is not None:
                     bound.arguments["quant_config"] = quant

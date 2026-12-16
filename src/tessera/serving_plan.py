@@ -8,6 +8,11 @@ this repository parsing the producer's own records (#599).  The schema:
 * a JSON OBJECT mapping tensor or stack names to entries;
 * per TENSOR: ``"PASSTHROUGH"`` or ``"BF16"`` (the negative spellings -- copy
   the source tensor, quantise nothing), or an object ``{"grid", "q256"}``;
+* per input EMBEDDING tensor: ``{"passthrough": "BF16", "placement": P}`` -- a
+  passthrough that also states where the table is served, ``P`` in
+  ``EMBED_PLACEMENTS``: ``host_pinned`` (mapped pinned host memory on a
+  discrete GPU, 0 B of VRAM) or ``device`` (stock VRAM, no automatic offload).
+  A bare passthrough keeps the automatic topology rule;
 * per ``<moe>.experts`` STACK: ``{"grid", "q256", "source_layout"}``
   with optional ``unit_q256`` overrides keyed by canonical projected unit
   name (without ``.weight``). The executed module remains the stack; the
@@ -52,7 +57,8 @@ import re
 from .e2m1_scale_groups import E2M1_SCALE_GROUPS
 from .metadata import TESSERA_BF16, TESSERA_FP8, TESSERA_NVFP4, module_activation_contract, module_activation_selection
 from .manifest import MX_SCALE_GROUP_KS
-from .structure import (MOE_SHARD_PROJECTIONS, ROUTED_UNIT_ASSIGNMENT as ROUTED_UNIT_ASSIGNMENT, STRUCTURE_DENSE,
+from .structure import (EMBED_PLACEMENTS as EMBED_PLACEMENTS, MOE_SHARD_PROJECTIONS,
+                        ROUTED_UNIT_ASSIGNMENT as ROUTED_UNIT_ASSIGNMENT, STRUCTURE_DENSE,
                         TP_AXES as TP_AXES, declared_tp_axis)
 
 #: The schema identity a plan object declares, or is validated against.
@@ -94,6 +100,16 @@ def dense_tp_axis(module: str, explicit: str | None = None) -> str:
                 "input_mix_weight_down", "block_inject_weight", "input_mix_weight_down_block_inject"):
         return "column"
     return "row" if leaf in ("o_proj", "out_proj", "down_proj") else "none"
+
+
+def passthrough_placement(spec) -> str | None:
+    """The placement a passthrough entry states, or None (bare passthrough or quantized entry)."""
+    return spec.get("placement") if isinstance(spec, dict) and "passthrough" in spec else None
+
+
+def is_passthrough_entry(spec) -> bool:
+    """Whether a valid entry copies its source tensor: a bare spelling or a placement object."""
+    return spec in _PASSTHROUGH or isinstance(spec, dict) and "passthrough" in spec
 
 
 def split_serving_plan(document) -> tuple[str | None, dict]:
@@ -141,16 +157,29 @@ def validate_serving_plan(entries) -> None:
             raise ValueError(
                 f"has an invalid entry {name!r}: an entry is "
                 f'"PASSTHROUGH"/"BF16" or an object carrying "grid" and "q256"')
-        unknown = sorted(set(spec) - set(_OWNED_FIELDS) - {PRODUCER_ANNOTATIONS})
-        if unknown:
-            raise ValueError(
-                f"has an invalid entry {name!r}: field(s) {unknown} are not in "
-                f"the {SERVING_PLAN_SCHEMA} schema")
         annotations = spec.get(PRODUCER_ANNOTATIONS)
         if annotations is not None and not isinstance(annotations, dict):
             raise ValueError(
                 f"has an invalid entry {name!r}: {PRODUCER_ANNOTATIONS!r} "
                 f"must be an object, got {annotations!r}")
+        if "passthrough" in spec:
+            unknown = sorted(set(spec) - {"passthrough", "placement", PRODUCER_ANNOTATIONS})
+            if unknown:
+                raise ValueError(f"has an invalid entry {name!r}: field(s) {unknown} are not in a placement "
+                                 f"entry, which carries passthrough, placement and {PRODUCER_ANNOTATIONS}")
+            if spec["passthrough"] not in _PASSTHROUGH or spec.get("placement") not in EMBED_PLACEMENTS:
+                raise ValueError(f"has an invalid entry {name!r}: passthrough must be one of {_PASSTHROUGH} "
+                                 f"and placement one of {EMBED_PLACEMENTS}, got {spec['passthrough']!r} "
+                                 f"and {spec.get('placement')!r}")
+            if not isinstance(name, str) or name.endswith(STACK_SUFFIX):
+                raise ValueError(f"has an invalid entry {name!r}: placement is an input embedding field, "
+                                 f"never a {STACK_SUFFIX} stack field")
+            continue
+        unknown = sorted(set(spec) - set(_OWNED_FIELDS) - {PRODUCER_ANNOTATIONS})
+        if unknown:
+            raise ValueError(
+                f"has an invalid entry {name!r}: field(s) {unknown} are not in "
+                f"the {SERVING_PLAN_SCHEMA} schema")
         missing = [field for field in ("grid", "q256") if field not in spec]
         if missing:
             raise ValueError(

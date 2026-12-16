@@ -80,6 +80,35 @@ def require_resident_pricing_backend(backend: str, *, allow_rdna: bool = False) 
                      "Use the string 'cuda'.")
 
 
+#: Platforms whose GPU reads host memory as its own (no discrete VRAM), as lower-case tokens:
+#: DGX Spark, Strix Halo and Apple Silicon. A host-pinned table frees no memory there.
+#: ``host_topology.detect_host_topology`` is the authority at serve time.
+UNIFIED_MEMORY_PLATFORMS: frozenset[str] = frozenset({
+    "sm_121", "gb10", "gfx1151", "strix_halo", "m1", "m2", "m3", "m4", "m5",
+    "apple-silicon", "apple_silicon", "metal", "mps"})
+#: ``vllm.model_executor.layers.vocab_parallel_embedding.DEFAULT_VOCAB_PADDING_SIZE``.
+_VOCAB_PADDING = 64
+
+
+def is_unified_memory_platform(platform: str | None) -> bool:
+    """Return True iff ``platform`` names a unified-memory platform. ``None`` (no target) is False."""
+    if platform is not None and type(platform) is not str:
+        raise ValueError(f"platform must be a string or None, got {platform!r}")
+    return platform is not None and platform.strip().lower() in UNIFIED_MEMORY_PLATFORMS
+
+
+def embed_host_resident_bytes(rows: int, cols: int, tp_size: int, *, elem_bytes: int = 2) -> list[int]:
+    """Each TP rank's host bytes of a ``VocabParallelEmbedding`` table cut as vLLM pads and shards it."""
+    rows, cols, tp_size, elem_bytes = (_exact_int(v, n) for v, n in (
+        (rows, "rows"), (cols, "cols"), (tp_size, "tp_size"), (elem_bytes, "elem_bytes")))
+    padded = -(-rows // _VOCAB_PADDING) * _VOCAB_PADDING
+    if min(rows, cols, tp_size, elem_bytes) < 1 or padded % tp_size:
+        raise ValueError(f"cannot shard {rows}x{cols} (padded to {padded} rows) of {elem_bytes}-byte "
+                         f"elements {tp_size} ways")
+    width = padded // tp_size
+    return [(min((r + 1) * width, rows) - min(r * width, rows)) * cols * elem_bytes for r in range(tp_size)]
+
+
 def _require_native_window_bits(window_bits: int, context: str) -> int:
     bits = _exact_int(window_bits, "window_bits")
     if bits != NATIVE_WINDOW_BITS:

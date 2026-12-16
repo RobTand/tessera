@@ -4879,6 +4879,7 @@ ts_py_library(
         "//src/tessera:serving/dense_ownership",
         "//src/tessera:serving/scheme",
         "//src/tessera:serving_parts",
+        "//src/tessera:serving_plan",
         "//tools:__init__",
         "//tools:tessera_route_census",
     ],

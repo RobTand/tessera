@@ -13,7 +13,8 @@ from .arithmetic_models import validate_platform_token
 from .e4m3_operands import CUDA_PLUGIN_MIN_CAPABILITY, library_for
 from .embedding_layout import EmbeddingLayout
 from .metadata import module_activation_contract, requires_input_global_scale
-from .resident_pricing import FUSED_RATE_MAX, is_rdna_pricing_backend, pricing_backend, rdna_group_rates
+from .resident_pricing import (FUSED_RATE_MAX, is_rdna_pricing_backend, is_unified_memory_platform, pricing_backend,
+                               rdna_group_rates)
 from .shared_alphabet import stored_unit
 from .structure import STRUCTURE_TIED_VOCAB, declared_tp_axis
 from .vocab_geometry import (VOCAB_OWNER as OWNER, embedding_owner, embedding_partition,
@@ -21,12 +22,12 @@ from .vocab_geometry import (VOCAB_OWNER as OWNER, embedding_owner, embedding_pa
                              require_untied_embedding, require_vocab_keys, tied_partition)
 from .export import _plan_for, _recipe_kwargs, encode_linear, served_recipe
 from .fused import pack_fused
-from .serving.contract import classify_construction, construction_entry
+from .serving.contract import classify_construction, construction_entry, is_lm_head_weight
 from .serving.dispatch_spec import e2m1_shape_reason, fused_dense_shape_reason
 from .serving.scheme import (STRUCTURE_EMBEDDING, _refuse_an_unreadable_rung, checked_activation_map,
                              dense_scale_groups, require_embedding_shape, validate_tessera_scheme)
-from .serving_parts import dense_resident_bytes_resident_mode
-from .serving_plan import family_for
+from .serving_parts import dense_resident_bytes_resident_mode, host_pinned_record
+from .serving_plan import family_for, is_passthrough_entry
 from .unit_artifact import parse_unit_metadata, read_unit_artifact
 
 EMBEDDING_WEIGHT = "model.embed_tokens.weight"
@@ -73,6 +74,8 @@ def _require_tied_serving(family, rows, columns, rates, backend):
 
 
 def plan_embedding(src, shards, config, spec, fit_tp, *, platform=None, weight_name=EMBEDDING_WEIGHT):
+    if is_passthrough_entry(spec):
+        raise ValueError(f"{weight_name}: a passthrough entry {spec!r} has no vocabulary wire to plan")
     if platform is not None:
         validate_platform_token(platform, "target_platform")
     owner = embedding_owner(weight_name)
@@ -150,6 +153,39 @@ def plan_embedding(src, shards, config, spec, fit_tp, *, platform=None, weight_n
             backend = pricing_backend(next(iter(bindings)))
     return EmbeddingPlan(grid, q256, recipe, structure, operator, backend, library,
                          weight_name=weight_name, owner=owner, platform=platform, activation_operators=bindings)
+
+
+def plan_embed_placements(src, shards, config, placements, fit_tp, *, platform=None, embedding=None) -> dict:
+    """Hold each placement to an input embedding table and price each host_pinned one per rank.
+
+    A placement names a source table of ``vocab_size`` x ``hidden_size`` rows from the
+    config, under any prefix, that is not an output head. ``host_pinned`` also needs an
+    untied vocabulary and no unified-memory ``platform``. Returns ``{tensor: record}``.
+    """
+    if placements and embedding is not None:
+        raise ValueError(f"{sorted(placements)}: a placement cannot combine with the quantized "
+                         f"{embedding.structure} of {embedding.weight_name}")
+    text = config.get("text_config", config)
+    ties = [scope["tie_word_embeddings"] for scope in (config, text) if "tie_word_embeddings" in scope]
+    records = {}
+    for name, placement in sorted(placements.items()):
+        sources = [shard for shard, names in shards.items() if name in names]
+        if is_lm_head_weight(name) or len(sources) != 1:
+            raise ValueError(f"{name}: a placement names one input embedding table, not an output head, "
+                             f"in exactly one source shard (found {len(sources)})")
+        with safe_open(str(src / sources[0]), framework="pt") as handle:
+            table = handle.get_slice(name)
+            header = {"dtype": table.get_dtype(), "shape": table.get_shape()}
+        if header["shape"] != [text.get("vocab_size"), text.get("hidden_size")]:
+            raise ValueError(f"{name}: shape {header['shape']} is not the input embedding table "
+                             f"[vocab_size, hidden_size] = {[text.get('vocab_size'), text.get('hidden_size')]}")
+        if placement == "host_pinned":
+            require_untied_embedding(ties, name.removesuffix(".weight"))
+            if is_unified_memory_platform(platform):
+                raise ValueError(f"{name}: host_pinned frees no memory on unified-memory platform {platform!r}; "
+                                 "plan placement device, or omit the placement")
+            records[name] = host_pinned_record(name, header, fit_tp)
+    return records
 
 
 def encode_embedding(weight, plan, *, verify, fit_tp, stock_twin, input_global_scale=None, shared_tables=None):

@@ -889,6 +889,101 @@ def test_cpu_class_export_read_roundtrip_preserves_source_wire_bytes(tmp_path, m
         record["resident_bytes_resident_mode"]
 
 
+def test_host_pinned_embedding_prices_zero_vram_and_its_host_cut_at_tp_1_and_2(tmp_path, monkeypatch):
+    """tessera#3169: a host_pinned input table is priced as 0 B of VRAM plus each rank's host cut.
+
+    The written config routes the table written on disk through ``TesseraConfig`` to
+    ``PinnedHostEmbeddingMethod`` on a discrete-GPU topology (mapped on the CPU here). Each
+    rank keeps no parameter or buffer, holds exactly the priced host bytes, and gathers
+    the source fixture's rows bit-exact.
+    """
+    import json
+    import sys
+    import types
+    from types import SimpleNamespace
+    from safetensors import safe_open
+    from export_moe_write_support import EMBED, STACK, host_pinned_export
+    from tessera.serving import lane, pinned_embedding as pe
+    from tessera.serving.host_topology import HostMemoryTopology
+    from tessera.serving.storage import resident_storage_bytes
+
+    _src, out, tensors, _plan = host_pinned_export(tmp_path, monkeypatch)
+    manifest = json.loads((out / "tessera_serving_manifest.json").read_text())
+    qconfig = json.loads((out / "config.json").read_text())["quantization_config"]
+    owner, table = EMBED.removesuffix(".weight"), tensors[EMBED]
+    shard = json.loads((out / "model.safetensors.index.json").read_text())["weight_map"][EMBED] \
+        if (out / "model.safetensors.index.json").exists() else "model.safetensors"
+    with safe_open(str(out / shard), framework="pt") as handle:
+        written = handle.get_tensor(EMBED)
+    record = manifest["host_pinned_modules"][owner]
+    assert record == {"tensor": EMBED, "placement": "host_pinned", "dtype": "bfloat16", "rows": 130, "cols": 128,
+                      "resident_bytes": 0, "resident_bytes_by_rank": [0, 0], "host_resident_bytes": table.nbytes,
+                      "host_resident_bytes_by_rank": [96 * 128 * 2, 34 * 128 * 2]}
+    totals = manifest["totals"]
+    assert totals["passthrough_bytes"] == tensors["lm_head.weight"].nbytes
+    assert totals["host_resident_bytes"] == record["host_resident_bytes"]
+    assert [row.get("host_resident_bytes") for row in totals["per_rank"]["ranks"]] == \
+        record["host_resident_bytes_by_rank"]
+    assert qconfig["embed_placement"] == {owner: "host_pinned"} and owner in qconfig["ignore"]
+
+    base = types.SimpleNamespace(QuantizationConfig=type("QuantizationConfig", (), {}),
+                                 QuantizeMethodBase=type("QuantizeMethodBase", (), {}))
+    vocab = types.ModuleType("vllm.model_executor.layers.vocab_parallel_embedding")
+    vocab.VocabParallelEmbedding = type("VocabParallelEmbedding", (torch.nn.Module,), {})
+    vocab.ParallelLMHead = type("ParallelLMHead", (vocab.VocabParallelEmbedding,), {})
+    text = SimpleNamespace(vocab_size=130, hidden_size=128, tie_word_embeddings=False)
+    current = SimpleNamespace(model_config=SimpleNamespace(hf_config=text, hf_text_config=text),
+                              device_config=SimpleNamespace(device="cpu"), speculative_config=None,
+                              quant_config=None, additional_config={})
+    stubs = {"vllm": {}, "vllm.config": {"get_current_vllm_config_or_none": lambda: current},
+             "vllm.model_executor": {}, "vllm.model_executor.layers": {}, "vllm.model_executor.layers.quantization": {},
+             "vllm.model_executor.layers.quantization.base_config": vars(base),
+             "vllm.model_executor.layers.linear": {"LinearBase": type("LinearBase", (torch.nn.Module,), {}),
+                                                   "UnquantizedLinearMethod": object}}
+    for name, attributes in stubs.items():
+        monkeypatch.setitem(sys.modules, name, types.ModuleType(name))
+        vars(sys.modules[name]).update(attributes)
+    monkeypatch.setitem(sys.modules, vocab.__name__, vocab)
+    discrete = HostMemoryTopology(device="cuda:0", backend="cuda", is_integrated=False, can_map_host_memory=True,
+                                  discrete_mapped_host=True, reason="verified discrete GPU")
+    monkeypatch.setattr(pe, "detect_host_topology", lambda *a, **kw: discrete)
+    monkeypatch.setenv("TESSERA_SERVE_MODE", "resident")
+    lane.reset_for_tests()
+    sys.modules.pop("tessera.serving.config", None)
+    try:
+        from tessera.serving.config import TesseraConfig
+
+        config = TesseraConfig.from_config(qconfig)
+        with pytest.raises(ValueError, match="declares quantized"):
+            TesseraConfig.from_config(dict(qconfig, embed_placement={STACK: "device"}))
+        ids = torch.tensor([0, 1, 95, 96, 97, 129, 64, 33])
+        for tp, priced in ((1, [record["host_resident_bytes"]]), (2, record["host_resident_bytes_by_rank"])):
+            gathered = torch.zeros(len(ids), 128, dtype=torch.bfloat16)
+            for rank in range(tp):
+                start, stop = pe.vocab_shard(130, rank, tp)
+                layer = vocab.VocabParallelEmbedding()
+                layer.org_vocab_size = layer.num_embeddings = 130
+                layer.embedding_dim, layer.num_embeddings_padded = 128, 192
+                layer.num_embeddings_per_partition = 192 // tp
+                layer.shard_indices = SimpleNamespace(org_vocab_start_index=start, org_vocab_end_index=stop)
+                method = config.get_quant_method(layer, owner)
+                assert type(method).__name__ == "PinnedHostEmbeddingMethod"
+                method.create_weights(layer, 128, [192 // tp], 128, 192, torch.bfloat16,
+                                      lambda param, loaded: param.data[:stop - start].copy_(loaded[start:stop]))
+                layer.weight.weight_loader(layer.weight, written)
+                method.process_weights_after_loading(layer)
+                assert list(layer.named_parameters()) == [] and list(layer.named_buffers()) == []
+                assert resident_storage_bytes(method.resident_tensors(layer)) == 0
+                assert record["resident_bytes_by_rank"][rank] == 0
+                assert resident_storage_bytes(method.pinned_host_tensors(layer)) == priced[rank]
+                inside = (ids >= start) & (ids < stop)
+                gathered += method.embedding(layer, inside * (ids - start)).masked_fill(~inside.unsqueeze(-1), 0)
+            assert torch.equal(gathered, table[ids])
+    finally:
+        sys.modules.pop("tessera.serving.config", None)
+        lane.reset_for_tests()
+
+
 def test_served_window_matrix_covers_both_structures_and_all_pure_classes():
     module = _load()
     from tessera.structure import STRUCTURES

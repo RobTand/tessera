@@ -33,8 +33,8 @@ if __package__:
         FUSED_DENSE_ROW_QUANTUM, FUSED_RATE_MAX, NATIVE_TILE_ROWS, NATIVE_WINDOW_BITS,
         RDNA_PRICING_PLATFORMS, RDNA_TILE_ROWS, ROUTED_FUSED_BDESC_INTS, ROUTED_FUSED_BLOCK_COLS,
         ROUTED_FUSED_RUN_PAIR_INTS, _require_native_window_bits, dense_fused_role_refusal,
-        dense_fused_role_resident_bytes, dense_fused_roles_eligible,
-        dense_triton_role_resident_bytes, fused_table_element_bytes, is_rdna_pricing_backend,
+        dense_fused_role_resident_bytes, dense_fused_roles_eligible, dense_triton_role_resident_bytes,
+        embed_host_resident_bytes, fused_table_element_bytes, is_rdna_pricing_backend,
         lut_launch_bytes, rdna_dense_resident_bytes, rdna_group_rates, rdna_regdirect_stack_bytes,
         rdna_roles_eligible, rdna_routed_stack_resident_bytes, require_resident_pricing_backend,
         routed_fused_table_bytes, routed_window_unit_resident_bytes)
@@ -572,14 +572,17 @@ def mtp_draft_embed_head_duplicate_bytes(vocab_tensors, tp_size: int) -> int:
 
 def per_rank_fit_items(*, tp_size: int, routed_bytes_by_rank, mtp_duplicate_bytes: int,
                        mtp_layers: int, dense_static_scale_bytes: int = 0,
-                       embedding_bytes_by_rank=(), embedding_structure="embedding_gather") -> dict:
+                       embedding_bytes_by_rank=(), embedding_structure="embedding_gather",
+                       host_resident_bytes_by_rank=()) -> dict:
     """The per-rank fit block: named line items and their sum, one row per rank.
 
     Every item is one named line whose sum is ``total_bytes``; a reader adding
     a budget adds an item rather than folding it into another.  Only the
     native routed stacks, dense static input scales, explicit embedding gathers
     and the MTP draft duplicate are priced here; other dense tensors and
-    passthrough tensors are not, and the note says so.
+    passthrough tensors are not, and the note says so. ``total_bytes`` is
+    device memory only: a rank's host-pinned tables are its
+    ``host_resident_bytes``, written beside it when nonzero.
     """
     tp_size = int(tp_size)
     ranks = []
@@ -590,6 +593,8 @@ def per_rank_fit_items(*, tp_size: int, routed_bytes_by_rank, mtp_duplicate_byte
         if embedding_bytes_by_rank:
             items[embedding_structure + "_bytes"] = embedding_bytes_by_rank[rank]
         ranks.append({"rank": rank, "items": items, "total_bytes": sum(items.values())})
+        if host_resident_bytes_by_rank and host_resident_bytes_by_rank[rank]:
+            ranks[-1]["host_resident_bytes"] = host_resident_bytes_by_rank[rank]
     if len(ranks) != tp_size:
         raise ValueError(f"{len(ranks)} routed rank figures for tp_size {tp_size}")
     return {
@@ -631,10 +636,12 @@ def shared_candidate_pricing(modules: dict, module_groups: dict) -> dict:
 
 
 def summarize_modules(modules: dict, passthrough_bytes: int, checkpoint_bytes: int,
-                      sidecar_bytes: int = 0) -> dict:
+                      sidecar_bytes: int = 0, *, host_resident_bytes: int = 0) -> dict:
     """The checkpoint's totals.  ``checkpoint_bytes`` is every safetensors file it holds,
     and ``sidecar_bytes`` the shared-table sidecar among them (tessera#2934), which
-    ``on_disk_bytes`` charges once beside the containers that no longer hold its tables."""
+    ``on_disk_bytes`` charges once beside the containers that no longer hold its tables.
+    ``passthrough_bytes`` counts device-resident passthrough tensors only; a host-pinned
+    table is ``host_resident_bytes`` instead, written when nonzero."""
     roles = [role for module in modules.values() for role in module["roles"]]
     params = sum(r["rows"] * r["cols"] for r in roles)
     wire = sum(m["wire_bytes"] for m in modules.values())
@@ -660,7 +667,33 @@ def summarize_modules(modules: dict, passthrough_bytes: int, checkpoint_bytes: i
             "streamed_mode_note": "dense streamed working storage is reader-specific; routed native WINDOW classes require resident mode and do not materialize expert tiles",
             "by_family": families, "passthrough_bytes": passthrough_bytes,
             "checkpoint_bytes": checkpoint_bytes,
-            **({"shared_alphabet_bytes": sidecar_bytes} if sidecar_bytes else {})}
+            **({"shared_alphabet_bytes": sidecar_bytes} if sidecar_bytes else {}),
+            **({"host_resident_bytes": host_resident_bytes} if host_resident_bytes else {})}
+
+
+#: Safetensors dtype code -> (manifest dtype name, element bytes) of a host-pinned table.
+#: BF16 only: the runtime stages ``params_dtype`` and refuses any other, so the price is the bytes served.
+HOST_PINNED_DTYPES = {"BF16": ("bfloat16", 2)}
+
+
+def host_pinned_record(tensor: str, header: dict, tp_size: int) -> dict:
+    """The manifest record of a host-pinned table from its safetensors header: 0 B of VRAM
+    on each rank, and each rank's ``VocabParallelEmbedding`` cut in mapped pinned host memory."""
+    if header.get("dtype") not in HOST_PINNED_DTYPES or len(header.get("shape", ())) != 2:
+        raise ValueError(f"{tensor}: a host_pinned table is a 2-D {'/'.join(HOST_PINNED_DTYPES)} table, "
+                         f"got {header.get('dtype')} {header.get('shape')}")
+    dtype, element_bytes = HOST_PINNED_DTYPES[header["dtype"]]
+    rows, cols = header["shape"]
+    by_rank = embed_host_resident_bytes(rows, cols, tp_size, elem_bytes=element_bytes)
+    return {"tensor": tensor, "placement": "host_pinned", "dtype": dtype, "rows": rows, "cols": cols,
+            "resident_bytes": 0, "resident_bytes_by_rank": [0] * tp_size,
+            "host_resident_bytes": sum(by_rank), "host_resident_bytes_by_rank": by_rank}
+
+
+def host_bytes_by_rank(pinned: dict, tp_size) -> list[int]:
+    """Each rank's host-pinned bytes, summed over ``host_pinned_modules`` records."""
+    return [sum(record["host_resident_bytes_by_rank"][rank] for record in pinned.values())
+            for rank in range(tp_size or 0)]
 
 
 def _selection(record, target, family=None):
@@ -751,6 +784,12 @@ def _source_planes(consumed, inventory):
 
 
 def _expected_outputs(owned: set[str], modules: dict) -> set[str]:
+    consumed, outputs = _module_io(owned, modules)
+    return (owned - _source_planes(consumed, owned)) | outputs
+
+
+def _module_io(owned: set[str], modules: dict) -> tuple[set[str], set[str]]:
+    """The source tensors the modules consume, and the tensors they write."""
     from .vocab_geometry import EMBEDDING_OWNERS
 
     consumed, outputs = set(), set()
@@ -771,7 +810,7 @@ def _expected_outputs(owned: set[str], modules: dict) -> set[str]:
                 outputs.add(scale)
     if not consumed <= owned:
         raise ValueError(f"module consumes source tensors outside its partition: {sorted(consumed - owned)[:3]}")
-    return (owned - _source_planes(consumed, owned)) | outputs
+    return consumed, outputs
 
 
 def routed_role_wire(stack: str, role, declared: str | None = None) -> str:
@@ -795,7 +834,8 @@ def routed_role_wire(stack: str, role, declared: str | None = None) -> str:
 
 
 def validate_explicit_plan(plan, modules: dict, config_groups: dict, *, source_tensors=None,
-                           partition: tuple[int, int] | None = None) -> None:
+                           partition: tuple[int, int] | None = None, embed_placement=None,
+                           host_pinned_modules=None, ignore=()) -> None:
     """An explicit rung is an obligation, including a whole expert population.
 
     Implicit/default dense planning has no complete plan roster to compare.
@@ -807,10 +847,14 @@ def validate_explicit_plan(plan, modules: dict, config_groups: dict, *, source_t
     the loop below skipped those entries, so a quantized wire emitted for a
     tensor the published plan says was passed through was accepted by this
     gate (#301).  A plan is complete in both directions or it is prose.
+
+    A placement entry is a passthrough that is also written three times: every
+    placement in ``embed_placement`` (the config's map, plan-wide in every
+    part), each owned owner in ``ignore``, and each owned ``host_pinned`` one
+    in ``host_pinned_modules`` with 0 B of VRAM. Omitted inputs are empty, so
+    a plan placement is refused.
     """
-    if plan is None:
-        return
-    if not isinstance(plan, dict):
+    if plan is not None and not isinstance(plan, dict):
         raise ValueError("explicit export plan must be an object")
     # The entry SHAPE is the published schema's one implementation (#691
     # item 3): this gate used to repeat a weaker check ("grid" and "q256"
@@ -820,16 +864,41 @@ def validate_explicit_plan(plan, modules: dict, config_groups: dict, *, source_t
     # sealed historical copy of this file stays importable: an absolute
     # ``tessera.*`` import reads as an escape into the current producer
     # (historical_producer._SealedLoader) and refuses the whole package.
-    from .serving_plan import SCHEMA_KEY, planned_scale_group_k, validate_serving_plan
+    from .serving_plan import (SCHEMA_KEY, is_passthrough_entry, passthrough_placement, planned_scale_group_k,
+                               validate_serving_plan)
     try:
-        validate_serving_plan(plan)
+        validate_serving_plan(plan or {})
     except ValueError as exc:
         raise ValueError(f"explicit export plan {exc}") from exc
+
+    def owned(name):
+        return partition is None or partition_owner(name, partition[1]) == partition[0]
+
+    placed = {name: placement for name, spec in (plan or {}).items() if (placement := passthrough_placement(spec))}
+    if not _same_json(embed_placement or {}, {name.removesuffix(".weight"): p for name, p in placed.items()}):
+        raise ValueError(f"explicit plan placements {placed} differ from embed_placement {embed_placement!r}")
+    pinned = {name.removesuffix(".weight"): name for name, p in placed.items() if p == "host_pinned" and owned(name)}
+    if unignored := sorted(name.removesuffix(".weight") for name in placed
+                           if owned(name) and name.removesuffix(".weight") not in set(ignore)):
+        raise ValueError(f"explicit plan placements {unignored} are not in quantization_config.ignore")
+    host_pinned_modules = host_pinned_modules or {}
+    if host_pinned_modules.keys() != pinned.keys():
+        raise ValueError(f"explicit plan host_pinned owners {sorted(pinned)} differ from "
+                         f"host_pinned_modules {sorted(host_pinned_modules)}")
+    codes = {name: code for code, (name, _size) in HOST_PINNED_DTYPES.items()}
+    for owner, record in host_pinned_modules.items():
+        header = {"dtype": codes.get(record.get("dtype")), "shape": [record.get("rows"), record.get("cols")]}
+        tp = len(record.get("resident_bytes_by_rank", ()))
+        if not _same_json(record, host_pinned_record(pinned[owner], header, tp)):
+            raise ValueError(f"explicit plan host_pinned {owner}: record {record!r} is not 0 B of VRAM and "
+                             "its own per-rank host cut")
+    if plan is None:
+        return
     requested, passthrough = {}, set()
     for name, spec in plan.items():
-        if name == SCHEMA_KEY or (partition is not None and partition_owner(name, partition[1]) != partition[0]):
+        if name == SCHEMA_KEY or not owned(name):
             continue
-        if spec in ("PASSTHROUGH", "BF16"):
+        if is_passthrough_entry(spec):
             passthrough.add(name)
             continue
         requested[name] = spec
@@ -1353,7 +1422,11 @@ def _prove_part_contents(rank, count, path, part, manifest, index, whole, source
         raise ValueError(f"partition {rank}: output shard coverage disagrees with directory")
     if actual != local_map:
         raise ValueError(f"partition {rank}: index disagrees with actual tensor headers")
-    validate_explicit_plan(plan, modules, qconfig["config_groups"], partition=(rank, count))
+    pinned = manifest.get("host_pinned_modules", {})
+    validate_explicit_plan(plan, modules, qconfig["config_groups"], partition=(rank, count),
+                           embed_placement=qconfig.get("embed_placement"), host_pinned_modules=pinned, ignore=ignore)
+    _prove_part_residency(rank, path, manifest, local_map, pinned, options.get("fit_tp_size"),
+                          set(local_map) - _module_io(owned, modules)[1])
     tables = _part_tables(rank, path, manifest, qconfig, local_map)
     for target, source_name in heads.items():
         wire = f"{target}.wire_bytes"
@@ -1378,6 +1451,33 @@ def _prove_part_contents(rank, count, path, part, manifest, index, whole, source
             raise ValueError(f"partition {rank}: {field} disagrees with sealed export identity")
     return owned, local_map, payloads, execution, tables
 
+
+
+def _prove_part_residency(rank, path, manifest, local_map, pinned, tp, passthrough):
+    """The part's passthrough and host-pinned prices are the bytes of the tables it wrote.
+
+    ``passthrough`` names every source-precision tensor the part wrote. A host_pinned
+    record is priced from its table's header; every other one is device-resident and
+    sums to ``totals.passthrough_bytes``, so a table is never charged to both pools.
+    """
+    headers = {}
+    for filename in sorted({local_map[name] for name in passthrough}):
+        headers.update(tensor_header(path / _leaf(filename))[1])
+    for record in pinned.values():
+        tensor = record["tensor"]
+        if not _same_json(record, host_pinned_record(tensor, headers.get(tensor, {}), tp)):
+            raise ValueError(f"partition {rank}: host_pinned {tensor} disagrees with the table it wrote")
+    device = sum(end - begin for name in passthrough - {r["tensor"] for r in pinned.values()}
+                 for begin, end in (headers[name]["data_offsets"],))
+    totals = manifest["totals"]
+    if totals.get("passthrough_bytes") != device:
+        raise ValueError(f"partition {rank}: totals.passthrough_bytes {totals.get('passthrough_bytes')!r} is not "
+                         f"the {device} B of device-resident passthrough tensors it wrote")
+    by_rank = host_bytes_by_rank(pinned, tp)
+    claims = [row.get("host_resident_bytes", 0) for row in (totals.get("per_rank") or {}).get("ranks", ())]
+    if totals.get("host_resident_bytes", 0) != sum(by_rank) or (pinned or any(claims)) and claims != by_rank:
+        raise ValueError(f"partition {rank}: host_resident_bytes {totals.get('host_resident_bytes')} and per_rank "
+                         f"{claims} disagree with its host_pinned tables {by_rank}")
 
 
 def _prove_part_embedding(rank, path, manifest, local_map, schemes, tp, shared_tables):
@@ -1719,8 +1819,10 @@ def merge_serving_parts(paths, out: Path, source: Path, *, move=False,
     passthrough_key = "passthrough_quantization_config"
     first = loaded[0][4]["quantization_config"]
     passthrough = {passthrough_key: first[passthrough_key]} if passthrough_key in first else {}
+    # A placement map is plan-wide: every part carries all of it, and the parts agree.
+    placement = {"embed_placement": first["embed_placement"]} if "embed_placement" in first else {}
     plan_schema = loaded[0][3].get("plan_schema")
-    modules, groups, weight_map, copies, tables = {}, {}, {}, [], {}
+    modules, groups, weight_map, copies, tables, pinned = {}, {}, {}, [], {}, {}
     ignore, covered = set(), set()
     passthrough_bytes = 0
     # Every part's output shards hash ahead on a bounded pool (tessera#499);
@@ -1739,8 +1841,9 @@ def merge_serving_parts(paths, out: Path, source: Path, *, move=False,
                 raise ValueError(f"partition {rank}: source tensor coverage disagrees with ownership")
             covered.update(owned)
             qconfig = config["quantization_config"]
-            if not _same_json({k: qconfig[k] for k in (passthrough_key,) if k in qconfig}, passthrough):
-                raise ValueError(f"partition {rank}: the parts disagree on {passthrough_key}")
+            for key, agreed in ((passthrough_key, passthrough), ("embed_placement", placement)):
+                if not _same_json({k: qconfig[k] for k in (key,) if k in qconfig}, agreed):
+                    raise ValueError(f"partition {rank}: the parts disagree on {key}")
             slicing = {k: qconfig[k] for k in ("schema_minor", "tp_agnostic") if k in qconfig}
             if rank == 0:
                 base_format, base_slicing = qconfig["format"], slicing
@@ -1751,9 +1854,12 @@ def merge_serving_parts(paths, out: Path, source: Path, *, move=False,
                     f"partition {rank}: the parts disagree about what their bytes admit at load "
                     "(schema_minor / tp_agnostic) -- they were written by different exporters, "
                     "and a merged artifact may not declare more than every part of it does")
-            if modules.keys() & manifest["modules"].keys() or groups.keys() & qconfig["config_groups"].keys():
-                raise ValueError("module or config group is claimed by two partitions")
+            part_pinned = manifest.get("host_pinned_modules", {})
+            if (modules.keys() & manifest["modules"].keys() or groups.keys() & qconfig["config_groups"].keys()
+                    or pinned.keys() & part_pinned.keys()):
+                raise ValueError("module, config group or host_pinned table is claimed by two partitions")
             modules.update(manifest["modules"])
+            pinned.update(part_pinned)
             groups.update(qconfig["config_groups"])
             ignore.update(qconfig["ignore"])
             for payload, filename in payloads:
@@ -1767,8 +1873,12 @@ def merge_serving_parts(paths, out: Path, source: Path, *, move=False,
     require_part_runtime_names(source_config, weight_map)
     if ignore & modules.keys():
         raise ValueError("a merged target is also declared ignored")
-    validate_explicit_plan(identity["options"].get("plan"), modules, groups,
-                           source_tensors=expected_source)
+    validate_explicit_plan(identity["options"].get("plan"), modules, groups, source_tensors=expected_source,
+                           embed_placement=placement.get("embed_placement"), host_pinned_modules=pinned,
+                           ignore=ignore)
+    if placement and not groups:
+        raise ValueError("embed_placement needs a Tessera config group, and no part wrote one: "
+                         "TesseraConfig, which serves the placement, reads only config_groups checkpoints")
     config = copy.deepcopy(source_config)
     if research_execution is not None:
         research_execution.config.require_targets(
@@ -1779,7 +1889,8 @@ def merge_serving_parts(paths, out: Path, source: Path, *, move=False,
     if groups or base_slicing.get("schema_minor") not in (SHARED_ALPHABET_SCHEMA_MINOR, SCALE_GRID_SCHEMA_MINOR):
         config["quantization_config"] = {
             "quant_method": checkpoint_quant_method(groups), "format": base_format,
-            **base_slicing, **execution_config, **passthrough, "config_groups": groups, "ignore": sorted(ignore)}
+            **base_slicing, **execution_config, **passthrough, **placement, "config_groups": groups,
+            "ignore": sorted(ignore)}
     elif passthrough:
         config["quantization_config"] = passthrough[passthrough_key]
     manifest = copy.deepcopy(loaded[0][3])
@@ -1813,8 +1924,13 @@ def merge_serving_parts(paths, out: Path, source: Path, *, move=False,
     size = sum(payload.stat().st_size for payload, _ in copies)
     # The merged sidecar is priced from the bytes written below, before anything is published.
     sidecar, shared_record = checkpoint_sidecar(tables)
-    manifest["totals"] = summarize_modules(modules, passthrough_bytes, size + len(sidecar), len(sidecar))
+    host_by_rank = host_bytes_by_rank(pinned, identity["options"].get("fit_tp_size"))
+    manifest["totals"] = summarize_modules(modules, passthrough_bytes, size + len(sidecar), len(sidecar),
+                                           host_resident_bytes=sum(host_by_rank))
     manifest.pop("shared_alphabets", None)
+    manifest.pop("host_pinned_modules", None)
+    if pinned:
+        manifest["host_pinned_modules"] = pinned
     # Each part proved its own embedding module and claims; the merge holds them to one module.
     embedded = [name for name, module in modules.items() if module.get("structure") == "embedding_gather"]
     if len(embedded) > 1:
@@ -1838,7 +1954,8 @@ def merge_serving_parts(paths, out: Path, source: Path, *, move=False,
             tp_size=tp, routed_bytes_by_rank=routed, mtp_duplicate_bytes=duplicate,
             mtp_layers=draft, dense_static_scale_bytes=dense_static_scale_bytes(modules, backend=merge_backend),
             embedding_structure="embedding_gather",
-            embedding_bytes_by_rank=modules[embedded[0]]["resident_bytes_by_rank"] if embedded else ())
+            embedding_bytes_by_rank=modules[embedded[0]]["resident_bytes_by_rank"] if embedded else (),
+            host_resident_bytes_by_rank=host_by_rank)
     # No output directory or loadable config exists until every proof above passes.
     out.mkdir(parents=True)
     transfer = shutil.move if move else shutil.copy2

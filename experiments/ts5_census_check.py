@@ -30,6 +30,7 @@ from tessera.serving.census import STRUCTURE_BY_RECORD_KIND
 from tessera.metadata import fused_module
 from tessera.serving.dense_ownership import partition_members
 from tessera.serving_parts import sha256_file, validate_explicit_plan
+from tessera.serving_plan import is_passthrough_entry
 from tools.tessera_route_census import (
     CHECKPOINT_SIDECAR_NAMES, all_structure_agreement, checkpoint_sidecar_hashes,
     declared_rung, join_records_to_declared, parse_eager_shape, phase_shape_problems)
@@ -67,7 +68,7 @@ def _population(plan, config, manifest, entry):
     _mapping(plan, "plan")
     planned = {}
     for target, spec in plan.items():
-        if spec in ("PASSTHROUGH", "BF16"):
+        if is_passthrough_entry(spec):
             continue
         _require(isinstance(target, str), "plan targets must be names")
         _mapping(spec, f"plan {target}")
