@@ -424,7 +424,7 @@ def test_target_bpw_fits_the_exact_budget(mc, torch):
     assert len(unit) == wire.mcw1_artifact_bytes(24, 2048, 1, k=7, carry_payload_bytes=h.carry_payload_bytes)
     assert h.carry_payload_bytes > 0
     assert [bits(torch, row) for row in mc.decode_mcw1(unit)[:2]] == [ref_row(unit, r) for r in range(2)]
-    with pytest.raises(GrammarError, match="no FP16 row scale fits"):
+    with pytest.raises(GrammarError, match="gives 18432 bytes; a unit of this shape needs at least 22784"):
         mc.encode_mcw1(weight, k=7, target_bpw=3.0)  # the labels alone are 3.5 bpw
     with pytest.raises(GrammarError, match="needs kind 1"):
         mc.encode_mcw1(weight, k=7, kind=0, target_bpw=4.0)

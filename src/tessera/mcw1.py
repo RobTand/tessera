@@ -365,6 +365,9 @@ def _fit(W, rms, kind, header, bands, target_bpw) -> bytes:
         raise GrammarError(f"encode_mcw1: target_bpw is {target_bpw!r}; it must be finite and positive")
     N, D = W.shape
     budget = math.floor(Fraction(target_bpw) * N * D / 8)
+    if header.total_bytes > budget:  # the unit with no carry is the smallest of this shape
+        raise GrammarError(f"encode_mcw1: target_bpw {target_bpw} gives {budget} bytes; a unit of this shape "
+                           f"needs at least {header.total_bytes}")
     seen = {}
 
     def trial(alpha):
