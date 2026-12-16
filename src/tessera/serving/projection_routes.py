@@ -53,12 +53,17 @@ def _selected_config(prefix, config_type):
 
 
 def _selected_embedding_target(prefix, num_embeddings, embedding_dim, org_num_embeddings,
-                               config_type):
+                               config_type, given=None):
+    """The ``(quant_config, prefix)`` an input embedding constructor takes, or ``(None, None)``.
+
+    ``given`` is a Tessera config the constructor already passes with no prefix;
+    it takes the one declared embedding_gather target of its geometry.
+    """
     from vllm.config import get_current_vllm_config_or_none
 
     current = get_current_vllm_config_or_none()
-    quant = getattr(current, "quant_config", None)
-    if not isinstance(quant, config_type):
+    quant = getattr(current, "quant_config", None) if given is None else given
+    if not isinstance(quant, config_type) or given is not None and getattr(current, "quant_config", given) is not given:
         return None, None
     # Never hijack an MTP draft's VocabParallelEmbedding: target sharing owns it.
     if _is_mtp_draft_model_config(current):
@@ -116,13 +121,14 @@ def _install_embedding(config_type: type) -> None:
     def construct(self, *args, **kwargs):
         if not isinstance(self, ParallelLMHead):
             bound = signature.bind(self, *args, **kwargs)
-            if bound.arguments.get("quant_config") is None:
+            given = bound.arguments.get("quant_config")
+            if given is None or isinstance(given, config_type) and not bound.arguments.get("prefix", ""):
                 quant, resolved_prefix = _selected_embedding_target(
                     bound.arguments.get("prefix", ""),
                     bound.arguments.get("num_embeddings"),
                     bound.arguments.get("embedding_dim"),
                     bound.arguments.get("org_num_embeddings"),
-                    config_type,
+                    config_type, given,
                 )
                 if quant is not None:
                     bound.arguments["quant_config"] = quant

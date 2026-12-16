@@ -565,6 +565,20 @@ def test_projection_routes_selectively_injects_vocab_parallel_embedding(monkeypa
     active.quant_config = Config({"language_model.model.layers.0.self_attn.qkv_proj": {"structure": "dense"}})
     assert build_vpe(VocabParallelEmbedding, 96, 64, prefix="").arguments[5] is None
 
+    # 4. tessera#3175: a constructor that passes its Tessera config with prefix="" takes the one
+    # unclaimed embedding_gather target of its geometry, once, and never inside an MTP draft.
+    cfg_given = Config({QWEN4_VLLM_TARGET: scheme})
+    active.quant_config = cfg_given
+    assert build_vpe(VocabParallelEmbedding, 96, 64, quant_config=cfg_given).arguments[5:] == (
+        cfg_given, QWEN4_VLLM_TARGET)
+    assert build_vpe(VocabParallelEmbedding, 96, 64, quant_config=cfg_given).arguments[5:] == (cfg_given, "")
+    other = object()
+    assert build_vpe(VocabParallelEmbedding, 96, 64, quant_config=other).arguments[5:] == (other, "")
+    cfg_draft = Config({QWEN4_VLLM_TARGET: scheme})
+    active.quant_config, active.model_config = cfg_draft, draft_model_cfg
+    assert build_vpe(VocabParallelEmbedding, 96, 64, quant_config=cfg_draft).arguments[5:] == (cfg_draft, "")
+    active.model_config = target_model_cfg
+
 
 @pytest.mark.parametrize(("drop", "suffix", "needle"), [
     (False, ".embed_tokens.weight", None), (True, None, r"embed\.weight to \[\]"),
