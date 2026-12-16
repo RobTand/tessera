@@ -1,0 +1,178 @@
+{
+  "model": "Qwen/Qwen4-35B-A3B",
+  "model_revision": "c06f0c19d9411aba77f8d5948f69ae825c7161cb",
+  "kernel_build": "legacy-toolchain/0.1.dev1+gdae9b505a/2.14.0+cu130",
+  "tp_size": 1,
+  "ep": false,
+  "residency": "resident",
+  "execution_mode": "eager",
+  "graph_mode": "none",
+  "runtime_image": "192.168.1.107:5000/prismaquant/spark-vllm-nccl230@sha256:593d0337c08e3e02af8967725bef192ce3da29e97a4f62eaddb4ce9625d370bc",
+  "tessera_commit": "83b282dd4abbee2d92c022da5710ad2b4ea6e727",
+  "tessera": "1.89.0",
+  "serving_source_sha256": "ac6ff3138cffc839b9d0bb9285869ec139949bd057cf369c8b34f093065f7d36",
+  "notes": {
+    "producer": "The unpatched vLLM stock serving image 593d0337 contains tessera-quant 1.89.0 built from 83b282dd4abbee2d92c022da5710ad2b4ea6e727. It ran both export and serving for these census arms. The partition runtime target was the previously attested v89 image 008bfe7b. bf16-ladder partition 7/8 (bf-7, which includes q256=1152 at rate set {4, 5}) ran with TESSERA_WINDOW_RATE_STREAMS=0 and TESSERA_WINDOW_GRAPH=0 (byte-identical measurement controls, outside export_identity) after two earlier default-flag attempts stalled at low power; all other export partitions and all serving jobs used default flags.",
+    "menu": "Minimal v91 staging RC census scoped to the pruned Qwen4-35B-A3B menu: BF16_K1 CHANNEL dense and routed_moe (full v89 bf16-ladder + bf16-lm-head at q256=1024) and E4M3_K1 dense (T1 fp8_per_token_dynamic and T2 e4m3_per_row_unfloored_t2, q256 256..2048 by 128 plus 1088, including 4 live E4M3 MX scale_group_k=128/256 dense probes on linear_attn.out_proj). E2M1_K2 and E4M3_K1 routed_moe are omitted for this staging RC. TESSERA_MCW1 has no lane_eligibility cell and is declared in native_extensions (tessera_mcw1_gather_).",
+    "wire": "The exporter wrote Wire v2 (minor 9) for the default Gaussian window source and stored each distinct shared alphabet once in tessera_shared_alphabets.safetensors (1 table / 32,904 bytes for BF16 arms; 3 tables / 49,544 bytes for e4m3-dense-ladder). The serving job verified the sidecar and manifest digests before and after inference.",
+    "head": "For the untied BF16 ParallelLMHead arm (q256=1024), the exporter used an identity Hessian with LDLQ block size 32 while other weights stayed at source precision. The serve checks M1 decode and M4 batch dispatch and residency.",
+    "construction": "Both body (Qwen4MoeForConditionalGeneration) and draft (Qwen4ExpMTP) censuses ran in image 593d0337 using tools/tessera_construction_census.py and tools/projection_construction.py from 83b282dd4abb. vLLM is 0.1.dev1+gdae9b505a (unpatched). All offered and never-offered module entries match v89.",
+    "contract": "Published under frozen contract_version 89 and tessera-quant 1.89.0 for the staging RC. All 98 prior cells remain unchanged. Cells attest eager route_only execution only; no served KL against a BF16 teacher or compiled cell is claimed."
+  },
+  "construction_censuses": [
+    {
+      "file": "qwen4-35b-a3b-593d0337.json",
+      "architecture": "Qwen4MoeForConditionalGeneration",
+      "host": "sparky",
+      "flux_job": "f8jemvXeqcB",
+      "sha256": "0da0242e14ab3d335e97573db7daea3372908f3e85a7acbfec460e033c0a9e8e"
+    },
+    {
+      "file": "qwen4-35b-a3b-mtp-593d0337.json",
+      "architecture": "Qwen4ExpMTP",
+      "host": "sparky",
+      "flux_job": "f8jemvXeqcB",
+      "sha256": "761cf7be32251719477ad38e376528783af3f2187793698fae7e533d63086ea9"
+    }
+  ],
+  "ladder_arms": [
+    {
+      "arm": "bf16-ladder",
+      "host": "sparky",
+      "flux_job": "f8k9JW2t4F1",
+      "exports": [
+        {
+          "partition": "0/8",
+          "host": "sparky",
+          "flux_job": "f8jm1Y7xZAX"
+        },
+        {
+          "partition": "1/8",
+          "host": "sparky",
+          "flux_job": "f8jorAWB1bD"
+        },
+        {
+          "partition": "2/8",
+          "host": "sparky",
+          "flux_job": "f8jr35PfADu"
+        },
+        {
+          "partition": "3/8",
+          "host": "sparky",
+          "flux_job": "f8jsraPgvF9"
+        },
+        {
+          "partition": "4/8",
+          "host": "sparky",
+          "flux_job": "f8juRZHGd83"
+        },
+        {
+          "partition": "5/8",
+          "host": "sparky",
+          "flux_job": "f8jvsM1iQuM"
+        },
+        {
+          "partition": "6/8",
+          "host": "sparky",
+          "flux_job": "f8jxFJphi2s"
+        },
+        {
+          "partition": "7/8",
+          "host": "sparky",
+          "flux_job": "f8k7stw527Z"
+        }
+      ],
+      "merge": {
+        "host": "sparky",
+        "flux_job": "f8k9DSYJEXh"
+      },
+      "plan_sha256": "6fcd4a003a652b2cd740d4164d3c9ef8c965d56c66e82c363b0c931404266d40",
+      "wire": {
+        "schema_minor": 9,
+        "file": "tessera_shared_alphabets.safetensors",
+        "sha256": "e395a38b354e39a8c1b181d3c4fdacf740680254f57965b183bd26142cb0534f",
+        "table_count": 1,
+        "bytes": 32904,
+        "manifest_sha256": "f88ecb3f0af08c81385ea5ab86a277f4e8bdf25a402e8ca3d72917e2a4c923ac"
+      },
+      "sha256": {
+        "census-trace.json": "811a85d404cbf2e8901ba9787ade65fd7a35bcb1beae814c1976852702dfbbb0",
+        "census.json": "c10a4345e06acf56881606658f1d32306de39abc4a2cff80c425a99773966c96",
+        "config.json": "bad096d5c57c8dd256e456d30ce1418ec95704aca078c56a0d522692508afe40"
+      }
+    },
+    {
+      "arm": "e4m3-dense-ladder",
+      "host": "sparky",
+      "flux_job": "f8jiUCVzL3R",
+      "exports": [
+        {
+          "partition": "0/2",
+          "host": "sparky",
+          "flux_job": "f8jhVPZzVwm"
+        },
+        {
+          "partition": "1/2",
+          "host": "sparky",
+          "flux_job": "f8ji7TBhFgK"
+        }
+      ],
+      "merge": {
+        "host": "sparky",
+        "flux_job": "f8jiSZ1CbD9"
+      },
+      "plan_sha256": "900bb04c84deb87c064b1d913d6aed7717f768278e4bd397cfce1d9a6d427e0f",
+      "wire": {
+        "schema_minor": 9,
+        "file": "tessera_shared_alphabets.safetensors",
+        "sha256": "13458ac6cc9ad10ddb41b8bc9605d354ec45db851b4552acd0fdde47e24f4adb",
+        "table_count": 3,
+        "bytes": 49544,
+        "manifest_sha256": "a415b6619f86ae2b5a4c089b4cec44e3cfd06907c9969ee442dff03e1b1ecb1b"
+      },
+      "sha256": {
+        "census-trace.json": "cdbb152b6bf003a1fce3953dd5b1a9ea3a1b12a065e7e9099f62faecc80a1a82",
+        "census.json": "230a6236870b88cb38530e2d046e59e27e1dbeddd44443da60d16df61be84db2",
+        "config.json": "58241767fcbc822e4b309d7d6fa92bb502df2d6cd680fbd1b10530d2e2c08d7d"
+      }
+    }
+  ],
+  "lm_head_arms": [
+    {
+      "arm": "bf16-lm-head",
+      "host": "sparklina",
+      "flux_job": "f8juu4XRqSP",
+      "exports": [
+        {
+          "partition": "0/2",
+          "host": "sparklina",
+          "flux_job": "f8jssp6EBiP"
+        },
+        {
+          "partition": "1/2",
+          "host": "sparklina",
+          "flux_job": "f8juHeWYsF5"
+        }
+      ],
+      "merge": {
+        "host": "sparklina",
+        "flux_job": "f8jusYX2UB9"
+      },
+      "plan_sha256": "526220a8bdb21be67e4b07ea28c8018531834ee001be004e630b3411e2229943",
+      "wire": {
+        "schema_minor": 9,
+        "file": "tessera_shared_alphabets.safetensors",
+        "sha256": "e395a38b354e39a8c1b181d3c4fdacf740680254f57965b183bd26142cb0534f",
+        "table_count": 1,
+        "bytes": 32904,
+        "manifest_sha256": "e4ca0d0959e6b76dc98be2f4c558b686ce49953f9f44d89ce095fc31f28f732b"
+      },
+      "sha256": {
+        "config.json": "0e4181aeb1c3054c5380232602802516bd0579f879d868f62246a4dcedb0657f",
+        "lm_head_receipt.json": "9100d114a9f53c72cdcec15a65015f0b29004d0b4273795357047fe06ab69923",
+        "route-batch.json": "530bec57ea12340e49fe5553691b586d1265d4b8ecc96bed01bb6980635f060f",
+        "route-decode.json": "f4eb05bb2a5f01586189208184bfc206e425cd09a9f06abed97093bb8fa3d8f9"
+      }
+    }
+  ]
+}

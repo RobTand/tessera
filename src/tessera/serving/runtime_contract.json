@@ -11877,6 +11877,1242 @@
     ]
    },
    {
+    "id": "tessera_bf16_k1_dense_sm121_batch_resident_runtime_442e9ef8b76235e7b16003ce3afcd1cc6ee84fdc0e708925155c0357c34cc171",
+    "runtime": {
+     "image": "192.168.1.107:5000/prismaquant/spark-vllm-nccl230@sha256:593d0337c08e3e02af8967725bef192ce3da29e97a4f62eaddb4ce9625d370bc",
+     "execution_modes": [
+      "eager"
+     ],
+     "vllm": "0.1.dev1+gdae9b505a",
+     "torch": "2.14.0+cu130",
+     "kernel_build": "legacy-toolchain/0.1.dev1+gdae9b505a/2.14.0+cu130",
+     "tessera_commit": "83b282dd4abbee2d92c022da5710ad2b4ea6e727",
+     "serving_source_sha256": "ac6ff3138cffc839b9d0bb9285869ec139949bd057cf369c8b34f093065f7d36",
+     "graph_mode": "none",
+     "exact_image_only": true,
+     "must_understand": [
+      "exact_image_only"
+     ]
+    },
+    "platform": "sm_121",
+    "family": "TESSERA_BF16_K1",
+    "structure": "dense",
+    "regime": "batch",
+    "rungs_q256": [
+     256,
+     384,
+     512,
+     640,
+     768,
+     896,
+     1024,
+     1152,
+     1280,
+     1408,
+     1536,
+     1664,
+     1792,
+     1920,
+     2048,
+     2176,
+     2304,
+     2432,
+     2560,
+     2688,
+     2816,
+     2944,
+     3072,
+     3200,
+     3328,
+     3456,
+     3584
+    ],
+    "activation_contract": "bf16_unquantized",
+    "executes": [
+     {
+      "symbol": "tessera::fused_window_dense",
+      "decoder": "native_fused_window_dense_bf16",
+      "rungs_q256": [
+       256,
+       384,
+       512,
+       640,
+       768,
+       896,
+       1024,
+       1152,
+       1280,
+       1408,
+       1536,
+       1664,
+       1792,
+       1920,
+       2048,
+       2176,
+       2304,
+       2432,
+       2560,
+       2688,
+       2816,
+       2944,
+       3072,
+       3200,
+       3328,
+       3456,
+       3584
+      ]
+     }
+    ],
+    "route_status": "backed_with_serve_flag",
+    "qualification": "device_qualified",
+    "requires_plugin": "tessera",
+    "requires_serve_flags": [
+     "TESSERA_SERVE_MODE=resident"
+    ],
+    "predicates": [],
+    "evidence": {
+     "artifact": null,
+     "grade": "route_only",
+     "kl": [],
+     "smoke": {
+      "status": "not_recorded",
+      "receipt": null,
+      "attribution": "unattributed",
+      "control": null,
+      "record": null
+     }
+    },
+    "run_tables": [
+     [
+      1
+     ],
+     [
+      1,
+      2
+     ],
+     [
+      2
+     ],
+     [
+      2,
+      3
+     ],
+     [
+      3
+     ],
+     [
+      3,
+      4
+     ],
+     [
+      4
+     ],
+     [
+      4,
+      5
+     ],
+     [
+      5
+     ],
+     [
+      5,
+      6
+     ],
+     [
+      6
+     ],
+     [
+      6,
+      7
+     ],
+     [
+      7
+     ],
+     [
+      7,
+      8
+     ],
+     [
+      8
+     ],
+     [
+      8,
+      9
+     ],
+     [
+      9
+     ],
+     [
+      9,
+      10
+     ],
+     [
+      10
+     ],
+     [
+      10,
+      11
+     ],
+     [
+      11
+     ],
+     [
+      11,
+      12
+     ],
+     [
+      12
+     ],
+     [
+      12,
+      13
+     ],
+     [
+      13
+     ],
+     [
+      13,
+      14
+     ],
+     [
+      14
+     ]
+    ]
+   },
+   {
+    "id": "tessera_bf16_k1_dense_sm121_decode_resident_runtime_442e9ef8b76235e7b16003ce3afcd1cc6ee84fdc0e708925155c0357c34cc171",
+    "runtime": {
+     "image": "192.168.1.107:5000/prismaquant/spark-vllm-nccl230@sha256:593d0337c08e3e02af8967725bef192ce3da29e97a4f62eaddb4ce9625d370bc",
+     "execution_modes": [
+      "eager"
+     ],
+     "vllm": "0.1.dev1+gdae9b505a",
+     "torch": "2.14.0+cu130",
+     "kernel_build": "legacy-toolchain/0.1.dev1+gdae9b505a/2.14.0+cu130",
+     "tessera_commit": "83b282dd4abbee2d92c022da5710ad2b4ea6e727",
+     "serving_source_sha256": "ac6ff3138cffc839b9d0bb9285869ec139949bd057cf369c8b34f093065f7d36",
+     "graph_mode": "none",
+     "exact_image_only": true,
+     "must_understand": [
+      "exact_image_only"
+     ]
+    },
+    "platform": "sm_121",
+    "family": "TESSERA_BF16_K1",
+    "structure": "dense",
+    "regime": "decode",
+    "rungs_q256": [
+     256,
+     384,
+     512,
+     640,
+     768,
+     896,
+     1024,
+     1152,
+     1280,
+     1408,
+     1536,
+     1664,
+     1792,
+     1920,
+     2048,
+     2176,
+     2304,
+     2432,
+     2560,
+     2688,
+     2816,
+     2944,
+     3072,
+     3200,
+     3328,
+     3456,
+     3584
+    ],
+    "activation_contract": "bf16_unquantized",
+    "executes": [
+     {
+      "symbol": "tessera::fused_window_dense",
+      "decoder": "native_fused_window_dense_bf16",
+      "rungs_q256": [
+       256,
+       384,
+       512,
+       640,
+       768,
+       896,
+       1024,
+       1152,
+       1280,
+       1408,
+       1536,
+       1664,
+       1792,
+       1920,
+       2048,
+       2176,
+       2304,
+       2432,
+       2560,
+       2688,
+       2816,
+       2944,
+       3072,
+       3200,
+       3328,
+       3456,
+       3584
+      ]
+     }
+    ],
+    "route_status": "backed_with_serve_flag",
+    "qualification": "device_qualified",
+    "requires_plugin": "tessera",
+    "requires_serve_flags": [
+     "TESSERA_SERVE_MODE=resident"
+    ],
+    "predicates": [],
+    "evidence": {
+     "artifact": null,
+     "grade": "route_only",
+     "kl": [],
+     "smoke": {
+      "status": "not_recorded",
+      "receipt": null,
+      "attribution": "unattributed",
+      "control": null,
+      "record": null
+     }
+    },
+    "run_tables": [
+     [
+      1
+     ],
+     [
+      1,
+      2
+     ],
+     [
+      2
+     ],
+     [
+      2,
+      3
+     ],
+     [
+      3
+     ],
+     [
+      3,
+      4
+     ],
+     [
+      4
+     ],
+     [
+      4,
+      5
+     ],
+     [
+      5
+     ],
+     [
+      5,
+      6
+     ],
+     [
+      6
+     ],
+     [
+      6,
+      7
+     ],
+     [
+      7
+     ],
+     [
+      7,
+      8
+     ],
+     [
+      8
+     ],
+     [
+      8,
+      9
+     ],
+     [
+      9
+     ],
+     [
+      9,
+      10
+     ],
+     [
+      10
+     ],
+     [
+      10,
+      11
+     ],
+     [
+      11
+     ],
+     [
+      11,
+      12
+     ],
+     [
+      12
+     ],
+     [
+      12,
+      13
+     ],
+     [
+      13
+     ],
+     [
+      13,
+      14
+     ],
+     [
+      14
+     ]
+    ]
+   },
+   {
+    "id": "tessera_bf16_k1_routed_moe_sm121_batch_resident_runtime_442e9ef8b76235e7b16003ce3afcd1cc6ee84fdc0e708925155c0357c34cc171",
+    "runtime": {
+     "image": "192.168.1.107:5000/prismaquant/spark-vllm-nccl230@sha256:593d0337c08e3e02af8967725bef192ce3da29e97a4f62eaddb4ce9625d370bc",
+     "execution_modes": [
+      "eager"
+     ],
+     "vllm": "0.1.dev1+gdae9b505a",
+     "torch": "2.14.0+cu130",
+     "kernel_build": "legacy-toolchain/0.1.dev1+gdae9b505a/2.14.0+cu130",
+     "tessera_commit": "83b282dd4abbee2d92c022da5710ad2b4ea6e727",
+     "serving_source_sha256": "ac6ff3138cffc839b9d0bb9285869ec139949bd057cf369c8b34f093065f7d36",
+     "graph_mode": "none",
+     "exact_image_only": true,
+     "must_understand": [
+      "exact_image_only"
+     ]
+    },
+    "platform": "sm_121",
+    "family": "TESSERA_BF16_K1",
+    "structure": "routed_moe",
+    "regime": "batch",
+    "rungs_q256": [
+     256,
+     384,
+     512,
+     640,
+     768,
+     896,
+     1024,
+     1152,
+     1280,
+     1408,
+     1536,
+     1664,
+     1792,
+     1920,
+     2048
+    ],
+    "activation_contract": "bf16_unquantized",
+    "executes": [
+     {
+      "symbol": "tessera.routed_fused.FusedRoutedWindowMoE.__call__",
+      "decoder": "native_routed_window_classes_bf16",
+      "rungs_q256": [
+       256,
+       384,
+       512,
+       640,
+       768,
+       896,
+       1024,
+       1152,
+       1280,
+       1408,
+       1536,
+       1664,
+       1792,
+       1920,
+       2048
+      ]
+     }
+    ],
+    "route_status": "backed_with_serve_flag",
+    "qualification": "device_qualified",
+    "requires_plugin": "tessera",
+    "requires_serve_flags": [
+     "TESSERA_SERVE_MODE=resident"
+    ],
+    "predicates": [],
+    "evidence": {
+     "artifact": null,
+     "grade": "route_only",
+     "kl": [],
+     "smoke": {
+      "status": "not_recorded",
+      "receipt": null,
+      "attribution": "unattributed",
+      "control": null,
+      "record": null
+     }
+    },
+    "run_tables": [
+     [
+      1
+     ],
+     [
+      1,
+      2
+     ],
+     [
+      2
+     ],
+     [
+      2,
+      3
+     ],
+     [
+      3
+     ],
+     [
+      3,
+      4
+     ],
+     [
+      4
+     ],
+     [
+      4,
+      5
+     ],
+     [
+      5
+     ],
+     [
+      5,
+      6
+     ],
+     [
+      6
+     ],
+     [
+      6,
+      7
+     ],
+     [
+      7
+     ],
+     [
+      7,
+      8
+     ],
+     [
+      8
+     ]
+    ]
+   },
+   {
+    "id": "tessera_bf16_k1_routed_moe_sm121_decode_resident_runtime_442e9ef8b76235e7b16003ce3afcd1cc6ee84fdc0e708925155c0357c34cc171",
+    "runtime": {
+     "image": "192.168.1.107:5000/prismaquant/spark-vllm-nccl230@sha256:593d0337c08e3e02af8967725bef192ce3da29e97a4f62eaddb4ce9625d370bc",
+     "execution_modes": [
+      "eager"
+     ],
+     "vllm": "0.1.dev1+gdae9b505a",
+     "torch": "2.14.0+cu130",
+     "kernel_build": "legacy-toolchain/0.1.dev1+gdae9b505a/2.14.0+cu130",
+     "tessera_commit": "83b282dd4abbee2d92c022da5710ad2b4ea6e727",
+     "serving_source_sha256": "ac6ff3138cffc839b9d0bb9285869ec139949bd057cf369c8b34f093065f7d36",
+     "graph_mode": "none",
+     "exact_image_only": true,
+     "must_understand": [
+      "exact_image_only"
+     ]
+    },
+    "platform": "sm_121",
+    "family": "TESSERA_BF16_K1",
+    "structure": "routed_moe",
+    "regime": "decode",
+    "rungs_q256": [
+     256,
+     384,
+     512,
+     640,
+     768,
+     896,
+     1024,
+     1152,
+     1280,
+     1408,
+     1536,
+     1664,
+     1792,
+     1920,
+     2048
+    ],
+    "activation_contract": "bf16_unquantized",
+    "executes": [
+     {
+      "symbol": "tessera.routed_fused.FusedRoutedWindowMoE.__call__",
+      "decoder": "native_routed_window_classes_bf16",
+      "rungs_q256": [
+       256,
+       384,
+       512,
+       640,
+       768,
+       896,
+       1024,
+       1152,
+       1280,
+       1408,
+       1536,
+       1664,
+       1792,
+       1920,
+       2048
+      ]
+     }
+    ],
+    "route_status": "backed_with_serve_flag",
+    "qualification": "device_qualified",
+    "requires_plugin": "tessera",
+    "requires_serve_flags": [
+     "TESSERA_SERVE_MODE=resident"
+    ],
+    "predicates": [],
+    "evidence": {
+     "artifact": null,
+     "grade": "route_only",
+     "kl": [],
+     "smoke": {
+      "status": "not_recorded",
+      "receipt": null,
+      "attribution": "unattributed",
+      "control": null,
+      "record": null
+     }
+    },
+    "run_tables": [
+     [
+      1
+     ],
+     [
+      1,
+      2
+     ],
+     [
+      2
+     ],
+     [
+      2,
+      3
+     ],
+     [
+      3
+     ],
+     [
+      3,
+      4
+     ],
+     [
+      4
+     ],
+     [
+      4,
+      5
+     ],
+     [
+      5
+     ],
+     [
+      5,
+      6
+     ],
+     [
+      6
+     ],
+     [
+      6,
+      7
+     ],
+     [
+      7
+     ],
+     [
+      7,
+      8
+     ],
+     [
+      8
+     ]
+    ]
+   },
+   {
+    "id": "tessera_e4m3_k1_dense_sm121_batch_resident_runtime_442e9ef8b76235e7b16003ce3afcd1cc6ee84fdc0e708925155c0357c34cc171",
+    "runtime": {
+     "image": "192.168.1.107:5000/prismaquant/spark-vllm-nccl230@sha256:593d0337c08e3e02af8967725bef192ce3da29e97a4f62eaddb4ce9625d370bc",
+     "execution_modes": [
+      "eager"
+     ],
+     "vllm": "0.1.dev1+gdae9b505a",
+     "torch": "2.14.0+cu130",
+     "kernel_build": "legacy-toolchain/0.1.dev1+gdae9b505a/2.14.0+cu130",
+     "tessera_commit": "83b282dd4abbee2d92c022da5710ad2b4ea6e727",
+     "serving_source_sha256": "ac6ff3138cffc839b9d0bb9285869ec139949bd057cf369c8b34f093065f7d36",
+     "graph_mode": "none",
+     "exact_image_only": true,
+     "must_understand": [
+      "exact_image_only"
+     ]
+    },
+    "platform": "sm_121",
+    "family": "TESSERA_E4M3_K1",
+    "structure": "dense",
+    "regime": "batch",
+    "rungs_q256": [
+     256,
+     384,
+     512,
+     640,
+     768,
+     896,
+     1024,
+     1088,
+     1152,
+     1280,
+     1408,
+     1536,
+     1664,
+     1792,
+     1920,
+     2048
+    ],
+    "activation_contract": "fp8_per_token_dynamic",
+    "executes": [
+     {
+      "symbol": "tessera::fused_window_dense",
+      "decoder": "native_fused_window_dense_e4m3mma",
+      "rungs_q256": [
+       256,
+       384,
+       512,
+       640,
+       768,
+       896,
+       1024,
+       1088,
+       1152,
+       1280,
+       1408,
+       1536,
+       1664,
+       1792,
+       1920,
+       2048
+      ]
+     }
+    ],
+    "route_status": "backed_with_serve_flag",
+    "qualification": "device_qualified",
+    "requires_plugin": "tessera",
+    "requires_serve_flags": [
+     "TESSERA_SERVE_MODE=resident"
+    ],
+    "predicates": [],
+    "evidence": {
+     "artifact": null,
+     "grade": "route_only",
+     "kl": [],
+     "smoke": {
+      "status": "not_recorded",
+      "receipt": null,
+      "attribution": "unattributed",
+      "control": null,
+      "record": null
+     }
+    },
+    "run_tables": [
+     [
+      1
+     ],
+     [
+      1,
+      2
+     ],
+     [
+      2
+     ],
+     [
+      2,
+      3
+     ],
+     [
+      3
+     ],
+     [
+      3,
+      4
+     ],
+     [
+      4
+     ],
+     [
+      4,
+      5
+     ],
+     [
+      5
+     ],
+     [
+      5,
+      6
+     ],
+     [
+      6
+     ],
+     [
+      6,
+      7
+     ],
+     [
+      7
+     ],
+     [
+      7,
+      8
+     ],
+     [
+      8
+     ]
+    ]
+   },
+   {
+    "id": "tessera_e4m3_k1_dense_sm121_decode_resident_runtime_442e9ef8b76235e7b16003ce3afcd1cc6ee84fdc0e708925155c0357c34cc171",
+    "runtime": {
+     "image": "192.168.1.107:5000/prismaquant/spark-vllm-nccl230@sha256:593d0337c08e3e02af8967725bef192ce3da29e97a4f62eaddb4ce9625d370bc",
+     "execution_modes": [
+      "eager"
+     ],
+     "vllm": "0.1.dev1+gdae9b505a",
+     "torch": "2.14.0+cu130",
+     "kernel_build": "legacy-toolchain/0.1.dev1+gdae9b505a/2.14.0+cu130",
+     "tessera_commit": "83b282dd4abbee2d92c022da5710ad2b4ea6e727",
+     "serving_source_sha256": "ac6ff3138cffc839b9d0bb9285869ec139949bd057cf369c8b34f093065f7d36",
+     "graph_mode": "none",
+     "exact_image_only": true,
+     "must_understand": [
+      "exact_image_only"
+     ]
+    },
+    "platform": "sm_121",
+    "family": "TESSERA_E4M3_K1",
+    "structure": "dense",
+    "regime": "decode",
+    "rungs_q256": [
+     256,
+     384,
+     512,
+     640,
+     768,
+     896,
+     1024,
+     1088,
+     1152,
+     1280,
+     1408,
+     1536,
+     1664,
+     1792,
+     1920,
+     2048
+    ],
+    "activation_contract": "fp8_per_token_dynamic",
+    "executes": [
+     {
+      "symbol": "tessera::fused_window_dense",
+      "decoder": "native_fused_window_dense_e4m3mma",
+      "rungs_q256": [
+       256,
+       384,
+       512,
+       640,
+       768,
+       896,
+       1024,
+       1088,
+       1152,
+       1280,
+       1408,
+       1536,
+       1664,
+       1792,
+       1920,
+       2048
+      ]
+     }
+    ],
+    "route_status": "backed_with_serve_flag",
+    "qualification": "device_qualified",
+    "requires_plugin": "tessera",
+    "requires_serve_flags": [
+     "TESSERA_SERVE_MODE=resident"
+    ],
+    "predicates": [],
+    "evidence": {
+     "artifact": null,
+     "grade": "route_only",
+     "kl": [],
+     "smoke": {
+      "status": "not_recorded",
+      "receipt": null,
+      "attribution": "unattributed",
+      "control": null,
+      "record": null
+     }
+    },
+    "run_tables": [
+     [
+      1
+     ],
+     [
+      1,
+      2
+     ],
+     [
+      2
+     ],
+     [
+      2,
+      3
+     ],
+     [
+      3
+     ],
+     [
+      3,
+      4
+     ],
+     [
+      4
+     ],
+     [
+      4,
+      5
+     ],
+     [
+      5
+     ],
+     [
+      5,
+      6
+     ],
+     [
+      6
+     ],
+     [
+      6,
+      7
+     ],
+     [
+      7
+     ],
+     [
+      7,
+      8
+     ],
+     [
+      8
+     ]
+    ]
+   },
+   {
+    "id": "tessera_e4m3_k1_dense_sm121_batch_resident_e4m3_per_row_unfloored_t2_runtime_442e9ef8b76235e7b16003ce3afcd1cc6ee84fdc0e708925155c0357c34cc171",
+    "runtime": {
+     "image": "192.168.1.107:5000/prismaquant/spark-vllm-nccl230@sha256:593d0337c08e3e02af8967725bef192ce3da29e97a4f62eaddb4ce9625d370bc",
+     "execution_modes": [
+      "eager"
+     ],
+     "vllm": "0.1.dev1+gdae9b505a",
+     "torch": "2.14.0+cu130",
+     "kernel_build": "legacy-toolchain/0.1.dev1+gdae9b505a/2.14.0+cu130",
+     "tessera_commit": "83b282dd4abbee2d92c022da5710ad2b4ea6e727",
+     "serving_source_sha256": "ac6ff3138cffc839b9d0bb9285869ec139949bd057cf369c8b34f093065f7d36",
+     "graph_mode": "none",
+     "exact_image_only": true,
+     "must_understand": [
+      "exact_image_only"
+     ]
+    },
+    "platform": "sm_121",
+    "family": "TESSERA_E4M3_K1",
+    "structure": "dense",
+    "regime": "batch",
+    "rungs_q256": [
+     256,
+     384,
+     512,
+     640,
+     768,
+     896,
+     1024,
+     1088,
+     1152,
+     1280,
+     1408,
+     1536,
+     1664,
+     1792,
+     1920,
+     2048
+    ],
+    "activation_contract": "e4m3_per_row_unfloored_t2",
+    "executes": [
+     {
+      "symbol": "tessera::fused_window_dense_t2",
+      "decoder": "native_fused_window_dense_e4m3mma_t2",
+      "rungs_q256": [
+       256,
+       384,
+       512,
+       640,
+       768,
+       896,
+       1024,
+       1088,
+       1152,
+       1280,
+       1408,
+       1536,
+       1664,
+       1792,
+       1920,
+       2048
+      ]
+     }
+    ],
+    "route_status": "backed_with_serve_flag",
+    "qualification": "device_qualified",
+    "requires_plugin": "tessera",
+    "requires_serve_flags": [
+     "TESSERA_SERVE_MODE=resident"
+    ],
+    "predicates": [],
+    "evidence": {
+     "artifact": null,
+     "grade": "route_only",
+     "kl": [],
+     "smoke": {
+      "status": "not_recorded",
+      "receipt": null,
+      "attribution": "unattributed",
+      "control": null,
+      "record": null
+     }
+    },
+    "run_tables": [
+     [
+      1
+     ],
+     [
+      1,
+      2
+     ],
+     [
+      2
+     ],
+     [
+      2,
+      3
+     ],
+     [
+      3
+     ],
+     [
+      3,
+      4
+     ],
+     [
+      4
+     ],
+     [
+      4,
+      5
+     ],
+     [
+      5
+     ],
+     [
+      5,
+      6
+     ],
+     [
+      6
+     ],
+     [
+      6,
+      7
+     ],
+     [
+      7
+     ],
+     [
+      7,
+      8
+     ],
+     [
+      8
+     ]
+    ]
+   },
+   {
+    "id": "tessera_e4m3_k1_dense_sm121_decode_resident_e4m3_per_row_unfloored_t2_runtime_442e9ef8b76235e7b16003ce3afcd1cc6ee84fdc0e708925155c0357c34cc171",
+    "runtime": {
+     "image": "192.168.1.107:5000/prismaquant/spark-vllm-nccl230@sha256:593d0337c08e3e02af8967725bef192ce3da29e97a4f62eaddb4ce9625d370bc",
+     "execution_modes": [
+      "eager"
+     ],
+     "vllm": "0.1.dev1+gdae9b505a",
+     "torch": "2.14.0+cu130",
+     "kernel_build": "legacy-toolchain/0.1.dev1+gdae9b505a/2.14.0+cu130",
+     "tessera_commit": "83b282dd4abbee2d92c022da5710ad2b4ea6e727",
+     "serving_source_sha256": "ac6ff3138cffc839b9d0bb9285869ec139949bd057cf369c8b34f093065f7d36",
+     "graph_mode": "none",
+     "exact_image_only": true,
+     "must_understand": [
+      "exact_image_only"
+     ]
+    },
+    "platform": "sm_121",
+    "family": "TESSERA_E4M3_K1",
+    "structure": "dense",
+    "regime": "decode",
+    "rungs_q256": [
+     256,
+     384,
+     512,
+     640,
+     768,
+     896,
+     1024,
+     1088,
+     1152,
+     1280,
+     1408,
+     1536,
+     1664,
+     1792,
+     1920,
+     2048
+    ],
+    "activation_contract": "e4m3_per_row_unfloored_t2",
+    "executes": [
+     {
+      "symbol": "tessera::fused_window_dense_t2",
+      "decoder": "native_fused_window_dense_e4m3mma_t2",
+      "rungs_q256": [
+       256,
+       384,
+       512,
+       640,
+       768,
+       896,
+       1024,
+       1088,
+       1152,
+       1280,
+       1408,
+       1536,
+       1664,
+       1792,
+       1920,
+       2048
+      ]
+     }
+    ],
+    "route_status": "backed_with_serve_flag",
+    "qualification": "device_qualified",
+    "requires_plugin": "tessera",
+    "requires_serve_flags": [
+     "TESSERA_SERVE_MODE=resident"
+    ],
+    "predicates": [],
+    "evidence": {
+     "artifact": null,
+     "grade": "route_only",
+     "kl": [],
+     "smoke": {
+      "status": "not_recorded",
+      "receipt": null,
+      "attribution": "unattributed",
+      "control": null,
+      "record": null
+     }
+    },
+    "run_tables": [
+     [
+      1
+     ],
+     [
+      1,
+      2
+     ],
+     [
+      2
+     ],
+     [
+      2,
+      3
+     ],
+     [
+      3
+     ],
+     [
+      3,
+      4
+     ],
+     [
+      4
+     ],
+     [
+      4,
+      5
+     ],
+     [
+      5
+     ],
+     [
+      5,
+      6
+     ],
+     [
+      6
+     ],
+     [
+      6,
+      7
+     ],
+     [
+      7
+     ],
+     [
+      7,
+      8
+     ],
+     [
+      8
+     ]
+    ]
+   },
+   {
     "id": "tessera_bf16_k1_dense_gfx1201_decode_resident",
     "runtime": {
      "image": "192.168.1.107:5000/prismaquant/vllm-rocm@sha256:0461258dfe253a3e0baca9c62804a4b41a21ab445b2624b6fca0d51711e14000",
@@ -13616,8 +14852,8 @@
    {
     "architecture": "Qwen4ExpMTP",
     "runtime": {
-     "image": "192.168.1.107:5000/prismaquant/spark-vllm-nccl230@sha256:008bfe7b637722ea22255f2149c19755faee6a14bac58c1e2f9f9d9c1db8e61e",
-     "image_id": "03b63a82be28901c0cbf8124ae5938d83819ca78f2ea9245752f6c5e126f7b3d",
+     "image": "192.168.1.107:5000/prismaquant/spark-vllm-nccl230@sha256:593d0337c08e3e02af8967725bef192ce3da29e97a4f62eaddb4ce9625d370bc",
+     "image_id": "47bf4deee3a2c0dffca55171558a4970ed68cadeed6c0e54b0f1bf07fa6939e1",
      "vllm": "0.1.dev1+gdae9b505a"
     },
     "model": {
@@ -13801,13 +15037,13 @@
       640
      ]
     },
-    "receipt": "docs/measurements/construction/qwen4-35b-a3b-mtp-008bfe7b.json"
+    "receipt": "docs/measurements/construction/qwen4-35b-a3b-mtp-593d0337.json"
    },
    {
     "architecture": "Qwen4MoeForConditionalGeneration",
     "runtime": {
-     "image": "192.168.1.107:5000/prismaquant/spark-vllm-nccl230@sha256:008bfe7b637722ea22255f2149c19755faee6a14bac58c1e2f9f9d9c1db8e61e",
-     "image_id": "03b63a82be28901c0cbf8124ae5938d83819ca78f2ea9245752f6c5e126f7b3d",
+     "image": "192.168.1.107:5000/prismaquant/spark-vllm-nccl230@sha256:593d0337c08e3e02af8967725bef192ce3da29e97a4f62eaddb4ce9625d370bc",
+     "image_id": "47bf4deee3a2c0dffca55171558a4970ed68cadeed6c0e54b0f1bf07fa6939e1",
      "vllm": "0.1.dev1+gdae9b505a"
     },
     "model": {
@@ -14973,7 +16209,7 @@
       512
      ]
     },
-    "receipt": "docs/measurements/construction/qwen4-35b-a3b-008bfe7b.json"
+    "receipt": "docs/measurements/construction/qwen4-35b-a3b-593d0337.json"
    }
   ]
  },
@@ -22481,7 +23717,7 @@
   {
    "contract_version": 89,
    "date": "2026-12-13",
-   "change": "Publish 16 exact-image Qwen4-35B-A3B TP1 eager resident sm_121 cells for image 008bfe7b (tessera-quant 1.89.0, commit 46de4f36c438). The four ladder and ParallelLMHead arms are in docs/measurements/census/qwen4-35b-a3b-v89/scope.json. The Qwen4 body and MTP draft construction entries use this image. The exporter writes only Wire v2 (minor 9) and stores each shared alphabet once. It binds native_library for fused dense CUDA modules and validates Qwen4 tp_axis. The image includes the Blackwell FP32 CUDA kernel changes. The cells attest only to eager routes. Without a version change, v89 also publishes the MCW1 row gather extension (tessera_mcw1_gather_, route TESSERA_MCW1) that an input embedding_gather with body MCW1 loads; it refuses on a platform without the lane."
+   "change": "Publish 16 exact-image Qwen4-35B-A3B TP1 eager resident sm_121 cells for image 008bfe7b (tessera-quant 1.89.0, commit 46de4f36c438). The four ladder and ParallelLMHead arms are in docs/measurements/census/qwen4-35b-a3b-v89/scope.json. The Qwen4 body and MTP draft construction entries use this image. The exporter writes only Wire v2 (minor 9) and stores each shared alphabet once. It binds native_library for fused dense CUDA modules and validates Qwen4 tp_axis. The image includes the Blackwell FP32 CUDA kernel changes. The cells attest only to eager routes. Without a version change, v89 also publishes the MCW1 row gather extension (tessera_mcw1_gather_, route TESSERA_MCW1) that an input embedding_gather with body MCW1 loads; it refuses on a platform without the lane. Also at frozen v89, adds 8 exact-image Qwen4-35B-A3B TP1 eager resident sm_121 cells for staging RC image 593d0337 (tessera-quant 1.89.0, commit 83b282dd4abb, unpatched vLLM) covering the pruned v91 menu: TESSERA_BF16_K1 dense (q256 256..3584 by 128) and routed_moe (q256 256..2048 by 128) plus TESSERA_E4M3_K1 dense T1 (fp8_per_token_dynamic) and T2 (e4m3_per_row_unfloored_t2) (q256 256..2048 by 128 plus 1088, including live E4M3 MX scale_group_k 128 and 256 probes), with receipts and the BF16 ParallelLMHead serve in docs/measurements/census/qwen4-35b-a3b-v91rc/scope.json. The Qwen4 body and MTP draft construction entries now name image 593d0337."
   },
   {
    "contract_version": 88,
