@@ -384,6 +384,15 @@ def test_a7_writer_refuses_bytes_that_decode_elsewhere(mc, torch, monkeypatch):
                 mc.encode_mcw1(weight, k=2, scales=scales)
 
 
+def test_a7_kind0_refuses_a_carry_the_clip_leaves(mc, torch, monkeypatch):
+    gen = torch.Generator().manual_seed(78)
+    weight, scales, _ = lattice_weight(torch, gen, 2, 2048, [0, 1, 6])
+    assert mc.encode_mcw1(weight, k=3, kind=0, scales=scales)  # the positive control
+    monkeypatch.setattr(mc, "_clip", lambda x, k: (2 * mc._nearest_e8(x)).to(torch.int64))
+    with pytest.raises(GrammarError, match="kind 0 has a block with a nonzero carry"):
+        mc.encode_mcw1(weight, k=3, kind=0, scales=scales)
+
+
 def test_a4_zero_coordinates_decode_to_positive_zero(mc, torch):
     weight = torch.zeros(3, 16, dtype=torch.float64)
     weight[1] = torch.tensor([-0.01, -0.2, 0.0, 3.0, -2.0, -0.1, 0.05, -0.04] * 2)

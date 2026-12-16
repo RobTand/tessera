@@ -276,7 +276,7 @@ def _encode_rows(W: torch.Tensor, scale: torch.Tensor, k: int, kind: int, row0: 
     _refuse_rows(((c2 < -128) | (c2 > 127)).any((1, 2)), row0,
                  "an escape 2C is outside [-128, 127] (WIRE.md 3.3 limits)")
     labels, blob, words = _pack_labels(L, k, mcw1_row_stride(D, k)), torch.zeros(0, dtype=torch.uint8), None
-    wire_n = mcw1_decode_labels(_unpack_labels(labels, k, nb), k)
+    wire_n = mcw1_decode_labels(_unpack_labels(labels, k, nb), k, normative=True)
     if kind:
         blob, words = _carry_segments(c2, D)
         offsets = torch.cat((torch.zeros(1, dtype=_I64), words.cumsum(0)))
