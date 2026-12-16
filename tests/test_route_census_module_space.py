@@ -548,8 +548,8 @@ def test_experimental_launches_require_their_own_runtime_and_rung_receipt():
     for row in qwen_rows:
         folder = qwen / f"row-{row['row']}"
         pairs.append((folder / "census.json", folder / "config.json"))
-    for version in (83, 87, 88, 89):
-        packet = root / f"docs/measurements/census/qwen4-35b-a3b-v{version}"
+    for label in ("v83", "v87", "v88", "v89", "v91rc"):
+        packet = root / f"docs/measurements/census/qwen4-35b-a3b-{label}"
         for row in json.loads((packet / "scope.json").read_bytes())["ladder_arms"]:
             folder = packet / row["arm"]
             pairs.append((folder / "census.json", folder / "config.json"))

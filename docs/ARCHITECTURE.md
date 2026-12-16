@@ -14961,11 +14961,26 @@ It validates Qwen4 `tp_axis` and binds `native_library` for fused dense CUDA mod
 The [scope](measurements/census/qwen4-35b-a3b-v89/scope.json) records the sidecar and manifest digests for each export.
 Each untied `ParallelLMHead` served M1 and M4. Its CUDA allocation matched the manifest and stayed constant after both forwards.
 
-The active [body](measurements/construction/qwen4-35b-a3b-008bfe7b.json) and [MTP draft](measurements/construction/qwen4-35b-a3b-mtp-008bfe7b.json) construction receipts identify image `008bfe7b`.
-`tests/test_qwen4_v89_replay.py` checks those entries, all four ladders, mixed-rung fused launches and the four head serves.
+The `v91` staging RC update (published at frozen contract v89) supersedes the v89 body and MTP draft construction entries for image `008bfe7b`.
+Archived [body](measurements/construction/qwen4-35b-a3b-008bfe7b.json) and [MTP draft](measurements/construction/qwen4-35b-a3b-mtp-008bfe7b.json) construction receipts identify image `008bfe7b`.
+`tests/test_qwen4_v89_replay.py` checks those archived receipts, all four ladders, mixed-rung fused launches and the four head serves.
 The image includes the [Blackwell FP32 CUDA kernel changes](measurements/2026-12-13-v89-blackwell-cuda-stack-qualification.md).
 These cells record `route_only` evidence. The separate E2M1 PDL CUDA graph smoke adds no compiled cells.
 The censuses did not measure served KL against a BF16 teacher.
+
+At frozen contract v89 (`tessera-quant==1.89.0`), the `v91` staging RC adds 8 exact-image Qwen4-35B-A3B TP1 resident eager cells for unpatched vLLM image `593d0337` on `sm_121` (commit `83b282dd4abb`), retaining all 98 prior cells unchanged (`106` total, `90` on `sm_121`).
+It covers the pruned `v91` menu (`E2M1_K2` and `E4M3_K1` `routed_moe` are omitted; `TESSERA_MCW1` has no lane eligibility cell and is declared via `tessera_mcw1_gather_` in `native_extensions`):
+
+| Arm | Dense q256 | Routed q256 | Dense / routed modules |
+| --- | --- | --- | --- |
+| `bf16-ladder` | 256 to 3584 by 128 | 256 to 2048 by 128 | 29 / 16 |
+| `e4m3-dense-ladder` (T1 `fp8_per_token_dynamic` + T2 `e4m3_per_row_unfloored_t2`) | 256 to 2048 by 128, plus 1088 (each); plus 4 live `E4M3` MX `scale_group_k` 128/256 probes at 1024 on `linear_attn.out_proj` | omitted | 38 / 0 (20 T1, 18 T2) |
+
+Each export wrote Wire v2 (minor 9) with `tessera_shared_alphabets.safetensors` (`1` table / `32,904` bytes for the BF16 arms; `3` tables / `49,544` bytes for `e4m3-dense-ladder`), verified before and after inference.
+The untied BF16 `ParallelLMHead` arm (`q256=1024`) served M1 decode and M4 batch with exact manifest CUDA byte match (`256,310,308` bytes) and zero post-forward delta.
+The active [body](measurements/construction/qwen4-35b-a3b-593d0337.json) and [MTP draft](measurements/construction/qwen4-35b-a3b-mtp-593d0337.json) construction entries now identify image `593d0337` (matching the v89 offered and never-offered module rosters).
+The [scope](measurements/census/qwen4-35b-a3b-v91rc/scope.json) records all Flux job receipts and sidecar/manifest digests; `tests/test_qwen4_v91rc_replay.py` replays both ladders (including mixed-rung modules and the 4 MX probes), the BF16 head serve, the pruned 8-cell roster, and both active construction entries.
+These cells record `route_only` evidence only; no compiled cells and no served KL against a BF16 teacher are claimed.
 
 The serving image initializes the standard CUDA GDN attention output with `torch.zeros` before the core call (#2503).
 The output buffer starts at zero for warmup and padding rows.

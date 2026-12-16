@@ -3354,6 +3354,21 @@ _QWEN4_TP1_V88_EXTRA_LAUNCHES = (
      "tessera.routed_fused.FusedRoutedWindowMoE.__call__", "native_routed_window_classes_e4m3mma"),
 )
 
+_QWEN4_TP1_V91RC_LAUNCHES = (
+    ("bf16-ladder", "TESSERA_BF16_K1", "bf16_unquantized", "dense",
+     ("decode", "batch"), tuple(range(256, 3585, 128)),
+     "tessera::fused_window_dense", "native_fused_window_dense_bf16"),
+    ("bf16-ladder", "TESSERA_BF16_K1", "bf16_unquantized", "routed_moe",
+     ("decode", "batch"), tuple(range(256, 2049, 128)),
+     "tessera.routed_fused.FusedRoutedWindowMoE.__call__", "native_routed_window_classes_bf16"),
+    ("e4m3-dense-ladder", "TESSERA_E4M3_K1", "fp8_per_token_dynamic", "dense",
+     ("decode", "batch"), tuple(sorted(set(range(256, 2049, 128)) | {1088})),
+     "tessera::fused_window_dense", "native_fused_window_dense_e4m3mma"),
+    ("e4m3-dense-ladder", "TESSERA_E4M3_K1", "e4m3_per_row_unfloored_t2", "dense",
+     ("decode", "batch"), tuple(sorted(set(range(256, 2049, 128)) | {1088})),
+     "tessera::fused_window_dense_t2", "native_fused_window_dense_e4m3mma_t2"),
+)
+
 _SCOPED_EXECUTION_RECEIPTS = _HISTORICAL_EXECUTION_RECEIPTS + tuple({
     "platform": "sm_121",
     "family": family,
@@ -3379,18 +3394,19 @@ _SCOPED_EXECUTION_RECEIPTS = _HISTORICAL_EXECUTION_RECEIPTS + tuple({
     "kernel_build": "legacy-toolchain/0.1.dev1+gdae9b505a/2.14.0+cu130",
     "execution_modes": ("eager",),
     "graph_mode": "none",
-    "rungs_q256": (tuple(range(256, 1025, 64)) if version == 87 and arm == "e2m1-t2-ladder"
+    "rungs_q256": (tuple(range(256, 1025, 64)) if label == "v87" and arm == "e2m1-t2-ladder"
                    and structure == "routed_moe" else rungs),
     "pair": (symbol, decoder),
-    "receipt": f"docs/measurements/census/qwen4-35b-a3b-v{version}/{arm}/census.json",
-} for version, digest in (
-    (83, "8bcb14650818f5daccea56b97d8d25193f1d7ecd2d4acbd3b79fb9be39ae5799"),
-    (87, "a9f987fdbd3e4493973ca4715eeb707620ef7d4fb3c8c391a0a9b7d730fbb70d"),
-    (88, "bb9a79c4709c1d2aed234b486b17175bac662764ac40e210b53794b63532259d"),
-    (89, "008bfe7b637722ea22255f2149c19755faee6a14bac58c1e2f9f9d9c1db8e61e"),
-) for arm, family, operator, structure, regimes, rungs, symbol, decoder in (
-    _QWEN4_TP1_V83_LAUNCHES + (_QWEN4_TP1_V88_EXTRA_LAUNCHES if version >= 88 else ())
-))
+    "receipt": f"docs/measurements/census/qwen4-35b-a3b-{label}/{arm}/census.json",
+} for label, digest, launches in (
+    ("v83", "8bcb14650818f5daccea56b97d8d25193f1d7ecd2d4acbd3b79fb9be39ae5799", _QWEN4_TP1_V83_LAUNCHES),
+    ("v87", "a9f987fdbd3e4493973ca4715eeb707620ef7d4fb3c8c391a0a9b7d730fbb70d", _QWEN4_TP1_V83_LAUNCHES),
+    ("v88", "bb9a79c4709c1d2aed234b486b17175bac662764ac40e210b53794b63532259d",
+     _QWEN4_TP1_V83_LAUNCHES + _QWEN4_TP1_V88_EXTRA_LAUNCHES),
+    ("v89", "008bfe7b637722ea22255f2149c19755faee6a14bac58c1e2f9f9d9c1db8e61e",
+     _QWEN4_TP1_V83_LAUNCHES + _QWEN4_TP1_V88_EXTRA_LAUNCHES),
+    ("v91rc", "593d0337c08e3e02af8967725bef192ce3da29e97a4f62eaddb4ce9625d370bc", _QWEN4_TP1_V91RC_LAUNCHES),
+) for arm, family, operator, structure, regimes, rungs, symbol, decoder in launches)
 
 
 def _receipt_executes_at_rung(cell: Mapping[str, Any], rung: int) -> set:
