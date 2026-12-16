@@ -288,6 +288,10 @@ def parse_mcw1(data, *, validate_carries: bool = True) -> Mcw1Planes:
     for name, plane in (("labels", p.labels), ("carry_blob", p.carry_blob)):
         if len(plane) and any(plane[-MCW1_GUARD_BYTES:]):
             raise SchemaError(f"MCW1 {name} guard ({MCW1_GUARD_BYTES} bytes) is not zero")
+    for row, bits in enumerate(struct.unpack_from(f"<{h.N}H", p.scales)):
+        if bits & 0x8000 or (bits & 0x7C00) == 0x7C00:
+            raise SchemaError(f"MCW1 scale of row {row} has FP16 bits {bits:#06x}; a scale is finite with a clear "
+                              f"sign bit, so a zero coordinate decodes to +0.0 (WIRE.md A4)")
     if not h.kind:
         return p
     words = struct.unpack_from(f"<{h.N * h.ntile + 1}I", p.tile_headers)

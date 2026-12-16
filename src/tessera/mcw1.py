@@ -22,6 +22,7 @@ from .errors import GrammarError
 from .mcw1_wire import (
     MCW1_BLOCK_ELEMS,
     MCW1_ESCAPE_CODE,
+    MCW1_GUARD_BYTES,
     MCW1_N_ABS_MAX,
     MCW1_ROOT_COUNT,
     MCW1_TILE_BLOCKS,
@@ -246,15 +247,24 @@ def _carry_segments(c2: torch.Tensor, D: int) -> tuple[torch.Tensor, torch.Tenso
     return blob, (seg // 4).reshape(-1)
 
 
+def _refuse_rows(bad: torch.Tensor, row0: int, why: str) -> None:
+    if bool(bad.any()):
+        raise GrammarError(f"MCW1 row {row0 + int(bad.nonzero()[0, 0])}: {why}")
+
+
 def _encode_rows(W: torch.Tensor, scale: torch.Tensor, k: int, kind: int, row0: int):
-    """Rows of one band -> (labels ``[n, stride]``, carry blob, words per tile)."""
+    """Rows of one band -> (labels ``[n, stride]``, carry blob, words per tile).
+
+    The label and the carry come from the section 4 split. Before it returns, the writer decodes its own
+    label and carry bytes and refuses a block whose point differs (``WIRE.md`` A7)."""
     n, D = W.shape
-    x = (W / scale.to(W.dtype)[:, None]).view(n, D // MCW1_BLOCK_ELEMS, MCW1_BLOCK_ELEMS)
+    nb = D // MCW1_BLOCK_ELEMS
+    zero = scale == 0
+    _refuse_rows(zero & W.ne(0).any(1), row0, "a +0.0 scale is only for an all-zero row")
+    x = (W / torch.where(zero, 1.0, scale.to(W.dtype))[:, None]).view(n, nb, MCW1_BLOCK_ELEMS)
     y2 = 2 * _nearest_e8(x)
-    big = y2.abs().amax((1, 2)) > MCW1_N_ABS_MAX
-    if bool(big.any()):
-        raise GrammarError(f"MCW1 row {row0 + int(big.nonzero()[0, 0])}: |n| = |2Y| exceeds {MCW1_N_ABS_MAX}; "
-                           f"the row scale is too small (WIRE.md 3.3 limits)")
+    _refuse_rows(y2.abs().amax((1, 2)) > MCW1_N_ABS_MAX, row0,
+                 f"|n| = |2Y| exceeds {MCW1_N_ABS_MAX}; the row scale is too small (WIRE.md 3.3 limits)")
     y2 = y2.to(_I64)
     L, c2 = mcw1_encode_y2(y2, k)
     if kind == 0:
@@ -262,13 +272,19 @@ def _encode_rows(W: torch.Tensor, scale: torch.Tensor, k: int, kind: int, row0: 
         if bool(over.any()):
             y2[over] = _clip(x[over], k)
             L, c2 = mcw1_encode_y2(y2, k)
-        return _pack_labels(L, k, mcw1_row_stride(D, k)), torch.zeros(0, dtype=torch.uint8), None
-    wide = (c2 < -128) | (c2 > 127)
-    if bool(wide.any()):
-        raise GrammarError(f"MCW1 row {row0 + int(wide.nonzero()[0, 0])}: an escape 2C is outside [-128, 127] "
-                           f"(WIRE.md 3.3 limits)")
-    blob, words = _carry_segments(c2, D)
-    return _pack_labels(L, k, mcw1_row_stride(D, k)), blob, words
+        _refuse_rows(c2.any((1, 2)), row0, "kind 0 has a block with a nonzero carry (WIRE.md A7)")
+    _refuse_rows(((c2 < -128) | (c2 > 127)).any((1, 2)), row0,
+                 "an escape 2C is outside [-128, 127] (WIRE.md 3.3 limits)")
+    labels, blob, words = _pack_labels(L, k, mcw1_row_stride(D, k)), torch.zeros(0, dtype=torch.uint8), None
+    wire_n = mcw1_decode_labels(_unpack_labels(labels, k, nb), k)
+    if kind:
+        blob, words = _carry_segments(c2, D)
+        offsets = torch.cat((torch.zeros(1, dtype=_I64), words.cumsum(0)))
+        guarded = F.pad(blob, (0, MCW1_GUARD_BYTES))  # the wire's zero guard
+        wire_n = mcw1_add_carry(wire_n, _carries(offsets, guarded, torch.arange(n), D), k)
+    _refuse_rows((wire_n != y2).any((1, 2)), row0, "the reference decode of the written bytes differs from the "
+                 "encoded point (WIRE.md A7)")
+    return labels, blob, words
 
 
 def _chunks(start: int, stop: int, D: int):
@@ -323,15 +339,16 @@ def _scales_from(alpha: float, rms: torch.Tensor) -> torch.Tensor:
     s = (rms * alpha).to(torch.float16)
     if not bool(torch.isfinite(s).all()):
         raise GrammarError(f"encode_mcw1: alpha {alpha!r} times the row RMS overflows FP16")
-    return torch.where(s == 0, torch.tensor(_FP16_MIN, dtype=torch.float16), s)
+    # An all-zero row keeps +0.0 (WIRE.md A4); a nonzero row whose scale underflows gets the FP16 minimum.
+    return torch.where((s == 0) & (rms > 0), torch.tensor(_FP16_MIN, dtype=torch.float16), s)
 
 
 def _check_scales(scales, N: int) -> torch.Tensor:
     if not (isinstance(scales, torch.Tensor) and scales.dtype == torch.float16 and tuple(scales.shape) == (N,)):
         raise GrammarError(f"encode_mcw1: scales must be a float16 tensor of shape [{N}]")
     s = scales.detach().cpu()
-    if not bool((torch.isfinite(s) & (s > 0)).all()):
-        raise GrammarError("encode_mcw1: each scale must be finite and positive")
+    if not bool((torch.isfinite(s) & (s.view(torch.int16) >= 0)).all()):
+        raise GrammarError("encode_mcw1: each scale must be finite with a clear sign bit (no -0.0; WIRE.md A4)")
     return s
 
 
@@ -442,11 +459,9 @@ def mcw1_to_tensors(data_or_planes, *, device=None, validate_carries: bool = Fal
                        plane(p.carry_blob, torch.uint8) if kind else None)
 
 
-def _carries(t: Mcw1Tensors, rows: torch.Tensor) -> torch.Tensor:
-    """``2C`` of each block of ``rows`` (zero without a carry) -> ``[n, nb, 8]``."""
-    h = t.header
-    nb, ntile = h.D // MCW1_BLOCK_ELEMS, h.ntile
-    hdr, blob = t.hdr.cpu().to(_I64) & 0xFFFFFFFF, t.blob.cpu()
+def _carries(hdr: torch.Tensor, blob: torch.Tensor, rows: torch.Tensor, D: int) -> torch.Tensor:
+    """``2C`` of each block of ``rows`` (zero without a carry) -> ``[n, nb, 8]``; ``hdr`` holds u32 words."""
+    nb, ntile = D // MCW1_BLOCK_ELEMS, mcw1_ntile(D)
     tile = torch.arange(ntile)
     index = rows[:, None] * ntile + tile
     a = (4 * hdr[index])[..., None]
@@ -478,6 +493,8 @@ def decode_mcw1_rows(data_or_planes_or_tensors, row_ids: torch.Tensor | Sequence
         raise GrammarError(f"decode_mcw1_rows: a row id is outside 0..{h.N - 1}")
     nb = h.D // MCW1_BLOCK_ELEMS
     scales, labels = t.scales.cpu(), t.labels.cpu()
+    if h.kind:
+        hdr, blob = t.hdr.cpu().to(_I64) & 0xFFFFFFFF, t.blob.cpu()
     out = torch.empty((len(rows), h.D), dtype=torch.bfloat16)
     for hot, k, stride in ((True, h.k_hot, h.row_stride_hot), (False, h.k_cold, h.row_stride_cold)):
         where = ((rows < h.split_row) == hot).nonzero()[:, 0]
@@ -486,7 +503,7 @@ def decode_mcw1_rows(data_or_planes_or_tensors, row_ids: torch.Tensor | Sequence
             first = torch.where(r < h.split_row, r * stride, h.cold_label_offset + (r - h.split_row) * stride)
             n = mcw1_decode_labels(_unpack_labels(labels[first[:, None] + torch.arange(stride)], k, nb), k)
             if h.kind:
-                n = mcw1_add_carry(n, _carries(t, r), k)
+                n = mcw1_add_carry(n, _carries(hdr, blob, r, h.D), k)
             out[where[a:b]] = (scales[r].float()[:, None] * n.view(len(r), h.D).float() * 0.5).to(torch.bfloat16)
     return out
 

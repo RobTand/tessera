@@ -333,6 +333,78 @@ def test_kind0_clip_has_no_carry_and_keeps_points_inside(mc, torch):
     assert not back.any()
 
 
+@pytest.mark.parametrize("k", range(1, 9))
+def test_a7_kind0_blocks_on_and_past_the_boundary_get_a_zero_carry(mc, torch, k):
+    """Points inside, on (``T C / 2``) and past (``T C``, ``T C + z``) the Voronoi boundary of ``T_k E8``."""
+    gen = torch.Generator().manual_seed(70 + k)
+    inside = [[0] * 8] + e8_y2(torch, gen, (5,), 1).tolist()
+    codes = [0, 37, 111, 112, 200, 239]
+    translate = [ref_add_carry([0] * 8, ref_root(code), k) for code in codes]
+    halves = [[v // 2 for v in y] for y in translate]
+    in_2e8 = [all(v % 2 == 0 for v in y) and len({v & 1 for v in h}) == 1 and sum(h) % 4 == 0
+              for h, y in zip(halves, translate)]
+    assert all(in_2e8) == (k > 1)  # T_k C / 2 is an E8 point once T_k holds a factor 2
+    halves = [h if ok else y for h, y, ok in zip(halves, translate, in_2e8)]
+    shifted = [ref_add_carry(z, ref_root(code), k) for z, code in zip(inside[:4], codes)]
+    y2 = torch.tensor(inside + halves + shifted[:4])  # 16 blocks: two rows of D = 64
+    carried = [any(ref_encode(y, k)[1]) for y in y2.tolist()]
+    assert any(carried) and not all(carried)
+    unit = mc.encode_mcw1((y2.double() * 0.125).view(2, 64), k=k, kind=0, scales=torch.full((2,), 0.25,
+                                                                                        dtype=torch.float16))
+    out = mc.decode_mcw1(unit)
+    assert [bits(torch, row) for row in out] == [ref_row(unit, r) for r in range(2)]
+    got = (out.double().view(16, 8) * 8).round().long().tolist()
+    assert all(ref_encode(y, k)[1:] == ([0] * 8, True) for y in got)  # section 4 split: no carry
+    assert [g for g, c in zip(got, carried) if not c] == [y for y, c in zip(y2.tolist(), carried) if not c]
+    assert all(g != y for g, y, c in zip(got, y2.tolist(), carried) if c)
+
+
+def test_a7_writer_refuses_bytes_that_decode_elsewhere(mc, torch, monkeypatch):
+    gen = torch.Generator().manual_seed(77)
+    weight, scales, _ = lattice_weight(torch, gen, 2, 2560, [1, 1, 3, 12])
+    assert mc.encode_mcw1(weight, k=2, scales=scales)  # the positive control
+    pack, segments = mc._pack_labels, mc._carry_segments
+
+    def flipped(L, k, stride):
+        out = pack(L, k, stride).clone()
+        out[0, 0] ^= 1
+        return out
+
+    def recoded(c2, D):
+        blob, words = segments(c2, D)
+        blob, code = blob.clone(), int(blob[32])  # the first code of row 0, tile 0 (8 mask words)
+        blob[32] = 0 if code == 255 else (code + 1) % 240
+        return blob, words
+
+    for name, fault in (("_pack_labels", flipped), ("_carry_segments", recoded)):
+        with monkeypatch.context() as patch:
+            patch.setattr(mc, name, fault)
+            with pytest.raises(GrammarError, match="reference decode of the written bytes differs"):
+                mc.encode_mcw1(weight, k=2, scales=scales)
+
+
+def test_a4_zero_coordinates_decode_to_positive_zero(mc, torch):
+    weight = torch.zeros(3, 16, dtype=torch.float64)
+    weight[1] = torch.tensor([-0.01, -0.2, 0.0, 3.0, -2.0, -0.1, 0.05, -0.04] * 2)
+    weight[2, :8] = -1e-3
+    weight[2, 8] = 4.0
+    unit = mc.encode_mcw1(weight, k=4, alpha=0.5)
+    t = mc.mcw1_to_tensors(unit)
+    assert t.scales.view(torch.int16)[0].item() == 0 and not t.labels[:t.header.row_stride_hot].any()
+    b = mc.decode_mcw1(unit).view(torch.int16).to(torch.int64) & 0xFFFF
+    assert b[0].tolist() == [0] * 16 and not bool((b == 0x8000).any())
+    assert bool(((b == 0) & (weight < 0)).any())
+    for bad in (-1.0, -0.0, float("nan"), float("inf")):
+        with pytest.raises(GrammarError, match="clear sign bit"):
+            mc.encode_mcw1(weight, k=4, scales=torch.tensor([0.0, 1.0, bad], dtype=torch.float16))
+
+
+@pytest.mark.parametrize("bits16", [0x8000, 0xBC00, 0x7C00, 0x7E00, 0xFC00])
+def test_a4_parser_refuses_signed_and_nonfinite_scales(bits16):
+    with pytest.raises(SchemaError, match="WIRE.md A4"):
+        small_unit(scales=struct.pack("<3H", 0x3800, bits16, 0x4000))
+
+
 def test_target_bpw_fits_the_exact_budget(mc, torch):
     gen = torch.Generator().manual_seed(4)
     weight = torch.randn(24, 2048, generator=gen) * torch.exp(0.5 * torch.randn(24, 2048, generator=gen))
@@ -562,7 +634,7 @@ def test_encoder_refuses_out_of_range_points_and_bad_inputs(mc, torch):
             (dict(k=4, split_row=1, k_hot=4, k_cold=5, alpha=1.0), SchemaError, "k is 4 in a 2-band unit"),
             (dict(k=4), GrammarError, "exactly one"), (dict(k=4, alpha=1.0, scales=ones), GrammarError, "exactly one"),
             (dict(k=4, alpha=0.0), GrammarError, "alpha"), (dict(k=4, scales=ones), GrammarError, "shape"),
-            (dict(k=4, scales=-torch.ones(2, dtype=torch.float16)), GrammarError, "positive")):
+            (dict(k=4, scales=torch.zeros(2, dtype=torch.float16)), GrammarError, "only for an all-zero row")):
         with pytest.raises(error, match=message):
             mc.encode_mcw1(w, **kwargs)
     for weight, message in ((torch.randn(2, 12), "D is 12"), (torch.randn(16), "2-D"),
