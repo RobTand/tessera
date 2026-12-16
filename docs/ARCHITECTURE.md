@@ -10113,6 +10113,14 @@ refusals, the wider-dtype refusals through every consumer for both fields
 whatever the encoder accepts reconstructs identically before and after the
 wire.
 
+`diag_sv_wire.read_wire_diag_sv` reads the FP16 row factors of a complete,
+unsharded unit. It returns `None` if the unit has no DIAG_SV plane.
+`rewrite_wire_diag_sv` replaces only existing CHANNEL scales or fitted
+S6B/LUT row factors. It refuses changes to CHANNEL scales when RELEASE
+is nonempty. It updates the plane, payload and terminal digests
+and keeps the byte length and encoder profile. Neither operation needs
+the shared alphabet table. Unpack fused units before use.
+
 ### 3.6 The Triton kernel lane is the oracle side, and it may copy a strided activation
 
 Triton reads physical storage. The GEMV and GEMM oracles resolve the activation's lazy negative sign before launch.
