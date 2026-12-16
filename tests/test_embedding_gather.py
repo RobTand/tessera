@@ -580,29 +580,34 @@ def test_projection_routes_selectively_injects_vocab_parallel_embedding(monkeypa
     active.model_config = target_model_cfg
 
 
-@pytest.mark.parametrize(("drop", "suffix", "needle"), [
-    (False, ".embed_tokens.weight", None), (True, None, r"embed\.weight to \[\]"),
-    (False, ".embed_tokens.w", r"embed_tokens\.w'"),
+#: vLLM ``WeightsMapper`` rules for a dotless ``embed`` owner: the prefix rule maps the weight and the wire
+#: alike; a suffix rule on ``.embed.weight`` maps the weight alone; the last two drop or malform it.
+DOTLESS_MAPPERS = {
+    "prefix": lambda name: "model.embed_tokens." + name.removeprefix("embed.") if name.startswith("embed.") else name,
+    "weight_suffix": lambda name: ("model." + name).replace(".embed.weight", ".embed_tokens.weight"),
+    "drop": lambda name: None if name == "embed.weight" else "model." + name,
+    "malformed": lambda name: ("model." + name).replace(".embed.weight", ".embed_tokens.w"),
+}
+
+
+@pytest.mark.parametrize(("rule", "needle"), [
+    ("prefix", None), ("weight_suffix", r"embed\.wire_bytes to \['model\.embed\.wire_bytes'\]"),
+    ("drop", r"embed\.weight to \[\]"), ("malformed", r"embed_tokens\.w'"),
 ])
-def test_a_dotless_embedding_gather_target_is_mapped_by_its_weight(resident_config, paired_wire, drop, suffix,
-                                                                     needle):
-    """tessera#3175: ``embed`` is mapped as ``embed.weight``, as vLLM's loader maps it, so the declared
-    gather reaches ``model.embed_tokens``; a mapper that drops or malforms that weight is refused."""
-    _, config = paired_wire
+def test_a_dotless_embedding_gather_target_is_mapped_by_its_weight_and_its_wire(resident_config, paired_wire, rule,
+                                                                               needle):
+    """tessera#3175: ``embed`` is mapped as ``embed.weight``, and the loader must deliver ``embed.wire_bytes`` to
+    the same module, so a prefix rule serves the gather end to end and a weight-only suffix rule (Codex R1
+    P1), a dropped or a malformed weight is refused before a parameter exists."""
+    wire, config = paired_wire
     config = json.loads(json.dumps(config))
     group, = config["config_groups"].values()
     group["targets"] = ["embed"]
     dispatch = resident_config.from_config(config)
 
-    class Mapper:  # vLLM WeightsMapper order: the prefix rule, then the suffix rule; None drops the name
+    class Mapper:  # one name in, at most one out; None drops it
         def apply_list(self, names):
-            out = []
-            for name in names:
-                if drop and name == "embed.weight":
-                    continue
-                name = "model." + name
-                out.append(name.removesuffix(".embed.weight") + suffix if name.endswith(".embed.weight") else name)
-            return out
+            return [out for out in map(DOTLESS_MAPPERS[rule], names) if out is not None]
 
     if needle is not None:
         with pytest.raises(ValueError, match=needle):
@@ -611,7 +616,16 @@ def test_a_dotless_embedding_gather_target_is_mapped_by_its_weight(resident_conf
     dispatch.apply_vllm_mapper(Mapper())
     assert set(dispatch.target_scheme) == {TARGET}
     rank = make_rank(0, 0, 64)
-    assert dispatch.get_quant_method(rank, TARGET) is not None
+    method = rank.quant_method = dispatch.get_quant_method(rank, TARGET)
+    method.create_weights(rank, 64, [64], 64, 128, torch.bfloat16, torch.Tensor.copy_)
+    loaded, = Mapper().apply_list(["embed.wire_bytes"])  # the name the loader gives the checkpoint's wire
+    assert loaded == TARGET + ".wire_bytes"
+    rank.wire_bytes.weight_loader(rank.wire_bytes, wire)
+    method.process_weights_after_loading(rank)
+    member, = parse_fused(wire.numpy().tobytes())
+    ids = torch.tensor([0, 5, 63, 64, 95])
+    expected = read_unit_artifact(member.blob).bfloat16()[ids].masked_fill((ids >= 64)[:, None], 0)
+    assert torch.equal(rank(input_=ids), expected)
 
 
 @pytest.mark.parametrize("dedup_cache", [None, "--cached-expert-units", "--cached-units"])

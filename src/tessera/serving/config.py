@@ -440,8 +440,17 @@ class TesseraConfig(QuantizationConfig):
         declared: dict[str, dict] = {}
         origin: dict[str, str] = {}
         for target, scheme in self._source_target_scheme.items():
-            name = (weight_owner(target, "declared embedding") if scheme.get("structure") == STRUCTURE_EMBEDDING
-                    else mapped(target))
+            if scheme.get("structure") == STRUCTURE_EMBEDDING:
+                name = weight_owner(target, "declared embedding")
+                # The loader maps the wire tensor, not the weight: both must reach one module.
+                wire = hf_to_vllm_mapper.apply_list([target + ".wire_bytes"])
+                if wire != [name + ".wire_bytes"]:
+                    raise ValueError(
+                        f"the model's hf_to_vllm_mapper maps {target}.weight to {name}.weight but "
+                        f"{target}.wire_bytes to {wire}, not [{name + '.wire_bytes'!r}]: the loader would not "
+                        f"deliver the declared wire to {name}")
+            else:
+                name = mapped(target)
             if name in declared:
                 raise ValueError(
                     f"{origin[name]!r} and {target!r} both map to the module {name!r}: one vLLM "
