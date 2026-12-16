@@ -8988,7 +8988,13 @@ apply to dense and routed expert encodes. Embeddings always use Gaussian.
 The serving manifest and partition options record the canonical policy
 and threshold with the same default omissions. Parts with different
 settings cannot merge. The reader takes the table from the wire, so
-`config.json` needs neither field.
+`config.json` needs neither field. A non-Gaussian policy declares
+`schema_minor` 11 in every part's `quantization_config`, including a part
+whose units are all Gaussian, so the parts merge. A Gaussian export keeps 9.
+A part may carry units up to its declared minor: minor 11 carries minor-9,
+minor-10 and minor-11 units, and minor 9 or 10 refuses a higher unit
+(`serving_parts._module_wire_tables`). Minors 9 to 11 may name shared tables
+(`container.SHARED_ALPHABET_SCHEMA_MINORS`).
 
 For immutable bytes, the verifier keeps the parsed container while its
 `AcceptedUnit` handle lives. The accepted-wire reader checks the handle and
