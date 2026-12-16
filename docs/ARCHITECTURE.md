@@ -14981,3 +14981,22 @@ In `hessian_capture.py`, `bind_resident` shares a resident owner. It does not de
   - Each layer and rung reports routed gate/up error, layer output error and a KL proxy. `B_wins` requires strictly lower finite gate/up error and KL on every row. A zero denominator gives a null ratio. Empty layers, rungs or token sources cannot give a verdict. `LayerData` accepts replayable inputs and weights. The synthetic builder includes uniform and isotropic controls.
 
 Not done: the `wire-shard` consumer hook, a capture of any real model, and the served-KL gate that the issue's Phase 1 requires before Phase 2.
+
+## MCW1 v1.4 E8-ModCarry row-gather wire
+
+`MCW1` is the E8-ModCarry body for row-gather tables (`embed_tokens`), as the Council-Fable lock `WIRE.md` v1.4 states it ([tracking issue](https://github.com/RobTand/tessera/issues/3174)). It has row scales only, and it is not a GEMV format. `RES1` is not implemented.
+
+- `mcw1_wire` is a standard-library leaf. It owns the container: the 256-byte header (`MCW1`, version 1.4), the four planes (FP16 scales; `4k`-bit labels in rows of `4 * ceil(D * k / 64)` bytes; tile headers; carry blob), the 256-byte plane alignment and the 16-byte zero guards.
+  `mcw1_header` derives each offset and length from `N`, `D`, `kind`, the band fields and the carry payload. `mcw1_artifact_bytes` (file bytes), `mcw1_resident_bytes` (plane bytes with guards) and `mcw1_slice_resident_bytes` read that one header, so the priced bytes are the written bytes.
+  Three Council receipts pin the formula: Qwen4 `embed_tokens` at 3 and 4 bpw, and the DSv4.1 three-tile `embed`.
+- Header fields: `flags` (bit 2 `TWO_BAND`; bit 1 `OFFSET_U64` is reserved and refused; each other bit is refused), `N`, `D`, `k`, `kind` (0: no carries, 1: mask carries), `had` (must be 0, A5), `ntile`, the two row strides and the 16-byte band block at bytes 32..48 (`split_row`, `k_hot`, `k_cold`, `cold_label_offset`). A 2-band unit has `k = 0`, `0 < split_row < N`, two different rates in `1..8`, and `cold_label_offset = split_row * row_stride_hot` in one labels plane.
+- Deviation from `WIRE.md` 3.2: a tile header is a u32 count of 4-byte words, not of bytes. Each carry segment is a multiple of 4 bytes, so the carry blob can hold 16 GiB. The torch view keeps the words as `int32` bit patterns; a reader masks with `0xFFFFFFFF` before it multiplies by 4.
+- `parse_mcw1` refuses a wrong field, a nonzero reserved, padding or guard byte, decreasing tile headers, a mask bit above the tile, an empty segment, a code in 240..254, an escape that is not `2C` for a nonzero non-root E8 point `C`, and a segment length or pad that is not exact. `pack_mcw1` writes a unit and then parses it. `slice_mcw1_rows` makes a vocabulary-parallel slice in O(1) plus the copy: it subtracts the first tile header word and returns a 1-band or 2-band unit.
+- `mcw1` owns the codec. `mcw1_decode_labels` gives the normative two-candidate form and the one-pass kernel form of section 4. `mcw1_encode_y2` is the label and carry split of `mcw1_ref.c`. The arithmetic is in `int64`; for `k <= 8` each value is below 2**13, so it equals the `int32` results.
+  Each weight decodes as `RNE_bf16(f32(scale) * f32(n) * 0.5)` (A4). `decode_mcw1_rows` is the CPU reference gather. `mcw1_to_tensors` gives the resident tensors.
+- `encode_mcw1` takes the nearest E8 point of `w / scale` with the 3.1 tie rule. It refuses `|n| > 8191` and an escape outside `[-128, 127]`.
+  `kind 0` clips each block that has a carry to `Q_E8(t x)` at the largest `t` in `[0, 1]` with no carry. This is Track D's rule, but it uses the canonical quantizer, not Track 3's, so the bits do not match Track D.
+  The caller gives exactly one of `scales`, `alpha` (scale = FP16(alpha * row RMS)) or `target_bpw`. For `target_bpw`, a bisection on `alpha` ends at its float64 fixed point and returns a unit whose all-in bytes fit `floor(N * D * target_bpw / 8)`. The bytes are not proven monotone in `alpha`.
+- `tests/test_mcw1.py` checks the codec against a line-by-line port of `mcw1_block.h` and `mcw1_ref.c` and against the Lean `select`. It checks all labels for `k = 1..4` and 4,096 labels for each `k = 5..8`. The Lean proof itself does not run in the suite.
+
+Not done: a served KL with this encoder, a GPU gather (a separate change owns `mcw1_gather`), and an exporter or serving path that reads the unit.
