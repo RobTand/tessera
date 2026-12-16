@@ -1094,6 +1094,18 @@ ts_py_library(
 )
 
 ts_py_library(
+    name = "mcw1",
+    srcs = [
+        "mcw1.py",
+    ],
+    deps = [
+        ":__init__",
+        ":errors",
+        ":mcw1_wire",
+    ],
+)
+
+ts_py_library(
     name = "mcw1_gather",
     srcs = [
         "mcw1_gather.py",
@@ -1110,6 +1122,17 @@ ts_py_library(
         ":serving/__init__",
         ":serving/backend",
         ":serving/ext",
+    ],
+)
+
+ts_py_library(
+    name = "mcw1_wire",
+    srcs = [
+        "mcw1_wire.py",
+    ],
+    deps = [
+        ":__init__",
+        ":errors",
     ],
 )
 
