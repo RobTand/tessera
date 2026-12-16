@@ -372,9 +372,13 @@ def test_a7_writer_refuses_bytes_that_decode_elsewhere(mc, torch, monkeypatch):
         return out
 
     def recoded(c2, D):
+        """Replace the first root code of row 0, tile 0 (after 8 mask words) by the next root: the segment
+        stays well formed, so only the A7 decode comparison can see the change."""
         blob, words = segments(c2, D)
-        blob, code = blob.clone(), int(blob[32])  # the first code of row 0, tile 0 (8 mask words)
-        blob[32] = 0 if code == 255 else (code + 1) % 240
+        m = sum(bin(v).count("1") for v in blob[:32].tolist())
+        at = 32 + next(i for i, code in enumerate(blob[32:32 + m].tolist()) if code < 240)
+        blob = blob.clone()
+        blob[at] = (int(blob[at]) + 1) % 240
         return blob, words
 
     for name, fault in (("_pack_labels", flipped), ("_carry_segments", recoded)):
@@ -640,6 +644,56 @@ def test_parser_refuses_wrong_lengths_and_writer_refuses_bad_fields():
                          (dict(kind=0), "kind 0 has no carry blob")):
         with pytest.raises(SchemaError, match=message):
             small_unit(**bad)
+
+
+def test_zero_scale_rows_hold_no_label_and_no_carry():
+    """A +0.0 scale times a negative ``n`` is -0.0, so a +0.0 row must decode to n = 0 (WIRE.md A4)."""
+    zero = struct.pack("<e", 0.0)
+    wire.pack_mcw1(N=1, D=8, kind=0, k=4, scales=zero, labels_payload=bytes(4))  # the positive control
+    with pytest.raises(SchemaError, match="row 0 has scale \\+0.0 and a nonzero label"):
+        wire.pack_mcw1(N=1, D=8, kind=0, k=4, scales=zero, labels_payload=b"\4\0\0\0")  # n[7] = -2
+    ok = wire.pack_mcw1(N=1, D=8, kind=0, k=4, scales=struct.pack("<e", 1.0), labels_payload=b"\4\0\0\0")
+    with pytest.raises(SchemaError, match="row 0 has scale \\+0.0 and a nonzero label"):
+        wire.parse_mcw1(patched(ok, wire.parse_mcw1_header(ok).scales_offset, zero))
+    # 2-band, D = 320: row 0 is hot (60 bytes), rows 1 and 2 are cold (40 bytes each); row 2 has scale +0.0.
+    scales = struct.pack("<3e", 1.0, 1.0, 0.0)
+    two = dict(N=3, D=320, kind=0, split_row=1, k_hot=3, k_cold=2, scales=scales)
+    wire.pack_mcw1(**two, labels_payload=bytes(99) + b"\1" + bytes(40))  # the last byte of row 1
+    with pytest.raises(SchemaError, match="row 2 has scale \\+0.0 and a nonzero label"):
+        wire.pack_mcw1(**two, labels_payload=bytes(100) + b"\1" + bytes(39))  # the first byte of row 2
+    # kind 1: row 0 has zero labels but a carry segment.
+    rows = bytes(60) + bytes(range(120))
+    with pytest.raises(SchemaError, match="row 0 has scale \\+0.0 and a carry"):
+        small_unit(scales=struct.pack("<3e", 0.0, 1.0, 2.0), labels_payload=rows)
+    carried = small_unit(labels_payload=rows)
+    with pytest.raises(SchemaError, match="row 0 has scale \\+0.0 and a carry"):
+        wire.parse_mcw1(patched(carried, wire.parse_mcw1_header(carried).scales_offset, zero))
+
+
+def test_tensors_and_decoder_refuse_codes_240_to_254(mc, torch):
+    data = patched(small_unit(), _blob(small_unit()) + 8, b"\xf0")
+    with pytest.raises(SchemaError, match="240..254"):
+        mc.mcw1_to_tensors(data)
+    with pytest.raises(SchemaError, match="240..254"):
+        mc.decode_mcw1(mc.mcw1_to_tensors(data, validate_carries=False))
+
+
+def test_decoder_refuses_tensors_that_break_the_wire(mc, torch):
+    from dataclasses import replace
+
+    t = mc.mcw1_to_tensors(small_unit())
+    mc.decode_mcw1(t)  # the positive control
+    for scale, message in ((0.0, "scale \\+0.0 and a nonzero point"), (-1.0, "sign bit")):
+        scales = t.scales.clone()
+        scales[0] = scale
+        with pytest.raises(SchemaError, match=message):
+            mc.decode_mcw1(replace(t, scales=scales))
+    with pytest.raises(SchemaError, match="past the carry blob"):
+        mc.decode_mcw1(replace(t, blob=t.blob[:12].clone()))
+    hdr = t.hdr.clone()
+    hdr[1:] = 6  # a 24-byte segment for 20 bytes of mask, codes and escape
+    with pytest.raises(SchemaError, match="needs 20"):
+        mc.decode_mcw1(replace(t, hdr=hdr))
 
 
 def test_wire_module_imports_neither_torch_nor_numpy():

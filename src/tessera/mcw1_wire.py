@@ -288,16 +288,27 @@ def parse_mcw1(data, *, validate_carries: bool = True) -> Mcw1Planes:
     for name, plane in (("labels", p.labels), ("carry_blob", p.carry_blob)):
         if len(plane) and any(plane[-MCW1_GUARD_BYTES:]):
             raise SchemaError(f"MCW1 {name} guard ({MCW1_GUARD_BYTES} bytes) is not zero")
-    for row, bits in enumerate(struct.unpack_from(f"<{h.N}H", p.scales)):
+    scale_bits = struct.unpack_from(f"<{h.N}H", p.scales)
+    for row, bits in enumerate(scale_bits):
         if bits & 0x8000 or (bits & 0x7C00) == 0x7C00:
             raise SchemaError(f"MCW1 scale of row {row} has FP16 bits {bits:#06x}; a scale is finite with a clear "
                               f"sign bit, so a zero coordinate decodes to +0.0 (WIRE.md A4)")
+    # +0.0 times a negative n is -0.0, so a +0.0 row must decode to n = 0: label 0 and no carry (WIRE.md A4).
+    zero_rows = [row for row, bits in enumerate(scale_bits) if not bits]
+    for row in zero_rows:
+        if any(p.labels[h.label_offset(row):h.label_offset(row + 1)]):
+            raise SchemaError(f"MCW1 row {row} has scale +0.0 and a nonzero label byte; a +0.0 scale is only for "
+                              f"an all-zero row (WIRE.md A4)")
     if not h.kind:
         return p
     words = struct.unpack_from(f"<{h.N * h.ntile + 1}I", p.tile_headers)
     if words[0] != 0 or 4 * words[-1] != h.carry_payload_bytes:
         raise SchemaError(f"MCW1 tile headers run {words[0]}..{words[-1]} words; they must run 0.."
                           f"{h.carry_payload_bytes // 4} (the carry payload)")
+    for row in zero_rows:
+        if words[row * h.ntile] != words[(row + 1) * h.ntile]:
+            raise SchemaError(f"MCW1 row {row} has scale +0.0 and a carry segment; a +0.0 scale is only for an "
+                              f"all-zero row (WIRE.md A4)")
     nb = h.D // MCW1_BLOCK_ELEMS
     for i, (a, b) in enumerate(zip(words, words[1:])):
         if b < a:

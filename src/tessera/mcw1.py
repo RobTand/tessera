@@ -18,7 +18,7 @@ from typing import Sequence
 import torch
 import torch.nn.functional as F
 
-from .errors import GrammarError
+from .errors import GrammarError, SchemaError
 from .mcw1_wire import (
     MCW1_BLOCK_ELEMS,
     MCW1_ESCAPE_CODE,
@@ -448,7 +448,8 @@ class Mcw1Tensors:
     blob: torch.Tensor | None
 
 
-def mcw1_to_tensors(data_or_planes, *, device=None, validate_carries: bool = False) -> Mcw1Tensors:
+def mcw1_to_tensors(data_or_planes, *, device=None, validate_carries: bool = True) -> Mcw1Tensors:
+    """The resident planes of a unit. Bytes are parsed, and by default each carry segment is checked."""
     p = data_or_planes if isinstance(data_or_planes, Mcw1Planes) else parse_mcw1(
         data_or_planes, validate_carries=validate_carries)
 
@@ -462,22 +463,43 @@ def mcw1_to_tensors(data_or_planes, *, device=None, validate_carries: bool = Fal
                        plane(p.carry_blob, torch.uint8) if kind else None)
 
 
+def _refuse_tiles(bad: torch.Tensor, rows: torch.Tensor, why) -> None:
+    """Refuse the first (row, tile) in ``bad``; ``why(r, t)`` names the reason."""
+    if bool(bad.any()):
+        r, t = bad.nonzero()[0].tolist()
+        raise SchemaError(f"MCW1 carry segment of row {int(rows[r])} tile {t}: {why(r, t)}")
+
+
 def _carries(hdr: torch.Tensor, blob: torch.Tensor, rows: torch.Tensor, D: int) -> torch.Tensor:
-    """``2C`` of each block of ``rows`` (zero without a carry) -> ``[n, nb, 8]``; ``hdr`` holds u32 words."""
+    """``2C`` of each block of ``rows`` (zero without a carry) -> ``[n, nb, 8]``; ``hdr`` holds u32 words.
+
+    Each byte it reads lies inside its own segment, and it refuses a code in 240..254, so planes
+    that did not come through ``parse_mcw1`` cannot decode to a wrong point."""
     nb, ntile = D // MCW1_BLOCK_ELEMS, mcw1_ntile(D)
     tile = torch.arange(ntile)
     index = rows[:, None] * ntile + tile
-    a = (4 * hdr[index])[..., None]
-    words = ((torch.clamp(nb - MCW1_TILE_BLOCKS * tile, max=MCW1_TILE_BLOCKS) + 31) // 32)[:, None]
+    start, b = 4 * hdr[index], 4 * hdr[index + 1]
+    words = (torch.clamp(nb - MCW1_TILE_BLOCKS * tile, max=MCW1_TILE_BLOCKS) + 31) // 32
+    _refuse_tiles(b > blob.numel(), rows, lambda r, t: f"it reaches past the carry blob ({blob.numel()} bytes)")
+    _refuse_tiles((b < start) | ((b > start) & (b - start < 4 * words)), rows,
+                  lambda r, t: "it starts after it ends or is shorter than its mask")
     block = torch.arange(MCW1_TILE_BLOCKS)
-    live = ((hdr[index + 1] > hdr[index])[..., None] & (MCW1_TILE_BLOCKS * tile[:, None] + block < nb))
+    live = (b > start)[..., None] & (MCW1_TILE_BLOCKS * tile[:, None] + block < nb)
+    a = start[..., None]
     has = live & ((blob[torch.where(live, a + block // 8, 0)].to(_I64) >> (block % 8)) & 1).bool()
-    base = a + 4 * words
+    m, base = has.sum(-1), a + 4 * words[:, None]
+    _refuse_tiles((b > start) & (b - start < 4 * words + m), rows, lambda r, t: "it is shorter than its codes")
     code = blob[torch.where(has, base + has.cumsum(-1) - has.to(_I64), 0)].to(_I64)
     esc = has & (code == MCW1_ESCAPE_CODE)
-    at = base + has.sum(-1, keepdim=True) + 8 * (esc.cumsum(-1) - esc.to(_I64))
+    need = torch.where(b > start, 4 * ((4 * words + m + 8 * esc.sum(-1) + 3) // 4), 0)
+    _refuse_tiles(need != b - start, rows, lambda r, t: f"it has {int(b[r, t] - start[r, t])} bytes; it needs "
+                  f"{int(need[r, t])} for its mask, codes and escapes")
+    illegal = has & (code >= MCW1_ROOT_COUNT) & ~esc
+    _refuse_tiles(illegal.any(-1), rows, lambda r, t: f"code {int(code[r, t][illegal[r, t]][0])} is illegal; "
+                  f"only 0..239 and 255 are codes (240..254 are refused)")
+    at = base + m[..., None] + 8 * (esc.cumsum(-1) - esc.to(_I64))
     records = blob[torch.where(esc, at, 0)[..., None] + torch.arange(8)].view(torch.int8).to(_I64)
-    c2 = torch.where(esc[..., None], records, MCW1_ROOTS2.to(_I64)[code.clamp(max=MCW1_ROOT_COUNT - 1)])
+    c2 = torch.where(esc[..., None], records, MCW1_ROOTS2.to(_I64)[torch.where(has & ~esc, code, 0)])
     c2 = torch.where(has[..., None], c2, 0)
     return c2.view(len(rows), ntile * MCW1_TILE_BLOCKS, 8)[:, :nb]
 
@@ -496,6 +518,10 @@ def decode_mcw1_rows(data_or_planes_or_tensors, row_ids: torch.Tensor | Sequence
         raise GrammarError(f"decode_mcw1_rows: a row id is outside 0..{h.N - 1}")
     nb = h.D // MCW1_BLOCK_ELEMS
     scales, labels = t.scales.cpu(), t.labels.cpu()
+    signed = (scales[rows].view(torch.int16) < 0).nonzero()
+    if len(signed):
+        raise SchemaError(f"decode_mcw1_rows: the scale of row {int(rows[signed[0, 0]])} has the sign bit set; "
+                          f"a zero coordinate must decode to +0.0 (WIRE.md A4)")
     if h.kind:
         hdr, blob = t.hdr.cpu().to(_I64) & 0xFFFFFFFF, t.blob.cpu()
     out = torch.empty((len(rows), h.D), dtype=torch.bfloat16)
@@ -507,7 +533,12 @@ def decode_mcw1_rows(data_or_planes_or_tensors, row_ids: torch.Tensor | Sequence
             n = mcw1_decode_labels(_unpack_labels(labels[first[:, None] + torch.arange(stride)], k, nb), k)
             if h.kind:
                 n = mcw1_add_carry(n, _carries(hdr, blob, r, h.D), k)
-            out[where[a:b]] = (scales[r].float()[:, None] * n.view(len(r), h.D).float() * 0.5).to(torch.bfloat16)
+            n = n.view(len(r), h.D)
+            zero = ((scales[r] == 0) & n.ne(0).any(1)).nonzero()
+            if len(zero):  # +0.0 times a negative n would be -0.0
+                raise SchemaError(f"decode_mcw1_rows: row {int(r[zero[0, 0]])} has scale +0.0 and a nonzero point; "
+                                  f"a +0.0 scale is only for an all-zero row (WIRE.md A4)")
+            out[where[a:b]] = (scales[r].float()[:, None] * n.float() * 0.5).to(torch.bfloat16)
     return out
 
 
