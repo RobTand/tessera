@@ -793,7 +793,8 @@ def calibrated_wires():
     return provenance, result
 
 
-def _calibrated_packed_export(tmp_path, calibrated_wires, monkeypatch, layout, *, historical=False):
+def _calibrated_packed_export(tmp_path, calibrated_wires, monkeypatch, layout, *, historical=False,
+                              sigmas=(1.0, 1.0)):
     from safetensors.torch import save_file
     from tessera.serving_parts import source_identity
 
@@ -845,14 +846,17 @@ def _calibrated_packed_export(tmp_path, calibrated_wires, monkeypatch, layout, *
     hessians = {name: triple[1] for name, triple in logical.items()}
     handoff = build_reference(tmp_path / "capture", H=hessians, provenance=provenance, count=32, flat=True,
                              unit_file="unit-{index}.pt")[0]
-    activation = ActivationSource.from_capture(handoff, canonical_capture=CANONICAL_CAPTURE)
+    # Dense and routed receipts at their own sigma, each from its own source (tessera#3184).
+    activation, routed = (ActivationSource.from_capture(handoff, canonical_capture=CANONICAL_CAPTURE,
+                                                        ldlq_sigma=sigma) for sigma in sigmas)
     identities = [exporter.cached_input_identity(producer, weight, name, None, E4M3_GRID, 1024,
                                                  activation=activation)
                   for name, weight in dense.items()]
     identities.extend(exporter.cached_input_identity(
         producer, exporter.packed_expert_weight(tensors[unit["source_tensor"]], unit),
-        unit["tensor"], unit, E4M3_GRID, 1024, activation=activation) for unit in units)
+        unit["tensor"], unit, E4M3_GRID, 1024, activation=routed) for unit in units)
     activation.hessians.close()
+    routed.hessians.close()
     records = {}
     for index, identity in enumerate(identities):
         key = identity["unit"]
@@ -1154,6 +1158,100 @@ def test_committed_parallel_intake_is_byte_identical_to_digested_serial(
     assert intake["threads"] == 4 and intake["units"] == len(parallel["units"])
     assert 1 <= intake["peak_in_flight_units"] <= intake["window_units"]
     assert serial["receipt"]["cached_units"]["intake"]["threads"] == 1
+
+
+_SIGMAS = ("--ldlq-sigma", "0.05", "--routed-ldlq-sigma")
+
+
+@pytest.mark.parametrize("identity_mode", ["digested", "committed"])
+@pytest.mark.parametrize("routed", ["1.0", "-1"])
+def test_cached_units_take_dense_and_routed_units_at_their_own_sigma(
+        tmp_path, calibrated_wires, monkeypatch, identity_mode, routed):
+    """tessera#3184: one identity per sigma, so a committed witness never carries one to the other."""
+    case = _calibrated_packed_export(tmp_path, calibrated_wires, monkeypatch, "out_first_chunked",
+                                     sigmas=(0.05, float(routed)))
+    case["argv"].extend([*_SIGMAS, routed, "--cached-hessian-identity", identity_mode])
+    case["exporter"].main()
+    receipt = json.loads((case["out"] / "tessera_serving_manifest.json").read_text())
+    aware = receipt["activation_aware"]
+    assert (aware["ldlq_sigma"], aware["routed_ldlq_sigma"]) == (0.05, 1.0 if routed == "1.0" else None)
+    dense, experts = (receipt["cached_units"][key] for key in ("hessian_identity", "routed_hessian_identity"))
+    assert dense["established"] == experts["established"] == identity_mode
+    if identity_mode == "committed":
+        assert ".experts." not in dense["witness"]["unit"] and ".experts." in experts["witness"]["unit"]
+
+
+@pytest.mark.parametrize("identity_mode", ["digested", "committed"])
+@pytest.mark.parametrize("sigmas, refused", [((1.0, 1.0), r"layers\.0\.mlp\.\w+: cached unit calibration"),
+                                             ((0.05, 0.05), r"experts\.\d+\.\w+: cached unit calibration")],
+                         ids=["dense_at_routed", "routed_at_dense"])
+def test_cached_units_refuse_a_unit_cached_at_the_other_sigma(
+        tmp_path, calibrated_wires, monkeypatch, identity_mode, sigmas, refused):
+    case = _calibrated_packed_export(tmp_path, calibrated_wires, monkeypatch, "out_first_chunked", sigmas=sigmas)
+    case["argv"].extend([*_SIGMAS, "1.0", "--cached-hessian-identity", identity_mode])
+    with pytest.raises(ValueError, match=refused):
+        case["exporter"].main()
+    assert not (case["out"] / "tessera_serving_manifest.json").exists()
+
+
+@pytest.mark.parametrize("cached_sigma", [1.0, 0.05])
+def test_cached_expert_units_verify_experts_at_the_routed_sigma(tmp_path, encoded, monkeypatch, cached_sigma):
+    """--cached-expert-units holds routed experts only, so its one identity takes the routed sigma."""
+    from safetensors.torch import save_file
+    from tessera.serving_parts import source_identity
+
+    api, exporter = _api(), _exporter()
+    src, cache = tmp_path / "src", tmp_path / "cache"
+    src.mkdir()
+    cache.mkdir()
+    tensors = {f"{STACK}.0.{role}.weight": encoded[0].clone() for role in ("w1", "w2", "w3")}
+    save_file(tensors, str(src / "model.safetensors"))
+    config = {"architectures": ["Lfm2MoeForCausalLM"],
+              "hidden_size": DIM, "moe_intermediate_size": DIM, "num_experts": 1}
+    (src / "config.json").write_text(json.dumps(config))
+    choices = {STACK: {"grid": "E4M3", "q256": 1024}}
+    units = exporter.project_expert_plan({k: list(v.shape) for k, v in tensors.items()},
+                                         config, choices)["stacks"][STACK]["units"]
+    provenance = dict(text_sha256="a" * 64, fit_ids_sha256="b" * 64, fit_tokens=32, model="fixture",
+                      seqlen=32, source="fixture", hessian_role="fit")
+    handoff = build_reference(tmp_path / "capture", H={u["tensor"].removesuffix(".weight"): torch.eye(DIM)
+                                                       for u in units},
+                              provenance=provenance, count=32, flat=True, unit_file="unit-{index}.pt")[0]
+    activation = ActivationSource.from_capture(handoff, canonical_capture=CANONICAL_CAPTURE, ldlq_sigma=cached_sigma)
+    records = {}
+    for index, unit in enumerate(units):
+        identity = exporter.cached_input_identity(None, tensors[unit["source_tensor"]], unit["tensor"], unit,
+                                                  E4M3_GRID, 1024, activation=activation)
+        blob = with_unit_id(encoded[1], unit["tensor"])
+        (cache / f"unit-{index}.tessera").write_bytes(blob)
+        records[identity["unit"]] = api.make_unit_record(blob, identity, filename=f"unit-{index}.tessera")
+    activation.hessians.close()
+    manifest_path, plan_path, out = cache / "manifest.json", tmp_path / "plan.json", tmp_path / "out"
+    manifest_path.write_text(json.dumps({"schema": api.CACHE_SCHEMA, "source": source_identity(src), "units": records}))
+    plan_path.write_text(json.dumps(choices))
+    monkeypatch.setattr(exporter, "encode_linear_planes", lambda *a, **k: pytest.fail("cached export encoded"))
+    monkeypatch.setattr("sys.argv", ["export", str(src), str(out), "--plan-json", str(plan_path),
+                                     "--cached-expert-units", str(manifest_path), "--device", "cpu",
+                                     "--allow-unrouted", "--allow-unserveable", "--hessian", str(handoff),
+                                     "--producer-authority", str(AUTHORITY_PATH), *_SIGMAS, "1.0"])
+    if cached_sigma != 1.0:
+        with pytest.raises(ValueError, match=r"experts\.0\.w\d: cached unit calibration"):
+            exporter.main()
+        return
+    exporter.main()
+    receipt = json.loads((out / "tessera_serving_manifest.json").read_text())
+    assert (receipt["activation_aware"]["ldlq_sigma"], receipt["activation_aware"]["routed_ldlq_sigma"]) == (0.05, 1.0)
+    identity = receipt["cached_expert_units"]["hessian_identity"]
+    assert identity["established"] == "committed" and identity["witness"]["agreed"]
+    assert identity["witness"]["unit"] in records and "routed_hessian_identity" not in receipt["cached_expert_units"]
+
+
+def test_a_routed_ldlq_sigma_without_a_hessian_is_refused(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr("sys.argv", ["export_serving.py", str(tmp_path), str(tmp_path / "o"),
+                                     "--routed-ldlq-sigma", "1.0"])
+    with pytest.raises(SystemExit):
+        _exporter().main()
+    assert "--routed-ldlq-sigma requires --hessian" in capsys.readouterr().err
 
 
 def test_the_intake_workers_take_each_table_digest(tmp_path, calibrated_wires, monkeypatch):
