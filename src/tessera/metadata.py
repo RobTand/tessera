@@ -630,6 +630,11 @@ ROUTES: dict[str, dict] = {
 }
 
 TESSERA_FAMILIES = tuple(ROUTES)
+#: The MCW1 E8 row gather of an input embedding. A gather family, never a
+#: linear route: it has no tile, plane or activation operator, so ``ROUTES``
+#: and ``TESSERA_FAMILIES`` do not hold it.
+TESSERA_MCW1 = "TESSERA_MCW1"
+TESSERA_EMBEDDING_FAMILIES = (*TESSERA_FAMILIES, TESSERA_MCW1)
 
 
 def route_planes(family):
@@ -681,6 +686,12 @@ def routed_native_library(family: str, fields: Mapping, target: str, *, platform
 
 def module_activation_selection(family: str, fields: Mapping, target: str) -> str | dict[str, str]:
     """Validate the full declaration before selecting a platform."""
+    if family == TESSERA_MCW1:  # a weight-only row gather: it reads ids and quantizes no activation
+        if fields.get("activation_contract", BF16_ACTIVATION_CONTRACT) != BF16_ACTIVATION_CONTRACT or (
+                "activation_operators" in fields):
+            raise ValueError(f"{target}: {TESSERA_MCW1} gathers rows and quantizes no activation; it takes only "
+                             f"activation_contract {BF16_ACTIVATION_CONTRACT!r}")
+        return BF16_ACTIVATION_CONTRACT
     if family not in ROUTES:
         raise ValueError(f"{target}: unknown activation_contract family {family!r}")
     route = ROUTES[family]

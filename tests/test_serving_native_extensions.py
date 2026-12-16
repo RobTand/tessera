@@ -523,6 +523,25 @@ def test_the_published_name_is_the_constant_the_load_path_asks_for():
     assert ext.WINDOW_GEMV_MODULE_NAME == "tessera_window_gemv"
 
 
+def test_the_mcw1_gather_row_restates_its_loaders_own_constants():
+    """tessera#3175: ``ext`` restates the MCW1 gather's module prefix and source, so the serving package
+    never imports the module that imports it; each restatement is the loader's own constant, and the
+    row is published from contract v89 on, beside the v85 rows."""
+    # Read statically, as the scanner reads load sites: the loader module imports torch.
+    tree = ast.parse((SRC / "tessera" / "mcw1_gather.py").read_text(encoding="utf-8"))
+    loader = {node.targets[0].id: node.value.value for node in tree.body
+              if isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Name)
+              and node.targets[0].id in ("MCW1_GATHER_MODULE_PREFIX", "MCW1_GATHER_SOURCE")}
+    assert loader == {"MCW1_GATHER_MODULE_PREFIX": ext.MCW1_GATHER_MODULE_PREFIX,
+                      "MCW1_GATHER_SOURCE": ext.MCW1_GATHER_SOURCE}
+    row, = (entry for entry in ext.NATIVE_EXTENSIONS if entry["routes"] == ["TESSERA_MCW1"])
+    assert (row["module_name_prefix"], row["source"], row["loaded_by"]) == (
+        ext.MCW1_GATHER_MODULE_PREFIX, ext.MCW1_GATHER_SOURCE, "tessera.serving.row_gather")
+    assert row["lane"] == {"decoder": "mcw1_cuda"} and row["when_unavailable"] == ext._REFUSED
+    assert ext.native_extensions_for_version(89) == ext.NATIVE_EXTENSIONS
+    assert row not in ext.native_extensions_for_version(88)
+
+
 def test_the_glob_matches_the_library_torch_actually_writes():
     """The suffix is torch's ``LIB_EXT``, not our guess at a platform."""
     pytest.importorskip("torch")

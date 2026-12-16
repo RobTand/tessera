@@ -121,5 +121,6 @@ def load_historical_producer(package: Path, source_sha256: str):
     return SimpleNamespace(source_sha256=source_sha256, namespace=namespace,
                            input_identity=cached.unit_input_identity,
                            dense_identity=cached.encoding_input_identity,
+                           mcw1_identity=getattr(cached, "mcw1_input_identity", None),
                            verify=cached.verify_cached_unit,
                            grid_for_name=control.grid_for_name)

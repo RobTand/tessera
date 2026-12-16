@@ -115,7 +115,7 @@ from typing import Any, Mapping
 from ..source_descriptor import is_lm_head_weight
 from ..metadata import (
     fused_module, glm_mtp_vocab_weights,
-    ACTIVATION_OPERATORS, ROUTES, SUPPORTED_QUANT_METHODS,
+    ACTIVATION_OPERATORS, ROUTES, SUPPORTED_QUANT_METHODS, TESSERA_MCW1,
     EVIDENCE_CONTROL_REFERENCES,
     EVIDENCE_SMOKE_FORMS,
     EVIDENCE_SMOKE_INTERFACES,
@@ -1456,7 +1456,7 @@ def _validate_native_extensions(entries: Any, where: str, version: int) -> None:
         routes = entry["routes"]
         if not isinstance(routes, list) or not routes:
             raise ValueError(f"{at}.routes must name at least one route that needs it")
-        unknown = sorted(set(routes) - set(ROUTES))
+        unknown = sorted(set(routes) - set(ROUTES) - {TESSERA_MCW1})
         if unknown:
             raise ValueError(
                 f"{at}.routes names {unknown}, which this package does not serve "

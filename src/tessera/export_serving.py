@@ -167,7 +167,7 @@ from tessera.stock import (  # noqa: E402
     require_stock_linears, stock_quantization_config, stock_targets)
 from tessera import producer_authority as producer_authority_option  # noqa: E402
 from tessera.cached_unit import (CachedUnitIdentity, HESSIAN_IDENTITY_MODES, dense_cache_key,
-                                dense_role_input_identity, dense_role_name, dense_role_unit_key)
+                                dense_role_input_identity, dense_role_name, dense_role_unit_key, mcw1_input_identity)
 from tessera.alphabet import (  # noqa: E402
     BF16_GRID, E2M1_GRID, E4M3_GRID, tuple_grid)
 from tessera.source_descriptor import (
@@ -231,7 +231,7 @@ from tessera.serving_parts import (  # noqa: E402
 from tessera.e2m1_scale_groups import scale_group_reason
 from tessera.structure import MOE_TP_AXES, declared_tp_axis
 from tessera.serving_plan import (  # noqa: E402
-    SERVING_PLAN_SCHEMA, TP_AXES, dense_rank_shape, dense_tp_axis, family_for, is_passthrough_entry,
+    SERVING_PLAN_SCHEMA, TP_AXES, dense_rank_shape, dense_tp_axis, family_for, is_mcw1_entry, is_passthrough_entry,
     module_scheme_key, passthrough_placement, split_serving_plan, planned_scale_group_k, validate_serving_plan)
 
 WIRE_MANIFEST_NAME = "tessera_serving_manifest.json"
@@ -3860,6 +3860,9 @@ def _main(resources):
     architecture = (list(src_config.get("architectures") or ()) or [None])[0]
     entries = plan_snapshot.entries if plan_snapshot is not None else {}
     selected_names = set(entries)
+    if misplaced := sorted(name for name, spec in entries.items() if is_mcw1_entry(spec) and not is_embedding_weight(name)):
+        raise SystemExit(f"{misplaced}: MCW1 is an input embedding row gather; an output head, a dense Linear or an "
+                         "expert stack cannot take it (WIRE.md D6)")
     source_precision = {name for name, spec in entries.items() if is_passthrough_entry(spec)}
     placements = {name: placement for name, spec in entries.items() if (placement := passthrough_placement(spec))}
     embed_placement = {name.removesuffix(".weight"): placement for name, placement in placements.items()}
@@ -3893,7 +3896,7 @@ def _main(resources):
             try:
                 embedding = plan_embedding(args.src, shards, src_config, choice, args.fit_tp_size,
                                            platform=args.target_platform, weight_name=embedding_weight)
-                if choice["grid"] == "E4M3" and "scale_group_k" in choice:
+                if choice.get("grid") == "E4M3" and "scale_group_k" in choice:
                     if embedding.structure != "tied_vocab" or args.stock_twin is not None:
                         raise ValueError("MX requires tied_vocab without --stock-twin")
                     cols = src_config.get("text_config", src_config)["hidden_size"]
@@ -5097,11 +5100,21 @@ def _main(resources):
                                 verify=not args.no_verify, shared_tables=shared_tables)
                         elif cached_embedding:
                             producer = producer_for(embedding.owner)
-                            expected = input_identity(producer, tensor, name, None, embedding.grid, embedding.q256,
-                                                      verify_digests=binds_sha256(cached_manifest))
+                            mcw1 = getattr(embedding, "body", None) == "MCW1"
+                            if mcw1:
+                                derive = mcw1_input_identity if producer is None else producer.mcw1_identity
+                                if derive is None:
+                                    raise SystemExit(f"{name}: the producer that wrote this cached unit has no "
+                                                     "MCW1 identity, so it cannot have written an MCW1 unit")
+                                expected = derive(tensor, name, embedding.recipe,
+                                                  verify_digests=binds_sha256(cached_manifest))
+                            else:
+                                expected = input_identity(producer, tensor, name, None, embedding.grid, embedding.q256,
+                                                          verify_digests=binds_sha256(cached_manifest))
                             raw, receipt, observed = intake.take(None, name, embedding.owner)
                             accepted = _accept_cached_unit(raw, receipt, expected, producer, observed)
-                            exported = ExportedUnit(name, raw, *tensor.shape, embedding.q256, accepted.wire_bytes)
+                            exported = raw if mcw1 else ExportedUnit(
+                                name, raw, *tensor.shape, embedding.q256, accepted.wire_bytes)
                             blob, scheme, record, reference = pack_embedding(
                                 exported, embedding, verify_decode=not args.no_verify,
                                 fit_tp=args.fit_tp_size, stock_twin=twin is not None, shared_tables=shared_tables)

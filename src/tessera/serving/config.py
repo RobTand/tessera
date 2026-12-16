@@ -428,26 +428,41 @@ class TesseraConfig(QuantizationConfig):
                     "refusals, not warnings.")
             return out[0]
 
+        def weight_owner(owner: str, what: str) -> str:
+            # An input embedding is mapped by its weight, as the loader maps it, so a
+            # dotless owner (``embed`` -> ``model.embed_tokens``) takes the model's rules.
+            out = hf_to_vllm_mapper.apply_list([owner + ".weight"])
+            if len(out) != 1 or not out[0].endswith(".weight") or out[0] == ".weight":
+                raise ValueError(f"the model's hf_to_vllm_mapper maps the {what} {owner}.weight to {out}: "
+                                 "not one <module>.weight")
+            return out[0].removesuffix(".weight")
+
         declared: dict[str, dict] = {}
         origin: dict[str, str] = {}
         for target, scheme in self._source_target_scheme.items():
-            name = mapped(target)
+            if scheme.get("structure") == STRUCTURE_EMBEDDING:
+                name = weight_owner(target, "declared embedding")
+                # The loader maps the wire tensor, not the weight: both must reach one module.
+                wire = hf_to_vllm_mapper.apply_list([target + ".wire_bytes"])
+                if wire != [name + ".wire_bytes"]:
+                    raise ValueError(
+                        f"the model's hf_to_vllm_mapper maps {target}.weight to {name}.weight but "
+                        f"{target}.wire_bytes to {wire}, not [{name + '.wire_bytes'!r}]: the loader would not "
+                        f"deliver the declared wire to {name}")
+            else:
+                name = mapped(target)
             if name in declared:
                 raise ValueError(
                     f"{origin[name]!r} and {target!r} both map to the module {name!r}: one vLLM "
                     "module cannot take two Tessera wires")
             declared[name] = scheme
             origin[name] = target
-        # A placed embedding is mapped by its weight, as the loader maps it, so a
-        # dotless owner (``embed`` -> ``model.embed_tokens``) takes the model's rules.
         placed: dict[str, str] = {}
         for owner in self._source_embed_placement:
-            out = hf_to_vllm_mapper.apply_list([owner + ".weight"])
-            name = out[0].removesuffix(".weight") if len(out) == 1 and out[0].endswith(".weight") else ""
-            if not name or name in placed.values() or name in declared:
-                raise ValueError(
-                    f"the model's hf_to_vllm_mapper maps the placed embedding {owner}.weight to {out}: "
-                    "not one <module>.weight that no other placement or declared target names")
+            name = weight_owner(owner, "placed embedding")
+            if name in placed.values() or name in declared:
+                raise ValueError(f"the model's hf_to_vllm_mapper maps the placed embedding {owner}.weight to "
+                                 f"{[name + '.weight']}, which another placement or declared target names")
             placed[owner] = name
         # ``dict.fromkeys`` keeps the order and drops the duplicates two
         # checkpoint names can become; unlike a declared target, a doubly-named

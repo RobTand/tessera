@@ -565,6 +565,79 @@ def test_projection_routes_selectively_injects_vocab_parallel_embedding(monkeypa
     active.quant_config = Config({"language_model.model.layers.0.self_attn.qkv_proj": {"structure": "dense"}})
     assert build_vpe(VocabParallelEmbedding, 96, 64, prefix="").arguments[5] is None
 
+    # 4. tessera#3175: a constructor that passes its Tessera config with prefix="" takes the one
+    # unclaimed embedding_gather target of its geometry, once, and never inside an MTP draft.
+    cfg_given = Config({QWEN4_VLLM_TARGET: scheme})
+    active.quant_config = cfg_given
+    assert build_vpe(VocabParallelEmbedding, 96, 64, quant_config=cfg_given).arguments[5:] == (
+        cfg_given, QWEN4_VLLM_TARGET)
+    assert build_vpe(VocabParallelEmbedding, 96, 64, quant_config=cfg_given).arguments[5:] == (cfg_given, "")
+    other = object()
+    assert build_vpe(VocabParallelEmbedding, 96, 64, quant_config=other).arguments[5:] == (other, "")
+    cfg_draft = Config({QWEN4_VLLM_TARGET: scheme})
+    active.quant_config, active.model_config = cfg_draft, draft_model_cfg
+    assert build_vpe(VocabParallelEmbedding, 96, 64, quant_config=cfg_draft).arguments[5:] == (cfg_draft, "")
+    active.model_config = target_model_cfg
+
+
+#: vLLM ``WeightsMapper`` rules for a dotless ``embed`` owner: the prefix rule maps the weight and the wire
+#: alike; a suffix rule on ``.embed.weight`` maps the weight alone; the last two drop or malform it.
+DOTLESS_MAPPERS = {
+    "prefix": lambda name: "model.embed_tokens." + name.removeprefix("embed.") if name.startswith("embed.") else name,
+    "weight_suffix": lambda name: ("model." + name).replace(".embed.weight", ".embed_tokens.weight"),
+    "drop": lambda name: None if name == "embed.weight" else "model." + name,
+    "malformed": lambda name: ("model." + name).replace(".embed.weight", ".embed_tokens.w"),
+}
+
+
+@pytest.mark.parametrize(("rule", "needle"), [
+    ("prefix", None), ("weight_suffix", r"embed\.wire_bytes to \['model\.embed\.wire_bytes'\]"),
+    ("drop", r"embed\.weight to \[\]"), ("malformed", r"embed_tokens\.w'"),
+])
+def test_a_dotless_embedding_gather_target_is_mapped_by_its_weight_and_its_wire(tmp_path, resident_config,
+                                                                               paired_wire, rule, needle):
+    """tessera#3175: ``embed`` is mapped as ``embed.weight``, and the loader must deliver ``embed.wire_bytes`` to
+    the same module, so a prefix rule serves the gather end to end and a weight-only suffix rule (Codex R1
+    P1), a dropped or a malformed weight is refused before a parameter exists. The wire's unit is
+    ``embed.weight``, so its one ``embed_tokens`` role is read against the owner's own weight."""
+    from tessera import embedding_export
+
+    weight = torch.randn(96, 64, generator=torch.Generator().manual_seed(1337)).bfloat16()
+    (tmp_path / "source").mkdir()
+    save_file({KEY: weight, "lm_head.weight": weight.flip([0])}, tmp_path / "source" / "model.safetensors")
+    fields = dict(architectures=["Qwen3ForCausalLM"], hidden_size=64, vocab_size=96, tie_word_embeddings=False)
+    plan = embedding_export.plan_embedding(tmp_path / "source", {"model.safetensors": [KEY, "lm_head.weight"]},
+                                           fields, {"grid": "E4M3", "q256": 960}, 2)
+    wire, scheme, _record, _twin = embedding_export.encode_embedding(
+        weight, replace(plan, weight_name="embed.weight", owner="embed"), verify=False, fit_tp=2, stock_twin=False)
+    _, config = paired_wire
+    config = json.loads(json.dumps(config))
+    group, = config["config_groups"].values()
+    group.update(targets=["embed"], scheme=scheme)
+    dispatch = resident_config.from_config(config)
+
+    class Mapper:  # one name in, at most one out; None drops it
+        def apply_list(self, names):
+            return [out for out in map(DOTLESS_MAPPERS[rule], names) if out is not None]
+
+    if needle is not None:
+        with pytest.raises(ValueError, match=needle):
+            dispatch.apply_vllm_mapper(Mapper())
+        return
+    dispatch.apply_vllm_mapper(Mapper())
+    assert set(dispatch.target_scheme) == {TARGET}
+    rank = make_rank(0, 0, 64)
+    method = rank.quant_method = dispatch.get_quant_method(rank, TARGET)
+    method.create_weights(rank, 64, [64], 64, 128, torch.bfloat16, torch.Tensor.copy_)
+    loaded, = Mapper().apply_list(["embed.wire_bytes"])  # the name the loader gives the checkpoint's wire
+    assert loaded == TARGET + ".wire_bytes"
+    rank.wire_bytes.weight_loader(rank.wire_bytes, wire)
+    method.process_weights_after_loading(rank)
+    member, = parse_fused(wire.numpy().tobytes())
+    ids = torch.tensor([0, 5, 63, 64, 95])
+    expected = read_unit_artifact(member.blob).bfloat16()[ids].masked_fill((ids >= 64)[:, None], 0)
+    assert torch.equal(rank(input_=ids), expected)
+
 
 @pytest.mark.parametrize("dedup_cache", [None, "--cached-expert-units", "--cached-units"])
 def test_qwen4_embedding_gather_merges_with_cached_experts(tmp_path, monkeypatch, dedup_cache):

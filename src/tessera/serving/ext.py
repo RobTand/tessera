@@ -67,7 +67,7 @@ __all__ = [
     "clear_stale_baton",
     "jit_build_directory",
     "jit_build_lock",
-    "NATIVE_EXTENSIONS", "NATIVE_LIBRARIES", "NATIVE_LIBRARY_FIELDS", "STOCK_ACTIVATION_OVERRIDES",
+    "MCW1_GATHER_MODULE_PREFIX", "MCW1_GATHER_SOURCE", "NATIVE_EXTENSIONS", "NATIVE_LIBRARIES", "NATIVE_LIBRARY_FIELDS", "STOCK_ACTIVATION_OVERRIDES",
     "RDNA_QUANT_MODULE_PREFIX",
     "RDNA_REGDIRECT_E4M3_MODULE_PREFIX",
     "RDNA_REGDIRECT_BF16_MODULE_PREFIX",
@@ -515,12 +515,31 @@ _NATIVE_EXTENSIONS_V79 = _NATIVE_EXTENSIONS_V76 + [
 #: build fails (#2754). The dense launch can also run when the library loads.
 _ROUTED_FUSED_LIBRARIES = {ROUTED_FUSED_E4M3_MODULE_NAME: "e4m3", ROUTED_FUSED_MMA_E4M3_MODULE_NAME: "e4m3mma",
                            ROUTED_FUSED_VALUE_MODULE_NAME: "value"}
-NATIVE_EXTENSIONS = [
+_NATIVE_EXTENSIONS_V85 = [
     {**entry, "lane": {**entry["lane"], "decoder": ROUTED_WINDOW_CLASS_DECODERS[library]},
      "when_unavailable": _REFUSED}
     if (library := _ROUTED_FUSED_LIBRARIES.get(entry["module_name_prefix"])) else entry
     for entry in _NATIVE_EXTENSIONS_V79
 ]
+
+#: The MCW1 row gather (``tessera.mcw1_gather``), restated here so the
+#: serving package never imports the module that imports it
+#: (``tests/test_serving_native_extensions.py`` pins both equal). One library
+#: per platform token: CUDA ``sm_80`` and later, HIP ``gfx1151`` and ``gfx1201``.
+#: The lane names the CUDA decoder; a HIP serve stamps ``mcw1_hip``.
+MCW1_GATHER_MODULE_PREFIX = "tessera_mcw1_gather_"
+MCW1_GATHER_SOURCE = "csrc/mcw1_gather.cu"
+#: Contract v89 publishes the MCW1 gather beside the v85 rows (frozen at v89, tessera#3175).
+NATIVE_EXTENSIONS = _NATIVE_EXTENSIONS_V85 + [{
+    "module_name_prefix": MCW1_GATHER_MODULE_PREFIX,
+    "filename_glob": MCW1_GATHER_MODULE_PREFIX + "*.so",
+    "match": MATCH_BASENAME_FNMATCH,
+    "source": MCW1_GATHER_SOURCE,
+    "loaded_by": "tessera.serving.row_gather",
+    "routes": ["TESSERA_MCW1"],
+    "lane": {"decoder": "mcw1_cuda"},
+    "when_unavailable": _REFUSED,
+}]
 
 
 #: The fields of one ``native_libraries`` entry (contract v84+).
@@ -555,8 +574,10 @@ def native_libraries_for_version(version):
 
 
 def native_extensions_for_version(version):
-    if version >= 85:
+    if version >= 89:
         return NATIVE_EXTENSIONS
+    if version >= 85:
+        return _NATIVE_EXTENSIONS_V85
     if version >= 79:
         return _NATIVE_EXTENSIONS_V79
     if version >= 76:

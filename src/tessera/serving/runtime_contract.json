@@ -661,6 +661,29 @@
      "decoder": null
     }
    }
+  },
+  {
+   "module_name_prefix": "tessera_mcw1_gather_",
+   "filename_glob": "tessera_mcw1_gather_*.so",
+   "match": "basename_fnmatch",
+   "source": "csrc/mcw1_gather.cu",
+   "loaded_by": "tessera.serving.row_gather",
+   "routes": [
+    "TESSERA_MCW1"
+   ],
+   "lane": {
+    "decoder": "mcw1_cuda"
+   },
+   "when_unavailable": {
+    "resident": {
+     "status": "refused",
+     "decoder": null
+    },
+    "streamed": {
+     "status": "refused",
+     "decoder": null
+    }
+   }
   }
  ],
  "native_libraries": [
@@ -22458,7 +22481,7 @@
   {
    "contract_version": 89,
    "date": "2026-12-13",
-   "change": "Publish 16 exact-image Qwen4-35B-A3B TP1 eager resident sm_121 cells for image 008bfe7b (tessera-quant 1.89.0, commit 46de4f36c438). The four ladder and ParallelLMHead arms are in docs/measurements/census/qwen4-35b-a3b-v89/scope.json. The Qwen4 body and MTP draft construction entries use this image. The exporter writes only Wire v2 (minor 9) and stores each shared alphabet once. It binds native_library for fused dense CUDA modules and validates Qwen4 tp_axis. The image includes the Blackwell FP32 CUDA kernel changes. The cells attest only to eager routes."
+   "change": "Publish 16 exact-image Qwen4-35B-A3B TP1 eager resident sm_121 cells for image 008bfe7b (tessera-quant 1.89.0, commit 46de4f36c438). The four ladder and ParallelLMHead arms are in docs/measurements/census/qwen4-35b-a3b-v89/scope.json. The Qwen4 body and MTP draft construction entries use this image. The exporter writes only Wire v2 (minor 9) and stores each shared alphabet once. It binds native_library for fused dense CUDA modules and validates Qwen4 tp_axis. The image includes the Blackwell FP32 CUDA kernel changes. The cells attest only to eager routes. Without a version change, v89 also publishes the MCW1 row gather extension (tessera_mcw1_gather_, route TESSERA_MCW1) that an input embedding_gather with body MCW1 loads; it refuses on a platform without the lane."
   },
   {
    "contract_version": 88,
