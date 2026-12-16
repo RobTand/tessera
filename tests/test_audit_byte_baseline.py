@@ -1906,3 +1906,83 @@ def test_mcw1_vocab_rank_bytes_are_priced_written_and_served_at_tp_1_2_4(entry):
                     ids.copy_(ids.flip([0]))
                     graph.replay()
                     assert torch.equal(captured.cpu(), reference[ids.cpu() + start])
+
+
+#: Exported MCW1 rows: (plan entry, whether the unit carries). A large scale leaves a kind 1 unit with no carry.
+MCW1_EXPORTS = {
+    "kind0_k5": ({"body": "MCW1", "kind": 0, "k": 5, "alpha": 1.0}, False),
+    "kind1_carries": ({"body": "MCW1", "kind": 1, "k": 3, "alpha": 0.25}, True),
+    "kind1_no_carries": ({"body": "MCW1", "kind": 1, "k": 8, "alpha": 1.0}, False),
+    "kind1_two_band": ({"body": "MCW1", "kind": 1, "k_hot": 7, "k_cold": 3, "split_row": 96, "alpha": 0.3}, True),
+}
+
+
+@pytest.mark.parametrize(("entry", "carries"), MCW1_EXPORTS.values(), ids=MCW1_EXPORTS)
+def test_mcw1_exported_vocab_is_priced_written_and_served_through_the_plugin_at_tp_1_2_4_8(
+        tmp_path, monkeypatch, entry, carries):
+    """tessera#3175 (Codex R1 P1): an exported MCW1 vocabulary, read back from its safetensors shard and loaded
+    through ``TesseraConfig`` at each TP cut, keeps no parameter and no buffer the method does not declare,
+    holds exactly its manifest's and the pricing leaf's bytes on every rank (empty tail ranks included), and
+    gathers the decode of the written unit bit-exact, on CPU and on the GPU (eager and graph replay)."""
+    import json
+
+    from _mcw1_export import COLS, KEY, ROWS, TARGET, export_mcw1, tessera_config, unit_of, vocab_rank, written_wire
+    from tessera.mcw1 import decode_mcw1
+    from tessera.mcw1_wire import mcw1_carry_payload_bytes
+    from tessera.resident_pricing import mcw1_rank_resident_bytes, vocab_rank_rows
+    from tessera.serving import lane
+    from tessera.serving.storage import resident_storage_bytes
+    from tessera.serving_plan import normalize_mcw1_entry
+
+    recipe = normalize_mcw1_entry(entry, KEY)
+    bands = {key: recipe[key] for key in ("kind", "k_hot", "k_cold", "split_row")}
+    source = torch.tensor([129, 120, 119, 96, 95, 48, 47, 40, 39, 24, 1, 0])
+    devices = ["cpu", "cuda"] if torch.cuda.is_available() else ["cpu"]
+    try:
+        for tp in (1, 2, 4, 8):
+            out = export_mcw1(tmp_path, monkeypatch, entry, fit_tp=tp, out=f"tp{tp}")[1]
+            wire, unit = written_wire(out), unit_of(out)
+            reference = decode_mcw1(unit)
+            carry = [mcw1_carry_payload_bytes(unit, start, stop) for start, stop in vocab_rank_rows(ROWS, tp)]
+            assert (sum(carry) > 0) == carries
+            priced = mcw1_rank_resident_bytes(ROWS, COLS, tp, **bands,
+                                              carry_blob_bytes_by_rank=carry if recipe["kind"] else None)
+            manifest = json.loads((out / "tessera_serving_manifest.json").read_text())
+            record = manifest["modules"][TARGET]
+            assert record["resident_bytes_by_rank"] == priced
+            assert [row["items"]["embedding_gather_bytes"] for row in manifest["totals"]["per_rank"]["ranks"]] == priced
+            assert (0 in priced) == (tp >= 4)  # 130 rows leave the last TP4 rank and two TP8 ranks empty
+            qconfig = json.loads((out / "config.json").read_text())["quantization_config"]
+            for device in devices:
+                with monkeypatch.context() as patch:
+                    config_type, vocab = tessera_config(patch, tp)
+                    dispatch = config_type.from_config(qconfig)
+                    ids = source.to(device)
+                    layers, gathered = [], torch.zeros(len(ids), COLS, dtype=torch.bfloat16, device=device)
+                    for rank in range(tp):
+                        layer, width = vocab_rank(vocab, rank, tp)
+                        method = layer.quant_method = dispatch.get_quant_method(layer, TARGET)
+                        method.create_weights(layer, COLS, [width], COLS, width * tp, torch.bfloat16,
+                                              torch.Tensor.copy_)
+                        layer.wire_bytes.weight_loader(layer.wire_bytes, wire)
+                        layer.wire_bytes.data = layer.wire_bytes.data.to(device)
+                        method.process_weights_after_loading(layer)
+                        resident = list(method.resident_tensors(layer))
+                        assert list(layer.named_parameters()) == []
+                        assert sorted((name.removeprefix("gather."), t.data_ptr()) for name, t in layer.named_buffers()) \
+                            == sorted((name, t.data_ptr()) for name, t in resident)
+                        assert sum(t.numel() * t.element_size() for _, t in resident) \
+                            == resident_storage_bytes(resident) == record["resident_bytes_by_rank"][rank] == priced[rank]
+                        assert all(t.device.type == device for _, t in resident)
+                        gathered += layer(input_=ids)
+                        layers.append(layer)
+                    assert torch.equal(gathered.cpu(), reference[source])
+                    if device == "cuda":
+                        graph = torch.cuda.CUDAGraph()
+                        with torch.cuda.graph(graph):
+                            captured = sum(layer(input_=ids) for layer in layers)
+                        ids.copy_(source.flip([0]).to(device))
+                        graph.replay()
+                        assert torch.equal(captured.cpu(), reference[source.flip([0])])
+    finally:
+        lane.reset_for_tests()

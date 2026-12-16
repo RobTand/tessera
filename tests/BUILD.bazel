@@ -62,6 +62,29 @@ ts_py_library(
 )
 
 ts_py_library(
+    name = "_mcw1_export",
+    srcs = [
+        "_mcw1_export.py",
+    ],
+    deps = [
+        "//src/tessera:__init__",
+        "//src/tessera:export_serving",
+        "//src/tessera:fused",
+        "//src/tessera:serving/__init__",
+        "//src/tessera:serving/config",
+        "//src/tessera:serving/endpoint_runtime",
+        "//src/tessera:serving/flags",
+        "//src/tessera:serving/glm53_graphs",
+        "//src/tessera:serving/lane",
+        "//src/tessera:serving/mla_sparse_sm120",
+        "//src/tessera:serving/pinned_embedding",
+        "//src/tessera:serving/projection_routes",
+        "//src/tessera:serving/stock_nvfp4_t2",
+        "//src/tessera:vocab_geometry",
+    ],
+)
+
+ts_py_library(
     name = "_metal_fixtures",
     srcs = [
         "_metal_fixtures.py",
@@ -2148,6 +2171,7 @@ ts_py_library(
         "//src/tessera:window_gemm_grouped",
         "//src/tessera:window_geometry",
         "//src/tessera:wire_recipes",
+        ":_mcw1_export",
         ":_tied_vocab",
         ":export_moe_write_support",
         ":export_serving_support",
@@ -3167,6 +3191,7 @@ ts_py_library(
         "_endpoint_runtime_fixture.py",
         "_gated_transport.py",
         "_jit_output_check.py",
+        "_mcw1_export.py",
         "_metal_fixtures.py",
         "_metal_synth.py",
         "_nvfp4_nan_probes.py",
@@ -11746,6 +11771,7 @@ ts_py_library(
         "_endpoint_runtime_fixture.py",
         "_gated_transport.py",
         "_jit_output_check.py",
+        "_mcw1_export.py",
         "_metal_fixtures.py",
         "_metal_synth.py",
         "_nvfp4_nan_probes.py",
@@ -14186,6 +14212,7 @@ ts_py_library(
     deps = [
         "//src/tessera:__init__",
         "//src/tessera:cached_unit",
+        "//src/tessera:checkpoint_identity",
         "//src/tessera:embedding_export",
         "//src/tessera:errors",
         "//src/tessera:export_serving",
@@ -14197,14 +14224,10 @@ ts_py_library(
         "//src/tessera:resident_pricing",
         "//src/tessera:serving/__init__",
         "//src/tessera:serving/embedding",
-        "//src/tessera:serving/lane",
         "//src/tessera:serving/scheme",
-        "//src/tessera:serving/storage",
-        "//src/tessera:serving/telemetry",
         "//src/tessera:serving_parts",
         "//src/tessera:serving_plan",
-        "//src/tessera:vocab_geometry",
-        ":serving_dispatch_support",
+        ":_mcw1_export",
     ],
 )
 
