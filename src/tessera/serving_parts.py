@@ -1613,15 +1613,15 @@ def _prove_part_embedding(rank, path, manifest, local_map, schemes, tp, shared_t
     if not isinstance(ranks, list) or any(not isinstance(row, dict) or not isinstance(row.get("items"), dict)
                                           for row in ranks):
         raise ValueError(f"partition {rank}: totals.per_rank.ranks must be a list of item records")
-    for row in ranks:
-        if not _same_json(row.get("total_bytes"), sum(row["items"].values())):
-            raise ValueError(f"partition {rank}: per_rank rank {row.get('rank')!r} total_bytes "
-                             f"{row.get('total_bytes')!r} is not the sum of its items")
     for key in ("embedding_gather_bytes", "tied_vocab_bytes"):
         claims = [row["items"].get(key, 0) for row in ranks]
         if not _same_json(claims, claimed.get(key, [0] * len(ranks))):
             raise ValueError(f"partition {rank}: per_rank {key} {claims!r} disagrees with the "
                              f"embedding module this part wrote ({claimed.get(key, 'none')!r})")
+    for row in ranks:
+        if not _same_json(row.get("total_bytes"), sum(row["items"].values())):
+            raise ValueError(f"partition {rank}: per_rank rank {row.get('rank')!r} total_bytes "
+                             f"{row.get('total_bytes')!r} is not the sum of its items")
 
 
 def _merged_batch_widths(loaded) -> dict | None:
