@@ -16,10 +16,11 @@ def _profiles(three=False):
             [(0, 4, 768, 896), (4, 8, 1024, 1024)])
 
 
-def _packed(family, *, three=False, device="cuda"):
+def _packed(family, *, three=False, profiles=None, device="cuda"):
     if family == "e4m3" and device == "cuda":
         require_native_fp8_quant("routed E4M3 class fixture")
-    profiles = _profiles(three)
+    profiles = _profiles(three) if profiles is None else profiles
+    experts = profiles[-1][1]
     qs = [(g, d) for start, end, g, d in profiles for _ in range(start, end)]
     stacks = []
     for role, rows, cols in ((0, INTER, HIDDEN), (1, INTER, HIDDEN), (2, HIDDEN, INTER)):
@@ -31,7 +32,7 @@ def _packed(family, *, three=False, device="cuda"):
             stack.append(dataclasses.replace(ex.unit,
                 initial_state=None if init is None else init.to(device)))
         stacks.append(stack)
-    axis = WindowUnitAxis(EXPERTS, ("gate", "up", "down"), family=family,
+    axis = WindowUnitAxis(experts, ("gate", "up", "down"), family=family,
         word_runs={role: [(unit.rep.words.numel(), unit.rep.runs.shape[0]) for unit in stack]
                    for role, stack in zip(("gate", "up", "down"), stacks)})
     for role, stack in zip(("gate", "up", "down"), stacks):
@@ -45,11 +46,33 @@ def _packed(family, *, three=False, device="cuda"):
             scale_all=s["scale"], runs_all=s["runs"], init_all=s["init"], has_init=s["has_init"],
             word_off=s["word_off"], tile_words=s["tile_words"], total_words=s["total_words"],
             run_off=s["run_off"], perm_all=s["perm"], rows=s["rows"], cols=s["cols"],
-            experts=EXPERTS, window_bits=s["window_bits"], family=family, block_m=32, block_n=64,
+            experts=experts, window_bits=s["window_bits"], family=family, block_m=32, block_n=64,
             block_k=64)
     return PackedWindowMoeBundles(*(bundle(role) for role in ("gate", "up", "down")), family=family,
         expert_classes=[{"start": start, "end": end, "q256": {"w13": [g, g], "w2": [d]}}
                         for start, end, g, d in profiles])
+
+
+def _packed_indexed_multiclass(family, *, device="cuda"):
+    """Two classes (2 and 3 experts): gate AB|ACA, up AB|CAC, down DD|DDD (U_stack=4 > E_class)."""
+    packed = _packed(family, profiles=[(0, 2, 768, 896), (2, 5, 1024, 1024)], device=device)
+    shifts = (0, 3, 7, 11)
+    if family == "value":
+        pool = [torch.roll(packed.gate.table_all[0], s) for s in shifts]
+        assert len({t.detach().cpu().view(torch.uint8).numpy().tobytes() for t in pool}) == 4
+        assign = lambda b, pat: dataclasses.replace(b, table_all=torch.stack([pool[i] for i in pat]).contiguous())
+    else:
+        pool = [torch.roll(packed.gate.codes_all[0], s) for s in shifts]
+        native = packed.gate.native_all[:1].expand(5, -1).contiguous()
+        assert len({native[0][t.long()].detach().cpu().numpy().tobytes() for t in pool}) == 4
+        assign = lambda b, pat: dataclasses.replace(
+            b, codes_all=torch.stack([pool[i] for i in pat]).contiguous(), native_all=native.clone())
+    return dataclasses.replace(
+        packed,
+        gate=assign(packed.gate, (0, 1, 0, 2, 0)),
+        up=assign(packed.up, (0, 1, 2, 0, 2)),
+        down=assign(packed.down, (3, 3, 3, 3, 3)),
+    )
 
 
 def _pure_launch(adapter, mode, x, scale, routing, out, *, weight):

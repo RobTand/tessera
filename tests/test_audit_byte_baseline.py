@@ -937,6 +937,143 @@ def test_cpu_class_export_read_roundtrip_preserves_source_wire_bytes(tmp_path, m
         record["resident_bytes_resident_mode"]
 
 
+def test_cuda_routed_indexed_bank_matches_exporters_price_and_reprice(tmp_path, monkeypatch):
+    """Real BF16 wires (gate ABAB, up ABAB, down AAAA) hit the exporter's indexed
+    bank planner (tessera#3212): 2 x 32,768 + 4 x 4 = 65,552 B instead of 163,840 B."""
+    import copy
+    import json
+    import safetensors.torch as safetensors_torch
+    import torch
+    import export_moe_write_support as moe_write
+    import tessera.export_serving as export
+    from routed_window_classes_support import allow_cpu
+    from tessera import kernel_window_gemv as kg, kernel_wire, routed_fused as rf
+    from tessera.compact_prep import parse_compact_expert, prepare_window_compact
+    from tessera.expert_classes import inverse_expert_ids
+    from tessera.native_window_moe import PackedWindowMoeBundles, WindowUnitAxis
+    from tessera.resident_pricing import lut_stack_resident_bytes
+    from tessera.serving.residency import resident_storage_bytes
+    from tessera.serving.scheme import MOE_GROUP_PROJECTIONS
+    from tessera.shared_alphabet import checkpoint_tables
+    from tessera.unit_codec import served_table_sha256
+    from tessera.window_gemm_grouped import prepare_grouped_window_gemm_from_soa
+    from tessera.window_geometry import TILE_ROWS
+
+    stack = moe_write.STACK
+    experts, hidden, inter = 4, 128, 128
+    monkeypatch.setattr(moe_write, "HIDDEN", hidden)
+    tensors = moe_write._checkpoint(experts=experts, inter=inter)
+    gen = torch.Generator().manual_seed(3212)
+    w_a = torch.randn(hidden, inter, generator=gen) * 0.02
+    w_b = torch.randn(hidden, inter, generator=gen) * 0.02
+    pattern = {"gate_proj": (0, 1, 0, 1), "up_proj": (0, 1, 0, 1), "down_proj": (0, 0, 0, 0)}
+    for role, row in pattern.items():
+        for e, tag in enumerate(row):
+            tensors[f"{stack}.{e}.{role}.weight"] = (w_b if tag else w_a).clone()
+    config = moe_write._config()
+    config["text_config"].update(hidden_size=hidden, moe_intermediate_size=inter, n_routed_experts=experts)
+    orig_encode = export.encode_linear_planes
+
+    def encode_ab(*args, **kwargs):
+        kw = dict(kwargs)
+        name = kw.get("name", "")
+        if name.startswith(stack + ".") and name.endswith(".weight"):
+            parts = name.split(".")
+            e, role = int(parts[-3]), parts[-2]
+            kw["window_seed"] = 202 if pattern[role][e] else 101
+        return orig_encode(*args, **kw)
+
+    monkeypatch.setattr(export, "encode_linear_planes", encode_ab)
+    monkeypatch.setattr(*moe_write._cpu_trellis_memo())
+    plan = {k: "PASSTHROUGH" for k in tensors
+            if k.endswith(".weight") and not k.startswith(stack + ".")
+            and k not in ("lm_head.weight", "model.embed_tokens.weight", f"{moe_write.LAYER}.mlp.gate.weight")}
+    plan[stack] = {"grid": "BF16", "q256": 1024}
+    out = moe_write._export(tmp_path, monkeypatch, tensors, plan, "--device", "cpu",
+                            "--fit-tp-size", "1", "--allow-unserveable", "--target-platform", "sm_121",
+                            config=config)
+    manifest = json.loads((out / "tessera_serving_manifest.json").read_text())
+    record = manifest["modules"][stack]
+    assert record["native_library"] == "value"
+    assert [(c["start"], c["end"]) for c in record["expert_classes"]] == [(0, experts)]
+    shared = checkpoint_tables(out)
+    with safetensors_torch.safe_open(str(out / "model.safetensors"), framework="pt") as handle:
+        wires = {key: handle.get_tensor(key).numpy().tobytes()
+                 for key in handle.keys() if key.startswith(stack) and key.endswith(".wire")}
+    parsed = {(r["group"], r["role"], r["storage_expert"]): parse_compact_expert(
+                  wires[r["wire"]], device="cpu", shared_tables=shared)[0]
+              for r in record["roles"]}
+    by_role = {role: [served_table_sha256(parsed["w2" if role == "down_proj" else "w13", role, e].metadata)
+                      for e in range(experts)] for role in pattern}
+    key_a, key_b = by_role["gate_proj"][0], by_role["gate_proj"][1]
+    assert key_a != key_b and {key_a, key_b} <= shared.keys()
+    for role, row in pattern.items():
+        assert by_role[role] == [key_b if tag else key_a for tag in row]
+
+    allow_cpu(monkeypatch)
+    monkeypatch.setattr(kernel_wire, "window_repack_stream_cuda", lambda plane, *, out, **_kw: out)
+    units = {key: prepare_window_compact(wire, device="cpu", plan=kg.Plan()) for key, wire in parsed.items()}
+    axes = {group: WindowUnitAxis(experts, roles, family="value", word_runs={
+                role: [(units[group, role, e].rep.words.numel(), units[group, role, e].rep.runs.shape[0])
+                       for e in range(experts)] for role in roles})
+            for group, roles in MOE_GROUP_PROJECTIONS.items()}
+    for (group, role, expert), unit in units.items():
+        axes[group].put(role, expert, unit)
+    soa = {group: axis.finish() for group, axis in axes.items()}
+
+    def bundle(group, role):
+        slot = soa[group][role]
+        return prepare_grouped_window_gemm_from_soa(
+            words_all=slot["words"], table_all=slot["table"], codes_all=slot["codes"],
+            native_all=slot["native"], scale_all=slot["scale"], runs_all=slot["runs"],
+            init_all=slot["init"], has_init=slot["has_init"], word_off=slot["word_off"],
+            tile_words=slot["tile_words"], total_words=slot["total_words"], run_off=slot["run_off"],
+            perm_all=slot["perm"], rows=slot["rows"], cols=slot["cols"], experts=experts,
+            window_bits=slot["window_bits"], family="value")
+
+    raw_gate, raw_up, raw_down = bundle("w13", "gate_proj"), bundle("w13", "up_proj"), bundle("w2", "down_proj")
+    packed = PackedWindowMoeBundles(
+        gate=raw_gate, up=raw_up, down=raw_down, family="value",
+        expert_classes=record["expert_classes"], native_library=record["native_library"])
+    adapter = packed.adapter()
+    owner = packed.native_owner()
+    (cls,) = adapter.classes
+    assert adapter.table_gate is None and adapter.table_up is None and adapter.table_down is not None
+    assert cls.table_gate is cls.table_up and tuple(cls.table_gate.shape) == (2, 1 << 14)
+    assert cls.table_gate.untyped_storage().nbytes() == 2 * (2 << 14)
+    assert tuple(cls.table_down.shape) == (1, 1 << 14) and cls.table_down is adapter.table_down
+    assert cls.table_down.untyped_storage().data_ptr() == cls.table_gate.untyped_storage().data_ptr()
+    assert cls.table_idx_gate is cls.table_idx_up and cls.table_idx_gate.dtype == torch.int32
+    assert cls.table_idx_gate.tolist() == [0, 1, 0, 1] and cls.table_idx_down is None
+    for role, raw in (("gate", raw_gate), ("up", raw_up), ("down", raw_down)):
+        want = rf.compose_table(raw, adapter.library)
+        bank, idx = getattr(cls, f"table_{role}"), getattr(cls, f"table_idx_{role}")
+        for e in range(experts):
+            assert torch.equal(bank[int(idx[e])] if idx is not None else bank[0], want[e])
+
+    inverse = torch.tensor(inverse_expert_ids(record["expert_ids"]), dtype=torch.int32)
+    table_bytes = resident_storage_bytes((n, t) for n, t in owner.named_tensors() if "table" in n.split(".")[-1])
+    assert table_bytes == 65_552
+    actual = resident_storage_bytes([*owner.named_tensors(), ("inverse", inverse)])
+    assert record["resident_bytes_resident_mode"] == actual
+
+    layouts = [{"group": g, "projection": role, "expert": e, "rows": int(w.metadata.rows),
+                "cols": int(w.metadata.columns), "rates": tuple(int(r) for r in w.metadata.rates),
+                "window_bits": int(w.metadata.manifest.window_bits),
+                "table_sha256": served_table_sha256(w.metadata)}
+               for (g, role, e), w in parsed.items()]
+    legacy = sum(lut_stack_resident_bytes(
+        "TESSERA_BF16", experts, layouts, tile_rows=TILE_ROWS, table_element_bytes=2,
+        table_plan=rf.routed_table_plan, expert_classes=record["expert_classes"]))
+    assert legacy - actual == 163_840 - 65_552 == 98_288
+
+    stale = copy.deepcopy(manifest)
+    stale["modules"][stack]["resident_bytes_resident_mode"] = legacy
+    repriced = export.reprice_routed_tables(stale, wires.__getitem__, shared_tables=shared)
+    assert repriced["modules"][stack]["resident_bytes_resident_mode"] == actual
+    assert repriced == manifest
+
+
 def test_host_pinned_embedding_prices_zero_vram_and_its_host_cut_at_tp_1_and_2(tmp_path, monkeypatch):
     """tessera#3169: a host_pinned input table is priced as 0 B of VRAM plus each rank's host cut.
 
