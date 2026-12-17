@@ -91,11 +91,68 @@ def _resolve(name, package):
         return None
 
 
-def _loader(func):
-    """``importlib.import_module``, a bare ``import_module`` or ``__import__``; never another object's method."""
-    return (isinstance(func, ast.Name) and func.id in ('import_module', '__import__')
-            or isinstance(func, ast.Attribute) and func.attr == 'import_module'
-            and isinstance(func.value, ast.Name) and func.value.id == 'importlib')
+def _loader_aliases(nodes):
+    """Module and callable aliases bound to ``importlib`` or ``builtins`` import loaders."""
+    importlib_mods, builtin_mods = {'importlib'}, {'builtins'}
+    import_module_fns, builtin_import_fns = {'import_module'}, {'__import__'}
+    for node in nodes:
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                bound = alias.asname or alias.name
+                if alias.name == 'importlib':
+                    importlib_mods.add(bound)
+                elif alias.name == 'builtins':
+                    builtin_mods.add(bound)
+        elif isinstance(node, ast.ImportFrom) and node.level == 0:
+            for alias in node.names:
+                bound = alias.asname or alias.name
+                if node.module == 'importlib' and alias.name == 'import_module':
+                    import_module_fns.add(bound)
+                elif node.module == 'builtins' and alias.name == '__import__':
+                    builtin_import_fns.add(bound)
+    return importlib_mods, builtin_mods, import_module_fns, builtin_import_fns
+
+
+def _loader_kind(func, aliases):
+    """``'import_module'``, ``'__import__'`` or ``None``; never another object's method."""
+    importlib_mods, builtin_mods, import_module_fns, builtin_import_fns = aliases
+    if isinstance(func, ast.Name):
+        if func.id in import_module_fns:
+            return 'import_module'
+        if func.id in builtin_import_fns:
+            return '__import__'
+    elif isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name):
+        if func.attr == 'import_module' and func.value.id in importlib_mods:
+            return 'import_module'
+        if func.attr == '__import__' and func.value.id in builtin_mods:
+            return '__import__'
+    return None
+
+
+def _builtin_import(node, given, package, packages):
+    """Literal targets of ``__import__(name, globals, locals, fromlist, level)``."""
+    name = node.args[0] if node.args else given.get('name')
+    if not (isinstance(name, ast.Constant) and isinstance(name.value, str)):
+        return []
+    fromlist = node.args[3] if len(node.args) > 3 else given.get('fromlist')
+    level_node = node.args[4] if len(node.args) > 4 else given.get('level')
+    if level_node is None:
+        level = 0
+    elif isinstance(level_node, ast.Constant) and type(level_node.value) is int and level_node.value >= 0:
+        level = level_node.value
+    else:
+        return []
+    if level == 0 and (not name.value or name.value.startswith('.')):
+        return []
+    base = _resolve('.' * level + name.value, package) if level else name.value
+    if not base:
+        return []
+    if base in packages and isinstance(fromlist, (ast.Tuple, ast.List, ast.Set)):
+        names = [item.value for item in fromlist.elts
+                 if isinstance(item, ast.Constant) and isinstance(item.value, str) and item.value]
+        if names:
+            return [base if item == '*' else f'{base}.{item}' for item in names]
+    return [base]
 
 
 def imports(source, package, packages):
@@ -104,20 +161,29 @@ def imports(source, package, packages):
     ``package`` is the source's own package and ``packages`` every package
     under ``src/tessera``. A name imported from a package is a module; one
     imported from a module is an attribute, so that statement names the
-    module once. A literal ``import_module`` name counts. A relative one
-    whose package is not a literal resolves against ``package``, where the
-    call is written.
+    module once. Literal ``import_module`` and ``__import__`` calls (including
+    aliases of ``importlib``/``builtins`` and literal ``fromlist``/``level``)
+    count. A relative ``import_module`` whose package is not a literal
+    resolves against ``package``, where the call is written.
     """
+    nodes = list(ast.walk(ast.parse(source)))
+    aliases = _loader_aliases(nodes)
     found = []
-    for node in ast.walk(ast.parse(source)):
+    for node in nodes:
         if isinstance(node, ast.Import):
             found += [alias.name for alias in node.names]
         elif isinstance(node, ast.ImportFrom):
             base = _resolve('.' * node.level + (node.module or ''), package)
             found += ([base if alias.name == '*' else f'{base}.{alias.name}' for alias in node.names]
                       if base in packages else [base])
-        elif isinstance(node, ast.Call) and _loader(node.func):
+        elif isinstance(node, ast.Call):
+            kind = _loader_kind(node.func, aliases)
+            if kind is None:
+                continue
             given = {keyword.arg: keyword.value for keyword in node.keywords}
+            if kind == '__import__':
+                found += _builtin_import(node, given, package, packages)
+                continue
             name = node.args[0] if node.args else given.get('name')
             anchor = node.args[1] if len(node.args) > 1 else given.get('package')
             if isinstance(name, ast.Constant) and isinstance(name.value, str):
@@ -143,12 +209,16 @@ def frozen(text, root=ROOT):
         if len(fields) != 3 or not all(fields):
             raise ValueError(f'{line!r} is not three fields path<TAB>kind<TAB>value')
         path, kind, value = fields
-        if not path.startswith('src/tessera/') or not path.endswith('.py') or path.startswith(DEV_TREE):
-            raise ValueError(f'{path} is not a module under src/tessera outside _dev/')
+        pure = Path(path)
+        if (not path.startswith('src/tessera/') or not path.endswith('.py') or path.startswith(DEV_TREE)
+                or '\\' in path or '..' in pure.parts or pure.as_posix() != path):
+            raise ValueError(f'{path} is not a canonical module under src/tessera outside _dev/')
         if kind == 'import':
             edges[line] += 1
         elif value not in CLASSES.get(kind, ()):
             raise ValueError(f'{line!r}: unknown kind and value')
+        elif not module_name(path):
+            raise ValueError(f'{path} is the root package initializer and cannot be classified')
         elif any(path in paths for paths in classes.values()):
             raise ValueError(f'{path} is classified twice')
         elif not (root / path).is_file():
@@ -273,6 +343,35 @@ def test_the_scanner_sees_every_import_form_and_no_prose():
     assert imports('from . import alpha, beta\n', 'tessera', PACKAGES) == ['tessera.alpha', 'tessera.beta']
 
 
+def test_the_scanner_sees_loader_aliases_and_builtin_import():
+    source = (
+        'import importlib as il, builtins as bi\n'
+        'from importlib import import_module as im\n'
+        'from builtins import __import__ as dyn\n'
+        'il.import_module("tessera.alpha")\n'
+        'im("scipy")\n'
+        'im(".beta", "tessera")\n'
+        '__import__("tessera", fromlist=("alpha", "beta"))\n'
+        '__import__("tessera", None, None, ["gamma"], 0)\n'
+        '__import__("theta", level=2)\n'
+        '__import__("", fromlist=("kappa",), level=2)\n'
+        '__import__("tessera._dev", fromlist=("*",))\n'
+        '__import__("tessera.alpha", fromlist=("x",))\n'
+        '__import__("beyond", level=3)\n'
+        '__import__(".invalid", level=0)\n'
+        '__import__("tessera", fromlist=())\n'
+        'bi.__import__("gamma", level=2)\n'
+        'dyn("tessera", fromlist=("alpha",))\n'
+        'other.import_module("tessera.alpha")\n'
+    )
+    assert sorted(imports(source, 'tessera.subpkg', PACKAGES)) == sorted([
+        'importlib', 'builtins', 'importlib', 'builtins',
+        'tessera.alpha', 'scipy', 'tessera.beta',
+        'tessera.alpha', 'tessera.beta', 'tessera.gamma', 'tessera.theta', 'tessera.kappa',
+        'tessera._dev', 'tessera.alpha', 'tessera', 'tessera.gamma', 'tessera.alpha',
+    ])
+
+
 # Synthetic module names keep these unit tests out of src/tessera's static dependency graph.
 TREE = {
     'src/tessera/_dev/probe.py': '',
@@ -314,8 +413,17 @@ def _broken(root):
     ('src/tessera/_dev/helper.py', 'importlib.import_module("datasets")\n', 'packages',
      'src/tessera/_dev/helper.py\tdatasets'),
     ('src/tessera/foo_hessian.py', '', 'stems', 'src/tessera/foo_hessian.py'),
+    ('src/tessera/omega.py', 'import importlib as il\nil.import_module("tessera.alpha")\n', 'new',
+     'src/tessera/omega.py\timport\talpha'),
+    ('src/tessera/omega.py', 'from importlib import import_module as im\nim("scipy")\n', 'packages',
+     'src/tessera/omega.py\tscipy'),
+    ('src/tessera/omega.py', '__import__("tessera", fromlist=("alpha",))\n', 'new',
+     'src/tessera/omega.py\timport\talpha'),
+    ('src/tessera/omega.py', '__import__("alpha", level=1)\n', 'new',
+     'src/tessera/omega.py\timport\talpha'),
 ], ids=['new-module', 'new-dev-tree', 'new-relative-loader', 'grown', 'shrunk', 'dev-tree-l2', 'dev-mode-l2',
-        'package', 'dev-tree-package', 'stem'])
+        'package', 'dev-tree-package', 'stem', 'alias-importlib', 'alias-import-module-pkg',
+        'builtin-fromlist', 'builtin-relative'])
 def test_each_rule_names_its_breach(tmp_path, rel, source, rule, finding):
     _write(tmp_path, TREE)
     assert _broken(tmp_path) == {}  # A Layer 2 module may import scipy.
@@ -335,8 +443,11 @@ def test_each_rule_names_its_breach(tmp_path, rel, source, rule, finding):
     ('src/tessera/omega.txt\tmixed\tL1-mixed', 'outside _dev'),
     ('src/tessera/omega.py\timport\tdelta', 'crosses'),
     ('src/tessera/alpha.py\timport\tgamma', 'crosses'),
+    ('src/tessera/../omega.py\tl2\tL2-encoder-search', 'outside _dev'),
+    ('src/tessera//alpha.py\tl2\tL2-encoder-search', 'outside _dev'),
+    ('src/tessera/__init__.py\tl2\tL2-encoder-search', 'root package initializer'),
 ], ids=['blank', 'two-fields', 'kind', 'class', 'duplicate', 'two-kinds', 'gone', 'dev-tree', 'not-python',
-        'not-crossing', 'from-l2'])
+        'not-crossing', 'from-l2', 'traversal', 'double-slash', 'root-init'])
 def test_the_allowlist_refuses_a_malformed_or_stale_line(tmp_path, line, refusal):
     _write(tmp_path, TREE)
     frozen(FROZEN, tmp_path)

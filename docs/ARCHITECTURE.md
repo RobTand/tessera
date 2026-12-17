@@ -6172,8 +6172,10 @@ freezes it:
   code, one line per occurrence.
 
 `tests/test_import_direction.py` holds the list equal to the code. It reads
-each import with `ast`, also an import in a function and a literal
-`importlib.import_module` call. It also refuses:
+each import with `ast`, also an import in a function and literal
+`importlib.import_module` or `__import__` calls (including aliases of
+`importlib` and `builtins`, and literal `fromlist` and `level` arguments). It
+also refuses:
 
 - dev code that imports Layer 2;
 - a search or calibration dependency (`scipy`, `datasets`, `sklearn`,
@@ -6186,10 +6188,12 @@ each import with `ast`, also an import in a function and a literal
   Encoder provenance does not go into the wire manifest.
 
 The list only shrinks. `tools/ci/gate_boundary.py` compares it with the base
-commit as a multiset, so one more copy of a line is a new line, and it refuses
-a deleted list. The `boundary allowlists only shrink` step in
-`.github/workflows/ci.yml` applies the same rule on the standalone `pure`
-workflow (fork pull requests). To move
+commit as a multiset, so one more copy of a line is a new line; it refuses a
+deleted or symlinked list, and it refuses dropping an `l2`, `mixed` or `dev`
+classification line unless the named source file was deleted or edited relative
+to the base commit. The `boundary allowlists only shrink` step in
+`.github/workflows/ci.yml` invokes `tools/ci/gate_boundary.py --allowlist-only`
+to apply the exact same rule on fork pull requests. To move
 code out of Tessera, delete its lines in the same change.
 
 ## 1. Scope

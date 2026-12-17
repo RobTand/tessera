@@ -2,6 +2,7 @@
 import importlib.util
 from pathlib import Path
 import subprocess
+import sys
 
 import pytest
 
@@ -27,7 +28,7 @@ def _commit(root, files):
     git('init', '-q')
     git('commit', '-qm', 'no allowlist', '--allow-empty')
     for rel, text in files.items():
-        (root / rel).parent.mkdir(exist_ok=True)
+        (root / rel).parent.mkdir(parents=True, exist_ok=True)
         (root / rel).write_text(text)
     git('add', '.')
     git('commit', '-qm', 'base')
@@ -73,3 +74,58 @@ def test_a_deleted_allowlist_fails_closed(tmp_path, boundary, rel):
     (tmp_path / rel).unlink()
     with pytest.raises(SystemExit, match=f'missing: {rel}'):
         boundary.allowlist_policy(tmp_path, 'HEAD')
+
+
+@pytest.mark.parametrize('rel', [STANDALONE, ENCODER], ids=['standalone', 'encoder'])
+def test_a_symlinked_allowlist_fails_closed(tmp_path, boundary, rel):
+    _commit(tmp_path, {STANDALONE: 'a\n', ENCODER: 'a\n'})
+    other = tmp_path / 'empty.txt'
+    other.write_text('')
+    (tmp_path / rel).unlink()
+    (tmp_path / rel).symlink_to(other)
+    with pytest.raises(SystemExit, match=f'missing: {rel}'):
+        boundary.allowlist_policy(tmp_path, 'HEAD')
+
+
+@pytest.mark.parametrize('kind, bucket', [
+    ('l2', 'L2-encoder-search'),
+    ('mixed', 'L1-mixed'),
+    ('dev', 'dev'),
+], ids=['l2', 'mixed', 'dev'])
+def test_dropping_a_classification_requires_source_change_or_deletion(tmp_path, boundary, kind, bucket):
+    mod = 'src/tessera/alpha.py'
+    _commit(tmp_path, {STANDALONE: 'a\n', ENCODER: f'{mod}\t{kind}\t{bucket}\n', mod: 'x = 1\n'})
+    (tmp_path / ENCODER).write_text('')
+    with pytest.raises(SystemExit, match=f'removed {kind} classification for unchanged file: {mod}'):
+        boundary.allowlist_policy(tmp_path, 'HEAD')
+    (tmp_path / mod).write_text('x = 2\n')
+    boundary.allowlist_policy(tmp_path, 'HEAD')
+    (tmp_path / mod).unlink()
+    boundary.allowlist_policy(tmp_path, 'HEAD')
+
+
+def test_dropping_a_classification_for_a_symlinked_source_fails(tmp_path, boundary):
+    mod = 'src/tessera/alpha.py'
+    _commit(tmp_path, {STANDALONE: 'a\n', ENCODER: f'{mod}\tl2\tL2-encoder-search\n', mod: 'x = 1\n'})
+    decoy = tmp_path / 'decoy.py'
+    decoy.write_text('x = 1\n')
+    (tmp_path / mod).unlink()
+    (tmp_path / mod).symlink_to(decoy)
+    (tmp_path / ENCODER).write_text('')
+    with pytest.raises(SystemExit, match=f'symlinked file: {mod}'):
+        boundary.allowlist_policy(tmp_path, 'HEAD')
+
+
+def test_dropping_an_import_line_for_unchanged_source_is_allowed_by_gate(tmp_path, boundary):
+    mod = 'src/tessera/omega.py'
+    _commit(tmp_path, {STANDALONE: 'a\n', ENCODER: f'{mod}\timport\talpha\n', mod: 'x = 1\n'})
+    (tmp_path / ENCODER).write_text('')
+    boundary.allowlist_policy(tmp_path, 'HEAD')
+
+
+def test_allowlist_only_cli_checks_policy_without_building_package(tmp_path, boundary, monkeypatch, capsys):
+    _commit(tmp_path, {STANDALONE: 'a\n', ENCODER: 'b\n'})
+    monkeypatch.setattr(boundary, 'ROOT', tmp_path)
+    monkeypatch.setattr(sys, 'argv', ['gate_boundary.py', '--base', 'HEAD', '--allowlist-only'])
+    assert boundary.main() == 0
+    assert 'GATE_ALLOWLIST_PASS' in capsys.readouterr().out
