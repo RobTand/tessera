@@ -6149,6 +6149,53 @@ establish full-model residency, trained-expert quality or production eligibility
 Re-stamped 2026-09-13 for the opt-in GLM5-next stock-vLLM CUSTOM attention
 backend (Tessera #489, retired before 1.89.0). This change promoted no runtime cell.
 
+## Layer 1 and Layer 2: the encoder boundary
+
+Tessera is Layer 1. It owns all that a reader or a GPU serving kernel needs to
+rebuild `W` or `y = Wx` from valid bytes: the bitstream and wire, the `pack_*`
+and `decode_*` functions, the fused serving kernels, pricing and the plan.
+PrismaQuant is Layer 2. It owns all that a reader cannot find in valid bytes,
+because it only chose them: encoder search, LDLQ, Viterbi, calibration, Hessian
+capture, scale fitting, clipping, distribution selection and allocation. This
+is the AV1 and MP3 rule: the standard fixes the decoder, and the encoder is
+free. A new codec adds only its `pack_*` and `decode_*` functions and its
+serving kernels to Tessera. Its search, optimization and calibration go into
+PrismaQuant.
+
+Some Layer 2 code is still in `src/tessera`. `tests/encoder_boundary_allowlist.txt`
+freezes it:
+
+- It names each Layer 2 module (`l2`), each module that holds both layers
+  (`mixed`), and `dev_mode.py` (`dev`). Code under `src/tessera/_dev/` is dev
+  code and is not listed. A module that the list does not name is Layer 1.
+- It names each import from a Layer 1 or mixed module into Layer 2 or dev
+  code, one line per occurrence.
+
+`tests/test_import_direction.py` holds the list equal to the code. It reads
+each import with `ast`, also an import in a function and literal
+`importlib.import_module` or `__import__` calls (including aliases of
+`importlib` and `builtins`, and literal `fromlist` and `level` arguments). It
+also refuses:
+
+- dev code that imports Layer 2;
+- a search or calibration dependency (`scipy`, `datasets`, `sklearn`,
+  `transformers`, `accelerate`, `pandas`, `optuna`) outside the frozen Layer 2
+  modules;
+- a file name that holds `hessian`, `calibrat`, `ldlq`, `viterbi` or
+  `quant_search` outside the frozen Layer 2 modules;
+- a change to the wire manifest schema minors or to the fields of `Manifest`
+  and `ReachParams`. A new wire field must be one that a decoder needs.
+  Encoder provenance does not go into the wire manifest.
+
+The list only shrinks. `tools/ci/gate_boundary.py` compares it with the base
+commit as a multiset, so one more copy of a line is a new line; it refuses a
+deleted or symlinked list, and it refuses dropping an `l2`, `mixed` or `dev`
+classification line unless the named source file was deleted or edited relative
+to the base commit. The `boundary allowlists only shrink` step in
+`.github/workflows/ci.yml` invokes `tools/ci/gate_boundary.py --allowlist-only`
+to apply the exact same rule on fork pull requests. To move
+code out of Tessera, delete its lines in the same change.
+
 ## 1. Scope
 
 Re-stamped 2026-09-07 for the selected-expert research control (#415):

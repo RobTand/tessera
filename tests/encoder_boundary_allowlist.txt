@@ -1,0 +1,73 @@
+# Shrink-only allowlist for tests/test_import_direction.py: the Layer 1 / Layer 2 seam.
+# A classification line is path<TAB>l2|mixed|dev<TAB>class. An import line is
+# path<TAB>import<TAB>module: one line per occurrence of an import from Layer 1
+# into Layer 2 or dev code. Keep the lines sorted. Delete lines; never add.
+# CI refuses a pull request that adds a line here. A module under src/tessera
+# that no line names is Layer 1; src/tessera/_dev/ is dev code and is not listed.
+src/tessera/_encode_tables.py	mixed	L1-mixed
+src/tessera/activation_source.py	l2	L2-hessian-cal
+src/tessera/cached_unit.py	l2	L2-encoder-search
+src/tessera/codebook.py	l2	L2-encoder-search
+src/tessera/compensate.py	l2	L2-encoder-search
+src/tessera/control.py	l2	L2-encoder-search
+src/tessera/dev_mode.py	dev	dev
+src/tessera/diagonals.py	mixed	L1-mixed
+src/tessera/embedding_export.py	mixed	L1-mixed
+src/tessera/encode.py	l2	L2-encoder-search
+src/tessera/encoder_identity.py	l2	L2-legacy-provenance
+src/tessera/export.py	import	activation_source
+src/tessera/export.py	import	encode
+src/tessera/export.py	import	encoder_identity
+src/tessera/export.py	import	hessian_capture
+src/tessera/export.py	import	linear_encoding
+src/tessera/export.py	import	linear_encoding
+src/tessera/export.py	mixed	L1-mixed
+src/tessera/export_serving.py	import	cached_unit
+src/tessera/export_serving.py	import	cached_unit
+src/tessera/export_serving.py	import	cached_unit
+src/tessera/export_serving.py	import	cached_unit
+src/tessera/export_serving.py	import	cached_unit
+src/tessera/export_serving.py	import	cached_unit
+src/tessera/export_serving.py	import	cached_unit
+src/tessera/export_serving.py	import	cached_unit
+src/tessera/export_serving.py	import	cached_unit
+src/tessera/export_serving.py	import	control
+src/tessera/export_serving.py	import	encode
+src/tessera/export_serving.py	import	encoder_identity
+src/tessera/export_serving.py	import	hessian_capture
+src/tessera/export_serving.py	import	historical_producer
+src/tessera/export_serving.py	import	historical_producer
+src/tessera/export_serving.py	import	producer_authority
+src/tessera/export_serving.py	import	producer_authority
+src/tessera/export_serving.py	mixed	L1-mixed
+src/tessera/fixture_build.py	l2	L2-legacy-provenance
+src/tessera/hessian_capture.py	l2	L2-hessian-cal
+src/tessera/historical_producer.py	l2	L2-legacy-provenance
+src/tessera/kernel.py	import	encode
+src/tessera/kernel.py	import	encode
+src/tessera/kernel.py	import	encode
+src/tessera/kernel.py	import	encode
+src/tessera/kernel.py	import	encode
+src/tessera/kernel.py	import	encode
+src/tessera/linear_encoding.py	l2	L2-encoder-search
+src/tessera/lut_fused.py	l2	L2-encoder-search
+src/tessera/mcw1.py	mixed	L1-mixed
+src/tessera/moe_hessian_ab.py	l2	L2-hessian-cal
+src/tessera/moe_hessian_streaming.py	l2	L2-hessian-cal
+src/tessera/producer_authority.py	l2	L2-legacy-provenance
+src/tessera/producer_plan.py	l2	L2-legacy-provenance
+src/tessera/row_weight.py	l2	L2-encoder-search
+src/tessera/scale_channel.py	import	row_weight
+src/tessera/scale_channel.py	mixed	L1-mixed
+src/tessera/serving/mhc_fusion.py	import	dev_mode
+src/tessera/serving/mtp_draft_shards.py	import	dev_mode
+src/tessera/serving/runtime_image.py	import	dev_mode
+src/tessera/serving/timing_panel.py	import	dev_mode
+src/tessera/tcq_fused.py	l2	L2-encoder-search
+src/tessera/tensor_digest.py	l2	L2-hessian-cal
+src/tessera/uniform_control.py	l2	L2-encoder-search
+src/tessera/unit_artifact.py	import	encoder_identity
+src/tessera/unit_artifact.py	mixed	L1-mixed
+src/tessera/vocab_swap.py	mixed	L1-mixed
+src/tessera/window_cost.py	l2	L2-encoder-search
+src/tessera/window_viterbi.py	l2	L2-encoder-search

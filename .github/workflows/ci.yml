@@ -56,28 +56,18 @@ jobs:
           cache: pip
           cache-dependency-path: tools/ci/gate_requirements.txt
       - run: python -m pip install -r tools/ci/gate_requirements.txt
-      # The standalone-boundary allowlist only shrinks (decoupling step 0):
-      # tests/test_standalone_boundary.py holds it equal to the code, and
-      # this step refuses a pull request that adds a line to it.  A file
-      # absent at the base is a new gate and is admitted.
+      # The boundary allowlists only shrink: tests/test_standalone_boundary.py
+      # holds tests/standalone_boundary_allowlist.txt equal to the code, and
+      # tests/test_import_direction.py holds the Layer 1 / Layer 2 seam in
+      # tests/encoder_boundary_allowlist.txt.  This step delegates to
+      # tools/ci/gate_boundary.py --allowlist-only so fork pull requests apply
+      # the exact same shrink-only, missing/symlink, and unchanged-file checks
+      # as the hosted Boundary job.  A file absent at the base is admitted.
       - name: boundary allowlists only shrink
         if: github.event_name == 'pull_request'
         env:
           BASE: ${{ github.event.pull_request.base.sha }}
-        run: |
-          status=0
-          for f in tests/standalone_boundary_allowlist.txt; do
-            if ! git cat-file -e "$BASE:$f" 2>/dev/null; then
-              echo "$f is new in this pull request: admitted as a new gate"
-              continue
-            fi
-            added="$(git diff --numstat "$BASE" HEAD -- "$f" | awk '{s += $1} END {print s + 0}')"
-            if [ "$added" -gt 0 ]; then
-              echo "::error file=$f::$added line(s) added to a shrink-only allowlist"
-              status=1
-            fi
-          done
-          exit "$status"
+        run: env -u GITHUB_TOKEN python tools/ci/gate_boundary.py --base "$BASE" --allowlist-only
       # Bytes-only tests: everything here collects and runs with no torch, no
       # GPU and no model data.  The byte layer (``tessera.layout`` without its
       # slicing half, plus container, manifest, grammar, planes and friends)
