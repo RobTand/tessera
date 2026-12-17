@@ -1141,7 +1141,7 @@ def served_table_row(metadata: "ParsedMetadata") -> torch.Tensor:
     on CPU, as integers: the code bytes on the E2M1 pair grid, the E4M3 bytes
     ``native[codes]`` on a hardware byte grid, the bf16 values (as int16) on
     the BF16 grid (``bf16_route.window_table_values``' gather).  The runtime
-    holds equal rows once (``routed_fused.shared_tables``);
+    holds equal rows once (``routed_fused.indexed_table_banks``, ``shared_tables``);
     :func:`served_table_sha256` is the key the exporter prices that sharing by
     (tessera#2560)."""
     grid = metadata.grid

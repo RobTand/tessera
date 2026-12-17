@@ -1590,8 +1590,8 @@ def _check_mx_rank_bytes(monkeypatch, scheme, record, payload, tables, ks):
                 part(None, None, None)
             held.extend((part.words_all, part.init_all, part.has_init, part.mx_scale_all))
             held.extend(rf.projection_tables(part)[:2])
-        _, banks = rf.class_table_banks([rf.compose_table(p, library) for p in parts], n, local)
-        held.extend(t for bank in banks for t in bank)
+        _, banks, indices = rf.indexed_table_banks([rf.compose_table(p, library) for p in parts], n, local)
+        held.extend(t for row in (*banks, *indices) for t in row if t is not None)
         extra = [] if inverse is None else [torch.tensor(inverse, dtype=torch.int32)]
         held.extend(extra)
         price = sum(export.routed_stack_resident_bytes("TESSERA_FP8", len(ids), layouts,

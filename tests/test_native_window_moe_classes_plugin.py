@@ -492,7 +492,7 @@ def test_routed_fp8_t2_serving(monkeypatch):
     assert sum(regdirect_stack_resident_bytes(EXPERTS, layouts)) == live
     legacy_bytes = resident_storage_bytes(legacy.resident_tensors(legacy_layer))
     assert sum(lut_stack_resident_bytes("TESSERA_FP8", EXPERTS, layouts, tile_rows=TILE_ROWS, table_element_bytes=1,
-                                        table_plan=rf.routed_table_plan)) == legacy_bytes
+                                        table_plan=rf.routed_table_bank_plan)) == legacy_bytes
     print(f"resident bytes: fragment T1={fragment_t1_bytes}, fragment T2={live}, LUT T1={legacy_bytes}")
     gu, down, gs, ds, resources, key = bind(True)
     starts = [c["start"] for c in definition.expert_classes]
@@ -583,7 +583,7 @@ def test_registered_operator_uses_native_tables(monkeypatch, window):
     with pytest.raises(Captured):
         if window:
             torch.ops.tessera.routed_window_classes(
-                x, ids, rw, None, [], [], [], [], [x] * 3, [], [], [0], [4], [1], [1], [0],
+                x, ids, rw, None, [], [], [], [], [], [x] * 3, [], [], [0], [4], [1], [1], [0],
                 torch.zeros(1, 2, dtype=torch.int32), "value", False, key, False, 1.)
         else:
             planes = [x.unsqueeze(0)] * len(regdirect_routed.PAYLOAD_FIELDS)

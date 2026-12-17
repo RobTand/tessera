@@ -2043,13 +2043,13 @@ def routed_stack_resident_bytes(family: str, experts: int, layouts, *,
         raise ValueError("native WINDOW residency requires its selected library")
     from tessera.resident_pricing import lut_stack_resident_bytes
     from tessera.routed_fused import library_mma8
-    from tessera.table_plan import routed_table_plan
+    from tessera.table_plan import routed_table_bank_plan
     from tessera.window_geometry import TILE_ROWS
 
     cuts = (routed_unit_rank_cut(layout, tp_size, tp_rank) for layout in layouts)
     return lut_stack_resident_bytes(family, experts, cuts, tile_rows=TILE_ROWS,
                                     table_element_bytes=1 if library_mma8(native_library) else 2,
-                                    table_plan=routed_table_plan, backend=backend, expert_classes=classes)
+                                    table_plan=routed_table_bank_plan, backend=backend, expert_classes=classes)
 
 
 def reprice_routed_tables(manifest: dict, read_wire, *, shared_tables=None) -> dict:

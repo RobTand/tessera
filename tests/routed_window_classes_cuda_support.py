@@ -59,6 +59,7 @@ def _pure_launch(adapter, mode, x, scale, routing, out, *, weight):
     b0, b1 = (cls.down, cls.down) if down else (cls.gate, cls.up)
     w0, w1 = (cls.words_down, cls.words_down) if down else (cls.words_gate, cls.words_up)
     t0, t1 = (cls.table_down, cls.table_down) if down else (cls.table_gate, cls.table_up)
+    i0, i1 = (cls.table_idx_down, None) if down else (cls.table_idx_gate, cls.table_idx_up)
     r0, r1 = (cls.runs_down, cls.runs_down) if down else (cls.runs_gate, cls.runs_up)
     d0, d1 = (cls.bdesc_down, cls.bdesc_down) if down else (cls.bdesc_gate, cls.bdesc_up)
     bm = rf.superblock_rows(adapter.library, mode, routing.tokens)
@@ -72,4 +73,4 @@ def _pure_launch(adapter, mode, x, scale, routing, out, *, weight):
         cls.slot_words_down if down else cls.slot_words_gate_up, adapter.piece_major,
         routing.offsets, routing.flat_sorted, routing.rw_sorted, routing.superblocks(bm), counter,
         routing.top_k, 1 if down else 0, weight, 2.0,
-        out, torch.cuda.get_device_properties(x.device).multi_processor_count, bm)
+        out, torch.cuda.get_device_properties(x.device).multi_processor_count, bm, **rf._table_indices(mode, i0, i1))

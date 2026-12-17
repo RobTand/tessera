@@ -885,7 +885,7 @@ struct Params {
     const float* a_scale;          // [rows_x] fp32 (fp8) or nullptr
     const int32_t* words0;         // [E, words_stride] gate (mode 0/1) or down (mode 2)
     const int32_t* words1;         // [E, words_stride] up (mode 0/1) or nullptr
-    const void* table0;            // [1 or E, 16384] TabT (16-bit, or E4M3 bytes on FAMILY_MMA8)
+    const void* table0;            // [1 or E, or U indexed, 16384] TabT (16-bit, or E4M3 bytes on FAMILY_MMA8)
     const void* table1;
     const int32_t* init0;          // [E, K]
     const int32_t* init1;
@@ -937,6 +937,13 @@ struct Params {
     long mx_stride1;
     int mx_scale_shift;
     const uint8_t* role_mx_scale[MAX_ROLES];
+    // ---- appended (tessera#3212): an indexed table bank.  ``table_idx0``/``1``:
+    // the int32 [E] row each expert reads, or nullptr (read by the stride above);
+    // every row read is checked against ``table_rows0``/``1`` on the device.
+    const int32_t* table_idx0;
+    const int32_t* table_idx1;
+    int table_rows0;
+    int table_rows1;
 };
 
 [[maybe_unused]] __device__ __forceinline__ uint16_t dense_t2_bits(float2 dot, float hi, float lo, float weight,
@@ -1043,7 +1050,7 @@ __global__ void __launch_bounds__(THREADS, 1) routed_fused_kernel(const Params p
         const int m = tid >> 3;     // lane group: the chunk's m-th column in the block's
                                     // (low-rate, high-rate) order -- see col_map
         const int j = tid & 7;      // eight rows (8j..8j+7) within the half
-        int last_e = -1;            // the expert whose table(s) shared memory holds
+        int last_t0 = -1, last_t1 = -1;   // the table rows (MULTI: the role) shared memory holds
         for (;;) {
             bar_sync(BAR_PROD, PRODUCER_THREADS);   // every producer is done with the last item's smem
             if (tid == 0) claim[0] = atomicAdd(p.counter, 1);
@@ -1137,26 +1144,34 @@ __global__ void __launch_bounds__(THREADS, 1) routed_fused_kernel(const Params p
                 }
                 wsc[slot * BN + c] = v;
             }
-            // Load each table on this CTA's first item.  Reload a table when
-            // the CTA changes dense role, or changes expert and that table has
-            // one row per expert; a table every expert reads stays loaded.
+            // Load each table on this CTA's first item, and again only when the
+            // row the item reads moves: the dense role's table (MULTI), the
+            // expert's row of an indexed bank (tessera#3212), its own row, or the
+            // one row every expert reads.  The device checks each indexed row
+            // against its table, so the host never reads an index.
             // A grouped multi-role launch visits each role once per superblock group.
             // All producers passed the barrier after their last lookup. Consumers never read the tables.
             {
                 constexpr int PER16 = 16 / ELEM_BYTES;   // table entries per 16-byte copy
-                const bool moved = e != last_e;
-                if (last_e < 0 || (moved && (MULTI || p.table_stride0 != 0))) {
+                const int t0_row = MULTI ? e : p.table_idx0 ? p.table_idx0[e] : p.table_stride0 ? e : 0;
+                if (!MULTI && unsigned(t0_row) >= unsigned(p.table_rows0)) __trap();
+                if (t0_row != last_t0) {
                     const TabT* t0 = MULTI ? static_cast<const TabT*>(role_pick(p.roles.table, e))
-                                           : static_cast<const TabT*>(p.table0) + e * p.table_stride0;
+                                           : static_cast<const TabT*>(p.table0) + (int64_t)t0_row * p.table_stride0;
                     for (int i = tid; i < TABLE_ENTRIES / PER16; i += PRODUCER_THREADS)
                         cp_async16(tab + i * PER16, t0 + i * PER16);
+                    last_t0 = t0_row;
                 }
-                if (MODE != 2 && !p.gate_up_shared && (last_e < 0 || (moved && p.table_stride1 != 0))) {
-                    const TabT* t1 = static_cast<const TabT*>(p.table1) + e * p.table_stride1;
-                    for (int i = tid; i < TABLE_ENTRIES / PER16; i += PRODUCER_THREADS)
-                        cp_async16(tab + T1_OFF + i * PER16, t1 + i * PER16);
+                if (MODE != 2 && !p.gate_up_shared) {
+                    const int t1_row = p.table_idx1 ? p.table_idx1[e] : p.table_stride1 ? e : 0;
+                    if (unsigned(t1_row) >= unsigned(p.table_rows1)) __trap();
+                    if (t1_row != last_t1) {
+                        const TabT* t1 = static_cast<const TabT*>(p.table1) + (int64_t)t1_row * p.table_stride1;
+                        for (int i = tid; i < TABLE_ENTRIES / PER16; i += PRODUCER_THREADS)
+                            cp_async16(tab + T1_OFF + i * PER16, t1 + i * PER16);
+                        last_t1 = t1_row;
+                    }
                 }
-                last_e = e;
             }
             // Word geometry per half: half h decodes rows n_h0 .. n_h0 + 63 of
             // its projection (down: the two halves of one 128-row block; gate/up:
@@ -2609,11 +2624,36 @@ const float* f32_ptr(const torch::Tensor& t) { return t.data_ptr<float>(); }
 #if !TESSERA_ROUTED_FUSED_FP4
 constexpr c10::ScalarType TABLE_DTYPE = FAMILY_MMA8 ? torch::kUInt8 : torch::kInt16;
 constexpr const char* TABLE_DTYPE_NAME = FAMILY_MMA8 ? "uint8" : "int16";
-// A routed decode table: one row every expert reads, or one row per expert.
-void check_table(const torch::Tensor& table, int64_t E, const char* name) {
-    TORCH_CHECK(table.dim() == 2 && (table.size(0) == 1 || table.size(0) == E) && table.size(1) == TABLE_ENTRIES
-                && table.scalar_type() == TABLE_DTYPE && table.is_contiguous(),
-                name, " must be ", TABLE_DTYPE_NAME, " [1 or E, 16384]");
+using TableIndex = std::optional<torch::Tensor>;
+// A routed decode table: one row every expert reads, or one row per expert; or
+// (tessera#3212) a bank of rows an int32 [E] index picks per expert.
+void check_table(const torch::Tensor& table, int64_t E, const char* name, const TableIndex& index, const char* index_name) {
+    TORCH_CHECK(table.dim() == 2 && (index ? table.size(0) >= 1 && table.size(0) <= CLAIM_MAX
+                                           : table.size(0) == 1 || table.size(0) == E)
+                && table.size(1) == TABLE_ENTRIES && table.scalar_type() == TABLE_DTYPE && table.is_contiguous(),
+                name, " must be ", TABLE_DTYPE_NAME, index ? " [U, 16384], 1 <= U < 2^31" : " [1 or E, 16384]");
+    check_alignment(table, 16, name);
+    if (!index) return;
+    TORCH_CHECK(index->is_cuda() && index->dim() == 1 && index->size(0) == E && index->scalar_type() == torch::kInt32
+                && index->is_contiguous(), index_name, " must be a contiguous int32 [E] CUDA tensor");
+    check_alignment(*index, 4, index_name);
+}
+// The tables a routed launch reads.  Gate and up hold one shared-memory table
+// only when they read the same rows by the same index (MODE 0/1).
+void set_tables(Params& p, bool two, int64_t E, const torch::Tensor& table0, const torch::Tensor& table1,
+                const TableIndex& idx0, const TableIndex& idx1) {
+    TORCH_CHECK(two || !idx1, "table_idx1 requires gate/up mode");
+    check_table(table0, E, "table0", idx0, "table_idx0");
+    if (two) check_table(table1, E, "table1", idx1, "table_idx1");
+    p.table0 = table0.data_ptr();
+    p.table1 = two ? table1.data_ptr() : nullptr;
+    p.table_stride0 = table0.size(0) == 1 ? 0 : TABLE_ENTRIES;
+    p.table_stride1 = two && table1.size(0) != 1 ? TABLE_ENTRIES : 0;
+    p.table_idx0 = idx0 ? i32_ptr(*idx0) : nullptr;
+    p.table_idx1 = two && idx1 ? i32_ptr(*idx1) : nullptr;
+    p.table_rows0 = (int)table0.size(0);
+    p.table_rows1 = two ? (int)table1.size(0) : 0;
+    p.gate_up_shared = two && p.table1 == p.table0 && p.table_rows1 == p.table_rows0 && p.table_idx1 == p.table_idx0;
 }
 // The host checks each run and descriptor table before its vector loads.
 // The kernel checks the run pair for each expert. The Python owner checks the stack.
@@ -4052,7 +4092,7 @@ void dense_gather(int64_t scale_shift, torch::Tensor ids, torch::Tensor out, tor
 // 2I] by route), 2 down (out is [routes, H] by route, bf16-rounded, weighted).
 template<bool MX_SCALE, bool T2 = false>
 void routed_fused_forward(
-    int64_t scale_shift, int64_t mode, bool fp8,
+    int64_t scale_shift, TableIndex table_idx0, TableIndex table_idx1, int64_t mode, bool fp8,
     torch::Tensor x, torch::Tensor a_scale,
     torch::Tensor words0, torch::Tensor words1,
     torch::Tensor table0, torch::Tensor table1,
@@ -4102,15 +4142,12 @@ void routed_fused_forward(
     }
     const bool two = mode != 2;
     const int64_t E = wscale0.size(0);
-    check_alignment(table0, 16, "table0");
-    if (two) check_alignment(table1, 16, "table1");
     const int64_t N = MX_SCALE ? out.size(-1) / (mode == 1 ? 2 : 1) : wscale0.size(1);
     if constexpr (MX_SCALE) check_mx(wscale0, E, N, nblocks, "mx_scale0");
     TORCH_CHECK(N > 0 && N <= CLAIM_MAX, "wscale0 must be [E, N] with positive int32 N");
     check_wire(K, tile_words, slot_words, ROUTED_RATE_MAX);
     check_words(words0, "words0", ceil_blocks(N, TILE_ROWS) * tile_words);
     TORCH_CHECK(words0.size(0) == E, "words0 must be int32 [E, W]");
-    check_table(table0, E, "table0");
     TORCH_CHECK(init0.dim() == 2 && init0.size(0) == E && init0.size(1) == K
                 && init0.scalar_type() == torch::kInt32 && init0.is_contiguous(), "init0 must be int32 [E, K]");
     TORCH_CHECK(has_init0.numel() == E && has_init0.is_contiguous() && has_init0.scalar_type() == torch::kInt32,
@@ -4120,9 +4157,6 @@ void routed_fused_forward(
         check_words(words1, "words1", ceil_blocks(N, TILE_ROWS) * tile_words);
         TORCH_CHECK(words1.sizes() == words0.sizes(),
                     "words1 must match words0");
-        check_table(table1, E, "table1");
-        TORCH_CHECK(table1.data_ptr() != table0.data_ptr() || table1.sizes() == table0.sizes(),
-                    "table1 shares table0's storage with another shape");
         TORCH_CHECK(init1.sizes() == init0.sizes() && init1.scalar_type() == torch::kInt32 && init1.is_contiguous(),
                     "init1 must match init0");
         TORCH_CHECK(has_init1.numel() == E && has_init1.is_contiguous() && has_init1.scalar_type() == torch::kInt32,
@@ -4137,9 +4171,11 @@ void routed_fused_forward(
     const int64_t blocks = two ? N / HALF : N / BN;
     check_routing(mode, T2 ? x[0] : x, offsets, flat_sorted, rw_sorted, item_off, counter, out, E, N, top_k,
                   a_row_mode, blocks, grid);
+    const torch::Tensor idx0 = table_idx0.value_or(torch::Tensor()), idx1 = table_idx1.value_or(torch::Tensor());
     check_buffers(x.device(), {{"out", out}, {"counter", counter}},
         {{"x", x}, {"a_scale", a_scale}, {"words0", words0}, {"words1", words1},
-         {"table0", table0}, {"table1", table1}, {"init0", init0}, {"init1", init1},
+         {"table0", table0}, {"table1", table1}, {"table_idx0", idx0}, {"table_idx1", idx1},
+         {"init0", init0}, {"init1", init1},
          {"has_init0", has_init0}, {"has_init1", has_init1}, {"wscale0", wscale0}, {"wscale1", wscale1},
          {"runs0", runs0}, {"runs1", runs1}, {"bdesc0", bdesc0}, {"bdesc1", bdesc1},
          {"offsets", offsets}, {"flat_sorted", flat_sorted}, {"rw_sorted", rw_sorted}, {"item_off", item_off}});
@@ -4149,11 +4185,7 @@ void routed_fused_forward(
     p.a_scale = fp8 ? f32_ptr(a_scale) : nullptr;
     p.words0 = i32_ptr(words0);
     p.words1 = two ? i32_ptr(words1) : nullptr;
-    p.table0 = table0.data_ptr();
-    p.table1 = two ? table1.data_ptr() : nullptr;
-    p.table_stride0 = table0.size(0) == 1 ? 0 : TABLE_ENTRIES;
-    p.table_stride1 = two && table1.size(0) != 1 ? TABLE_ENTRIES : 0;
-    p.gate_up_shared = two && table1.data_ptr() == table0.data_ptr();
+    set_tables(p, two, E, table0, table1, table_idx0, table_idx1);
     p.init0 = i32_ptr(init0);
     p.init1 = two ? i32_ptr(init1) : nullptr;
     p.has_init0 = i32_ptr(has_init0);
@@ -4358,6 +4390,7 @@ void dense_launch(
     p.words1 = nullptr;
     p.table0 = roles.table[0];
     p.table1 = nullptr;
+    p.table_rows0 = 1;   // the one role's table (MULTI reads each role's own)
     p.init0 = roles.init[0];
     p.init1 = nullptr;
     p.has_init0 = roles.has_init[0];
@@ -4832,6 +4865,21 @@ void bind_mx(pybind11::module_& m, const char* name, void (*entry)(int64_t, Args
         entry(shift, std::move(args)...);
     }, (static_cast<void>(sizeof(Args)), pybind11::arg())..., pybind11::arg("scale_shift"));
 }
+// The routed entries keep their positional arguments (MX: then scale_shift) and
+// take the table indices (tessera#3212) by keyword, None when read by expert.
+template<bool MX, typename... Args>
+void bind_routed(pybind11::module_& m, const char* name, void (*entry)(int64_t, TableIndex, TableIndex, Args...)) {
+    if constexpr (MX)
+        m.def(name, [entry](Args... args, int64_t shift, TableIndex idx0, TableIndex idx1) {
+            entry(shift, std::move(idx0), std::move(idx1), std::move(args)...);
+        }, (static_cast<void>(sizeof(Args)), pybind11::arg())..., pybind11::arg("scale_shift"),
+           pybind11::arg("table_idx0") = pybind11::none(), pybind11::arg("table_idx1") = pybind11::none());
+    else
+        m.def(name, [entry](Args... args, TableIndex idx0, TableIndex idx1) {
+            entry(-1, std::move(idx0), std::move(idx1), std::move(args)...);
+        }, (static_cast<void>(sizeof(Args)), pybind11::arg())...,
+           pybind11::arg("table_idx0") = pybind11::none(), pybind11::arg("table_idx1") = pybind11::none());
+}
 #endif
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
@@ -4840,12 +4888,12 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("route_worklist", &route_worklist);
     m.attr("WORKLIST_EXPERTS_MAX") = WORKLIST_EXPERTS_MAX;
 #if !TESSERA_ROUTED_FUSED_FP4
-    m.def("routed_fused_forward", bind_channel(&routed_fused_forward<false>));
+    bind_routed<false>(m, "routed_fused_forward", &routed_fused_forward<false>);
     m.def("dense_forward", bind_channel(&dense_forward<false>));
     m.def("dense_gather", bind_channel(&dense_gather<false>));
 #if TESSERA_ROUTED_FUSED_MMA8
-    bind_mx(m, "routed_fused_forward_mx", &routed_fused_forward<true>);
-    bind_mx(m, "routed_fused_forward_t2_mx", &routed_fused_forward<true, true>);
+    bind_routed<true>(m, "routed_fused_forward_mx", &routed_fused_forward<true>);
+    bind_routed<true>(m, "routed_fused_forward_t2_mx", &routed_fused_forward<true, true>);
     bind_mx(m, "dense_forward_mx", &dense_forward<true>);
     bind_mx(m, "dense_forward_t2_mx", &dense_forward_t2_mx);
     bind_mx(m, "dense_gather_mx", &dense_gather<true>);
@@ -4883,6 +4931,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.attr("SMEM_FIXED_GATE_UP") = smem_fixed(0);
     m.attr("SMEM_FIXED_DOWN") = smem_fixed(2);
     m.attr("SHARED_TABLE_LAYOUT") = 1;   // routed_fused.SHARED_TABLE_LAYOUT (tessera#2560)
+    m.attr("INDEXED_TABLE_LAYOUT") = 1;  // routed_fused.INDEXED_TABLE_LAYOUT (tessera#3212)
     m.attr("BM_WIDE") = BM_WIDE;
     m.attr("HAS_WIDE_GATE_UP") = has_width(FAMILY_FP8, FAMILY_MMA8, 0, BM_WIDE);
     m.attr("HAS_WIDE_DOWN") = has_width(FAMILY_FP8, FAMILY_MMA8, 2, BM_WIDE);

@@ -58,7 +58,7 @@ import torch
 
 from .e2m1_scale_groups import scale_group_reason, scale_plane_offsets
 from .errors import GrammarError
-from .table_plan import routed_table_plan
+from .table_plan import routed_table_bank_plan, routed_table_plan
 from .serving.backend import device_cache, load_for_device
 from .serving.dispatch_spec import (
     FUSED_DENSE_ROW_QUANTUM as DENSE_ROW_QUANTUM,
@@ -691,7 +691,7 @@ def _ext(library: str, *, device=None):
             extra_cuda_cflags=_cflags(token, False), verbose=verbose)
 
     lib = load_for_device(device, build_library, module, source_module, compile_fn)
-    require_shared_table_layout(lib, module)
+    require_shared_table_layout(lib, module, indexed=True)
     if library == "value" and lib.VALUE_A_PREFETCH != int(value_prefetch):
         raise GrammarError("the value library prefetch distance differs from its frozen selection")
     dense_max = DENSE_RATE_MAX["e4m3" if fp8 else "value"]
@@ -733,20 +733,26 @@ def _ext(library: str, *, device=None):
     return lib
 
 
-#: The routed-table ABI the host relies on (tessera#2560): ``[1 or E, 16384]``
-#: tables, gate and up sharing one table by tensor identity, and the up table
-#: after the word stages.  Every library of ``SOURCE`` publishes it.
+#: The routed-table ABIs the host relies on.  ``SHARED_TABLE_LAYOUT`` (every
+#: library of ``SOURCE``, tessera#2560): ``[1 or E, 16384]`` tables, gate and up
+#: sharing one table by tensor identity, and the up table after the word stages.
+#: ``INDEXED_TABLE_LAYOUT`` (the LUT libraries, tessera#3212): a ``[U, 16384]``
+#: bank read through optional int32 ``[E]`` ``table_idx0``/``table_idx1`` rows.
 SHARED_TABLE_LAYOUT = 1
+INDEXED_TABLE_LAYOUT = 1
 
 
-def require_shared_table_layout(lib, module: str) -> None:
-    """Refuse a library built before the shared-table layout, at load."""
-    got = getattr(lib, "SHARED_TABLE_LAYOUT", None)
-    if got != SHARED_TABLE_LAYOUT:
-        raise GrammarError(
-            f"{module} was built with SHARED_TABLE_LAYOUT={got!r}; this module passes shared "
-            f"[1, 16384] tables (layout {SHARED_TABLE_LAYOUT}, tessera#2560). Rebuild the library "
-            "from the current source; a retained TESSERA_LOAD_BUILT library is stale.")
+def require_shared_table_layout(lib, module: str, *, indexed: bool = False) -> None:
+    """Refuse a library built before a table layout this module passes, at load."""
+    layouts = (("SHARED_TABLE_LAYOUT", SHARED_TABLE_LAYOUT, "shared [1, 16384] tables", 2560),
+               ("INDEXED_TABLE_LAYOUT", INDEXED_TABLE_LAYOUT, "an indexed [U, 16384] table bank", 3212))
+    for name, want, what, issue in layouts[:1 + indexed]:
+        got = getattr(lib, name, None)
+        if got != want:
+            raise GrammarError(
+                f"{module} was built with {name}={got!r}; this module passes {what} (layout {want}, "
+                f"tessera#{issue}). Rebuild the library from the current source; a retained "
+                "TESSERA_LOAD_BUILT library is stale.")
 
 
 def compose_table16(bundle) -> torch.Tensor:
@@ -851,6 +857,53 @@ def class_table_banks(tables, experts, classes):
     stacks = tuple(stack_table(plan[p::width]) for p in range(width))
     operands = [held[owner] for _, owner in plan]
     return stacks, [operands[i:i + width] for i in range(0, len(plan), width)]
+
+
+def indexed_table_banks(tables, experts: int, classes):
+    """Hold each distinct row of a stack's ``[1 or E, 2^L]`` tables once, in one bank (tessera#3212).
+
+    Rows are compared bit for bit (:func:`_table_keys`) and placed by
+    :func:`routed_table_bank_plan`, the rule the exporter prices.  The bank is
+    a new allocation, so it pins no loader table.  Return ``(stacks, by_class,
+    indices)``: per projection, the view of the whole stack (``[1, 2^L]`` when
+    every class reads one row, ``[E, 2^L]`` when the classes read consecutive
+    rows in expert order, else ``None``); per class, the ``(gate, up, down)``
+    bank views and their int32 ``[end - start]`` row indices (``None``: read by
+    expert).  Equal views and equal indices are one tensor, so gate and up
+    that read the same rows by the same index are one shared-memory table.
+    """
+    plan = routed_table_bank_plan(_table_keys(tables, experts), expert_classes=classes)
+    width = len(tables)
+    spans = [(c["start"], c["end"] - c["start"]) for c in classes for _ in tables]
+    source = {}
+    for i, (entry, (start, count)) in enumerate(zip(plan.entries, spans)):
+        for e in range(count):
+            source.setdefault(entry.slot(e), (i % width, start + e))
+    bank = torch.stack([tables[p].expand(experts, -1)[e] for p, e in map(source.get, range(plan.bank_rows))])
+    views = {(0, plan.bank_rows): bank}
+
+    def view(offset, rows):
+        if (offset, rows) not in views:
+            views[offset, rows] = bank.narrow(0, offset, rows)
+        return views[offset, rows]
+
+    held = [view(e.offset, e.rows) for e in plan.entries]
+    index = {i: torch.tensor(e.index, dtype=torch.int32, device=bank.device)
+             for i, e in enumerate(plan.entries) if e.index_owner == i}
+    indices = [None if e.index is None else index[e.index_owner] for e in plan.entries]
+
+    def stack_view(p):
+        column = plan.entries[p::width]
+        if all(e.index is None and e.rows == 1 and e.offset == column[0].offset for e in column):
+            return held[p]
+        if all(e.index is None and e.rows == n and e.offset == column[0].offset + start
+               for e, (start, n) in zip(column, spans[::width])):
+            return view(column[0].offset, experts)
+        return None
+
+    per_class = range(0, len(held), width)
+    return (tuple(map(stack_view, range(width))), [held[i:i + width] for i in per_class],
+            [indices[i:i + width] for i in per_class])
 
 
 def words_by_expert(bundle) -> torch.Tensor:
@@ -1263,6 +1316,15 @@ class _WindowClass:
     tile_words_down: int
     slot_words_gate_up: int
     slot_words_down: int
+    table_idx_gate: torch.Tensor | None = None
+    table_idx_up: torch.Tensor | None = None
+    table_idx_down: torch.Tensor | None = None
+
+
+def _table_indices(mode, idx0, idx1):
+    """The launch's table-index keywords: none when both tables are read by expert (tessera#3212)."""
+    idx1 = None if mode == 2 else idx1
+    return {} if idx0 is None and idx1 is None else {"table_idx0": idx0, "table_idx1": idx1}
 
 
 def _token_sum(module, routed, shared, out, top_k):
@@ -1314,7 +1376,8 @@ class _LutClassKernel(RoutedWindowKernel):
             p["tile_words"][2 * index + projection], p["slot_words"][2 * index + projection],
             p["piece_major"], routing.offsets[start:end + 1], routing.flat_sorted, routing.rw_sorted,
             prefix[start:end + 1], counter, routing.top_k, a_row_mode, mul_weight, limit,
-            out, _sm_count(device), bm, *extra)
+            out, _sm_count(device), bm, *extra,
+            **_table_indices(mode, p["table_indices"][p0], p["table_indices"][p1]))
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1324,6 +1387,7 @@ class _UniformProjection:
     table: torch.Tensor
     runs: torch.Tensor
     bdesc: torch.Tensor
+    table_idx: torch.Tensor | None = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1373,7 +1437,8 @@ class _UniformWindowKernel:
             scale, _weight_scale(b1), p0.runs, p1.runs, p0.bdesc, p1.bdesc,
             tile_words, slot_words, self.piece_major,
             routing.offsets, routing.flat_sorted, routing.rw_sorted, routing.superblocks(bm),
-            counter, routing.top_k, a_row_mode, mul_weight, limit, out, _sm_count(device), bm, *extra)
+            counter, routing.top_k, a_row_mode, mul_weight, limit, out, _sm_count(device), bm, *extra,
+            **_table_indices(mode, p0.table_idx, p1.table_idx))
 
     def forward(self, x, expert_ids, routing_weights, *, input_weight, limit, shared):
         tokens = expert_ids.shape[0]
@@ -1453,26 +1518,26 @@ class FusedRoutedWindowMoE:
         # Build at load. There is no compact substitute or late-forward build.
         module = load_for_device(down.device, _ext, library)
         raw = [compose_table(b, library) for b in (gate, up, down)]
-        if len(views) == 1:
-            tables = shared_tables(raw, int(down.experts))
-            by_class = [tables]
-        else:
-            tables, by_class = class_table_banks(raw, int(down.experts), descriptors)
+        tables, by_class, by_index = indexed_table_banks(raw, int(down.experts), descriptors)
         classes = []
-        for (desc, g, u, d), (tg, tu, td) in zip(views, by_class):
+        for (desc, g, u, d), (tg, tu, td), (ig, iu, id_) in zip(views, by_class, by_index):
             start, end = desc["start"], desc["end"]
             rg, bg, twg, swg = projection_tables(g)
             ru, bu, twu, swu = projection_tables(u)
             rd, bd, twd, swd = projection_tables(d)
             if twg != twu or not torch.equal(rg, ru):
                 raise GrammarError(f"class [{start}, {end}) gate/up schedules or tile strides disagree")
-            classes.append(_WindowClass(start, end, _native_view(g, tg), _native_view(u, tu),
-                _native_view(d, td), tg, tu, td, words_by_expert(g), words_by_expert(u),
-                words_by_expert(d), rg, ru, rd, bg, bu, bd, twg, twd, max(swg, swu), swd))
+            # An indexed bank is not a table with one row per expert, so the class bundle holds none.
+            native = [_native_view(b, t if i is None else None)
+                      for b, t, i in ((g, tg, ig), (u, tu, iu), (d, td, id_))]
+            classes.append(_WindowClass(start, end, *native, tg, tu, td, words_by_expert(g), words_by_expert(u),
+                words_by_expert(d), rg, ru, rd, bg, bu, bd, twg, twd, max(swg, swu), swd,
+                table_idx_gate=ig, table_idx_up=iu, table_idx_down=id_))
         operands = {name: [getattr(c, field) for c in classes for field in fields]
             for name, fields in {
                 "words": ("words_gate", "words_up", "words_down"),
                 "tables": ("table_gate", "table_up", "table_down"),
+                "table_indices": ("table_idx_gate", "table_idx_up", "table_idx_down"),
                 "runs": ("runs_gate", "runs_up", "runs_down"),
                 "bdescs": ("bdesc_gate", "bdesc_up", "bdesc_down")}.items()}
         for name, field in (("inits", "init_all"), ("has_inits", "has_init")):
@@ -1488,8 +1553,8 @@ class FusedRoutedWindowMoE:
         if len(classes) == 1:
             c = classes[0]
             projections = tuple(_UniformProjection(getattr(c, role), getattr(c, "words_" + role),
-                getattr(c, "table_" + role), getattr(c, "runs_" + role), getattr(c, "bdesc_" + role))
-                for role in ("gate", "up", "down"))
+                getattr(c, "table_" + role), getattr(c, "runs_" + role), getattr(c, "bdesc_" + role),
+                getattr(c, "table_idx_" + role)) for role in ("gate", "up", "down"))
             uniform = _UniformWindowKernel(library, module, *projections,
                 torch.empty(0, dtype=torch.float32, device=down.device),
                 c.tile_words_gate_up, c.tile_words_down, c.slot_words_gate_up, c.slot_words_down,

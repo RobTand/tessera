@@ -7307,7 +7307,7 @@ capture re-derived over those figures closes; per-module pricing of the
 shared tables is exact for one NVFP4 unit per trellis). A routed FP8/BF16
 stack uses the required native class route. The exporter prices each unit from its verified manifest geometry and rates.
 Retained storage consists of words, weight scales, init, selected composed tables, run pairs and block descriptors.
-The CUDA WINDOW and E2M1 loaders use `table_plan.routed_table_plan` (tessera#2560).
+The CUDA E2M1 loader uses `table_plan.routed_table_plan` (tessera#2560).
 It compares the ordered rows of each projection in each storage class.
 Equal rows within a class need one row. Otherwise that projection needs one row per class member.
 Across classes and projections, equal sequences share their first allocation.
@@ -7319,7 +7319,23 @@ The launch reads its class views. A projection retains a reusable stack table
 only when one broadcast row or one ordered row per expert covers the full stack.
 Otherwise the class views own the rows. A single row sets the expert stride to zero.
 The CTA loads that row once. Gate and up share one table when their views match.
-`resident_pricing.held_table_bytes` and `lut_stack_resident_bytes` take the same plan
+
+The CUDA WINDOW loader (the BF16 and FP8 LUT libraries) uses
+`table_plan.routed_table_bank_plan` ([tessera issue 3212](https://github.com/RobTand/tessera/issues/3212)).
+The stack holds one bank: each distinct row once, in order of first use by projection, then by expert.
+So a projection whose experts read new rows holds them in expert order across its classes.
+A projection of a class reads one bank row for every expert, consecutive rows in expert order,
+or the row that an int32 `[end - start]` index gives for each expert.
+Equal indices are one tensor. Gate and up that read the same rows by the same index share one table.
+`routed_fused.indexed_table_banks` builds the bank as a new allocation, so the owner keeps no loader table.
+A projection keeps a stack table only when one row, or consecutive rows in expert order, cover the full stack.
+An indexed projection and its class bundle keep no `table_all`.
+`held_table_bytes` charges the bank rows and 4 bytes for each held index entry.
+The v91 Qwen4 `bf16-r768` census (rank 0) holds 104 `[256, 16384]` and 14 `[1, 16384]` BF16 tables in its
+40 routed stacks, 872,873,984 B. Each stack has 2 distinct tables, so the bank rule holds
+`40 * 2 * 32,768 + 104 * 1,024` = 2,727,936 B. This is a calculation from the census, not a measurement of a serve.
+
+`resident_pricing.held_table_bytes` and `lut_stack_resident_bytes` take the plan of the lane
 and optional `expert_classes`. Supply the same storage ranges and the
 `table_sha256` of each served row in storage order to price the class views.
 RDNA keeps its rectangular table layout.
@@ -9796,14 +9812,19 @@ two-table gate/up modes, 58,640 B for down and dense; `SLOT_WORDS_MAX` 16).
 
 **Shared tables (tessera#2560).** The gate/up launch keeps the gate table at
 offset 0 and the up table after the word stages. The up table's offset is a
-constant of each instantiation. When the host passes one tensor as both
-`table0` and `table1` (same `data_ptr` and shape), the launch omits the up
+constant of each instantiation. When `table0` and `table1` have the same
+`data_ptr` and row count and read by the same index (or by none), the launch omits the up
 table: `launch_smem_bytes(..., shared=True)` is 32,768 B less on the 16-bit
 libraries and 16,384 B less on the E4M3 instruction. The E2M1 library does
 the same with its 16 KiB code tables (`fp4::smem_bytes(mode, slot, shared)`).
 Each launcher opts its specialization in at the two-table size, because the attribute is set once per device and a shared launch can come first.
 Every library publishes `SHARED_TABLE_LAYOUT = 1`, and both loaders refuse a library without it.
-Each table reloads only on its own expert stride, so a shared gate table stays loaded while a per-expert up table reloads.
+Each table reloads only when the row it reads changes, so a shared gate table stays loaded while a per-expert up table reloads.
+The BF16 and FP8 LUT libraries also take optional int32 `[E]` `table_idx0` and `table_idx1` keywords ([tessera issue 3212](https://github.com/RobTand/tessera/issues/3212)).
+With an index, the table is a `[U, 16384]` bank and expert `e` reads row `index[e]`; the table reloads only when that row changes.
+The producer checks each row against the table's rows on the device (`__trap`), so the host reads no index and graph capture does not change.
+Two views of one bank (for example `bank[0:1]` and `bank[0:U]`) are two tables, so the launch loads both.
+These libraries publish `INDEXED_TABLE_LAYOUT = 1`, and `routed_fused._ext` refuses a library without it.
 The word stages keep the two-table size, so sharing does not change the
 pipeline depth, `SMEM_FIXED` or the admitted rates. A table can be `[1,
 16384]`: every expert reads row 0 (expert stride 0), and a CTA loads it on its
@@ -15040,7 +15061,7 @@ The default rate bound is the contract's `max_rate` for the family; a routed sta
 
 Each distinct decode table is held once, in `MetalTableBank`, under `unit_codec.served_table_sha256`.
 The row is `served_table_row` unchanged: `uint8` for E2M1x2 and E4M3, `int16` bf16 bits for BF16. It is read-only and 16-byte aligned.
-A routed stack holds its tables by `table_plan.routed_table_plan`, as the CUDA lane does (tessera#2560).
+A routed stack holds its tables by `table_plan.routed_table_plan`, as the CUDA E2M1 lane does (tessera#2560).
 Its experts' words are one allocation per projection, each expert on a 16-byte boundary (`word_offsets`).
 A tied vocabulary is one `MetalPlanes` for both `gather_rows` and `lm_head`.
 `validate_metal_planes` and `validate_metal_routed_stack` refuse, by field, a wrong dtype, rank, contiguity, alignment, extent, permutation, run table, incoming state, table key, table shape or scale-plane form (`channel` vs `lut16`).

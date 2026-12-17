@@ -669,7 +669,8 @@ def _project(cfg, spec, point, k, *, baseline=False):
     if backend == "cuda":
         stack = price.lut_stack_resident_bytes(
             family, experts, layouts, tile_rows=price.NATIVE_TILE_ROWS, table_element_bytes=1,
-            table_plan=table_plan.routed_table_plan, expert_classes=classes)
+            table_plan=table_plan.routed_table_bank_plan if fp8 else table_plan.routed_table_plan,
+            expert_classes=classes)
     else:
         stack = price.rdna_routed_stack_resident_bytes(
             family, experts, layouts, backend=backend,
