@@ -150,6 +150,15 @@ person or agent — changing the code.
     commit is what makes a diff unreadable, and that is the only thing forbidden
     here.
 
+13. **Layer 1 decodes; Layer 2 searches.** Tessera keeps only what a reader or
+    a serving kernel needs to rebuild `W` or `y = Wx`: the wire, `pack_*` and
+    `decode_*`, the kernels, pricing and the plan. Encoder search, LDLQ,
+    Viterbi, calibration, Hessian capture, scale fitting, clipping,
+    distribution selection and allocation belong in PrismaQuant, also for a
+    new codec. `tests/encoder_boundary_allowlist.txt` freezes the Layer 2 code
+    that is still here: delete its lines, never add one (`docs/ARCHITECTURE.md`,
+    "Layer 1 and Layer 2: the encoder boundary").
+
 ## Code design principles — Rob, 2026-09-30
 
 When two principles collide, pick the one that cuts future cost in THIS codebase.

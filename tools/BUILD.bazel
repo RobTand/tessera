@@ -200,6 +200,7 @@ ts_py_library(
         "ci/gate_boundary.py",
     ],
     data = [
+        "//tests:encoder_boundary_allowlist.txt",
         "//tests:standalone_boundary_allowlist.txt",
     ],
     deps = [

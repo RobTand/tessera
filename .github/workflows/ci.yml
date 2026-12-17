@@ -56,19 +56,26 @@ jobs:
           cache: pip
           cache-dependency-path: tools/ci/gate_requirements.txt
       - run: python -m pip install -r tools/ci/gate_requirements.txt
-      # The standalone-boundary allowlist only shrinks (decoupling step 0):
-      # tests/test_standalone_boundary.py holds it equal to the code, and
-      # this step refuses a pull request that adds a line to it.  A file
-      # absent at the base is a new gate and is admitted.
+      # The boundary allowlists only shrink: tests/test_standalone_boundary.py
+      # holds tests/standalone_boundary_allowlist.txt equal to the code, and
+      # tests/test_import_direction.py holds the Layer 1 / Layer 2 seam in
+      # tests/encoder_boundary_allowlist.txt.  This step refuses a pull
+      # request that adds a line to either or deletes either.  A file absent
+      # at the base is a new gate and is admitted.
       - name: boundary allowlists only shrink
         if: github.event_name == 'pull_request'
         env:
           BASE: ${{ github.event.pull_request.base.sha }}
         run: |
           status=0
-          for f in tests/standalone_boundary_allowlist.txt; do
+          for f in tests/standalone_boundary_allowlist.txt tests/encoder_boundary_allowlist.txt; do
             if ! git cat-file -e "$BASE:$f" 2>/dev/null; then
               echo "$f is new in this pull request: admitted as a new gate"
+              continue
+            fi
+            if [ ! -f "$f" ]; then
+              echo "::error file=$f::a shrink-only allowlist was deleted"
+              status=1
               continue
             fi
             added="$(git diff --numstat "$BASE" HEAD -- "$f" | awk '{s += $1} END {print s + 0}')"

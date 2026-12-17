@@ -177,6 +177,10 @@ TEST_INPUTS = {
         data = ["//src/tessera:files"],
         reason = "scan() reads every module under src/tessera through the root its caller passes (default the repository root).",
     ),
+    "//tests:test_import_direction": struct(
+        data = ["//src/tessera:files"],
+        reason = "the Layer 1/Layer 2 boundary check scans every module under src/tessera through the root its caller passes (default the repository root).",
+    ),
     "//tests:test_native_moe_glm_owner": struct(data = [], packages = ["prismaquant"], reason = _PRISMAQUANT),
     "//tests:test_ig790_verify": struct(data = [], packages = ["prismaquant"], reason = _PRISMAQUANT),
     "//tests:test_uniform_control": struct(data = [], packages = ["prismaquant"], reason = _PRISMAQUANT),

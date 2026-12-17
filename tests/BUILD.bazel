@@ -3226,6 +3226,7 @@ ts_py_library(
         "cpu_trellis_memo.py",
         "declared_inputs_support.py",
         "dense_fused_window_support.py",
+        "encoder_boundary_allowlist.txt",
         "endpoint_observer_support.py",
         "export_moe_write_support.py",
         "export_serving_support.py",
@@ -9641,6 +9642,10 @@ ts_py_library(
     srcs = [
         "test_gate_boundary.py",
     ],
+    data = [
+        "encoder_boundary_allowlist.txt",
+        "standalone_boundary_allowlist.txt",
+    ],
     deps = [
         "//tools:ci/gate_boundary",
     ],
@@ -11597,7 +11602,6 @@ ts_py_library(
         "test_import_direction.py",
     ],
     data = [
-        "//src/tessera:__init__.py",
         "//src/tessera:_alphabet_rs.py",
         "//src/tessera:_encode_tables.py",
         "//src/tessera:_rust_library.py",
@@ -11614,7 +11618,6 @@ ts_py_library(
         "//src/tessera:codebook.py",
         "//src/tessera:compact_prep.py",
         "//src/tessera:compensate.py",
-        "//src/tessera:container.py",
         "//src/tessera:control.py",
         "//src/tessera:decode.py",
         "//src/tessera:dev_mode.py",
@@ -11669,7 +11672,6 @@ ts_py_library(
         "//src/tessera:linear_encoding.py",
         "//src/tessera:load_built.py",
         "//src/tessera:lut_fused.py",
-        "//src/tessera:manifest.py",
         "//src/tessera:mcw1.py",
         "//src/tessera:mcw1_block.py",
         "//src/tessera:mcw1_gather.py",
@@ -11762,6 +11764,13 @@ ts_py_library(
         "//src/tessera:window_viterbi.py",
         "//src/tessera:wire.py",
         "//src/tessera:wire_recipes.py",
+        "encoder_boundary_allowlist.txt",
+    ],
+    deps = [
+        "//src/tessera:__init__",
+        "//src/tessera:_dev/__init__",
+        "//src/tessera:container",
+        "//src/tessera:manifest",
     ],
 )
 
@@ -11861,6 +11870,7 @@ ts_py_library(
         "cpu_trellis_memo.py",
         "declared_inputs_support.py",
         "dense_fused_window_support.py",
+        "encoder_boundary_allowlist.txt",
         "endpoint_observer_support.py",
         "export_moe_write_support.py",
         "export_serving_support.py",
