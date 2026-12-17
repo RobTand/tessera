@@ -22823,6 +22823,7 @@ ts_py_library(
         "//src/tessera:serving/__init__",
         "//src/tessera:serving/nvfp4_moe_route",
         "//src/tessera:serving/residency",
+        "//src/tessera:table_plan",
         ":routed_window_classes_support",
         ":window_pack_reference",
     ],

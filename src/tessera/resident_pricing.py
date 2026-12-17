@@ -698,12 +698,16 @@ def routed_table_keys(layouts, experts: int) -> list[tuple]:
 
 def held_table_bytes(layouts, experts, *, element_bytes: int, table_plan, backend="cuda", expert_classes=None) -> int:
     """The bytes of the routed decode tables a stack holds: each table the
-    runtime's ``table_plan`` (``table_plan.routed_table_plan``) keeps, over
-    each layout's ``table_sha256`` (tessera#2560).  ``element_bytes`` is 2
-    for the 16-bit LUT libraries and 1 for the E4M3 instruction and E2M1."""
+    runtime's ``table_plan`` keeps, over each layout's ``table_sha256``:
+    ``table_plan.routed_table_bank_plan``'s bank and int32 indices on the CUDA
+    LUT libraries (tessera#3212), ``table_plan.routed_table_plan``'s rows on
+    E2M1 (tessera#2560).  ``element_bytes`` is 2 for the 16-bit LUT libraries
+    and 1 for the E4M3 instruction and E2M1."""
     table = routed_fused_table_bytes(NATIVE_WINDOW_BITS, element_bytes=element_bytes, backend=backend)
     keys = routed_table_keys(layouts, _exact_int(experts, "experts"))
     plan = table_plan(keys) if expert_classes is None else table_plan(keys, expert_classes=expert_classes)
+    if hasattr(plan, "bank_rows"):
+        return table * plan.bank_rows + 4 * plan.index_ints
     return table * sum(rows for p, (rows, owner) in enumerate(plan) if owner == p)
 
 
@@ -711,10 +715,8 @@ def lut_stack_resident_bytes(family, experts, layouts, *, tile_rows, table_eleme
                              backend="cuda", expert_classes=None, half=16, scale_group_k: int | None = None):
     """Price the rank-local projections, their held tables and inverse expert map.
 
-    ``table_plan`` is the runtime's rule (``table_plan.routed_table_plan``,
-    passed down so this module stays a leaf) applied to each layout's
-    ``table_sha256``: a table every expert of a projection shares is one row,
-    and projections with equal tables share one allocation (tessera#2560).
+    ``table_plan`` is the runtime's rule (:func:`held_table_bytes`, passed down
+    so this module stays a leaf) applied to each layout's ``table_sha256``.
     """
     require_resident_pricing_backend(backend)
     _check_mx(family, scale_group_k, backend)

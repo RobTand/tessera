@@ -138,15 +138,15 @@ def _served_row(unit):
 
 
 def _native_reference_bytes(units, experts, metadata, library):
-    """Per-unit planes and descriptors, and each held table once (tessera#2560)."""
+    """Per-unit planes and descriptors, each distinct table once and each held index (tessera#3212)."""
     element_bytes = 1 if routed_fused.library_mma8(library) else 2
     keys = {}
     for (group, part, expert), unit in sorted(units.items()):
         keys.setdefault((group, part), []).append(_served_row(unit))
-    held = sum(rows for p, (rows, owner) in enumerate(routed_fused.routed_table_plan(keys.values())) if owner == p)
+    held = routed_fused.routed_table_bank_plan(keys.values(), expert_classes=metadata["expert_classes"])
     return (sum(_retained_unit_bytes(unit) + 4 * 8 + 4 * routed_fused.BDESC_INTS * (unit.cols // routed_fused.BK)
-                for unit in units.values()) + held * (1 << WINDOW_BITS) * element_bytes
-            + 4 * experts)
+                for unit in units.values()) + held.bank_rows * (1 << WINDOW_BITS) * element_bytes
+            + 4 * held.index_ints + 4 * experts)
 
 
 def _unit(family, rows, rates, bits=WINDOW_BITS, row=None):

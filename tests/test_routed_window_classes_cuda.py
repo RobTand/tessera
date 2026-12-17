@@ -14,7 +14,7 @@ import torch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from tessera import routed_fused as rf
 from tessera.native_window_moe import PackedWindowMoeBundles
-from routed_window_classes_cuda_support import _packed, _pure_launch, EXPERTS, HIDDEN, INTER
+from routed_window_classes_cuda_support import _packed, _packed_indexed_multiclass, _pure_launch, EXPERTS, HIDDEN, INTER
 
 
 cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="native class dispatch needs CUDA")
@@ -141,3 +141,102 @@ def test_uniform_identity_matches_old_pure_and_input_weight_shared(family, monke
             graph.replay()
             torch.cuda.synchronize()
             assert torch.equal(captured, expected)
+
+
+def _assert_indexed_multiclass_layout(adapter):
+    assert adapter.uniform is None
+    assert adapter.table_gate is None and adapter.table_up is None
+    c0, c1 = adapter.classes
+    assert c0.table_gate is c0.table_up and tuple(c0.table_gate.shape) == (2, rf.TABLE_ENTRIES)
+    assert c0.table_idx_gate is None and c0.table_idx_up is None and c0.table_idx_down is None
+    assert c1.table_gate is c1.table_up and tuple(c1.table_gate.shape) == (4, rf.TABLE_ENTRIES)
+    assert c1.table_gate.untyped_storage().nbytes() == 4 * c1.table_gate.element_size() * rf.TABLE_ENTRIES
+    assert c1.table_idx_gate is not None and c1.table_idx_up is not None
+    assert c1.table_idx_gate is not c1.table_idx_up
+    assert c1.table_idx_gate.dtype == torch.int32 and c1.table_idx_up.dtype == torch.int32
+    assert c1.table_idx_gate.tolist() == [0, 2, 0] and c1.table_idx_up.tolist() == [2, 0, 2]
+    assert c1.table_down is c0.table_down is adapter.table_down
+    assert tuple(c0.table_down.shape) == (1, rf.TABLE_ENTRIES) and c1.table_idx_down is None
+    ptr = c1.table_gate.untyped_storage().data_ptr()
+    assert c0.table_gate.untyped_storage().data_ptr() == ptr == c0.table_down.untyped_storage().data_ptr()
+
+
+def test_cpu_indexed_multiclass_bank_dispatches_crossed_indices_through_custom_op(monkeypatch):
+    """tessera#3212: two classes (2 and 3 experts) with gate AB|ACA, up AB|CAC, down DD|DDD
+    form a 4-row bank (U_stack > E_class) and forward crossed indices through tessera::routed_window_classes."""
+    launches = []
+
+    class Library:
+        def routed_fused_forward(self, *args, **kwargs):
+            launches.append((int(args[0]), tuple(args[6].shape), tuple(args[7].shape),
+                             args[6].data_ptr(), args[7].data_ptr(), kwargs))
+
+        def token_sum(self, routed, out, top_k):
+            out.zero_()
+
+    monkeypatch.setattr(rf, "fused_routed_window_supported", lambda *_: None)
+    monkeypatch.setattr(rf, "_ext", lambda _lib: Library())
+    monkeypatch.setattr(rf, "_sm_count", lambda _idx: 1)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    packed = _packed_indexed_multiclass("value", device="cpu")
+    adapter = packed.adapter()
+    _assert_indexed_multiclass_layout(adapter)
+    c1 = adapter.classes[1]
+    x = torch.zeros(2, HIDDEN, dtype=torch.bfloat16)
+    ids = _population(2, 5, [1, 1, 1, 1, 1], device="cpu")
+    rw = torch.ones(2, 5, dtype=torch.float32)
+    out = adapter(x, ids, rw, swiglu_limit=2.0)
+    assert out.shape == (2, HIDDEN) and len(launches) == 4
+    m0_c0, m0_c1, m2_c0, m2_c1 = launches
+    assert (m0_c0[0], m0_c0[1], m0_c0[2], m0_c0[5]) == (0, (2, rf.TABLE_ENTRIES), (2, rf.TABLE_ENTRIES), {})
+    assert (m0_c1[0], m0_c1[1], m0_c1[2]) == (0, (4, rf.TABLE_ENTRIES), (4, rf.TABLE_ENTRIES))
+    assert m0_c1[3] == m0_c1[4] and set(m0_c1[5]) == {"table_idx0", "table_idx1"}
+    i0, i1 = m0_c1[5]["table_idx0"], m0_c1[5]["table_idx1"]
+    assert i0.data_ptr() == c1.table_idx_gate.data_ptr() and i1.data_ptr() == c1.table_idx_up.data_ptr()
+    assert i0.tolist() == [0, 2, 0] and i1.tolist() == [2, 0, 2]
+    assert (m2_c0[0], m2_c0[1], m2_c0[5]) == (2, (1, rf.TABLE_ENTRIES), {})
+    assert (m2_c1[0], m2_c1[1], m2_c1[5]) == (2, (1, rf.TABLE_ENTRIES), {})
+
+
+@cuda
+@pytest.mark.parametrize("family,choice", [("value", None), ("e4m3", "f16"), ("e4m3", "e4m3")])
+def test_indexed_multiclass_bank_matches_expanded_eager_and_graph_replay(family, choice, monkeypatch):
+    """tessera#3212: indexed multi-class dispatch (U_stack=4 > E_class, crossed indices) matches
+    independent expanded tables bit-for-bit in eager mode and CUDA graph replay with changed routes."""
+    if choice is not None:
+        monkeypatch.setenv(rf.ENV_E4M3_MMA, choice)
+    packed = _packed_indexed_multiclass(family, device="cuda")
+    adapter = packed.adapter()
+    _assert_indexed_multiclass_layout(adapter)
+
+    def expanded_banks(tables, experts, classes):
+        by_class = [[t.expand(experts, -1)[c["start"]:c["end"]].clone() for t in tables] for c in classes]
+        return (None,) * len(tables), by_class, [(None,) * len(tables) for _ in classes]
+
+    monkeypatch.setattr(rf, "indexed_table_banks", expanded_banks)
+    reference = rf.FusedRoutedWindowMoE.from_bundles(
+        packed.gate, packed.up, packed.down, expert_classes=packed.expert_classes)
+    assert tuple(reference.classes[1].table_gate.shape) == (3, rf.TABLE_ENTRIES)
+    assert all(getattr(c, f"table_idx_{r}") is None for c in reference.classes for r in ("gate", "up", "down"))
+
+    tokens, k = 16, 5
+    x = torch.randn(tokens, HIDDEN, generator=torch.Generator().manual_seed(3212)).to("cuda", torch.bfloat16) * 0.05
+    rw = torch.linspace(0.1, 0.9, tokens * k, device="cuda").reshape(tokens, k)
+    populations = ([1, 1, 1, 1, 1], [3, 2, 0, 0, 0], [0, 0, 2, 2, 1], [0, 1, 2, 0, 2], [2, 0, 1, 1, 1])
+    routes = [_population(tokens, k, counts) for counts in populations]
+    expected = [reference(x, ids, rw, swiglu_limit=2.0).clone() for ids in routes]
+    for ids, want in zip(routes, expected):
+        got = adapter(x, ids, rw, swiglu_limit=2.0)
+        assert torch.equal(got.view(torch.int16), want.view(torch.int16))
+    ids_buf = routes[0].clone()
+    adapter(x, ids_buf, rw, swiglu_limit=2.0)
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        captured = adapter(x, ids_buf, rw, swiglu_limit=2.0)
+    for route, want in zip(routes + list(reversed(routes)), expected + list(reversed(expected))):
+        ids_buf.copy_(route)
+        captured.fill_(float("nan"))
+        graph.replay()
+        torch.cuda.synchronize()
+        assert torch.equal(captured.view(torch.int16), want.view(torch.int16))

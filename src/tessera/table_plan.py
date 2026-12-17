@@ -4,6 +4,8 @@ Pure stdlib: the runtime, the exporter and every kernel wire price their tables 
 """
 from __future__ import annotations
 
+from typing import NamedTuple
+
 from .errors import GrammarError
 
 
@@ -16,7 +18,7 @@ def routed_table_plan(keys, *, expert_classes=None) -> "tuple[tuple[int, int], .
     projection whose held rows equal an earlier projection's reads that
     projection's table. With classes, apply the rule to each storage range
     and share equal results across ranges. Return ``(rows, owner)`` in class
-    then projection order. The owner is the first equal entry. The runtime holds
+    then projection order. The owner is the first equal entry. The E2M1 runtime holds
     its tables by this plan (``routed_fused.shared_tables``) and the exporter prices
     them by it (``resident_pricing.lut_stack_resident_bytes``).
     """
@@ -31,6 +33,57 @@ def routed_table_plan(keys, *, expert_classes=None) -> "tuple[tuple[int, int], .
         held = row[:1] if len(set(row)) == 1 else row
         result.append((len(held), owners.setdefault(held, len(result))))
     return tuple(result)
+
+
+class RoutedTableBankEntry(NamedTuple):
+    """How one projection (of one class) reads the stack's bank: ``rows`` rows from ``offset``,
+    or, with an ``index``, the bank row ``index[e]``; ``index_owner`` is the first entry with an
+    equal index, which holds it."""
+    offset: int
+    rows: int
+    index: "tuple[int, ...] | None"
+    index_owner: "int | None"
+
+    def slot(self, expert: int) -> int:
+        """The bank row the entry's ``expert`` (counted from its class start) reads."""
+        if self.index is not None:
+            return self.index[expert]
+        return self.offset + (expert if self.rows > 1 else 0)
+
+
+class RoutedTableBankPlan(NamedTuple):
+    bank_rows: int
+    entries: "tuple[RoutedTableBankEntry, ...]"
+    index_ints: int
+
+
+def routed_table_bank_plan(keys, *, expert_classes=None) -> RoutedTableBankPlan:
+    """One bank of the stack's distinct tables, in order of first use by projection, then expert (tessera#3212).
+
+    ``keys`` and ``expert_classes`` are as for :func:`routed_table_plan`; a projection whose
+    experts all read new tables thus holds them in expert order across its classes.  An entry
+    whose experts read one row, or consecutive rows in expert order, reads the bank directly;
+    any other reads it through an int32 index per expert, and equal indices are held once.
+    ``index_ints`` counts the held index entries.  The CUDA LUT runtime holds its tables
+    by this plan (``routed_fused.indexed_table_banks``) and the exporter prices them by it.
+    """
+    keys = tuple(map(tuple, keys))
+    if not keys or not all(keys):
+        raise GrammarError("a routed table plan needs one key per expert of every projection")
+    rows = tuple(_class_rows(keys, expert_classes)) if expert_classes is not None else keys
+    slots = {key: i for i, key in enumerate(dict.fromkeys(k for row in keys for k in row))}
+    owners, entries = {}, []
+    for row in rows:
+        mapped = tuple(map(slots.__getitem__, row))
+        if len(set(mapped)) == 1:
+            entry = RoutedTableBankEntry(mapped[0], 1, None, None)
+        elif mapped == tuple(range(mapped[0], mapped[0] + len(mapped))):
+            entry = RoutedTableBankEntry(mapped[0], len(mapped), None, None)
+        else:
+            entry = RoutedTableBankEntry(0, len(slots), mapped, owners.setdefault(mapped, len(entries)))
+        entries.append(entry)
+    index_ints = sum(len(e.index) for i, e in enumerate(entries) if e.index_owner == i)
+    return RoutedTableBankPlan(len(slots), tuple(entries), index_ints)
 
 
 def _class_rows(keys, classes):

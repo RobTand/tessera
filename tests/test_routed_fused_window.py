@@ -1268,7 +1268,9 @@ def _table_layout(bundles, family, layout):
     and projection), ``gate_up`` (gate and up read one table per expert, down
     another), ``uniform_up`` (one table per projection, up's differs),
     ``per_expert_up`` (up one row per expert, gate and down one table: each
-    table reloads on its own stride), or the stack's own (``natural``)."""
+    table reloads on its own stride), ``indexed_gate_up`` (gate and up read two
+    rows by one index, tessera#3212), ``indexed_crossed`` (gate, up and down
+    each read two rows by their own index), or the stack's own (``natural``)."""
     if layout == "natural":
         return bundles
     e = bundles.gate.experts
@@ -1277,7 +1279,9 @@ def _table_layout(bundles, family, layout):
     shifts = {"shared": ((0,) * e,) * 3,
               "gate_up": (tuple(range(e)), tuple(range(e)), tuple(range(7, 7 + e))),
               "uniform_up": ((0,) * e, (3,) * e, (0,) * e),
-              "per_expert_up": ((0,) * e, tuple(range(e)), (0,) * e)}[layout]
+              "per_expert_up": ((0,) * e, tuple(range(e)), (0,) * e),
+              "indexed_gate_up": ((0, 3, 0, 3, 3), (0, 3, 0, 3, 3), (0,) * e),
+              "indexed_crossed": ((0, 3, 0, 3, 3), (3, 0, 3, 0, 0), (3, 3, 0, 0, 3))}[layout]
     native = {} if family == "value" else {
         "native_all": bundles.gate.native_all[:1].expand(e, -1).contiguous()}
     new = [dataclasses.replace(b, **{name: torch.stack([torch.roll(row, k) for k in s]).contiguous()}, **native)
@@ -1290,7 +1294,7 @@ def _table_layout(bundles, family, layout):
 @pytest.mark.parametrize("q256", [1024, 960])
 @pytest.mark.parametrize("layout,rows", [("shared", (1, 1, 1)), ("gate_up", (EXPERTS,) * 3),
                                          ("uniform_up", (1, 1, 1)), ("per_expert_up", (1, EXPERTS, 1)),
-                                         ("natural", None)])
+                                         ("indexed_gate_up", None), ("indexed_crossed", None), ("natural", None)])
 @pytest.mark.parametrize("wide", ["0", "1"])
 def test_shared_tables_serve_the_bits_of_distinct_tables(family, q256, layout, rows, wide, monkeypatch):
     """The held tables (one ``[1, 2^L]`` row, gate and up one tensor, one
@@ -1309,10 +1313,19 @@ def test_shared_tables_serve_the_bits_of_distinct_tables(family, q256, layout, r
     held = (fused.table_gate, fused.table_up, fused.table_down)
     if rows is not None:
         assert tuple(int(t.shape[0]) for t in held) == rows
-    if layout != "natural":
+    if layout.startswith("indexed"):
+        (c,) = fused.classes
+        assert c.table_gate is c.table_up and c.table_gate.shape[0] == 2
+        assert (c.table_idx_gate is c.table_idx_up) == (layout == "indexed_gate_up")
+    elif layout != "natural":
         assert (fused.table_gate is fused.table_up) == (layout in ("shared", "gate_up"))
         assert (fused.table_down is fused.table_gate) == (layout != "gate_up")
-    monkeypatch.setattr(rf, "shared_tables", lambda tables, experts: tuple(t.expand(experts, -1).clone() for t in tables))
+
+    def distinct_tables(tables, experts, classes):
+        held = tuple(t.expand(experts, -1).clone() for t in tables)
+        return held, [held], [(None,) * len(held)]
+
+    monkeypatch.setattr(rf, "indexed_table_banks", distinct_tables)
     distinct = _fused(bundles)
     assert all(int(t.shape[0]) == EXPERTS for t in (distinct.table_gate, distinct.table_up, distinct.table_down))
     assert distinct.table_gate.data_ptr() != distinct.table_up.data_ptr()
@@ -1341,19 +1354,27 @@ def test_shared_tables_serve_the_bits_of_distinct_tables(family, q256, layout, r
 
 @cuda
 @pytest.mark.parametrize("family", LIBRARY_IDS, indirect=True)
-def test_tables_aliased_with_another_shape_are_refused(family):
-    """The host reads gate/up sharing from tensor identity; one storage seen
-    at two shapes is refused by name rather than read as shared."""
+def test_views_of_one_storage_are_two_tables_and_a_bad_index_is_refused(family):
+    """tessera#3212: gate/up sharing needs one storage, one row count and one
+    index, so one storage seen at two shapes (two views of a bank) is read as
+    two tables and serves the held layout's bits; the host refuses a malformed
+    table index by name."""
     fused = _fused(_table_layout(_bundles(family, _stacks(family)), family, "shared"))
     whole = fused.uniform.gate.table.expand(EXPERTS, -1).contiguous()
     uniform = dataclasses.replace(fused.uniform, gate=dataclasses.replace(fused.uniform.gate, table=whole),
                                   up=dataclasses.replace(fused.uniform.up, table=whole[:1]))
-    bad = dataclasses.replace(fused, uniform=uniform)
+    aliased = dataclasses.replace(fused, uniform=uniform)
     t = 37
     x = torch.randn(t, HIDDEN, generator=torch.Generator().manual_seed(8)).to("cuda", torch.bfloat16)
     ids, rw = _routes(t, TOP_K, 9)
-    with pytest.raises(RuntimeError, match="table1 shares table0's storage with another shape"):
-        bad.gate_up(x, ids, rw)
+    assert torch.equal(aliased.gate_up(x, ids, rw).view(torch.int16), fused.gate_up(x, ids, rw).view(torch.int16))
+    indexed = _fused(_table_layout(_bundles(family, _stacks(family)), family, "indexed_crossed"))
+    gate = indexed.uniform.gate
+    for bad in (gate.table_idx.long(), gate.table_idx[:-1], gate.table_idx.cpu()):
+        broken = dataclasses.replace(indexed, uniform=dataclasses.replace(
+            indexed.uniform, gate=dataclasses.replace(gate, table_idx=bad)))
+        with pytest.raises(RuntimeError, match="table_idx0 must"):
+            broken.gate_up(x, ids, rw)
 
 
 def test_every_superblock_width_skips_empty_blocks_inside_its_barriers():

@@ -96,3 +96,72 @@ def test_rdna_bank_first_occurrence_and_shared_order(keys, expected):
     for bad in (keys[:2], ("", "", ""), (*keys[:2], "a")):
         with pytest.raises(GrammarError, match="gate, up and down"):
             rdna_table_bank_plan(bad)
+
+
+def _bank_reads(plan, keys, classes):
+    """Each (entry, expert) read as the kernel reads it: the bank row ``slot`` names."""
+    spans = [(c["start"], c["end"]) for c in classes for _ in keys]
+    rows = [row[start:end] for (start, end), row in zip(spans, keys * len(classes))]
+    return [[(entry.slot(e), key) for e, key in enumerate(row)] for entry, row in zip(plan.entries, rows)]
+
+
+def test_routed_table_bank_plan_serves_every_key_from_one_minimal_first_occurrence_bank():
+    """Over every small stack and class split: each expert reads its own key, every distinct
+    key is one bank row, numbered by first use over the projections in expert order, an entry
+    is indexed only when it reads neither one row nor consecutive rows, and equal indices are
+    held once (tessera#3212)."""
+    from tessera.table_plan import routed_table_bank_plan
+
+    for experts, alphabet in ((1, "abc"), (2, "abc"), (3, "abc"), (4, "ab")):
+        splits = [[dict(start=0, end=experts)]] + [
+            [dict(start=0, end=cut), dict(start=cut, end=experts)] for cut in range(1, experts)]
+        for keys in itertools.product(itertools.product(alphabet, repeat=experts), repeat=3):
+            for classes in splits:
+                plan = routed_table_bank_plan(keys, expert_classes=None if len(classes) == 1 else classes)
+                reads = _bank_reads(plan, keys, classes)
+                bank = dict(pair for row in reads for pair in row)
+                assert all(bank[slot] == key for row in reads for slot, key in row), keys
+                assert [bank[s] for s in range(plan.bank_rows)] == list(dict.fromkeys(k for row in keys for k in row))
+                owners = {}
+                for i, (entry, row) in enumerate(zip(plan.entries, reads)):
+                    slots = tuple(slot for slot, _ in row)
+                    direct = len(set(slots)) == 1 or slots == tuple(range(slots[0], slots[0] + len(slots)))
+                    assert (entry.index is None) == direct, (keys, entry)
+                    if entry.index is not None:
+                        assert entry[:2] == (0, plan.bank_rows) and entry.index == slots
+                        assert entry.index_owner == owners.setdefault(slots, i)
+                    else:
+                        assert entry.index_owner is None and entry.rows in (1, len(slots))
+                assert plan.index_ints == sum(map(len, owners))
+
+
+def test_routed_table_bank_plan_holds_the_v91_stack_in_two_rows():
+    """256 experts reading two tables: one bank of two rows; a mixed projection reads it by
+    index, a uniform one reads one row, and gate and up with one mapping share one index."""
+    from tessera.table_plan import RoutedTableBankEntry as Entry, routed_table_bank_plan
+
+    mixed = tuple("ab"[e % 7 == 3] for e in range(256))
+    other = tuple("ab"[e % 5 == 0] for e in range(256))
+    index = tuple((k == "b") * 1 for k in mixed)
+    assert routed_table_bank_plan([mixed, mixed, ("a",) * 256]) == (
+        2, (Entry(0, 2, index, 0), Entry(0, 2, index, 0), Entry(0, 1, None, None)), 256)
+    plan = routed_table_bank_plan([mixed, other, ("b",) * 256])
+    assert plan.bank_rows == 2 and plan.index_ints == 512 and plan.entries[2] == Entry(1, 1, None, None)
+    assert routed_table_bank_plan([tuple("abcd"), tuple("abcd"), tuple("efgh")]).entries == (
+        Entry(0, 4, None, None), Entry(0, 4, None, None), Entry(4, 4, None, None))
+    # Classes share one bank, so the stack holds more rows than any class has experts.
+    two = routed_table_bank_plan([tuple("abba"), tuple("cdcd"), tuple("eeff")],
+                                 expert_classes=[dict(start=0, end=2), dict(start=2, end=4)])
+    assert (two.bank_rows, two.index_ints) == (6, 2) and two.entries[3:] == (
+        Entry(0, 6, (1, 0), 3), Entry(2, 2, None, None), Entry(5, 1, None, None))
+
+
+@pytest.mark.parametrize("keys", [[], [()], [SAME, ()]])
+def test_routed_table_bank_plan_refuses_what_routed_table_plan_refuses(keys):
+    from tessera.table_plan import routed_table_bank_plan
+
+    with pytest.raises(GrammarError, match="one key per expert"):
+        routed_table_bank_plan(keys)
+    for classes in ([], [dict(start=0, end=3)], [dict(start=0, end=2), dict(start=3, end=4)]):
+        with pytest.raises(ValueError, match="class"):
+            routed_table_bank_plan([SAME] * 3, expert_classes=classes)
